@@ -334,4 +334,29 @@ export class MilvusRestfulVectorDatabase implements VectorDatabase {
             throw error;
         }
     }
+
+    async query(collectionName: string, filter: string, outputFields: string[]): Promise<Record<string, any>[]> {
+        try {
+            const queryRequest = {
+                collectionName,
+                dbName: this.config.database,
+                filter,
+                outputFields,
+                limit: 16384,
+                offset: 0
+            };
+
+            const response = await this.makeRequest('/entities/query', 'POST', queryRequest);
+
+            if (response.code !== 0) {
+                throw new Error(`Failed to query Milvus: ${response.message || 'Unknown error'}`);
+            }
+
+            return response.data || [];
+
+        } catch (error) {
+            console.error(`❌ Failed to query collection '${collectionName}':`, error);
+            throw error;
+        }
+    }
 }

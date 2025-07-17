@@ -2,7 +2,7 @@
     "name": "semanticcodesearch",
     "displayName": "Semantic Code Search",
     "publisher": "legacycloud",
-    "description": "Code indexing and semantic search (built by CodeIndexer)",
+    "description": "Code indexing and semantic search (built by Code Context)",
     "version": "0.0.5",
     "private": true,
     "engines": {
@@ -175,7 +175,7 @@
         "release": "vsce publish --no-dependencies"
     },
     "dependencies": {
-        "@code-indexer/core": "workspace:*",
+        "@removed:provider/code-context-core": "workspace:*",
         "web-tree-sitter": "^0.25.6"
     },
     "devDependencies": {
@@ -194,7 +194,7 @@
     },
     "repository": {
         "type": "git",
-        "url": "https://example.invalid/removed/CodeIndexer.git",
+        "url": "https://example.invalid/removed/code-context.git",
         "directory": "packages/vscode-extension"
     },
     "license": "MIT"

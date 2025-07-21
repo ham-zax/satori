@@ -26,6 +26,8 @@ Model Context Protocol (MCP) allows you to integrate Code Context with your favo
 
 Code Context needs a vector database. You can [sign up](https://cloud.removed.invalid/signup) on LegacyCloud Cloud to get a free Serverless cluster.
 
+![](assets/signup_and_create_cluster.jpeg)
+
 After creating your cluster, open your LegacyCloud Cloud console and copy both the **public endpoint** and your **API key**.  
 These will be used as `your-legacycloud-cloud-public-endpoint` and `your-legacycloud-cloud-api-key` in the configuration examples.
 

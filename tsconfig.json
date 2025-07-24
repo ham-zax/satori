@@ -17,6 +17,7 @@
         "resolveJsonModule": true,
         "allowSyntheticDefaultImports": true,
         "baseUrl": ".",
+        "downlevelIteration": true,
         "paths": {
             "@removed:provider/code-context-core": [
                 "./packages/core/src"

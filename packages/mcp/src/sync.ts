@@ -1,5 +1,5 @@
 import * as fs from "fs";
-import { CodeContext } from "@removed:provider/code-context-core";
+import { CodeContext } from "@removed:provider/claude-context-core";
 import { SnapshotManager } from "./snapshot.js";
 
 export class SyncManager {

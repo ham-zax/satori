@@ -1,5 +1,5 @@
-import { CodeContext, MilvusVectorDatabase, MilvusRestfulVectorDatabase, AstCodeSplitter, LangChainCodeSplitter } from '@removed:provider/code-context-core';
-import { envManager } from '@removed:provider/code-context-core';
+import { CodeContext, MilvusVectorDatabase, MilvusRestfulVectorDatabase, AstCodeSplitter, LangChainCodeSplitter } from '@removed:provider/claude-context-core';
+import { envManager } from '@removed:provider/claude-context-core';
 import * as path from 'path';
 
 // Try to load .env file

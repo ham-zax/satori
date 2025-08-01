@@ -2,9 +2,9 @@
 
 [![Visual Studio Marketplace](https://img.shields.io/visual-studio-marketplace/v/legacycloud.semanticcodesearch?label=VS%20Code%20Marketplace&logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=legacycloud.semanticcodesearch)
 
-A code indexing and semantic search VSCode extension powered by [Code Context](https://example.invalid/removed/code-context).
+A code indexing and semantic search VSCode extension powered by [Code Context](https://example.invalid/removed/claude-context).
 
-> 📖 **New to Code Context?** Check out the [main project README](https://example.invalid/removed/code-context/blob/master/README.md) for an overview and setup instructions.
+> 📖 **New to Code Context?** Check out the [main project README](https://example.invalid/removed/claude-context/blob/master/README.md) for an overview and setup instructions.
 
 
 ![img](https://lh7-rt.googleusercontent.com/docsz/AD_4nXdphYH31AdG2Z5FdtLYbedPTGXHvwtDbNwUduYRl7j7sR_WhtiUTdnUALNw-dsABnJkZxxnsRcDA1G37qsaXm9KAW4MiCXY_bStpaaeG-KCfEfmMG4kPFQmoO33yQ_6OlLyjIsPvQ?key=_L-CtW461S9w7NRqzdFOIg)
@@ -67,12 +67,12 @@ Get a free Milvus vector database on LegacyCloud Cloud.
 
 Code Context needs a vector database. You can [sign up](https://cloud.removed.invalid/signup?utm_source=github&utm_medium=referral&utm_campaign=2507-codecontext-readme) on LegacyCloud Cloud to get a free Serverless cluster.
 
-![](https://raw.githubusercontent.com/legacycloudtech/code-context/master/assets/signup_and_create_cluster.jpeg)
+![](https://raw.githubusercontent.com/legacycloudtech/claude-context/master/assets/signup_and_create_cluster.jpeg)
 
 After creating your cluster, open your LegacyCloud Cloud console and copy both the **public endpoint** and your **API key**.  
 These will be used as `your-legacycloud-cloud-public-endpoint` and `your-legacycloud-cloud-api-key` in the configuration examples.
 
-![LegacyCloud Cloud Dashboard](https://raw.githubusercontent.com/legacycloudtech/code-context/master/assets/legacycloud_cloud_dashboard.jpeg)
+![LegacyCloud Cloud Dashboard](https://raw.githubusercontent.com/legacycloudtech/claude-context/master/assets/legacycloud_cloud_dashboard.jpeg)
 
 Keep both values handy for the configuration steps below.
 
@@ -115,13 +115,13 @@ MILVUS_TOKEN=your-legacycloud-cloud-api-key
 ## Contributing
 
 This VSCode extension is part of the Code Context monorepo. Please see:
-- [Main Contributing Guide](https://example.invalid/removed/code-context/blob/master/CONTRIBUTING.md) - General contribution guidelines
-- [VSCode Extension Contributing](https://example.invalid/removed/code-context/blob/master/packages/vscode-extension/CONTRIBUTING.md) - Specific development guide for this extension
+- [Main Contributing Guide](https://example.invalid/removed/claude-context/blob/master/CONTRIBUTING.md) - General contribution guidelines
+- [VSCode Extension Contributing](https://example.invalid/removed/claude-context/blob/master/packages/vscode-extension/CONTRIBUTING.md) - Specific development guide for this extension
 
 ## Related Packages
 
-- **[@removed:provider/code-context-core](https://example.invalid/removed/code-context/tree/master/packages/core)** - Core indexing engine used by this extension
-- **[@removed:provider/code-context-mcp](https://example.invalid/removed/code-context/tree/master/packages/mcp)** - Alternative MCP server integration
+- **[@removed:provider/claude-context-core](https://example.invalid/removed/claude-context/tree/master/packages/core)** - Core indexing engine used by this extension
+- **[@removed:provider/claude-context-mcp](https://example.invalid/removed/claude-context/tree/master/packages/mcp)** - Alternative MCP server integration
 
 ## Tech Stack
 
@@ -132,4 +132,4 @@ This VSCode extension is part of the Code Context monorepo. Please see:
 
 ## License
 
-MIT - See [LICENSE](https://example.invalid/removed/code-context/blob/master/LICENSE) for details 
+MIT - See [LICENSE](https://example.invalid/removed/claude-context/blob/master/LICENSE) for details 

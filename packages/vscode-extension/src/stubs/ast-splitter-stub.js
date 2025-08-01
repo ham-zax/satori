@@ -48,7 +48,7 @@ class AstCodeSplitterStub {
         this.loadedLanguages = new Map();
         // Import LangChain splitter as fallback
         try {
-            const { LangChainCodeSplitter } = require('@removed:provider/code-context-core');
+            const { LangChainCodeSplitter } = require('@removed:provider/claude-context-core');
             this.fallbackSplitter = new LangChainCodeSplitter(chunkSize, chunkOverlap);
         } catch (error) {
             console.error('Failed to initialize LangChain fallback splitter:', error);

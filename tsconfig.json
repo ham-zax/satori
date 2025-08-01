@@ -19,10 +19,10 @@
         "baseUrl": ".",
         "downlevelIteration": true,
         "paths": {
-            "@removed:provider/code-context-core": [
+            "@removed:provider/claude-context-core": [
                 "./packages/core/src"
             ],
-            "@removed:provider/code-context-core/*": [
+            "@removed:provider/claude-context-core/*": [
                 "./packages/core/src/*"
             ]
         }

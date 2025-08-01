@@ -1,4 +1,4 @@
-import { OpenAIEmbedding, VoyageAIEmbedding, GeminiEmbedding, OllamaEmbedding } from "@removed:provider/code-context-core";
+import { OpenAIEmbedding, VoyageAIEmbedding, GeminiEmbedding, OllamaEmbedding } from "@removed:provider/claude-context-core";
 import { CodeContextMcpConfig } from "./config.js";
 
 // Helper function to create embedding instance based on provider

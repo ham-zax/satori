@@ -1,4 +1,4 @@
-# Contributing to @removed:provider/code-context-core
+# Contributing to @removed:provider/claude-context-core
 
 Thanks for your interest in contributing to the Code Context core package!
 

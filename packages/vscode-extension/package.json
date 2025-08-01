@@ -3,7 +3,7 @@
     "displayName": "Semantic Code Search",
     "publisher": "legacycloud",
     "description": "Code indexing and semantic search (built by Code Context)",
-    "version": "0.0.12",
+    "version": "0.0.1",
     "private": true,
     "engines": {
         "vscode": "^1.74.0"
@@ -175,7 +175,7 @@
         "release": "vsce publish --no-dependencies"
     },
     "dependencies": {
-        "@removed:provider/code-context-core": "workspace:*",
+        "@removed:provider/claude-context-core": "workspace:*",
         "web-tree-sitter": "^0.25.6"
     },
     "devDependencies": {
@@ -194,7 +194,7 @@
     },
     "repository": {
         "type": "git",
-        "url": "https://example.invalid/removed/code-context.git",
+        "url": "https://example.invalid/removed/claude-context.git",
         "directory": "packages/vscode-extension"
     },
     "license": "MIT"

@@ -1,6 +1,6 @@
 {
-    "name": "@removed:provider/code-context-mcp",
-    "version": "0.0.12",
+    "name": "@removed:provider/claude-context-mcp",
+    "version": "0.0.1",
     "description": "Model Context Protocol integration for Code Context",
     "type": "module",
     "main": "dist/index.js",
@@ -18,7 +18,7 @@
         "prepublishOnly": "pnpm build"
     },
     "dependencies": {
-        "@removed:provider/code-context-core": "workspace:*",
+        "@removed:provider/claude-context-core": "workspace:*",
         "@modelcontextprotocol/sdk": "^1.12.1",
         "zod": "^3.25.55"
     },
@@ -33,7 +33,7 @@
     ],
     "repository": {
         "type": "git",
-        "url": "https://example.invalid/removed/code-context.git",
+        "url": "https://example.invalid/removed/claude-context.git",
         "directory": "packages/mcp"
     },
     "license": "MIT",

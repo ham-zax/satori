@@ -21,13 +21,13 @@ Welcome to the Code Context documentation! Code Context is a powerful tool that 
 
 ## 🔗 External Resources
 
-- [GitHub Repository](https://example.invalid/removed/code-context)
+- [GitHub Repository](https://example.invalid/removed/claude-context)
 - [VSCode Marketplace](https://marketplace.visualstudio.com/items?itemName=legacycloud.semanticcodesearch)
-- [npm - Core Package](https://www.npmjs.com/package/@removed:provider/code-context-core)
-- [npm - MCP Server](https://www.npmjs.com/package/@removed:provider/code-context-mcp)
+- [npm - Core Package](https://www.npmjs.com/package/@removed:provider/claude-context-core)
+- [npm - MCP Server](https://www.npmjs.com/package/@removed:provider/claude-context-mcp)
 - [LegacyCloud Cloud](https://cloud.removed.invalid)
 
 ## 💬 Support
 
-- **Issues**: [GitHub Issues](https://example.invalid/removed/code-context/issues)
+- **Issues**: [GitHub Issues](https://example.invalid/removed/claude-context/issues)
 - **Discord**: [Join our Discord](https://discord.gg/mKc3R95yE5)

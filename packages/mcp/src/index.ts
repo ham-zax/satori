@@ -21,8 +21,8 @@ import {
     ListToolsRequestSchema,
     CallToolRequestSchema
 } from "@modelcontextprotocol/sdk/types.js";
-import { CodeContext } from "@removed:provider/code-context-core";
-import { MilvusVectorDatabase } from "@removed:provider/code-context-core";
+import { CodeContext } from "@removed:provider/claude-context-core";
+import { MilvusVectorDatabase } from "@removed:provider/claude-context-core";
 
 // Import our modular components
 import { createMcpConfig, logConfigurationSummary, showHelpMessage, CodeContextMcpConfig } from "./config.js";

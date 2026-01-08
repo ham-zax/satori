@@ -1,5 +1,5 @@
 {
-    "name": "@removed:provider/claude-context-mcp",
+    "name": "@zokizuan/claude-context-mcp",
     "version": "0.1.3",
     "description": "Model Context Protocol integration for Claude Context",
     "type": "module",

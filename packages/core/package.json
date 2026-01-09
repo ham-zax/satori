@@ -1,5 +1,5 @@
 {
-    "name": "@removed:provider/claude-context-core",
+    "name": "@zokizuan/claude-context-core",
     "version": "0.1.3",
     "description": "Core indexing engine for Claude Context",
     "main": "dist/index.js",

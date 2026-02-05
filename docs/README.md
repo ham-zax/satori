@@ -26,13 +26,13 @@ Welcome to the Claude Context documentation! Claude Context is a powerful tool t
 
 ## 🔗 External Resources
 
-- [GitHub Repository](https://example.invalid/removed/claude-context)
+- [GitHub Repository](https://github.com/ham-zax/claude-context)
 - [VSCode Marketplace](https://marketplace.visualstudio.com/items?itemName=legacycloud.semanticcodesearch)
-- [npm - Core Package](https://www.npmjs.com/package/@removed:provider/claude-context-core)
-- [npm - MCP Server](https://www.npmjs.com/package/@removed:provider/claude-context-mcp)
+- [npm - Core Package](https://www.npmjs.com/package/@zokizuan/claude-context-core)
+- [npm - MCP Server](https://www.npmjs.com/package/@zokizuan/claude-context-mcp)
 - [LegacyCloud Cloud](https://cloud.removed.invalid)
 
 ## 💬 Support
 
-- **Issues**: [GitHub Issues](https://example.invalid/removed/claude-context/issues)
+- **Issues**: [GitHub Issues](https://github.com/ham-zax/claude-context/issues)
 - **Discord**: [Join our Discord](https://discord.gg/mKc3R95yE5)

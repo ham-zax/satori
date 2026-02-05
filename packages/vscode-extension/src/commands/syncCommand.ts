@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { Context } from '@removed:provider/claude-context-core';
+import { Context } from '@zokizuan/claude-context-core';
 import * as fs from 'fs';
 
 export class SyncCommand {

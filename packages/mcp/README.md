@@ -1,10 +1,10 @@
-# @removed:provider/claude-context-mcp
+# @zokizuan/claude-context-mcp
 
 ![](../../assets/claude-context.png)
 Model Context Protocol (MCP) integration for Claude Context - A powerful MCP server that enables AI assistants and agents to index and search codebases using semantic search.
 
-[![npm version](https://img.shields.io/npm/v/@removed:provider/claude-context-mcp.svg)](https://www.npmjs.com/package/@removed:provider/claude-context-mcp)
-[![npm downloads](https://img.shields.io/npm/dm/@removed:provider/claude-context-mcp.svg)](https://www.npmjs.com/package/@removed:provider/claude-context-mcp)
+[![npm version](https://img.shields.io/npm/v/@zokizuan/claude-context-mcp.svg)](https://www.npmjs.com/package/@zokizuan/claude-context-mcp)
+[![npm downloads](https://img.shields.io/npm/dm/@zokizuan/claude-context-mcp.svg)](https://www.npmjs.com/package/@zokizuan/claude-context-mcp)
 
 > 📖 **New to Claude Context?** Check out the [main project README](../../README.md) for an overview and setup instructions.
 
@@ -55,7 +55,7 @@ OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
 **Available Models:**
-See `getSupportedModels` in [`openai-embedding.ts`](https://example.invalid/removed/claude-context/blob/master/packages/core/src/embedding/openai-embedding.ts) for the full list of supported models.
+See `getSupportedModels` in [`openai-embedding.ts`](https://github.com/ham-zax/claude-context/blob/master/packages/core/src/embedding/openai-embedding.ts) for the full list of supported models.
 
 **Getting API Key:**
 
@@ -80,7 +80,7 @@ EMBEDDING_MODEL=voyage-code-3
 ```
 
 **Available Models:**
-See `getSupportedModels` in [`voyageai-embedding.ts`](https://example.invalid/removed/claude-context/blob/master/packages/core/src/embedding/voyageai-embedding.ts) for the full list of supported models.
+See `getSupportedModels` in [`voyageai-embedding.ts`](https://github.com/ham-zax/claude-context/blob/master/packages/core/src/embedding/voyageai-embedding.ts) for the full list of supported models.
 
 **Getting API Key:**
 
@@ -108,7 +108,7 @@ GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta
 ```
 
 **Available Models:**
-See `getSupportedModels` in [`gemini-embedding.ts`](https://example.invalid/removed/claude-context/blob/master/packages/core/src/embedding/gemini-embedding.ts) for the full list of supported models.
+See `getSupportedModels` in [`gemini-embedding.ts`](https://github.com/ham-zax/claude-context/blob/master/packages/core/src/embedding/gemini-embedding.ts) for the full list of supported models.
 
 **Getting API Key:**
 
@@ -192,7 +192,7 @@ Use the command line interface to add the Claude Context MCP server:
 
 ```bash
 # Add the Claude Context MCP server
-claude mcp add claude-context -e OPENAI_API_KEY=your-openai-api-key -e MILVUS_TOKEN=your-legacycloud-cloud-api-key -- npx @removed:provider/claude-context-mcp@latest
+claude mcp add claude-context -e OPENAI_API_KEY=your-openai-api-key -e MILVUS_TOKEN=your-legacycloud-cloud-api-key -- npx @zokizuan/claude-context-mcp@latest
 
 ```
 
@@ -213,7 +213,7 @@ Codex CLI uses TOML configuration files:
 # IMPORTANT: the top-level key is `mcp_servers` rather than `mcpServers`.
 [mcp_servers.claude-context]
 command = "npx"
-args = ["@removed:provider/claude-context-mcp@latest"]
+args = ["@zokizuan/claude-context-mcp@latest"]
 env = { "OPENAI_API_KEY" = "your-openai-api-key", "MILVUS_TOKEN" = "your-legacycloud-cloud-api-key" }
 # Optional: override the default 10s startup timeout
 startup_timeout_ms = 20000
@@ -237,7 +237,7 @@ Gemini CLI requires manual configuration through a JSON file:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -261,7 +261,7 @@ Create or edit the `~/.qwen/settings.json` file and add the following configurat
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -287,7 +287,7 @@ Pasting the following configuration into your Cursor `~/.cursor/mcp.json` file i
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "EMBEDDING_PROVIDER": "OpenAI",
         "OPENAI_API_KEY": "your-openai-api-key",
@@ -305,7 +305,7 @@ Pasting the following configuration into your Cursor `~/.cursor/mcp.json` file i
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "EMBEDDING_PROVIDER": "VoyageAI",
         "VOYAGEAI_API_KEY": "your-voyageai-api-key",
@@ -324,7 +324,7 @@ Pasting the following configuration into your Cursor `~/.cursor/mcp.json` file i
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "EMBEDDING_PROVIDER": "Gemini",
         "GEMINI_API_KEY": "your-gemini-api-key",
@@ -342,7 +342,7 @@ Pasting the following configuration into your Cursor `~/.cursor/mcp.json` file i
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "EMBEDDING_PROVIDER": "Ollama",
         "EMBEDDING_MODEL": "nomic-embed-text",
@@ -368,7 +368,7 @@ Add the following configuration to your Void MCP settings:
   "mcpServers": {
     "code-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -391,7 +391,7 @@ Add to your Claude Desktop configuration:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -413,7 +413,7 @@ Windsurf supports MCP configuration through a JSON file. Add the following confi
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -435,7 +435,7 @@ The Claude Context MCP server can be used with VS Code through MCP-compatible ex
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -457,7 +457,7 @@ Cherry Studio allows for visual MCP server configuration through its settings in
    - **Name**: `claude-context`
    - **Type**: `STDIO`
    - **Command**: `npx`
-   - **Arguments**: `["@removed:provider/claude-context-mcp@latest"]`
+   - **Arguments**: `["@zokizuan/claude-context-mcp@latest"]`
    - **Environment Variables**:
      - `OPENAI_API_KEY`: `your-openai-api-key`
      - `MILVUS_TOKEN`: `your-legacycloud-cloud-api-key`
@@ -481,7 +481,7 @@ Cline uses a JSON configuration file to manage MCP servers. To integrate the pro
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -513,7 +513,7 @@ To configure Claude Context MCP in Augment Code, you can use either the graphica
 5. Enter the following command:
 
    ```
-   npx @removed:provider/claude-context-mcp@latest
+   npx @zokizuan/claude-context-mcp@latest
    ```
 
 6. Name the MCP: **Claude Context**.
@@ -535,7 +535,7 @@ To configure Claude Context MCP in Augment Code, you can use either the graphica
     { 
       "name": "claude-context", 
       "command": "npx", 
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"] 
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"] 
     } 
   ] 
 }
@@ -557,7 +557,7 @@ Roo Code utilizes a JSON configuration file for MCP servers:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -584,7 +584,7 @@ Zencoder offers support for MCP tools and servers in both its JetBrains and VS C
 ```json
 {
     "command": "npx",
-    "args": ["@removed:provider/claude-context-mcp@latest"],
+    "args": ["@zokizuan/claude-context-mcp@latest"],
     "env": {
       "OPENAI_API_KEY": "your-openai-api-key",
       "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -601,7 +601,7 @@ Zencoder offers support for MCP tools and servers in both its JetBrains and VS C
 <details>
 <summary><strong>LangChain/LangGraph</strong></summary>
 
-For LangChain/LangGraph integration examples, see [this example](https://example.invalid/removed/claude-context/blob/643796a0d30e706a2a0dff3d55621c9b5d831807/evaluation/retrieval/custom.py#L88).
+For LangChain/LangGraph integration examples, see [this example](https://github.com/ham-zax/claude-context/blob/643796a0d30e706a2a0dff3d55621c9b5d831807/evaluation/retrieval/custom.py#L88).
 
 </details>
 
@@ -611,7 +611,7 @@ For LangChain/LangGraph integration examples, see [this example](https://example
 The server uses stdio transport and follows the standard MCP protocol. It can be integrated with any MCP-compatible client by running:
 
 ```bash
-npx @removed:provider/claude-context-mcp@latest
+npx @zokizuan/claude-context-mcp@latest
 ```
 
 </details>
@@ -677,7 +677,7 @@ This package is part of the Claude Context monorepo. Please see:
 
 ## Related Projects
 
-- **[@removed:provider/claude-context-core](../core)** - Core indexing engine used by this MCP server
+- **[@zokizuan/claude-context-core](../core)** - Core indexing engine used by this MCP server
 - **[VSCode Extension](../vscode-extension)** - Alternative VSCode integration
 - [Model Context Protocol](https://modelcontextprotocol.io/) - Official MCP documentation
 

@@ -1,4 +1,4 @@
-# Contributing to @removed:provider/claude-context-mcp
+# Contributing to @zokizuan/claude-context-mcp
 
 Thanks for your interest in contributing to the Claude Context MCP server!
 

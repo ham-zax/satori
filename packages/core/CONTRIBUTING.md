@@ -1,4 +1,4 @@
-# Contributing to @removed:provider/claude-context-core
+# Contributing to @zokizuan/claude-context-core
 
 Thanks for your interest in contributing to the Claude Context core package!
 

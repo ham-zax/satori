@@ -1,5 +1,5 @@
 import * as vscode from 'vscode';
-import { Context, SearchQuery, SemanticSearchResult } from '@removed:provider/claude-context-core';
+import { Context, SearchQuery, SemanticSearchResult } from '@zokizuan/claude-context-core';
 import * as path from 'path';
 
 export class SearchCommand {

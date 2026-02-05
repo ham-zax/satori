@@ -6,8 +6,8 @@
 [![Node.js](https://img.shields.io/badge/Node.js-20%2B-green.svg)](https://nodejs.org/)
 [![Documentation](https://img.shields.io/badge/Documentation-📚-orange.svg)](docs/)
 [![VS Code Marketplace](https://img.shields.io/visual-studio-marketplace/v/legacycloud.semanticcodesearch?label=VS%20Code%20Extension&logo=visual-studio-code)](https://marketplace.visualstudio.com/items?itemName=legacycloud.semanticcodesearch)
-[![npm - core](https://img.shields.io/npm/v/@removed:provider/claude-context-core?label=%40legacycloud%2Fclaude-context-core&logo=npm)](https://www.npmjs.com/package/@removed:provider/claude-context-core)
-[![npm - mcp](https://img.shields.io/npm/v/@removed:provider/claude-context-mcp?label=%40legacycloud%2Fclaude-context-mcp&logo=npm)](https://www.npmjs.com/package/@removed:provider/claude-context-mcp)
+[![npm - core](https://img.shields.io/npm/v/@zokizuan/claude-context-core?label=%40zokizuan%2Fclaude-context-core&logo=npm)](https://www.npmjs.com/package/@zokizuan/claude-context-core)
+[![npm - mcp](https://img.shields.io/npm/v/@zokizuan/claude-context-mcp?label=%40zokizuan%2Fclaude-context-mcp&logo=npm)](https://www.npmjs.com/package/@zokizuan/claude-context-mcp)
 [![Twitter](https://img.shields.io/twitter/url/https/twitter.com/legacycloud_universe.svg?style=social&label=Follow%20%40LegacyCloud)](https://twitter.com/legacycloud_universe)
 [![DeepWiki](https://img.shields.io/badge/DeepWiki-AI%20Docs-purple.svg?logo=gitbook&logoColor=white)](https://deepwiki.com/legacycloudtech/claude-context)
 <a href="https://discord.gg/mKc3R95yE5"><img height="20" src="https://img.shields.io/badge/Discord-%235865F2.svg?style=for-the-badge&logo=discord&logoColor=white" alt="discord" /></a>
@@ -67,7 +67,7 @@ Use the command line interface to add the Claude Context MCP server:
 claude mcp add claude-context \
   -e OPENAI_API_KEY=sk-your-openai-api-key \
   -e MILVUS_TOKEN=your-legacycloud-cloud-api-key \
-  -- npx @removed:provider/claude-context-mcp@latest
+  -- npx @zokizuan/claude-context-mcp@latest
 ```
 
 See the [Claude Code MCP documentation](https://docs.anthropic.com/en/docs/claude-code/mcp) for more details about MCP server management.
@@ -87,7 +87,7 @@ Codex CLI uses TOML configuration files:
 # IMPORTANT: the top-level key is `mcp_servers` rather than `mcpServers`.
 [mcp_servers.claude-context]
 command = "npx"
-args = ["@removed:provider/claude-context-mcp@latest"]
+args = ["@zokizuan/claude-context-mcp@latest"]
 env = { "OPENAI_API_KEY" = "your-openai-api-key", "MILVUS_TOKEN" = "your-legacycloud-cloud-api-key" }
 # Optional: override the default 10s startup timeout
 startup_timeout_ms = 20000
@@ -110,7 +110,7 @@ Gemini CLI requires manual configuration through a JSON file:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_TOKEN": "your-legacycloud-cloud-api-key"
@@ -134,7 +134,7 @@ Create or edit the `~/.qwen/settings.json` file and add the following configurat
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -161,7 +161,7 @@ Pasting the following configuration into your Cursor `~/.cursor/mcp.json` file i
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -186,7 +186,7 @@ Add the following configuration to your Void MCP settings:
   "mcpServers": {
     "code-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -209,7 +209,7 @@ Add to your Claude Desktop configuration:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -232,7 +232,7 @@ Windsurf supports MCP configuration through a JSON file. Add the following confi
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -255,7 +255,7 @@ The Claude Context MCP server can be used with VS Code through MCP-compatible ex
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -278,7 +278,7 @@ Cherry Studio allows for visual MCP server configuration through its settings in
    - **Name**: `claude-context`
    - **Type**: `STDIO`
    - **Command**: `npx`
-   - **Arguments**: `["@removed:provider/claude-context-mcp@latest"]`
+   - **Arguments**: `["@zokizuan/claude-context-mcp@latest"]`
    - **Environment Variables**:
      - `OPENAI_API_KEY`: `your-openai-api-key`
      - `MILVUS_ADDRESS`: `your-legacycloud-cloud-public-endpoint`
@@ -303,7 +303,7 @@ Cline uses a JSON configuration file to manage MCP servers. To integrate the pro
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -336,7 +336,7 @@ To configure Claude Context MCP in Augment Code, you can use either the graphica
 5. Enter the following command:
 
    ```
-   npx @removed:provider/claude-context-mcp@latest
+   npx @zokizuan/claude-context-mcp@latest
    ```
 
 6. Name the MCP: **Claude Context**.
@@ -358,7 +358,7 @@ To configure Claude Context MCP in Augment Code, you can use either the graphica
     { 
       "name": "claude-context", 
       "command": "npx", 
-      "args": ["-y", "@removed:provider/claude-context-mcp@latest"],
+      "args": ["-y", "@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -385,7 +385,7 @@ Roo Code utilizes a JSON configuration file for MCP servers:
   "mcpServers": {
     "claude-context": {
       "command": "npx",
-      "args": ["@removed:provider/claude-context-mcp@latest"],
+      "args": ["@zokizuan/claude-context-mcp@latest"],
       "env": {
         "OPENAI_API_KEY": "your-openai-api-key",
         "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -413,7 +413,7 @@ Zencoder offers support for MCP tools and servers in both its JetBrains and VS C
 ```json
 {
     "command": "npx",
-    "args": ["@removed:provider/claude-context-mcp@latest"],
+    "args": ["@zokizuan/claude-context-mcp@latest"],
     "env": {
       "OPENAI_API_KEY": "your-openai-api-key",
       "MILVUS_ADDRESS": "your-legacycloud-cloud-public-endpoint",
@@ -430,7 +430,7 @@ Zencoder offers support for MCP tools and servers in both its JetBrains and VS C
 <details>
 <summary><strong>LangChain/LangGraph</strong></summary>
 
-For LangChain/LangGraph integration examples, see [this example](https://example.invalid/removed/claude-context/blob/643796a0d30e706a2a0dff3d55621c9b5d831807/evaluation/retrieval/custom.py#L88).
+For LangChain/LangGraph integration examples, see [this example](https://github.com/ham-zax/claude-context/blob/643796a0d30e706a2a0dff3d55621c9b5d831807/evaluation/retrieval/custom.py#L88).
 
 </details>
 
@@ -440,7 +440,7 @@ For LangChain/LangGraph integration examples, see [this example](https://example
 The server uses stdio transport and follows the standard MCP protocol. It can be integrated with any MCP-compatible client by running:
 
 ```bash
-npx @removed:provider/claude-context-mcp@latest
+npx @zokizuan/claude-context-mcp@latest
 ```
 
 </details>
@@ -537,9 +537,9 @@ For detailed evaluation methodology and results, see the [evaluation directory](
 
 Claude Context is a monorepo containing three main packages:
 
-- **`@removed:provider/claude-context-core`**: Core indexing engine with embedding and vector database integration
+- **`@zokizuan/claude-context-core`**: Core indexing engine with embedding and vector database integration
 - **VSCode Extension**: Semantic Code Search extension for Visual Studio Code
-- **`@removed:provider/claude-context-mcp`**: Model Context Protocol server for AI agent integration
+- **`@zokizuan/claude-context-mcp`**: Model Context Protocol server for AI agent integration
 
 ### Supported Technologies
 
@@ -557,10 +557,10 @@ While MCP is the recommended way to use Claude Context with AI assistants, you c
 
 ### Build Applications with Core Package
 
-The `@removed:provider/claude-context-core` package provides the fundamental functionality for code indexing and semantic search.
+The `@zokizuan/claude-context-core` package provides the fundamental functionality for code indexing and semantic search.
 
 ```typescript
-import { Context, MilvusVectorDatabase, OpenAIEmbedding } from '@removed:provider/claude-context-core';
+import { Context, MilvusVectorDatabase, OpenAIEmbedding } from '@zokizuan/claude-context-core';
 
 // Initialize embedding provider
 const embedding = new OpenAIEmbedding({
@@ -621,7 +621,7 @@ Integrates Claude Context directly into your IDE. Provides an intuitive interfac
 
 ```bash
 # Clone repository
-git clone https://example.invalid/removed/claude-context.git
+git clone https://github.com/ham-zax/claude-context.git
 cd claude-context
 
 # Install dependencies
@@ -644,7 +644,7 @@ On Windows, ensure you have:
 
 ```powershell
 # Windows PowerShell/Command Prompt
-git clone https://example.invalid/removed/claude-context.git
+git clone https://github.com/ham-zax/claude-context.git
 cd claude-context
 
 # Configure git line endings (recommended)
@@ -747,7 +747,7 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 
 ## 🔗 Links
 
-- [GitHub Repository](https://example.invalid/removed/claude-context)
+- [GitHub Repository](https://github.com/ham-zax/claude-context)
 - [VSCode Marketplace](https://marketplace.visualstudio.com/items?itemName=legacycloud.semanticcodesearch)
 - [Milvus Documentation](https://milvus.io/docs)
 - [LegacyCloud Cloud](https://removed.invalid/cloud)

@@ -31,10 +31,10 @@ module.exports = {
         // support reading TypeScript and JavaScript files
         extensions: ['.ts', '.js'],
         alias: {
-            '@removed:provider/claude-context-core': path.resolve(__dirname, '../core/dist/index.js'),
-            '@removed:provider/claude-context-core/dist/splitter': path.resolve(__dirname, '../core/dist/splitter'),
-            '@removed:provider/claude-context-core/dist/embedding': path.resolve(__dirname, '../core/dist/embedding'),
-            '@removed:provider/claude-context-core/dist/vectordb': path.resolve(__dirname, '../core/dist/vectordb')
+            '@zokizuan/claude-context-core': path.resolve(__dirname, '../core/dist/index.js'),
+            '@zokizuan/claude-context-core/dist/splitter': path.resolve(__dirname, '../core/dist/splitter'),
+            '@zokizuan/claude-context-core/dist/embedding': path.resolve(__dirname, '../core/dist/embedding'),
+            '@zokizuan/claude-context-core/dist/vectordb': path.resolve(__dirname, '../core/dist/vectordb')
         }
     },
     module: {

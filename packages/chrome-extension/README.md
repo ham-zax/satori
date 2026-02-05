@@ -115,9 +115,9 @@ This Chrome extension is part of the Claude Context monorepo. Please see:
 
 ## Related Packages
 
-- **[@removed:provider/claude-context-core](../core)** - Core indexing engine used by this extension
-- **[@removed:provider/claude-context-vscode-extension](../vscode-extension)** - VSCode integration
-- **[@removed:provider/claude-context-mcp](../mcp)** - MCP server integration
+- **[@zokizuan/claude-context-core](../core)** - Core indexing engine used by this extension
+- **[@zokizuan/claude-context-vscode-extension](../vscode-extension)** - VSCode integration
+- **[@zokizuan/claude-context-mcp](../mcp)** - MCP server integration
 
 ## Tech Stack
 

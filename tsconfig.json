@@ -21,10 +21,10 @@
         "incremental": true,
         "tsBuildInfoFile": ".tsbuildinfo",
         "paths": {
-            "@removed:provider/claude-context-core": [
+            "@zokizuan/claude-context-core": [
                 "./packages/core/src"
             ],
-            "@removed:provider/claude-context-core/*": [
+            "@zokizuan/claude-context-core/*": [
                 "./packages/core/src/*"
             ]
         }

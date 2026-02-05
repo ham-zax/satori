@@ -1,17 +1,17 @@
-# @removed:provider/claude-context-core
+# @zokizuan/claude-context-core
 ![](../../assets/claude-context.png)
 
 The core indexing engine for Claude Context - a powerful tool for semantic search and analysis of codebases using vector embeddings and AI.
 
-[![npm version](https://img.shields.io/npm/v/@removed:provider/claude-context-core.svg)](https://www.npmjs.com/package/@removed:provider/claude-context-core)
-[![npm downloads](https://img.shields.io/npm/dm/@removed:provider/claude-context-core.svg)](https://www.npmjs.com/package/@removed:provider/claude-context-core)
+[![npm version](https://img.shields.io/npm/v/@zokizuan/claude-context-core.svg)](https://www.npmjs.com/package/@zokizuan/claude-context-core)
+[![npm downloads](https://img.shields.io/npm/dm/@zokizuan/claude-context-core.svg)](https://www.npmjs.com/package/@zokizuan/claude-context-core)
 
 > 📖 **New to Claude Context?** Check out the [main project README](../../README.md) for an overview and quick start guide.
 
 ## Installation
 
 ```bash
-npm install @removed:provider/claude-context-core
+npm install @zokizuan/claude-context-core
 ```
 
 ### Prepare Environment Variables
@@ -51,7 +51,7 @@ import {
   Context, 
   OpenAIEmbedding, 
   MilvusVectorDatabase 
-} from '@removed:provider/claude-context-core';
+} from '@zokizuan/claude-context-core';
 
 // Initialize embedding provider
 const embedding = new OpenAIEmbedding({
@@ -193,7 +193,7 @@ interface SemanticSearchResult {
 ### Using VoyageAI Embeddings
 
 ```typescript
-import { Context, MilvusVectorDatabase, VoyageAIEmbedding } from '@removed:provider/claude-context-core';
+import { Context, MilvusVectorDatabase, VoyageAIEmbedding } from '@zokizuan/claude-context-core';
 
 // Initialize with VoyageAI embedding provider
 const embedding = new VoyageAIEmbedding({

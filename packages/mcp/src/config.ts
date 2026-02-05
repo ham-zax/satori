@@ -1,4 +1,4 @@
-import { envManager } from "@removed:provider/claude-context-core";
+import { envManager } from "@zokizuan/claude-context-core";
 
 export interface ContextMcpConfig {
     name: string;

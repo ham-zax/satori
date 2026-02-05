@@ -13,7 +13,7 @@
         "build:milvus": "echo 'build:milvus script not implemented'"
     },
     "dependencies": {
-        "@removed:provider/claude-context-core": "workspace:*"
+        "@zokizuan/claude-context-core": "workspace:*"
     },
     "overrides": {
         "@removed:provider/milvus2-sdk-node": false

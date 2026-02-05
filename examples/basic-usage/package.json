@@ -9,7 +9,7 @@
         "dev": "tsx --watch index.ts"
     },
     "dependencies": {
-        "@removed:provider/claude-context-core": "workspace:*"
+        "@zokizuan/claude-context-core": "workspace:*"
     },
     "devDependencies": {
         "tsx": "^4.0.0",

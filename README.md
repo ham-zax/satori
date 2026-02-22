@@ -9,6 +9,31 @@ This repository intentionally excludes UI extensions and evaluation sidecars. It
 
 Maintainer: `ham-zax` (`@zokizuan`).
 
+## Key Features
+
+- Hard-break MCP API with exactly 4 tools: `manage_index`, `search_codebase`, `read_file`, `list_codebases`.
+- Capability-driven runtime behavior (no direct env checks in tool handlers).
+- Unified `search_codebase` with optional reranker override and automatic reranking when omitted on fast/standard profiles.
+- Snapshot `v3` with index fingerprints (`provider`, `model`, `dimension`, `vector store`, `schema`) to prevent incompatible-query corruption.
+- Strict lazy access gate that transitions incompatible/legacy entries to `requires_reindex` with deterministic train-in-the-error guidance.
+- Structured telemetry for search operations (`event=search_executed`) with latency/results/reranker usage metrics.
+- Zod-first tool schemas with JSON Schema generation for MCP exposure.
+- Auto-generated MCP README tool docs from live schemas (`docs:generate` / `docs:check`).
+- `read_file` context-density safeguards:
+  - optional `start_line` / `end_line` (1-based, inclusive)
+  - default auto-truncation for large files via `READ_FILE_MAX_LINES` (default `1000`)
+  - deterministic continuation hints including `path` + next `start_line`
+- Multi-provider embedding support (OpenAI, VoyageAI, Gemini, Ollama) with Milvus/LegacyCloud vector storage.
+- Background sync worker for incremental refresh.
+
+## MCP Behavior Model
+
+- Tool exposure is fixed to the 4-tool surface and is routing-safe.
+- Capability resolver controls reranker behavior and profile-aware defaults.
+- Access to stale/incompatible indexes is blocked with explicit recovery instructions:
+  - `manage_index` with `action="create"` and `force=true`.
+- Error messages are designed for agent correction (train-in-the-error), not generic failures.
+
 ## Repository Layout
 
 ```text
@@ -73,10 +98,12 @@ Key environment variables:
 
 - `EMBEDDING_PROVIDER`
 - `EMBEDDING_MODEL`
+- `EMBEDDING_OUTPUT_DIMENSION` (VoyageAI supported: `256 | 512 | 1024 | 2048`)
 - `OPENAI_API_KEY` / `VOYAGEAI_API_KEY` / `GEMINI_API_KEY`
 - `MILVUS_ADDRESS`
 - `MILVUS_TOKEN`
 - `VOYAGEAI_RERANKER_MODEL` (optional)
+- `READ_FILE_MAX_LINES` (optional, default `1000`)
 
 ## Release
 

@@ -88,3 +88,6 @@ pnpm release:mcp
 ## License
 
 MIT
+
+---
+*Note: This project was inspired by the [LegacyCloud Claude Context](https://example.invalid/removed/claude-context) project.*

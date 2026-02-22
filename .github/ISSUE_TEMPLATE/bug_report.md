@@ -10,8 +10,8 @@ assignees: ''
 **Describe the bug**
 Please describe your problem in **English**
 
-**Troubleshooting Guide**
-Try to follow the [Troubleshooting Guide](https://example.invalid/removed/claude-context/blob/main/docs/troubleshooting/troubleshooting-guide.md) to solve the problem. If you can not solve the problem, please open an issue.
+**Before filing**
+Please include logs and exact reproduction steps.
 
 ## For MCP Use Cases
 **Get your MCP logs first**
@@ -20,13 +20,6 @@ Try to follow the [Troubleshooting Guide](https://example.invalid/removed/claude
 
 **What's your MCP Client Setting**
 Suppose you can not solve the problem from the logs. You can report which MCP client you use, and the setting JSON contents. This information will be helpful to locate the issue.
-
-## For vscode-extension Use Cases
-**Get your logs first**
-In the global search panel, type `> Toggle Developer Tools` to open the Chrome DevTools window to get the logs. See https://stackoverflow.com/questions/30765782/what-is-the-use-of-the-developer-tools-in-vs-code to get more details.
-
-**Report your issue**
-Suppose you can not solve the problem from the logs. You can report the settings in the panel if possible. This information will be helpful to locate the issue.
 
 ## For Other Cases
 Try to locate the issue and provide more detailed setting information.

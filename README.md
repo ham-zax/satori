@@ -1,140 +1,104 @@
 # Satori
 
-Satori means "sudden insight." This project applies that idea to code retrieval: high-signal answers, safe state handling, and predictable agent workflows.
+**Semantic code search for AI agents — hybrid RAG, incremental sync, zero-config MCP.**
 
-Satori is a semantic code indexing system focused on two runtime packages:
+<p align="left">
+  <img src="https://img.shields.io/badge/Built%20by-Hamza-blueviolet" alt="Built by Hamza">
+  <img src="https://img.shields.io/badge/Architecture-Agent--Safe-brightgreen" alt="Agent Safe">
+  <img src="https://img.shields.io/badge/VectorDB-Milvus-blue" alt="Milvus">
+  <img src="https://img.shields.io/badge/Protocol-MCP-orange" alt="MCP">
+  <img src="https://img.shields.io/badge/License-MIT-green" alt="MIT">
+</p>
 
-- `@zokizuan/satori-core`: indexing, chunking, embeddings, vector storage, and incremental sync
-- `@zokizuan/satori-mcp`: MCP server surface for agent tools (`manage_index`, `search_codebase`, `read_file`, `list_codebases`)
+Satori (悟り — "sudden insight") gives AI coding agents deep codebase understanding through a production MCP server. It parses source files with tree-sitter into structure-aware chunks, embeds them into Milvus, and serves hybrid semantic + keyword search through a minimal 4-tool API.
 
-This repository intentionally excludes UI extensions and evaluation sidecars. It is optimized for production MCP + core workflows.
+Two runtime packages:
+- `@zokizuan/satori-core` — indexing, AST chunking, embeddings, vector storage, incremental sync
+- `@zokizuan/satori-mcp` — MCP server with agent-safe tools
 
-Maintainer: `ham-zax` (`@zokizuan`).
+---
 
-## Why Satori
+## Why I Built This
 
-- Insight-first retrieval, not raw chunk dumping.
-- Safe-by-default index access via fingerprints and reindex gates.
-- Agent-native tool design with a small deterministic MCP surface.
+Standard RAG pipelines are fundamentally unsafe for autonomous coding agents:
 
-## Key Features
+1. **Silent vector corruption.** If an agent queries a 1536-dimensional index using a 768-dimensional model, it either hallucinates or crashes. No existing tool caught this at runtime.
+2. **Broken code chunks.** Naive text splitters slice through function signatures. The agent sees half a function, loses structural context, and wastes its context window on a second retrieval.
+3. **Full re-indexing on every change.** Most systems re-embed the entire codebase when a single file changes. At scale, this burns through embedding API budgets.
 
-- Hard-break MCP API with exactly 4 tools: `manage_index`, `search_codebase`, `read_file`, `list_codebases`.
-- Capability-driven runtime behavior (no direct env checks in tool handlers).
-- Unified `search_codebase` with optional reranker override and automatic reranking when omitted on fast/standard profiles.
-- Snapshot `v3` with index fingerprints (`provider`, `model`, `dimension`, `vector store`, `schema`) to prevent incompatible-query corruption.
-- Strict lazy access gate that transitions incompatible/legacy entries to `requires_reindex` with deterministic train-in-the-error guidance.
-- Structured telemetry for search operations (`event=search_executed`) with latency/results/reranker usage metrics.
-- Zod-first tool schemas with JSON Schema generation for MCP exposure.
-- Auto-generated MCP README tool docs from live schemas (`docs:generate` / `docs:check`).
-- `read_file` context-density safeguards:
-  - optional `start_line` / `end_line` (1-based, inclusive)
-  - default auto-truncation for large files via `READ_FILE_MAX_LINES` (default `1000`)
-  - deterministic continuation hints including `path` + next `start_line`
-- Index-time AST breadcrumbs for TS/JS/Python chunks, surfaced in search output as `🧬 Scope: ...`.
-- Non-AST files (for example Markdown/HTML) remain searchable when indexed and not ignored; they do not emit `🧬 Scope`.
-- Fingerprint schema upgrade to `dense_v2`/`hybrid_v2`, with strict reindex gating for legacy `*_v1` indexes.
-- Multi-provider embedding support (OpenAI, VoyageAI, Gemini, Ollama) with Milvus/LegacyCloud vector storage.
-- Background sync worker for incremental refresh.
+I built Satori to solve all three: fingerprint-gated safety, AST-aware chunking, and Merkle-based incremental sync.
 
-## MCP Behavior Model
+---
 
-- Tool exposure is fixed to the 4-tool surface and is routing-safe.
-- Capability resolver controls reranker behavior and profile-aware defaults.
-- Access to stale/incompatible indexes is blocked with explicit recovery instructions:
-  - `manage_index` with `action="create"` and `force=true`.
-- Error messages are designed for agent correction (train-in-the-error), not generic failures.
+## Architecture
 
-## Repository Layout
-
-```text
-packages/
-  core/
-    src/
-      core/
-      config/
-      embedding/
-      splitter/
-      sync/
-      vectordb/
-  mcp/
-    src/
-      core/
-      config.ts
-      embedding.ts
-      index.ts
-      utils.ts
-tests/
-  integration/
+```
+  MCP Client (Claude, Cursor, Windsurf, etc.)
+       |
+       | JSON-RPC over stdio
+       v
+  +------------------------------------------------------------------+
+  |  MCP Server  (@zokizuan/satori-mcp)                              |
+  |                                                                   |
+  |  4 Tools:                                                         |
+  |    manage_index | search_codebase | read_file | list_codebases    |
+  |                                                                   |
+  |  CapabilityResolver     SnapshotManager v3     SyncManager        |
+  |  (fast|standard|slow)   (fingerprint gate)     (3-min loop +      |
+  |                                                 fs watcher)       |
+  +------------------------------+------------------------------------+
+                                 |
+                                 v
+  +------------------------------------------------------------------+
+  |  Core Engine  (@zokizuan/satori-core)                             |
+  |                                                                   |
+  |  Context Orchestrator                                             |
+  |    +-> Splitter: AstCodeSplitter (tree-sitter) + LangChain        |
+  |    +-> Embeddings: OpenAI | VoyageAI | Gemini | Ollama            |
+  |    +-> VectorDB: Milvus gRPC | Milvus REST adapters               |
+  |    +-> Sync: FileSynchronizer (Merkle DAG)                        |
+  +---------------------------+-------------------+-------------------+
+                              |                   |
+                              v                   v
+                      Milvus / LegacyCloud        ~/.satori/
+                      (vector storage)       (local state)
 ```
 
-## Requirements
+> Full architecture docs with state machine, data lineage, and sync flows: [ARCHITECTURE.md](./ARCHITECTURE.md)
 
-- Node.js >= 20 and < 24
-- pnpm >= 10
-- Milvus/LegacyCloud endpoint and token (for real deployments)
-- Embedding provider credentials (OpenAI/VoyageAI/Gemini/Ollama)
+---
 
-## Install
+## Key Design Decisions
 
-```bash
-pnpm install
-```
+**Hybrid Search with Reranking**
+Dense vector similarity + BM25 keyword matching, merged via Reciprocal Rank Fusion (RRF). RRF is rank-based, not score-based — no need to calibrate between incompatible scoring scales. Optional VoyageAI neural reranker for precision-critical queries.
 
-## Build
+**AST-Aware Code Chunking**
+Tree-sitter splits code at function/class boundaries instead of arbitrary character limits. Each chunk carries structural breadcrumbs (`class UserService > method authenticate`) as metadata. 8 language grammars: TypeScript, JavaScript, Python, Java, Go, C++, Rust, C#, Scala. Falls back to LangChain splitting for unsupported languages.
 
-```bash
-pnpm build
-```
+**Incremental Merkle Sync**
+File-level SHA-256 hashing with Merkle DAG diffing. Only changed files get re-embedded: 3 files changed out of 10,000 = only 3 re-embedded. Background polling every 3 minutes + optional chokidar filesystem watcher for near-real-time freshness.
 
-## Integration Tests
+**Fingerprint Safety Gates**
+Every index is stamped with `{ provider, model, dimension, vectorStore, schemaVersion }`. On every search or sync call, the runtime fingerprint is compared against the stored one. Mismatch → state transitions to `requires_reindex`, blocking all queries. Error messages include the exact recovery command ("train-in-the-error" design).
 
-```bash
-pnpm test:integration
-```
+**4-Tool Hard-Break API**
+Reduced from 9 tools (pre-v1.0) to 4. Fewer tools = less agent tool-selection ambiguity. The `manage_index` tool uses an `action` parameter to handle create/sync/status/clear in a single tool.
 
-The integration tests validate:
+---
 
-1. end-to-end indexing
-2. semantic retrieval
-3. incremental sync add/modify/remove behavior
+## Quickstart
 
-## Run MCP Server (local)
+### 1. Add to your MCP client config
 
-```bash
-pnpm --filter @zokizuan/satori-mcp start
-```
-
-Key environment variables:
-
-- `EMBEDDING_PROVIDER`
-- `EMBEDDING_MODEL`
-- `EMBEDDING_OUTPUT_DIMENSION` (VoyageAI supported: `256 | 512 | 1024 | 2048`)
-- `OPENAI_API_KEY` / `VOYAGEAI_API_KEY` / `GEMINI_API_KEY`
-- `MILVUS_ADDRESS`
-- `MILVUS_TOKEN`
-- `VOYAGEAI_RERANKER_MODEL` (optional)
-- `READ_FILE_MAX_LINES` (optional, default `1000`)
-- `MCP_ENABLE_WATCHER` (optional, default `true`)
-- `MCP_WATCH_DEBOUNCE_MS` (optional, default `5000`)
-
-## MCP Quickstart (Published Package)
-
-Use this for first-time setup (recommended for non-dev users).
-
-1. Add `satori` to your MCP config with `npx`.
-2. Set `startup_timeout_ms` / `timeout` to `180000` for cold starts.
-3. Add provider + Milvus env vars.
-4. Restart MCP client and call `list_codebases`.
-
-JSON-style example:
+**JSON** (Claude Desktop, Cursor):
 
 ```json
 {
   "mcpServers": {
     "satori": {
       "command": "npx",
-      "args": ["-y", "@zokizuan/satori-mcp@1.0.2"],
+      "args": ["-y", "@zokizuan/satori-mcp@latest"],
       "timeout": 180000,
       "env": {
         "EMBEDDING_PROVIDER": "VoyageAI",
@@ -150,39 +114,206 @@ JSON-style example:
 }
 ```
 
-TOML-style example:
+**TOML** (Claude Code CLI):
 
 ```toml
 [mcp_servers.satori]
 command = "npx"
-args = ["-y", "@zokizuan/satori-mcp@1.0.2"]
+args = ["-y", "@zokizuan/satori-mcp@latest"]
 startup_timeout_ms = 180000
 env = { EMBEDDING_PROVIDER = "VoyageAI", EMBEDDING_MODEL = "voyage-4-large", EMBEDDING_OUTPUT_DIMENSION = "1024", VOYAGEAI_API_KEY = "your-api-key", VOYAGEAI_RERANKER_MODEL = "rerank-2.5", MILVUS_ADDRESS = "your-milvus-endpoint", MILVUS_TOKEN = "your-milvus-token" }
 ```
 
-For package-specific docs and local dev config, see `packages/mcp/README.md`.
+### 2. Restart your MCP client
 
-### Startup Troubleshooting (`initialize response` closed)
+### 3. Index and search
 
-If your MCP client reports startup/handshake failure:
+```
+> list_codebases                                    # verify connection
+> manage_index  action="create" path="/your/repo"   # index a codebase
+> search_codebase  query="authentication flow"      # semantic search
+```
 
-1. Pin a published version in config (for example `@zokizuan/satori-mcp@1.0.2`).
-2. Use a larger startup timeout for cold starts (`180000` recommended).
-3. Remove local link shadowing so `npx` resolves the published package:
-   - `npm unlink -g @zokizuan/satori-mcp`
-   - `npm unlink @zokizuan/satori-mcp` (inside project repo if linked)
-4. Restart MCP client after config changes.
+Results include file paths, line ranges, code snippets, and structural scope annotations.
 
-## Release
+---
+
+## Data Flow
+
+```
+INDEX
+=====
+  Source File (.ts, .py, .go, ...)
+       |
+       v
+  File Discovery (5-layer ignore model)
+       |
+       v
+  +----- AST parse? -----+
+  | YES                NO |
+  v                       v
+  AstCodeSplitter     LangChainCodeSplitter
+  (tree-sitter)       (fallback)
+  + breadcrumbs            |
+  |                        |
+  +--------+---------------+
+           v
+      CodeChunk { content, path, lines, breadcrumbs }
+           |
+           v
+      embedBatch(size=100) --> Milvus upsert
+      deterministic IDs: hash(path + lines + content)
+
+
+SEARCH
+======
+  Query: "how does auth work?"
+       |
+       +---> embed(query) --> Dense vector search
+       |
+       +---> BM25 sparse keyword search
+       |
+       v
+  Reciprocal Rank Fusion (merge by rank position)
+       |
+       v
+  Ignore-pattern + extension filter
+       |
+       v
+  Adjacent chunk merging (contiguous lines -> single result)
+       |
+       v
+  VoyageAI Reranker (optional, capability-driven)
+       |
+       v
+  Response: path + lines + code + "Scope: class Foo > method bar"
+
+
+SYNC
+====
+  Trigger (3-min timer / fs watcher / manual)
+       |
+       v
+  Hash all files --> diff against stored Merkle DAG
+       |
+       v
+  Delta: { added[], removed[], modified[] }
+       |
+       v
+  Delete old chunks --> re-embed changed files --> update DAG
+```
+
+---
+
+## Codebase State Machine
+
+```
+                 manage_index(create)
+  not_found ---------------------------> indexing
+      ^                                   |     |
+      |                              success   failure
+      |                                   |     |
+      |                                   v     v
+      +-- clear -------- indexed    indexfailed
+      |                     |            |
+      |                    sync      create again
+      |                     |
+      |                     v
+      +-- clear --- sync_completed --+
+      |                     |        |
+      |                     +--------+
+      |                    sync succeeds
+      |
+      |             fingerprint mismatch
+      |             (from indexed or sync_completed)
+      |                     |
+      |                     v
+      +-- create --- requires_reindex
+         (force)     Blocks: search, sync
+                     Recovery: create with force=true
+```
+
+---
+
+## Configuration
+
+| Variable | Required | Default | Description |
+|---|---|---|---|
+| `EMBEDDING_PROVIDER` | yes | — | `OpenAI`, `VoyageAI`, `Gemini`, or `Ollama` |
+| `EMBEDDING_MODEL` | yes | — | Model name for your provider |
+| `MILVUS_ADDRESS` | yes | — | Milvus/LegacyCloud endpoint |
+| `MILVUS_TOKEN` | yes | — | Milvus/LegacyCloud auth token |
+| `EMBEDDING_OUTPUT_DIMENSION` | no | provider default | Output dimension |
+| `VOYAGEAI_RERANKER_MODEL` | no | — | Reranker model (e.g. `rerank-2.5`) |
+| `HYBRID_MODE` | no | `true` | Dense + BM25 hybrid search |
+| `READ_FILE_MAX_LINES` | no | `1000` | Truncation guard for `read_file` |
+| `MCP_ENABLE_WATCHER` | no | `true` | Auto-sync on file changes |
+| `MCP_WATCH_DEBOUNCE_MS` | no | `5000` | Watcher debounce interval |
+
+## Tool Reference
+
+| Tool | Description |
+|---|---|
+| `manage_index` | Create, sync, check status, or clear a codebase index |
+| `search_codebase` | Hybrid semantic search with optional reranking and query-time excludes |
+| `read_file` | Read file content with optional line ranges and truncation guard |
+| `list_codebases` | List all tracked codebases and their indexing state |
+
+Full parameter docs: [`packages/mcp/README.md`](packages/mcp/README.md)
+
+## Project Structure
+
+```
+packages/
+  core/                     @zokizuan/satori-core
+    src/
+      core/context.ts         orchestrator (index, search, sync)
+      splitter/               AstCodeSplitter + LangChain fallback
+      embedding/              OpenAI, VoyageAI, Gemini, Ollama
+      vectordb/               Milvus gRPC + REST adapters
+      sync/                   FileSynchronizer (Merkle DAG)
+  mcp/                      @zokizuan/satori-mcp
+    src/
+      index.ts                MCP server bootstrap + stdio safety
+      core/handlers.ts        tool execution + fingerprint gate
+      core/snapshot.ts        state machine + fingerprint storage
+      core/sync.ts            background sync + watcher
+      tools/                  per-tool modules (Zod schemas)
+tests/
+  integration/              end-to-end index + search + sync
+```
+
+## Development
 
 ```bash
-pnpm release:core
-pnpm release:mcp
+pnpm install                                    # install dependencies
+pnpm build                                      # build all packages
+pnpm test:integration                           # run integration tests
+pnpm --filter @zokizuan/satori-mcp start        # run MCP server locally
 ```
+
+## Troubleshooting
+
+If MCP startup fails (`initialize response` closed):
+
+1. Pin a specific version: `@zokizuan/satori-mcp@1.0.2`
+2. Increase startup timeout to `180000` (cold start package download)
+3. Remove local link shadowing: `npm unlink -g @zokizuan/satori-mcp`
+4. Restart MCP client
+
+## Tech Stack
+
+| Category | Technology |
+|---|---|
+| Runtime | Node.js 20+, TypeScript, pnpm monorepo |
+| Code Parsing | tree-sitter (AST + breadcrumbs), LangChain (fallback) |
+| Embeddings | OpenAI, VoyageAI, Google Gemini, Ollama |
+| Vector Store | Milvus / LegacyCloud Cloud (gRPC + REST) |
+| Search | Dense + BM25 hybrid, RRF, VoyageAI reranker |
+| Protocol | MCP (Model Context Protocol) over stdio |
+| Sync | Merkle DAG + chokidar filesystem watcher |
+| Schemas | Zod -> JSON Schema |
 
 ## License
 
-MIT
-
----
-*Note: This project was inspired by the [LegacyCloud Claude Context](https://example.invalid/removed/claude-context) project.*
+MIT © Hamza (@ham-zax)

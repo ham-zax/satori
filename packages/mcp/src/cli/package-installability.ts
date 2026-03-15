@@ -136,6 +136,7 @@ export function runPublishedPackageReleaseSmoke(options: ReleaseSmokeOptions = {
     verifyManagedPackageInstallability({ packageJsonPath, execFileSyncImpl: execImpl });
 
     const smokePackDir = fs.mkdtempSync(path.join(tempDir, "satori-release-smoke-"));
+    const smokeExecDir = fs.mkdtempSync(path.join(tempDir, "satori-release-exec-"));
     const beforeFiles = new Set(fs.readdirSync(smokePackDir));
     execImpl("pnpm", ["pack", "--pack-destination", smokePackDir], {
         cwd: packageRoot,
@@ -150,8 +151,12 @@ export function runPublishedPackageReleaseSmoke(options: ReleaseSmokeOptions = {
     const tarballPath = path.join(smokePackDir, tarballName);
     try {
         execImpl("npm", ["exec", "--yes", "--package", tarballPath, "--", "satori", "--help"], {
-            cwd: tempDir,
+            cwd: smokeExecDir,
             encoding: "utf8",
+            env: {
+                ...process.env,
+                npm_config_package_lock: "false",
+            },
             stdio: ["ignore", "pipe", "pipe"],
         });
     } catch (error) {
@@ -164,5 +169,6 @@ export function runPublishedPackageReleaseSmoke(options: ReleaseSmokeOptions = {
         );
     } finally {
         fs.rmSync(smokePackDir, { recursive: true, force: true });
+        fs.rmSync(smokeExecDir, { recursive: true, force: true });
     }
 }

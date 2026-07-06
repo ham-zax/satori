@@ -8,6 +8,7 @@ test("classifyVectorBackendError identifies stopped LegacyCloud clusters before 
     );
 
     assert.equal(diagnostic?.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
+    assert.match(diagnostic?.message || "", /LegacyCloud Cloud cluster is stopped/);
     assert.equal(diagnostic?.hints.backend.provider, "legacycloud");
     assert.equal(diagnostic?.hints.backend.retryable, true);
     assert.match(diagnostic?.hints.backend.nextSteps.join(" "), /Resume the LegacyCloud Cloud cluster/);
@@ -46,8 +47,13 @@ test("formatSearchVectorBackendError returns a deterministic not_ready search en
     assert.equal(payload.code, "VECTOR_BACKEND_CONNECTION_CLOSED");
     assert.equal(payload.freshnessDecision, null);
     assert.deepEqual(payload.results, []);
+    assert.equal(payload.humanText, payload.message);
     assert.equal(payload.hints.backend.code, "VECTOR_BACKEND_CONNECTION_CLOSED");
     assert.doesNotMatch(payload.message, /Connection closed/);
+    assert.doesNotMatch(payload.message, /LegacyCloud/);
+    assert.match(payload.message, /backend health, provider environment, network connectivity/);
+    assert.match(payload.hints.backend.nextSteps.join(" "), /MISSING_PROVIDER_CONFIG/);
+    assert.match(payload.hints.backend.nextSteps.join(" "), /non-LegacyCloud Milvus-compatible backends/);
 });
 
 test("formatManageVectorBackendError returns a deterministic manage_index envelope", () => {
@@ -67,6 +73,7 @@ test("formatManageVectorBackendError returns a deterministic manage_index envelo
     assert.equal(payload.action, "sync");
     assert.equal(payload.path, "/repo");
     assert.equal(payload.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
+    assert.match(payload.humanText, /LegacyCloud Cloud cluster is stopped/);
     assert.equal(payload.hints.backend.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
     assert.doesNotMatch(payload.message, /UNAUTHENTICATED/);
 });

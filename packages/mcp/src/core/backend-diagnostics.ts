@@ -59,7 +59,7 @@ function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): Vecto
         case "LEGACY_CLOUD_CLUSTER_STOPPED":
             return {
                 code,
-                message: "Vector backend is unavailable because the LegacyCloud Cloud cluster is stopped.",
+                message: "LegacyCloud Cloud cluster is stopped. Resume it in LegacyCloud Cloud, then retry the tool call.",
                 hints: {
                     backend: {
                         code,
@@ -124,13 +124,16 @@ function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): Vecto
         case "VECTOR_BACKEND_CONNECTION_CLOSED":
             return {
                 code,
-                message: "Vector backend connection closed before the tool call completed.",
+                message: "Vector backend connection closed before the tool call completed. Check backend health, provider environment, network connectivity, or an MCP process restart in the previous log lines.",
                 hints: {
                     backend: {
                         code,
                         provider: "unknown",
                         retryable: true,
                         nextSteps: [
+                            "If the previous response mentions LEGACY_CLOUD_CLUSTER_STOPPED, resume the LegacyCloud cluster at https://cloud.removed.invalid.",
+                            "If the previous response mentions MISSING_PROVIDER_CONFIG, set the missing env values in the MCP client environment and restart the client.",
+                            "For non-LegacyCloud Milvus-compatible backends, confirm the service is running and reachable at MILVUS_ADDRESS.",
                             "Retry the MCP tool call after confirming the backend is healthy.",
                             "Restart the MCP client/session if the MCP process exited after the transport failure.",
                         ],

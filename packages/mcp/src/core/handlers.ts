@@ -29,10 +29,8 @@ import {
 import type { RelationshipRecord, SymbolRecord, SymbolRegistry } from "@zokizuan/satori-core";
 import { CapabilityResolver } from "./capabilities.js";
 import { AccessGateReason, SnapshotManager } from "./snapshot.js";
-import { absolutePathOrRaw } from "../utils.js";
 import {
     SyncManager,
-    type FreshnessDecision,
     type PreparedReadObservationUnavailableReason,
     type WatcherObservationSnapshot,
 } from "./sync.js";
@@ -41,18 +39,14 @@ import {
     DEFAULT_WATCH_DEBOUNCE_MS,
     IndexFingerprint,
     indexFingerprintsEqual,
-    SEARCH_FRESHNESS_THRESHOLD_MS,
     summarizeIndexFingerprint,
     type CodebaseInfo,
 } from "../config.js";
 import {
     SEARCH_CHANGED_FILES_CACHE_TTL_MS,
     SEARCH_GITIGNORE_FORCE_RELOAD_EVERY_N,
-    SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES,
-    SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES,
     PathCategory,
     SearchGroupBy,
-    SearchRankingMode,
     SearchResultMode,
     SearchScope
 } from "./search-constants.js";
@@ -68,21 +62,15 @@ import {
     NonOkReason,
     SearchDebugHint,
     SearchGroupResult,
-    SearchFreshnessSummary,
     SearchGroupedResponseEnvelope,
     SearchGroupedResultV2,
     SearchReadinessDebugHint,
     SearchReadinessInvalidationReason,
     SearchRecommendedNextAction,
-    SearchRequestInput,
     SearchResponseEnvelope,
     SearchResponseHints,
     SearchSpan,
 } from "./search-types.js";
-import {
-    classifyEmbeddingProviderError,
-    type EmbeddingProviderDiagnostic,
-} from './embedding-provider-diagnostics.js';
 import {
     ManageIndexAction,
 } from "./manage-types.js";
@@ -100,9 +88,6 @@ import {
     type PythonSourceBackedSpanRepair,
 } from "./python-call-fallback.js";
 import {
-    resolveSearchOwnerFromRegistry as resolveSearchOwnerFromRegistryWithRepair,
-} from "./search-owner-resolution.js";
-import {
     buildRegistrySymbolCallGraphHint as buildSearchRegistrySymbolCallGraphHint,
 } from "./search-navigation.js";
 import {
@@ -117,13 +102,9 @@ import {
     compareNullableStringsAsc as compareNullableStringsAscHelper,
 } from "./search-grouping.js";
 import {
-    buildSearchWarningDetails,
     buildOutlineSpanWarningCodes as buildSearchOutlineSpanWarningCodes,
     normalizeSearchSymbolLabel as normalizeSearchSymbolLabelHelper,
-    SEARCH_GROUP_PREVIEW_MAX_BYTES,
 } from "./search-response-helpers.js";
-import { runSearchFrontDoor, type SearchFrontDoorReady } from "./search-frontdoor.js";
-import { resolveRequestedSearchSubdirectory } from "./search-requested-scope.js";
 import {
     classifyPathCategory,
     hasPathSegment as hasSearchPathSegment,
@@ -131,13 +112,11 @@ import {
     isFixturePath as isSearchFixturePath,
     isGeneratedPath as isSearchGeneratedPath,
     isTestPath as isSearchTestPath,
-    isWriterActionTerm as isWriterActionTermHelper,
     normalizeSearchPath as normalizeSearchPathHelper,
     shouldIncludeCategoryInScope,
 } from "./search-ranking-policy.js";
 import {
     resolveSearchRankingPolicyIdentity,
-    type SearchOrderAuthority,
 } from "./search-order-policy.js";
 import { SearchQuerySupport } from "./search-query-support.js";
 import {
@@ -157,11 +136,11 @@ import { prepareRelationshipTraversals } from "./prepared-relationship-traversal
 import { findExactRegistrySymbols } from "./registry-file-outline.js";
 import { ManageMaintenanceHandlers } from "./manage-maintenance-handlers.js";
 import { ManageIndexingHandlers } from "./manage-indexing-handlers.js";
+import { SearchRequestCoordinator } from "./search-request-coordinator.js";
 import { VectorBackendMaintenance } from "./vector-backend-maintenance.js";
 import { RelationshipBackedCallGraph } from "./relationship-backed-call-graph.js";
 import { ToolResponseBuilders } from "./tool-response-builders.js";
 import { PreparedReadCache } from "./prepared-read-cache.js";
-import { WARNING_CODES } from "./warnings.js";
 import {
     evaluateReindexPreflight as evaluateReindexPreflightHelper,
     getChangedFilesForCodebase as getChangedFilesForCodebaseHelper,
@@ -178,33 +157,8 @@ import {
     getCompletionMarkerReader,
     validateCompletionProof as validateIndexCompletionProof
 } from "./completion-proof.js";
-import {
-    classifyVectorBackendError,
-} from "./backend-diagnostics.js";
 import type {
-    VectorBackendDiagnostic
 } from "./backend-diagnostics.js";
-import {
-    type ExactRegistryLookupDebug,
-} from "./search/exact-registry.js";
-import {
-    runSearchExecution,
-    type SearchDiagnostics,
-    type SearchFilterSummary,
-} from "./search-execution.js";
-import { resolveSearchPolicy } from './search-policy.js';
-import { SEARCH_CANDIDATE_SURVIVAL_MAX_ENTRIES_PER_STAGE } from './search-candidate-survival.js';
-import {
-    prepareEntrypointOwnerEvidence,
-    type EntrypointOwnerEvidenceResolution,
-    type PreparedEntrypointOwnerEvidence,
-} from "./entrypoint-owner-evidence.js";
-import { runExactRegistryFastPath } from "./search-exact-fast-path.js";
-import {
-    finalizeSearchResults,
-    type FinalizedSearchResultSet,
-} from "./search-result-finalization.js";
-import { attachCompactSearchResultIndex } from "./search-result-index.js";
 import {
     SearchResultSetCoordinator,
     SearchResultSetCoordinatorPool,
@@ -215,41 +169,18 @@ import {
     SEARCH_DISCLOSURE_POLICY_VERSION,
 } from "./search-disclosure.js";
 import {
-    buildSearchRankedSetBinding,
     verifySearchRankedSetBinding,
     type SearchRankedSetBinding,
     type SearchRankedSetBindingInput,
     type SearchRerankerBindingIdentity,
 } from "./search-result-set-identity.js";
 import { SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION } from "./search-rerank-document.js";
-import {
-    projectPublicationBoundSearchRerankDocumentV2,
-    projectPublicationBoundSearchRerankDocumentV3,
-    projectPublicationBoundSearchRerankDocumentV4,
-    searchRerankCandidateId,
-} from "./search-rerank-projection.js";
-import type { SearchRerankProjectionResult } from "./search-rerank-projection-result.js";
 import { READ_FILE_MAX_BYTES_DEFAULT } from "./published-source-reader.js";
-import { SEARCH_RERANK_DOCUMENT_V2_POLICY } from "./search-rerank-document-v2.js";
-import { SEARCH_RERANK_DOCUMENT_V3_POLICY } from "./search-rerank-document-v3.js";
-import { SEARCH_RERANK_DOCUMENT_V4_POLICY } from "./search-rerank-document-v4.js";
-import {
-    prepareSearchRerankStructuralRelationships,
-    type PreparedSearchRerankStructuralRelationships,
-} from "./search-rerank-structural-context.js";
-import { resolveSearchRerankStructuralContextStatus } from "./search-rerank-structural-status.js";
-import { resolveSearchAnswerFocus } from "./search-answer-focus.js";
-import { buildSearchRerankQuery } from "./search-rerank-query.js";
-import { buildSearchRerankQueryV2 } from "./search-rerank-query-v2.js";
-import { resolveSearchRerankQuery } from "./search-rerank-query-routing.js";
 import {
     resolveSearchRerankRequestIdentity,
     type SearchRerankRequestIdentityV1,
 } from "./search-rerank-request-contract.js";
-import { serializeCanonicalJson } from "./canonical-json.js";
 import type {
-    SearchQueryPlan,
-    SearchResultLike,
 } from "./search-lexical-scoring.js";
 import {
     formatRuntimeOwnerConflictMessage,
@@ -262,8 +193,6 @@ import { MutationLeaseCoordinator, type RootMutationLease } from "./mutation-lea
 import { PreparedPublicationReadSession } from "./prepared-publication-read-session.js";
 import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 
-const SEARCH_PARTIAL_INDEX_LIMIT_REACHED_WARNING = 'SEARCH_PARTIAL_INDEX:limit_reached';
-const SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE_WARNING = 'SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE';
 const SEARCH_DEBUG_CHANGED_CODE_MAX_FILES = 10;
 const SEARCH_DEBUG_CHANGED_CODE_MAX_SYMBOLS = 20;
 const SEARCH_DEBUG_CHANGED_CODE_MAX_DIRECT_CALLERS = 20;
@@ -274,38 +203,6 @@ type CallGraphUnavailableReason = Extract<CallGraphHint, { supported: false }>['
 // Recovery probe threshold for "likely interrupted" indexing states.
 // Keep this shorter than snapshot merge stale semantics for better operator UX.
 const STALE_INDEXING_RECOVERY_GRACE_MS = 2 * 60_000;
-
-type SearchPhaseTimingKey =
-    | 'prepareRead'
-    | 'snapshotReload'
-    | 'trackedRootResolution'
-    | 'fingerprintGate'
-    | 'completionProof'
-    | 'collectionProbe'
-    | 'ensureFreshness'
-    | 'exactRegistry'
-    | 'semanticSearch'
-    | 'trackedLexical'
-    | 'rerank'
-    | 'registryLoad'
-    | 'grouping'
-    | 'navigationValidation'
-    | 'freshnessCheckpointProof'
-    | 'freshnessExactPathComparison'
-    | 'incrementalPublication'
-    | 'publicationSourceNavigationLoad'
-    | 'publicationFork'
-    | 'publicationPayloadDelta'
-    | 'publicationNavigationCheckpoint'
-    | 'publicationNavigationDelta'
-    | 'publicationRelationshipLoad'
-    | 'publicationRelationshipDelta'
-    | 'publicationSidecarStage'
-    | 'publicationCheckpointStage'
-    | 'publicationPayloadCount'
-    | 'publicationActivation'
-    | 'publicationRetentionProof'
-    | 'finalSourceValidation';
 
 export type FrozenSearchResultSet = {
     canonicalRoot: string;
@@ -342,50 +239,6 @@ type SearchContinuationLookup = SearchResultSetCoordinatorLookup<
     FrozenSearchResultSet,
     ToolHandlers
 >;
-
-function freezeContinuationHints(
-    hints: SearchResponseHints | undefined,
-): SearchResponseHints | undefined {
-    if (!hints) return undefined;
-    const frozen = structuredClone(hints);
-    delete frozen.noiseMitigation;
-    if (frozen.verification) {
-        const verification = { ...frozen.verification };
-        delete verification.generatedArtifacts;
-        if (Object.keys(verification).length > 0) {
-            frozen.verification = verification;
-        } else {
-            delete frozen.verification;
-        }
-    }
-    if (frozen.debugSearch && "candidateSurvival" in frozen.debugSearch) {
-        const debugSearch = structuredClone(frozen.debugSearch);
-        if (debugSearch.candidateSurvival) {
-            debugSearch.candidateSurvival.stages = debugSearch.candidateSurvival.stages.filter(
-                (stage) => stage.stage !== "disclosed",
-            );
-            debugSearch.candidateSurvival.removals = debugSearch.candidateSurvival.removals.filter(
-                (removal) => removal.afterStage !== "disclosed",
-            );
-        }
-        frozen.debugSearch = debugSearch;
-    }
-    return Object.keys(frozen).length > 0 ? frozen : undefined;
-}
-
-function removeCacheAdmissionWarning(
-    envelope: SearchGroupedResponseEnvelope,
-): SearchGroupedResponseEnvelope {
-    const warnings = envelope.warnings?.filter(
-        (warning) => warning.code !== WARNING_CODES.SEARCH_RESULT_SET_NOT_CACHE_ADMISSIBLE,
-    );
-    const withoutWarnings = { ...envelope };
-    delete withoutWarnings.warnings;
-    return {
-        ...withoutWarnings,
-        ...(warnings && warnings.length > 0 ? { warnings } : {}),
-    };
-}
 
 function resolveSearchRerankerBindingIdentity(
     reranker: Reranker | null,
@@ -471,17 +324,6 @@ function buildFrozenSearchRankedSetBindingInput(input: {
     };
 }
 
-type SearchPhaseTimings = Record<SearchPhaseTimingKey, number>;
-
-type SearchOwnerSource = 'owner_metadata' | 'registry_repair' | 'fallback';
-
-type SearchOwnerResolution = {
-    ownerSymbolKey?: string;
-    ownerSymbolInstanceId?: string;
-    symbolKind?: string;
-    ownerSource?: Extract<SearchOwnerSource, 'owner_metadata' | 'registry_repair'>;
-};
-
 type CodebaseStatus = CodebaseInfo['status'];
 type TrackedCodebaseInfo = Record<string, unknown> & {
     status: CodebaseStatus;
@@ -526,37 +368,6 @@ type ToolTextResponse = {
 type SearchToolTextResponse = ToolTextResponse & {
     meta?: Record<string, unknown>;
 };
-
-type RequestSourceBarrier =
-    | Readonly<{
-        mode: 'watcher';
-        observation: string;
-        sourceObservation: string;
-    }>
-    | Readonly<{
-        mode: 'full_comparison';
-        authorityObservation: string;
-    }>;
-
-type CompletedFreshnessRequestProof = Readonly<{
-    checkpointObservation: string;
-    collectionName: string;
-    markerRunId: string;
-    indexPolicyHash: string;
-    comparisonMode: 'full' | 'exact_paths';
-    exactPathCount: number;
-    preRetrievalFullComparisons: number;
-}>;
-
-const WATCHER_UNAVAILABLE_SOURCE_REASONS = new Set([
-    'watcher_disabled',
-    'watcher_manager_not_started',
-    'root_not_registered',
-    'watcher_failed',
-    'watcher_starting',
-    'root_watcher_not_active',
-    'watcher_observation_gap',
-]);
 
 type IndexCodebaseArgs = {
     path: string;
@@ -881,6 +692,7 @@ export class ToolHandlers {
     private readonly navigationHandlers: NavigationHandlers;
     private readonly manageMaintenanceHandlers: ManageMaintenanceHandlers;
     private readonly manageIndexingHandlers: ManageIndexingHandlers;
+    private readonly searchRequestCoordinator: SearchRequestCoordinator;
     private readonly vectorBackendMaintenance: VectorBackendMaintenance;
     private readonly relationshipBackedCallGraph: RelationshipBackedCallGraph;
     private readonly toolResponseBuilders: ToolResponseBuilders;
@@ -1328,6 +1140,125 @@ export class ToolHandlers {
             mutationLeaseCoordinator: this.mutationLeaseCoordinator,
         };
         this.manageIndexingHandlers = new ManageIndexingHandlers(manageIndexingHandlersHost);
+        const searchRequestCoordinatorHost: ConstructorParameters<typeof SearchRequestCoordinator>[0] = {
+            stringifyToolJson: (payload) => this.stringifyToolJson(payload),
+            getToolResponseBuilders: () => this.toolResponseBuilders,
+            now: () => this.now(),
+            loadPreparedNavigationManifest: (preparedRead, operations) => (
+                this.loadPreparedNavigationManifest(preparedRead, operations)
+            ),
+            getSourceFreshnessPort: () => this.getSourceFreshnessPort(),
+            getPreparedReadCacheObservation: (codebasePath) => (
+                this.getPreparedReadCacheObservation(codebasePath)
+            ),
+            getPreparedAuthorityObservation: (codebasePath) => (
+                this.getPreparedAuthorityObservation(codebasePath)
+            ),
+            touchWatchedCodebaseBestEffort: (codebasePath) => (
+                this.touchWatchedCodebaseBestEffort(codebasePath)
+            ),
+            getSyncManager: () => this.syncManager,
+            seedPreparedRead: (state, preserveProofAge, statusPrepared) => (
+                this.seedPreparedRead(state, preserveProofAge, statusPrepared)
+            ),
+            prepareTrackedRootReadWithObservation: (absolutePath, onPhase, accessMode) => (
+                this.prepareTrackedRootReadWithObservation(absolutePath, onPhase, accessMode)
+            ),
+            loadRegistryValidatedCallGraphSidecar: (input) => (
+                this.loadRegistryValidatedCallGraphSidecar(input)
+            ),
+            getWatcherObservation: (codebasePath) => this.getWatcherObservation(codebasePath),
+            getSearchNavigationHelpers: () => this.getSearchNavigationHelpers(),
+            getChangedFilesForCodebase: (codebasePath, options) => (
+                this.getChangedFilesForCodebase(codebasePath, options)
+            ),
+            evictPreparedRead: (codebasePath) => this.evictPreparedRead(codebasePath),
+            getCapabilities: () => this.capabilities,
+            buildRequiresReindexPayload: (codebasePath, detail, searchContext) => (
+                this.buildRequiresReindexPayload(codebasePath, detail, searchContext)
+            ),
+            buildGeneratedArtifactsVerificationHint: (codebaseRoot, results) => (
+                this.buildGeneratedArtifactsVerificationHint(codebaseRoot, results)
+            ),
+            buildChangedCodeDebug: (preparedRead, changedFilesState) => (
+                this.buildChangedCodeDebug(preparedRead, changedFilesState)
+            ),
+            withProofDebugHint: (payload, proofDebugHint) => (
+                this.withProofDebugHint(payload, proofDebugHint)
+            ),
+            waitForSearchableSync: (codebasePath, timeoutMs) => (
+                this.waitForSearchableSync(codebasePath, timeoutMs)
+            ),
+            getTrackedRootReadiness: () => this.trackedRootReadiness,
+            getReadFileMaxBytes: () => this.readFileMaxBytes,
+            parseIndexedAtMs: (indexedAt) => this.parseIndexedAtMs(indexedAt),
+            loadPreparedNavigationCompatibility: (preparedRead, expectedHash, operations) => (
+                this.loadPreparedNavigationCompatibility(preparedRead, expectedHash, operations)
+            ),
+            isPartialIndexNavigationUnavailable: (info) => (
+                this.isPartialIndexNavigationUnavailable(info)
+            ),
+            getIndexingOperationForReadiness: (codebasePath) => (
+                this.getIndexingOperationForReadiness(codebasePath)
+            ),
+            getCachedPreparedRead: (absolutePath, operations, requireNavigation) => (
+                this.getCachedPreparedRead(absolutePath, operations, requireNavigation)
+            ),
+            contextLifecycle: () => this.contextLifecycle(),
+            canSyncStaleLocal: (codebasePath, reason) => (
+                this.canSyncStaleLocal(codebasePath, reason)
+            ),
+            buildSyncHint: (codebasePath) => this.buildSyncHint(codebasePath),
+            buildStaleLocalMessage: (codebasePath, requestedPath, reason) => (
+                this.buildStaleLocalMessage(codebasePath, requestedPath, reason)
+            ),
+            buildStaleLocalHint: (codebasePath, reason) => (
+                this.buildStaleLocalHint(codebasePath, reason)
+            ),
+            buildRepairHint: (codebasePath) => this.buildRepairHint(codebasePath),
+            buildRelationshipBackedCallGraph: (input) => (
+                this.buildRelationshipBackedCallGraph(input)
+            ),
+            buildManageIndexRecommendedAction: (action, codebasePath, reason) => (
+                this.buildManageIndexRecommendedAction(action, codebasePath, reason)
+            ),
+            buildCreateHint: (codebasePath) => this.buildCreateHint(codebasePath),
+            acquirePublicationReadLease: (codebasePath) => (
+                this.acquirePublicationReadLease(codebasePath)
+            ),
+            probeLocalSearchCollectionState: (codebasePath) => (
+                this.probeLocalSearchCollectionState(codebasePath)
+            ),
+            sanitizeIndexedRelativeFilePath: (relativeFilePath) => (
+                this.sanitizeIndexedRelativeFilePath(relativeFilePath)
+            ),
+            inspectSourceFreshnessCheckpoint: (
+                codebasePath: string,
+                checkpointIdentity?: string,
+                requestBoundReceipt?: import("@zokizuan/satori-core").ProvenVectorGenerationReceipt,
+            ) => this.context.inspectSourceFreshnessCheckpoint(codebasePath, checkpointIdentity, requestBoundReceipt),
+            compareAllSourceToFreshnessCheckpoint: (
+                codebasePath: string,
+                requestBoundReceipt?: import("@zokizuan/satori-core").ProvenVectorGenerationReceipt,
+            ) => this.context.compareAllSourceToFreshnessCheckpoint(codebasePath, requestBoundReceipt),
+            compareSourceObservationToFreshnessCheckpoint: (
+                codebasePath: string,
+                requestBoundReceipt?: import("@zokizuan/satori-core").ProvenVectorGenerationReceipt,
+            ) => this.context.compareSourceObservationToFreshnessCheckpoint(codebasePath, requestBoundReceipt),
+            compareSourcePathsToFreshnessCheckpoint: (
+                codebasePath: string,
+                relativePaths: readonly string[],
+                requestBoundReceipt?: import("@zokizuan/satori-core").ProvenVectorGenerationReceipt,
+            ) => this.context.compareSourcePathsToFreshnessCheckpoint(codebasePath, relativePaths, requestBoundReceipt),
+            getEmbeddingProviderName: () => this.context.getEmbeddingEngine().getProvider(),
+            semanticSearch: (request: import("@zokizuan/satori-core").SemanticSearchRequest) => this.context.semanticSearch(request),
+            storeFrozenSearchResultSet: (input) => this.searchContinuationCoordinator.store(this, input),
+        };
+        this.searchRequestCoordinator = new SearchRequestCoordinator(
+            searchRequestCoordinatorHost,
+            this.searchQuerySupport,
+            this.reranker,
+        );
         console.log(`[WORKSPACE] Current workspace: ${this.currentWorkspace}`);
     }
 
@@ -1337,63 +1268,6 @@ export class ToolHandlers {
 
     private clearIndexingStats(): void {
         this.indexingStats = null;
-    }
-
-    private createSearchPhaseTimings(): SearchPhaseTimings {
-        return {
-            prepareRead: 0,
-            snapshotReload: 0,
-            trackedRootResolution: 0,
-            fingerprintGate: 0,
-            completionProof: 0,
-            collectionProbe: 0,
-            ensureFreshness: 0,
-            exactRegistry: 0,
-            semanticSearch: 0,
-            trackedLexical: 0,
-            rerank: 0,
-            registryLoad: 0,
-            grouping: 0,
-            navigationValidation: 0,
-            freshnessCheckpointProof: 0,
-            freshnessExactPathComparison: 0,
-            incrementalPublication: 0,
-            publicationSourceNavigationLoad: 0,
-            publicationFork: 0,
-            publicationPayloadDelta: 0,
-            publicationNavigationCheckpoint: 0,
-            publicationNavigationDelta: 0,
-            publicationRelationshipLoad: 0,
-            publicationRelationshipDelta: 0,
-            publicationSidecarStage: 0,
-            publicationCheckpointStage: 0,
-            publicationPayloadCount: 0,
-            publicationActivation: 0,
-            publicationRetentionProof: 0,
-            finalSourceValidation: 0,
-        };
-    }
-
-    private searchPhaseNowMs(): number {
-        return Date.now();
-    }
-
-    private addSearchPhaseTiming(timings: SearchPhaseTimings, phase: SearchPhaseTimingKey, startedAtMs: number): void {
-        const elapsed = Math.max(0, this.searchPhaseNowMs() - startedAtMs);
-        timings[phase] += elapsed;
-    }
-
-    private async measureSearchPhase<T>(
-        timings: SearchPhaseTimings,
-        phase: SearchPhaseTimingKey,
-        fn: () => Promise<T>
-    ): Promise<T> {
-        const startedAtMs = this.searchPhaseNowMs();
-        try {
-            return await fn();
-        } finally {
-            this.addSearchPhaseTiming(timings, phase, startedAtMs);
-        }
     }
 
     private buildReindexInstruction(codebasePath: string, detail?: string): string {
@@ -3281,79 +3155,6 @@ export class ToolHandlers {
         return this.toolResponseBuilders.buildRequiresReindexCallGraphPayload(codebasePath, detail, context, reason);
     }
 
-    private buildNotReadySearchPayload(
-        codebasePath: string,
-        searchContext: {
-            path: string;
-            query: string;
-            scope: SearchScope;
-            groupBy: SearchGroupBy;
-            resultMode: SearchResultMode;
-            limit: number;
-        }
-    ): SearchResponseEnvelope {
-        return this.toolResponseBuilders.buildNotReadySearchPayload(codebasePath, searchContext);
-    }
-
-    private buildFreshnessBlockedSearchPayload(
-        codebasePath: string,
-        freshnessDecision: FreshnessDecision,
-        searchContext: {
-            path: string;
-            query: string;
-            scope: SearchScope;
-            groupBy: SearchGroupBy;
-            resultMode: SearchResultMode;
-            limit: number;
-        }
-    ): SearchResponseEnvelope | null {
-        return this.toolResponseBuilders.buildFreshnessBlockedSearchPayload(codebasePath, freshnessDecision, searchContext);
-    }
-
-    private buildVectorBackendSearchPayload(
-        diagnostic: VectorBackendDiagnostic,
-        searchContext: {
-            path: string;
-            query: string;
-            scope: SearchScope;
-            groupBy: SearchGroupBy;
-            resultMode: SearchResultMode;
-            limit: number;
-        }
-    ): SearchResponseEnvelope {
-        return this.toolResponseBuilders.buildVectorBackendSearchPayload(diagnostic, searchContext);
-    }
-
-    private buildEmbeddingProviderSearchPayload(
-        diagnostic: EmbeddingProviderDiagnostic,
-        searchContext: {
-            path: string;
-            query: string;
-            scope: SearchScope;
-            groupBy: SearchGroupBy;
-            resultMode: SearchResultMode;
-            limit: number;
-        },
-    ): SearchResponseEnvelope {
-        return this.toolResponseBuilders.buildEmbeddingProviderSearchPayload(diagnostic, searchContext);
-    }
-
-    private buildInvalidSearchRequestPayload(
-        searchContext: {
-            path: string;
-            query: string;
-            scope: SearchScope;
-            groupBy: SearchGroupBy;
-            resultMode: SearchResultMode;
-            limit: number;
-        },
-        message: string,
-        status: SearchResponseEnvelope["status"] = "not_ready",
-        reason?: NonOkReason
-    ): SearchResponseEnvelope {
-        return this.toolResponseBuilders.buildInvalidSearchRequestPayload(searchContext, message, status, reason);
-    }
-
     private buildNotReadyFileOutlinePayload(codebasePath: string, file: string, requestedPath: string): FileOutlineResponseEnvelope & Record<string, unknown> {
         return this.toolResponseBuilders.buildNotReadyFileOutlinePayload(codebasePath, file, requestedPath);
     }
@@ -3654,17 +3455,6 @@ export class ToolHandlers {
         return compact;
     }
 
-    private resolveSearchOwnerFromRegistry(result: SearchResultLike, registry?: SymbolRegistry, plan?: SearchQueryPlan): SearchOwnerResolution {
-        return resolveSearchOwnerFromRegistryWithRepair({
-            result,
-            registry,
-            lexicalTerms: plan?.lexicalTerms,
-            sanitizeIndexedRelativeFilePath: (relativeFilePath: string) => this.sanitizeIndexedRelativeFilePath(relativeFilePath),
-            hasTokenBoundaryMatch: (haystack: string, needle: string) => this.searchQuerySupport.hasTokenBoundaryMatch(haystack, needle),
-            isWriterActionTerm: (value: string) => isWriterActionTermHelper(value),
-        });
-    }
-
     private getSearchNavigationHelpers() {
         return {
             now: () => this.now(),
@@ -3923,32 +3713,6 @@ export class ToolHandlers {
         return buildSearchOutlineSpanWarningCodes(repair);
     }
 
-    private isSearchPassFaultInjectionEnabled(): boolean {
-        return process.env.NODE_ENV === 'test';
-    }
-
-    private getForcedFailedSearchPassId(): 'primary' | 'expanded' | 'both' | undefined {
-        if (!this.isSearchPassFaultInjectionEnabled()) {
-            return undefined;
-        }
-
-        const raw = typeof process.env.SATORI_TEST_FAIL_SEARCH_PASS === 'string'
-            ? process.env.SATORI_TEST_FAIL_SEARCH_PASS.trim().toLowerCase()
-            : '';
-        if (raw === 'primary' || raw === 'expanded' || raw === 'both') {
-            return raw;
-        }
-        return undefined;
-    }
-
-    private shouldForceSearchPassFailure(passId: 'primary' | 'expanded'): boolean {
-        const forced = this.getForcedFailedSearchPassId();
-        if (!forced) {
-            return false;
-        }
-        return forced === 'both' || forced === passId;
-    }
-
     private async buildRelationshipBackedCallGraph(input: {
         codebaseRoot: string;
         generationId?: string;
@@ -4026,1641 +3790,7 @@ export class ToolHandlers {
     }
 
     public async handleSearchCode(args: ToolArgs): Promise<SearchToolTextResponse> {
-        return this.handleSearchCodeAttempt(args, 0);
-    }
-
-    private async handleSearchCodeAttempt(
-        args: ToolArgs,
-        sourceDriftRetryCount: 0 | 1,
-    ): Promise<SearchToolTextResponse> {
-        const scope = (typeof args.scope === 'string' ? args.scope : 'runtime') as SearchScope;
-        const resultMode = (typeof args.resultMode === 'string' ? args.resultMode : 'grouped') as SearchResultMode;
-        const groupBy = (typeof args.groupBy === 'string' ? args.groupBy : 'symbol') as SearchGroupBy;
-        const rankingMode = (typeof args.rankingMode === 'string' ? args.rankingMode : 'auto_changed_first') as SearchRankingMode;
-        const debugMode = args.debugMode === 'summary'
-            || args.debugMode === 'ranking'
-            || args.debugMode === 'freshness'
-            || args.debugMode === 'full'
-            ? args.debugMode
-            : 'none';
-        const rawLimit = typeof args.limit === 'number' ? args.limit : Number(args.limit);
-        const rawDisclosureLimit = typeof args.disclosureLimit === 'number'
-            ? args.disclosureLimit
-            : Number(args.disclosureLimit);
-        const rawDebugCandidateLimit = typeof args.debugCandidateLimit === 'number'
-            ? args.debugCandidateLimit
-            : Number(args.debugCandidateLimit);
-        const input: SearchRequestInput = {
-            path: typeof args.path === 'string' ? args.path : '',
-            query: typeof args.query === 'string' ? args.query : '',
-            scope,
-            resultMode,
-            groupBy,
-            rankingMode,
-            limit: args.limit === undefined ? 10 : rawLimit,
-            ...(args.disclosureLimit !== undefined
-                ? { disclosureLimit: rawDisclosureLimit }
-                : {}),
-            ...(args.includeResultIndex !== undefined
-                ? { includeResultIndex: args.includeResultIndex === true }
-                : {}),
-            debugMode,
-            ...(Number.isFinite(rawDebugCandidateLimit)
-                ? { debugCandidateLimit: Math.max(1, rawDebugCandidateLimit) }
-                : {}),
-        };
-
-        const isScopeValid = input.scope === 'runtime' || input.scope === 'mixed' || input.scope === 'docs';
-        const isResultModeValid = input.resultMode === 'grouped' || input.resultMode === 'raw';
-        const isGroupByValid = input.groupBy === 'symbol' || input.groupBy === 'file';
-        const isRankingModeValid = input.rankingMode === 'default' || input.rankingMode === 'auto_changed_first';
-        const isLimitValid = Number.isSafeInteger(input.limit)
-            && input.limit > 0
-            && input.limit <= this.capabilities.getMaxSearchResultTotal();
-
-        const isDebugCandidateLimitValid = input.debugCandidateLimit === undefined
-            || (debugMode === 'full'
-                && Number.isInteger(input.debugCandidateLimit)
-                && input.debugCandidateLimit <= SEARCH_CANDIDATE_SURVIVAL_MAX_ENTRIES_PER_STAGE);
-        const isDisclosureLimitValid = input.disclosureLimit === undefined
-            || (input.resultMode === 'grouped'
-                && Number.isInteger(input.disclosureLimit)
-                && input.disclosureLimit > 0
-                && input.disclosureLimit <= this.capabilities.getMaxSearchPageSize()
-                && input.disclosureLimit <= input.limit);
-        const isResultIndexValid = args.includeResultIndex === undefined
-            || (typeof args.includeResultIndex === "boolean"
-                && input.resultMode === "grouped");
-
-        if (!isScopeValid || !isResultModeValid || !isGroupByValid || !isRankingModeValid || !isLimitValid || !isDebugCandidateLimitValid || !isDisclosureLimitValid || !isResultIndexValid || typeof input.query !== 'string' || input.query.trim().length === 0) {
-            const payload = this.buildInvalidSearchRequestPayload({
-                path: typeof input.path === 'string' ? input.path : '',
-                query: typeof input.query === 'string' ? input.query : '',
-                scope: input.scope,
-                groupBy: input.groupBy,
-                resultMode: input.resultMode,
-                limit: input.limit
-            }, 'Invalid search arguments. Required: path, query. Valid scope: runtime|mixed|docs. Valid resultMode: grouped|raw. Valid groupBy: symbol|file. Valid rankingMode: default|auto_changed_first. disclosureLimit is a grouped-result integer no greater than limit. includeResultIndex is a grouped-result boolean. debugCandidateLimit is an integer from 1 to 160 and requires debugMode=full.');
-            return {
-                content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                isError: true,
-            };
-        }
-
-        const parsedOperators = this.searchQuerySupport.parseSearchOperators(input.query);
-        if (parsedOperators.semanticQuery.trim().length === 0) {
-            const payload = this.buildInvalidSearchRequestPayload({
-                path: input.path,
-                query: input.query,
-                scope: input.scope,
-                groupBy: input.groupBy,
-                resultMode: input.resultMode,
-                limit: input.limit,
-            }, 'Operator-only search requires semantic text or a positive must:, path:, or lang: value.');
-            return {
-                content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                isError: true,
-            };
-        }
-
-        const searchDiagnostics: SearchDiagnostics = {
-            queryLength: input.query.length,
-            limitRequested: input.limit,
-            resultsBeforeFilter: 0,
-            resultsAfterFilter: 0,
-            excludedByIgnore: 0,
-            excludedBySubdirectory: 0,
-            filterPass: 'expanded' as 'initial' | 'expanded',
-            freshnessMode: undefined as string | undefined,
-            searchPassCount: 0,
-            searchPassSuccessCount: 0,
-            searchPassFailureCount: 0,
-            rerankerAttempted: false,
-            rerankerUsed: false,
-            semanticSearchAttempts: 0,
-            embeddingCallsByCurrentContract: 0,
-            denseQueriesByCurrentContract: 0,
-            sparseQueriesByCurrentContract: 0,
-            rerankerCalls: 0,
-            rerankerCandidates: 0,
-            rerankerInputBytes: 0,
-            rerankerFailures: 0,
-            rerankerRetries: 0,
-            rerankerTimeouts: 0,
-            candidatesWithSemanticEvidence: 0,
-            candidatesWithLexicalEvidence: 0,
-            candidatesWithCurrentSourceEvidence: 0,
-            semanticExpansionAttempted: false,
-        };
-        const phaseTimings = this.createSearchPhaseTimings();
-        const readinessDebug: SearchReadinessDebugHint = {
-            proofMode: "cold",
-            invalidationReason: "cache_miss",
-            operations: {
-                preparedCacheLookups: 0,
-                preparedCacheHits: 0,
-                coldReadinessChecks: 0,
-                postFreshnessColdChecks: 0,
-                warmReceiptRevalidations: 0,
-                exactPayloadRecounts: 0,
-                registryLoads: 0,
-                navigationValidationRuns: 0,
-            },
-        };
-        let preservePreparedProofAge = false;
-        let preparedEntrypointOwnerEvidence: PreparedEntrypointOwnerEvidence | undefined;
-        let observedChangedFilesForSearch: { available: boolean; files: Set<string> } | undefined;
-        let completedFreshnessRequestProof: CompletedFreshnessRequestProof | undefined;
-
-        const readinessPhaseToSearchPhase = {
-            snapshot_reload: 'snapshotReload',
-            tracked_root_resolution: 'trackedRootResolution',
-            fingerprint_gate: 'fingerprintGate',
-            completion_proof: 'completionProof',
-            collection_probe: 'collectionProbe',
-        } as const;
-
-        try {
-            const frontDoor = await runSearchFrontDoor({
-                path: input.path,
-                query: input.query,
-                scope: input.scope,
-                groupBy: input.groupBy,
-                resultMode: input.resultMode,
-                limit: input.limit,
-            }, {
-                trackedRootReadiness: this.trackedRootReadiness,
-                prepareInitialTrackedRootRead: async (absolutePath) => {
-                    const cached = await this.getCachedPreparedRead(absolutePath, readinessDebug.operations);
-                    if (cached.status === "hit") {
-                        preservePreparedProofAge = true;
-                        readinessDebug.proofMode = "warm";
-                        readinessDebug.invalidationReason = "none";
-                        return cached.state;
-                    }
-                    preservePreparedProofAge = false;
-                    readinessDebug.proofMode = "cold";
-                    readinessDebug.invalidationReason = cached.reason;
-                    if (cached.reason === "proof_expired") {
-                        readinessDebug.auditClassification = "proof_expiry_audit";
-                    }
-                    if (debugMode === 'full' && cached.observationUnavailableReason) {
-                        readinessDebug.observationUnavailableReason = cached.observationUnavailableReason;
-                    }
-                    readinessDebug.operations.coldReadinessChecks += 1;
-                    const prepareReadStartedAtMs = this.searchPhaseNowMs();
-                    const trackedRootState = await this.prepareTrackedRootReadWithObservation(
-                        absolutePath,
-                        (phase, durationMs) => {
-                            phaseTimings[readinessPhaseToSearchPhase[phase]] += durationMs;
-                        },
-                    );
-                    if (trackedRootState.state === "ready") {
-                        readinessDebug.operations.exactPayloadRecounts += trackedRootState.exactPayloadRecounts ?? 0;
-                        if (debugMode === 'full') {
-                            const sourceObservation = this.getPreparedReadCacheObservation(trackedRootState.root.path);
-                            if (sourceObservation.unavailableReason) {
-                                readinessDebug.observationUnavailableReason = sourceObservation.unavailableReason;
-                            }
-                        }
-                    }
-                    this.addSearchPhaseTiming(phaseTimings, 'prepareRead', prepareReadStartedAtMs);
-                    return trackedRootState;
-                },
-                preparePostFreshnessTrackedRootRead: (absolutePath, invalidationReason) => {
-                    preservePreparedProofAge = false;
-                    readinessDebug.proofMode = "cold";
-                    readinessDebug.invalidationReason = invalidationReason;
-                    readinessDebug.operations.coldReadinessChecks += 1;
-                    readinessDebug.operations.postFreshnessColdChecks += 1;
-                    return this.measureSearchPhase(
-                        phaseTimings,
-                        'prepareRead',
-                        async () => {
-                            const trackedRootState = await this.prepareTrackedRootReadWithObservation(
-                                absolutePath,
-                                (phase, durationMs) => {
-                                    phaseTimings[readinessPhaseToSearchPhase[phase]] += durationMs;
-                                },
-                            );
-                            if (trackedRootState.state === "ready") {
-                                readinessDebug.operations.exactPayloadRecounts += trackedRootState.exactPayloadRecounts ?? 0;
-                            }
-                            return trackedRootState;
-                        },
-                    );
-                },
-                getPreparedReadObservation: (canonicalRoot) => this.getPreparedAuthorityObservation(canonicalRoot),
-                getIndexingOperation: (codebasePath) => this.getIndexingOperationForReadiness(codebasePath),
-                ensureSearchFreshness: (effectiveRoot, preparedRead) => this.measureSearchPhase(
-                    phaseTimings,
-                    'ensureFreshness',
-                    async () => {
-                        const watcherObservation = this.getWatcherObservation(effectiveRoot);
-                        if (watcherObservation.coverage !== 'ready') {
-                            await this.touchWatchedCodebaseBestEffort(effectiveRoot);
-                        }
-                        const effectiveWatcherObservation = this.getWatcherObservation(effectiveRoot);
-                        const fullSourceComparisonRequired = effectiveWatcherObservation.coverage !== 'ready'
-                            || effectiveWatcherObservation.coverageGapSinceEpoch !== undefined;
-                        const changedFilesState = this.getChangedFilesForCodebase(
-                            effectiveRoot,
-                            { forceRefresh: fullSourceComparisonRequired },
-                        );
-                        observedChangedFilesForSearch = changedFilesState;
-                        const exactSourceComparisonRequired = changedFilesState.available
-                            && changedFilesState.files.size > 0;
-                        const exactSourceComparisonPaths = sourceDriftRetryCount === 0
-                            && exactSourceComparisonRequired
-                            ? Array.from(changedFilesState.files).sort()
-                            : undefined;
-                        const statusPreparedSourceObservation = preparedRead?.statusPrepared === true
-                            ? this.getPreparedReadCacheObservation(effectiveRoot)
-                            : null;
-
-                        // A recent sync timestamp does not prove that Git-dirty files still
-                        // match the published generation. Compare them exactly so search does
-                        // not suppress synchronized persisted evidence behind a bounded overlay.
-                        // Status proves the publication, not current source. Preserve the
-                        // one-use shortcut only with a valid source observation or the
-                        // established watcher-disabled fallback.
-                        const statusPreparedSourceIsBound =
-                            typeof statusPreparedSourceObservation?.sourceObservation === 'string'
-                            || statusPreparedSourceObservation?.unavailableReason === 'watcher_disabled';
-                        if (
-                            preparedRead?.statusPrepared === true
-                            && !exactSourceComparisonRequired
-                            && statusPreparedSourceIsBound
-                        ) {
-                            return Promise.resolve({
-                                mode: 'skipped_recent' as const,
-                                checkedAt: new Date(this.now()).toISOString(),
-                                thresholdMs: SEARCH_FRESHNESS_THRESHOLD_MS,
-                            });
-                        }
-
-                        const decision = await this.syncManager.ensureFreshness(
-                            effectiveRoot,
-                            exactSourceComparisonRequired || fullSourceComparisonRequired
-                                ? 0
-                                : SEARCH_FRESHNESS_THRESHOLD_MS,
-                            {
-                                ...(preparedRead?.vectorReceipt
-                                    ? { preparedVectorReceipt: preparedRead.vectorReceipt }
-                                    : {}),
-                                ...(exactSourceComparisonPaths
-                                    ? { exactSourceComparisonPaths }
-                                    : {}),
-                                ...(fullSourceComparisonRequired && !exactSourceComparisonRequired
-                                    ? { fullSourceComparison: true }
-                                    : {}),
-                                ...(debugMode === 'freshness' || debugMode === 'full'
-                                    ? {
-                                        onPhaseTiming: (
-                                            phase:
-                                                | 'checkpoint_proof'
-                                                | 'exact_path_comparison'
-                                                | 'incremental_publication'
-                                                | 'publication_source_navigation_load'
-                                                | 'publication_fork'
-                                                | 'publication_payload_delta'
-                                                | 'publication_navigation_checkpoint'
-                                                | 'publication_navigation_delta'
-                                                | 'publication_relationship_load'
-                                                | 'publication_relationship_delta'
-                                                | 'publication_sidecar_stage'
-                                                | 'publication_checkpoint_stage'
-                                                | 'publication_payload_count'
-                                                | 'publication_activation'
-                                                | 'publication_retention_proof',
-                                            durationMs: number,
-                                        ) => {
-                                            const timingKey = {
-                                                checkpoint_proof: 'freshnessCheckpointProof',
-                                                exact_path_comparison: 'freshnessExactPathComparison',
-                                                incremental_publication: 'incrementalPublication',
-                                                publication_source_navigation_load:
-                                                    'publicationSourceNavigationLoad',
-                                                publication_fork: 'publicationFork',
-                                                publication_payload_delta: 'publicationPayloadDelta',
-                                                publication_navigation_checkpoint:
-                                                    'publicationNavigationCheckpoint',
-                                                publication_navigation_delta:
-                                                    'publicationNavigationDelta',
-                                                publication_relationship_load:
-                                                    'publicationRelationshipLoad',
-                                                publication_relationship_delta:
-                                                    'publicationRelationshipDelta',
-                                                publication_sidecar_stage:
-                                                    'publicationSidecarStage',
-                                                publication_checkpoint_stage:
-                                                    'publicationCheckpointStage',
-                                                publication_payload_count:
-                                                    'publicationPayloadCount',
-                                                publication_activation: 'publicationActivation',
-                                                publication_retention_proof:
-                                                    'publicationRetentionProof',
-                                            }[phase] as SearchPhaseTimingKey;
-                                            phaseTimings[timingKey] += durationMs;
-                                        },
-                                    }
-                                    : {}),
-                            },
-                        );
-                        if (
-                            fullSourceComparisonRequired
-                            && !decision.errorMessage
-                            && (
-                                decision.mode === 'synced'
-                                || decision.mode === 'skipped_source_unchanged'
-                                || decision.mode === 'reconciled_ignore_change'
-                            )
-                        ) {
-                            const sourceFreshnessPort = this.getSourceFreshnessPort();
-                            const checkpoint = sourceFreshnessPort
-                                ? (await sourceFreshnessPort.prepareCurrentSourceObservation(effectiveRoot)).evidence
-                                : await this.context.inspectSourceFreshnessCheckpoint(
-                                    effectiveRoot,
-                                );
-                            if (checkpoint.status === 'valid' && checkpoint.generationReceipt) {
-                                completedFreshnessRequestProof = {
-                                    checkpointObservation: checkpoint.observationToken,
-                                    collectionName: checkpoint.generationReceipt.collectionName,
-                                    markerRunId: checkpoint.generationReceipt.marker.runId,
-                                    indexPolicyHash:
-                                        checkpoint.generationReceipt.marker.indexPolicyHash,
-                                    comparisonMode: exactSourceComparisonPaths
-                                        ? 'exact_paths'
-                                        : 'full',
-                                    exactPathCount: exactSourceComparisonPaths?.length ?? 0,
-                                    preRetrievalFullComparisons:
-                                        decision.mode === 'skipped_source_unchanged'
-                                        && fullSourceComparisonRequired
-                                        && !exactSourceComparisonRequired
-                                            ? 1
-                                            : 0,
-                                };
-                            }
-                        }
-                        return decision;
-                    },
-                ),
-                noteFreshnessMode: (mode) => {
-                    searchDiagnostics.freshnessMode = mode;
-                },
-                buildInvalidSearchRequestPayload: (searchContext, message, status, reason) => this.buildInvalidSearchRequestPayload(
-                    searchContext,
-                    message,
-                    status,
-                    reason
-                ),
-                buildRequiresReindexPayload: (codebasePath, detail, searchContext) => this.buildRequiresReindexPayload(
-                    codebasePath,
-                    detail,
-                    searchContext
-                ) as unknown as SearchResponseEnvelope,
-                buildNotReadySearchPayload: (codebasePath, searchContext) => this.buildNotReadySearchPayload(
-                    codebasePath,
-                    searchContext
-                ),
-                waitForSearchableSync: (codebasePath, timeoutMs) => this.waitForSearchableSync(
-                    codebasePath,
-                    timeoutMs
-                ),
-                buildFreshnessBlockedSearchPayload: (codebasePath, freshnessDecision, searchContext) => this.buildFreshnessBlockedSearchPayload(
-                    codebasePath,
-                    freshnessDecision,
-                    searchContext
-                ),
-                buildManageIndexRecommendedAction: (action, codebasePath, rationale) => this.buildManageIndexRecommendedAction(
-                    action,
-                    codebasePath,
-                    rationale
-                ),
-                buildCreateHint: (codebasePath) => this.buildCreateHint(codebasePath),
-                buildSyncHint: (codebasePath) => this.buildSyncHint(codebasePath),
-                buildRepairHint: (codebasePath) => this.buildRepairHint(codebasePath),
-                buildStaleLocalHint: (codebasePath, reason) => this.buildStaleLocalHint(codebasePath, reason),
-                buildStaleLocalMessage: (codebasePath, requestedPath, reason) => this.buildStaleLocalMessage(
-                    codebasePath,
-                    requestedPath,
-                    reason
-                ),
-                canSyncStaleLocal: (codebasePath, reason) => this.canSyncStaleLocal(codebasePath, reason),
-                withProofDebugHint: (payload, proofDebugHint) => this.withProofDebugHint(payload, proofDebugHint),
-                isPartialIndexNavigationUnavailable: (info) => this.isPartialIndexNavigationUnavailable(info),
-                partialIndexWarnings: [
-                    SEARCH_PARTIAL_INDEX_LIMIT_REACHED_WARNING,
-                    SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE_WARNING,
-                ],
-            });
-
-            if (frontDoor.kind === 'blocked') {
-                return {
-                    content: [{ type: "text", text: this.stringifyToolJson(frontDoor.payload) }],
-                    ...(frontDoor.isError ? { isError: true } : {}),
-                    meta: { searchDiagnostics }
-                };
-            }
-
-            let absolutePath: string = "";
-            let effectiveRoot: string = "";
-            let freshnessDecision!: SearchFrontDoorReady["freshnessDecision"];
-            let sourceBarrierChanged: () => Promise<boolean> = async () => false;
-            let finalBarrierChanged = false;
-            // The outer flow returns the blocked payload before the session
-            // runs, so the session operates on the ready front-door outcome.
-            const session = new PreparedPublicationReadSession<SearchFrontDoorReady>({
-                prepareReadiness: async () => frontDoor as SearchFrontDoorReady,
-                // The publication read lease is acquired only after readiness
-                // (the front door) resolves.
-                acquirePublicationReadLease: (prepared) => (
-                    this.acquirePublicationReadLease(prepared.effectiveRoot)
-                ),
-                // Final authority revalidation: the prepared source barrier must
-                // still match. Handled mid-execute drift paths release the lease
-                // early, which skips this check in favour of the fresh attempt.
-                // The execute performs the final barrier comparison; the session
-                // revalidates against that captured result so drift paths and
-                // stable paths both prove one final revalidation.
-                //
-                // Phase 5.2 R3 decision: finalBarrierChanged is retained as the
-                // revalidation callable (compatibility rule: do not replace
-                // finalBarrierChanged logic). Its source-freshness components are
-                // port-backed after the 5.1 repair: the full-comparison branch
-                // calls SourceFreshnessPort.compareCurrentSourceToCheckpoint /
-                // compareAllCurrentSourceToCheckpoint, and the prepared-read cache
-                // flows through SyncManager -> SourceObservationState ->
-                // port.currentObservationToken. The port's registered-token
-                // revalidateCurrentSourceObservation cannot substitute for these
-                // richer barrier semantics (deep comparison + authority
-                // observation + watcher cache) without weakening revalidation.
-                revalidateAuthority: async () => !finalBarrierChanged,
-            });
-            const outcome = await session.read(async (prepared, releaseLease): Promise<SearchToolTextResponse> => {
-
-                    const {
-                        absolutePath: absolutePathFromFrontDoor,
-                        searchableRoot,
-                        effectiveRoot: effectiveRootFromFrontDoor,
-                        proofDebugHint,
-                        partialIndexSearchWarnings: frontDoorWarnings,
-                        freshnessDecision: freshnessDecisionFromFrontDoor,
-                        vectorReceipt,
-                        generationReceipt,
-                        navigationStatus,
-                        preparedObservation,
-                    } = prepared;
-                    absolutePath = absolutePathFromFrontDoor;
-                    effectiveRoot = effectiveRootFromFrontDoor;
-                    freshnessDecision = freshnessDecisionFromFrontDoor;
-                const finalSourceObservation = this.getPreparedReadCacheObservation(effectiveRoot);
-                let requestSourceBarrier: RequestSourceBarrier | undefined;
-                if (
-                    finalSourceObservation.observation !== null
-                    && finalSourceObservation.sourceObservation !== null
-                    && finalSourceObservation.unavailableReason === undefined
-                ) {
-                    requestSourceBarrier = {
-                        mode: 'watcher',
-                        observation: finalSourceObservation.observation,
-                        sourceObservation: finalSourceObservation.sourceObservation,
-                    };
-                } else if (
-                    finalSourceObservation.observation !== null
-                    && finalSourceObservation.unavailableReason !== undefined
-                    && WATCHER_UNAVAILABLE_SOURCE_REASONS.has(finalSourceObservation.unavailableReason)
-                ) {
-                    let freshnessProofBound = false;
-                    if (completedFreshnessRequestProof) {
-                        const freshnessPort = this.getSourceFreshnessPort();
-                        const checkpoint = await this.measureSearchPhase(
-                            phaseTimings,
-                            'freshnessCheckpointProof',
-                            freshnessPort
-                                ? () => freshnessPort.prepareCurrentSourceObservation(
-                                    effectiveRoot,
-                                    { requestBoundReceipt: vectorReceipt },
-                                ).then((prepared) => prepared.evidence)
-                                : () => this.context.inspectSourceFreshnessCheckpoint(
-                                    effectiveRoot,
-                                    undefined,
-                                    vectorReceipt,
-                                ),
-                        );
-                        freshnessProofBound = checkpoint.status === 'valid'
-                            && checkpoint.observationToken
-                                === completedFreshnessRequestProof.checkpointObservation
-                            && checkpoint.generationReceipt?.collectionName
-                                === completedFreshnessRequestProof.collectionName
-                            && checkpoint.generationReceipt.marker.runId
-                                === completedFreshnessRequestProof.markerRunId
-                            && checkpoint.generationReceipt.marker.indexPolicyHash
-                                === completedFreshnessRequestProof.indexPolicyHash;
-                    }
-                    if (freshnessProofBound) {
-                        requestSourceBarrier = {
-                            mode: 'full_comparison',
-                            authorityObservation: finalSourceObservation.observation,
-                        };
-                        readinessDebug.requestProof = {
-                            freshnessComparisonMode:
-                                completedFreshnessRequestProof!.comparisonMode,
-                            exactPathCount: completedFreshnessRequestProof!.exactPathCount,
-                            checkpointBindings: 1,
-                            preRetrievalFullComparisons:
-                                completedFreshnessRequestProof!.preRetrievalFullComparisons,
-                            finalFullComparisons: 0,
-                        };
-                    } else {
-                        const comparisonPort = this.getSourceFreshnessPort();
-                        const comparison = comparisonPort
-                            ? await comparisonPort.compareAllCurrentSourceToCheckpoint(
-                                effectiveRoot,
-                                vectorReceipt,
-                            )
-                            : await this.context.compareAllSourceToFreshnessCheckpoint(
-                                effectiveRoot,
-                                vectorReceipt,
-                            );
-                        if (comparison.status === 'matches') {
-                            requestSourceBarrier = {
-                                mode: 'full_comparison',
-                                authorityObservation: finalSourceObservation.observation,
-                            };
-                            readinessDebug.requestProof = {
-                                freshnessComparisonMode: 'full',
-                                exactPathCount: 0,
-                                checkpointBindings: 0,
-                                preRetrievalFullComparisons: 1,
-                                finalFullComparisons: 0,
-                            };
-                        }
-                    }
-                }
-                if (!requestSourceBarrier) {
-                    const payload = this.toolResponseBuilders.buildSourceStateUnverifiedSearchPayload(
-                        effectiveRoot,
-                        {
-                            path: absolutePath,
-                            query: input.query,
-                            scope: input.scope,
-                            groupBy: input.groupBy,
-                            resultMode: input.resultMode,
-                            limit: input.limit,
-                        },
-                        "Satori could not verify the active publication against the current source.",
-                        "source_state_unverified",
-                        {
-                            debugMode,
-                            freshnessDecision,
-                            readiness: readinessDebug,
-                        },
-                    );
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                        meta: { searchDiagnostics },
-                    };
-                }
-                sourceBarrierChanged = async (): Promise<boolean> => {
-                    if (requestSourceBarrier.mode === 'watcher') {
-                        const currentBarrier = this.getPreparedReadCacheObservation(effectiveRoot);
-                        return currentBarrier.observation !== requestSourceBarrier.observation
-                            || currentBarrier.sourceObservation !== requestSourceBarrier.sourceObservation
-                            || currentBarrier.unavailableReason !== undefined;
-                    }
-                    if (
-                        this.getPreparedAuthorityObservation(effectiveRoot)
-                        !== requestSourceBarrier.authorityObservation
-                    ) {
-                        return true;
-                    }
-                    const validationPort = this.getSourceFreshnessPort();
-                    const comparison = await this.measureSearchPhase(
-                        phaseTimings,
-                        'finalSourceValidation',
-                        validationPort
-                            ? () => validationPort.compareCurrentSourceToCheckpoint(
-                                effectiveRoot,
-                                vectorReceipt,
-                            )
-                            : () => this.context.compareSourceObservationToFreshnessCheckpoint(
-                                effectiveRoot,
-                                vectorReceipt,
-                            ),
-                    );
-                    if (readinessDebug.requestProof) {
-                        readinessDebug.requestProof.finalFullComparisons += 1;
-                    }
-                    return comparison.status !== 'matches';
-                };
-                if (debugMode === 'full' && finalSourceObservation.unavailableReason) {
-                    readinessDebug.observationUnavailableReason = finalSourceObservation.unavailableReason;
-                }
-                if (debugMode === 'full') {
-                    const getPreparedReadDiagnostics = (
-                        this.syncManager as SyncManager & {
-                            getPreparedReadDiagnostics?: SyncManager['getPreparedReadDiagnostics'];
-                        }
-                    ).getPreparedReadDiagnostics;
-                    if (typeof getPreparedReadDiagnostics === 'function') {
-                        readinessDebug.watcher = getPreparedReadDiagnostics.call(
-                            this.syncManager,
-                            effectiveRoot,
-                        );
-                    }
-                }
-                const sourceFreshnessWasEstablished = freshnessDecision.mode === 'synced'
-                    || freshnessDecision.mode === 'reconciled_ignore_change'
-                    || freshnessDecision.mode === 'skipped_source_unchanged';
-                const checkpointWarningAlreadyPresent = frontDoorWarnings.includes(
-                    WARNING_CODES.SOURCE_FRESHNESS_CHECKPOINT_UNAVAILABLE,
-                );
-                const partialIndexSearchWarnings = !sourceFreshnessWasEstablished
-                    && !checkpointWarningAlreadyPresent
-                    && finalSourceObservation.unavailableReason
-                    ? [...frontDoorWarnings, WARNING_CODES.SOURCE_FRESHNESS_UNVERIFIED]
-                    : frontDoorWarnings;
-
-                if (searchableRoot.path !== absolutePath) {
-                    console.log(`[SEARCH] Auto-resolved subdirectory '${absolutePath}' to indexed root '${searchableRoot.path}'`);
-                }
-                const requestedSubdirectory = resolveRequestedSearchSubdirectory({
-                    indexedRoot: effectiveRoot,
-                    requestedPath: absolutePath,
-                });
-                const encoderEngine = this.context.getEmbeddingEngine();
-                const rootTag = `[SEARCH][root=${effectiveRoot}]`;
-                const requestId = crypto.randomUUID();
-                console.log(`${rootTag} Searching (requestedPath='${absolutePath}')`);
-                console.log(`${rootTag} Query metadata: length=${input.query.length}, requestId=${requestId}`);
-                console.log(`${rootTag} Indexing status: Completed`);
-                console.log(`${rootTag} 🧠 Using embedding provider: ${encoderEngine.getProvider()} for search`);
-
-                const semanticQuery = parsedOperators.semanticQuery;
-                const queryPlan = this.searchQuerySupport.buildSearchQueryPlan(semanticQuery, parsedOperators);
-                const entrypointOwnerSeeking = queryPlan.entrypointIntent.kinds.some((kind) => (
-                    kind === "installed_command_ownership"
-                    || kind === "application_startup_ownership"
-                ));
-                searchDiagnostics.routeKind = queryPlan.route.kind;
-                searchDiagnostics.retrievalMode = queryPlan.retrievalMode;
-                const retrievalPolicy = resolveSearchPolicy({
-                    resultLimit: input.limit,
-                    ...(input.disclosureLimit !== undefined
-                        ? { disclosureResultLimit: input.disclosureLimit }
-                        : {}),
-                    hasMustOperators: parsedOperators.must.length > 0,
-                    ...(input.debugCandidateLimit !== undefined
-                        ? { diagnosticCandidateLimit: input.debugCandidateLimit }
-                        : {}),
-                });
-                const maxAttempts = retrievalPolicy.maxAttempts;
-                const candidateLimit = retrievalPolicy.candidateLimit;
-                const initialFilterSummary: SearchFilterSummary = {
-                    removedByRequestedSubdirectory: 0,
-                    removedByScope: 0,
-                    removedByLanguage: 0,
-                    removedByPathInclude: 0,
-                    removedByPathExclude: 0,
-                    removedByMust: 0,
-                    removedByExclude: 0,
-                };
-                const initialOperatorSummary = this.searchQuerySupport.buildOperatorSummary(parsedOperators);
-                const initialObservedChangedFilesState = observedChangedFilesForSearch
-                    ?? this.getChangedFilesForCodebase(effectiveRoot);
-                const initialChangedFilesState = initialObservedChangedFilesState;
-                const initialDebugChangedFilesState = debugMode === 'freshness' || debugMode === 'full'
-                    ? initialObservedChangedFilesState
-                    : undefined;
-                const initialObservedChangedFilesCount = initialObservedChangedFilesState.files.size;
-                const initialChangedFilesCount = initialObservedChangedFilesCount;
-                const initialChangedFilesBoostSkippedForLargeChangeSet = false;
-                const initialFreshnessSummary: SearchFreshnessSummary = {
-                    syncMode: freshnessDecision.mode,
-                    lastSyncAt: typeof freshnessDecision.lastSyncAt === 'string' ? freshnessDecision.lastSyncAt : null,
-                    changedFileCount: initialObservedChangedFilesCount,
-                    gitDirtyFilesConsidered: initialObservedChangedFilesState.available,
-                    changedFilesBoostApplied: false,
-                    changedFilesBoostSkippedForLargeChangeSet: initialChangedFilesBoostSkippedForLargeChangeSet,
-                };
-                const initialDirtyFilesNotFreshened = initialObservedChangedFilesState.available
-                    && initialObservedChangedFilesCount > 0
-                    && freshnessDecision.mode !== 'synced'
-                    && freshnessDecision.mode !== 'skipped_source_unchanged'
-                    && freshnessDecision.mode !== 'reconciled_ignore_change';
-                const initialRankingProvenance = {
-                    semanticPassesUsed: [] as string[],
-                    lexicalPassesUsed: [] as string[],
-                    livePathSupplementUsed: false,
-                    lexicalFileScanUsed: false,
-                    rerankApplied: false,
-                    exactMatchPinningApplied: false,
-                    registryRepairGroupCount: 0,
-                };
-                const navigationAuthority = navigationStatus === 'valid'
-                    && generationReceipt?.navigation
-                    && generationReceipt.navigation.navigationSealHash
-                    ? 'valid' as const
-                    : 'unavailable' as const;
-                const preparedReadState: Extract<TrackedRootReadinessState, { state: 'ready' }> = {
-                    state: 'ready',
-                    root: searchableRoot,
-                    navigationAuthorityMode: 'canonical_v4',
-                    proofDebugHint,
-                    vectorReceipt,
-                    generationReceipt,
-                    navigationStatus,
-                    preparedObservation,
-                };
-                const attachSearchResultSet = (
-                    envelope: SearchGroupedResponseEnvelope,
-                    resultSet: FinalizedSearchResultSet | undefined,
-                    rerankerApplied: boolean,
-                    orderAuthority: SearchOrderAuthority,
-                ): SearchGroupedResponseEnvelope => {
-                    if (!resultSet) return envelope;
-                    if (!vectorReceipt) {
-                        throw new Error("Search result-set binding requires a proven vector publication.");
-                    }
-                    if (!preparedObservation) {
-                        throw new Error("Search result-set binding requires a prepared publication and source observation.");
-                    }
-                    const responseByteLimit = debugMode === "full"
-                        ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-                        : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES;
-                    const successfulEnvelope = removeCacheAdmissionWarning(envelope);
-                    const baseEnvelopeDraft: Partial<SearchGroupedResponseEnvelope> = structuredClone(
-                        successfulEnvelope,
-                    );
-                    const resultSpecificHints = baseEnvelopeDraft.hints;
-                    delete baseEnvelopeDraft.results;
-                    delete baseEnvelopeDraft.disclosure;
-                    delete baseEnvelopeDraft.continuation;
-                    delete baseEnvelopeDraft.recommendedNextAction;
-                    delete baseEnvelopeDraft.rankedSetDigest;
-                    delete baseEnvelopeDraft.resultIndex;
-                    delete baseEnvelopeDraft.hints;
-                    const frozenHints = freezeContinuationHints(resultSpecificHints);
-                    const queryPolicyDigest = crypto.createHash("sha256").update(serializeCanonicalJson([
-                        input.query,
-                        input.scope,
-                        input.groupBy,
-                        input.rankingMode,
-                        retrievalPolicy,
-                        queryPlan,
-                    ]), "utf8").digest("hex");
-                    const rerankerIdentity = resolveSearchRerankerBindingIdentity(
-                        this.reranker,
-                        rerankerApplied,
-                    );
-                    const rerankerProjectionIdentity = resolveSearchRerankerProjectionIdentity(
-                        this.reranker,
-                        rerankerApplied,
-                    );
-                    const rerankerRequestIdentity = resolveSearchRerankRequestIdOrNone(
-                        this.reranker,
-                        rerankerApplied,
-                    );
-                    const bindingInput = buildFrozenSearchRankedSetBindingInput({
-                        vectorReceipt,
-                        ...(generationReceipt ? { generationReceipt } : {}),
-                        preparedObservation,
-                        sourceObservation: finalSourceObservation.sourceObservation,
-                        queryPolicyDigest,
-                        rerankerIdentity,
-                        rerankerProjectionIdentity,
-                        rerankerRequestIdentity,
-                        rankingPolicyIdentity: resolveSearchRankingPolicyIdentity({
-                            orderAuthority,
-                        }),
-                        orderedResults: resultSet.orderedResults,
-                        recommendedActions: resultSet.recommendedActions,
-                    });
-                    const rankedSetBinding = buildSearchRankedSetBinding(bindingInput);
-                    const baseEnvelope = {
-                        ...baseEnvelopeDraft,
-                        rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                        ...(frozenHints ? { hints: frozenHints } : {}),
-                    } as FrozenSearchResultSet["baseEnvelope"];
-                    let boundEnvelope: SearchGroupedResponseEnvelope;
-                    if (envelope.continuation) {
-                        const stored = this.searchContinuationCoordinator.store(this, {
-                            value: {
-                                canonicalRoot: effectiveRoot,
-                                vectorReceipt,
-                                ...(generationReceipt ? { generationReceipt } : {}),
-                                preparedObservation,
-                                sourceObservation: finalSourceObservation.sourceObservation,
-                                queryPolicyDigest,
-                                rankedSetBinding,
-                                responseByteLimit,
-                                pageSize: retrievalPolicy.disclosureResultLimit,
-                                baseEnvelope,
-                                orderedResults: [...resultSet.orderedResults],
-                                recommendedActions: [...resultSet.recommendedActions],
-                            },
-                            nextOffset: resultSet.initialReturnedCount,
-                            reservedReplayBytes: responseByteLimit,
-                            nowMs: this.now(),
-                        });
-                        if (stored.status === "not_admissible") {
-                            const initialEnvelope = { ...envelope };
-                            delete initialEnvelope.continuation;
-                            delete initialEnvelope.rankedSetDigest;
-                            delete initialEnvelope.resultIndex;
-                            return {
-                                ...initialEnvelope,
-                                pagination: {
-                                    totalGroupCount: resultSet.orderedResults.length,
-                                    returnedGroupCount: resultSet.initialReturnedCount,
-                                    continuation: "not_admissible" as const,
-                                },
-                                warnings: buildSearchWarningDetails([
-                                    ...(envelope.warnings?.map((warning) => warning.code) ?? []),
-                                    WARNING_CODES.SEARCH_RESULT_SET_NOT_CACHE_ADMISSIBLE,
-                                ]),
-                            };
-                        }
-                        boundEnvelope = {
-                            ...successfulEnvelope,
-                            rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                            pagination: {
-                                totalGroupCount: resultSet.orderedResults.length,
-                                returnedGroupCount: resultSet.initialReturnedCount,
-                                continuation: "attached" as const,
-                            },
-                            continuation: {
-                                ...envelope.continuation,
-                                handle: stored.handle,
-                            },
-                        };
-                    } else {
-                        boundEnvelope = {
-                            ...successfulEnvelope,
-                            rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                        };
-                    }
-                    if (input.includeResultIndex !== true) return boundEnvelope;
-                    const indexed = attachCompactSearchResultIndex({
-                        envelope: boundEnvelope,
-                        orderedResults: resultSet.orderedResults,
-                        rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                        maxResponseBytes: responseByteLimit,
-                    });
-                    if (indexed.status === "attached") return indexed.envelope;
-                    const warnedEnvelope: SearchGroupedResponseEnvelope = {
-                        ...successfulEnvelope,
-                        rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                        ...(boundEnvelope.continuation
-                            ? { continuation: boundEnvelope.continuation }
-                            : {}),
-                        warnings: buildSearchWarningDetails([
-                            ...(boundEnvelope.warnings?.map((warning) => warning.code) ?? []),
-                            WARNING_CODES.SEARCH_RESULT_INDEX_NOT_ADMISSIBLE,
-                        ]),
-                    };
-                    return Buffer.byteLength(JSON.stringify(warnedEnvelope), "utf8")
-                        <= responseByteLimit
-                        ? warnedEnvelope
-                        : boundEnvelope;
-                };
-                if (
-                    preparedObservation
-                    && this.getPreparedAuthorityObservation(effectiveRoot) !== preparedObservation
-                ) {
-                    this.evictPreparedRead(effectiveRoot);
-                    const payload = this.buildNotReadySearchPayload(effectiveRoot, {
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit,
-                    });
-                    return {
-                        content: [{ type: 'text', text: this.stringifyToolJson(payload) }],
-                        meta: { searchDiagnostics },
-                    };
-                }
-                const exactFastPath = await runExactRegistryFastPath({
-                    absolutePath,
-                    effectiveRoot,
-                    requestedSubdirectory,
-                    query: input.query,
-                    scope: input.scope,
-                    groupBy: input.groupBy,
-                    resultMode: input.resultMode,
-                    limit: input.limit,
-                    disclosureLimit: retrievalPolicy.disclosureResultLimit,
-                    includeResultIndex: input.includeResultIndex === true,
-                    debugMode,
-                    rankingMode: input.rankingMode,
-                    semanticQuery,
-                    parsedOperators,
-                    queryPlan,
-                    freshnessDecision,
-                    freshnessSummary: initialFreshnessSummary,
-                    proofDebugHint,
-                    partialIndexSearchWarnings,
-                    phaseTimings,
-                    readiness: readinessDebug,
-                    candidateLimit,
-                    maxAttempts,
-                    operatorSummary: initialOperatorSummary,
-                    filterSummary: initialFilterSummary,
-                    changedFilesState: initialChangedFilesState,
-                    observedChangedFilesState: initialObservedChangedFilesState,
-                    debugChangedFilesState: initialDebugChangedFilesState,
-                    changedFilesCount: initialChangedFilesCount,
-                    changedFilesBoostSkippedForLargeChangeSet: initialChangedFilesBoostSkippedForLargeChangeSet,
-                    dirtyFilesNotFreshened: initialDirtyFilesNotFreshened,
-                    rankingProvenance: initialRankingProvenance,
-                    previewMaxBytes: SEARCH_GROUP_PREVIEW_MAX_BYTES,
-                    navigationAuthority,
-                }, {
-                    searchQuerySupport: this.searchQuerySupport,
-                    measureSearchPhase: (phase, run) => this.measureSearchPhase(phaseTimings, phase, run),
-                    loadRegistryManifest: () => this.loadPreparedNavigationManifest(
-                        preparedReadState,
-                        readinessDebug.operations,
-                    ),
-                    loadRegistryValidatedCallGraphSidecar: (exactInput) => this.loadRegistryValidatedCallGraphSidecar({
-                        ...exactInput,
-                        preparedRead: preparedReadState,
-                        operations: readinessDebug.operations,
-                    }),
-                    buildRelationshipBackedCallGraph: (exactInput) => this.buildRelationshipBackedCallGraph({
-                        ...exactInput,
-                        ...(generationReceipt
-                            ? { generationId: generationReceipt.navigation.generationId }
-                            : {}),
-                    }),
-                    buildChangedCodeDebug: (_codebaseRoot, changedFilesState) => this.buildChangedCodeDebug(preparedReadState, changedFilesState),
-                    buildGeneratedArtifactsVerificationHint: (codebaseRoot, results) => this.buildGeneratedArtifactsVerificationHint(codebaseRoot, results),
-                    getSearchNavigationHelpers: () => this.getSearchNavigationHelpers(),
-                    now: this.now,
-                });
-                let exactRegistryDebug: ExactRegistryLookupDebug | undefined = exactFastPath.exactRegistryDebug;
-                let searchSymbolRegistry: SymbolRegistry | undefined = exactFastPath.searchSymbolRegistry;
-                let searchSymbolRegistryManifestHash: string | undefined = exactFastPath.searchSymbolRegistryManifestHash;
-                let preparedSearchRerankStructuralRelationships: PreparedSearchRerankStructuralRelationships | undefined;
-                let structuralContextLoad: Promise<Readonly<{
-                    status: "available" | "unavailable" | "incompatible";
-                    preparedRelationships?: PreparedSearchRerankStructuralRelationships;
-                }>> | undefined;
-                let exactRegistryFallbackForTrackedLexical = exactFastPath.exactRegistryFallbackForTrackedLexical;
-
-                if (exactFastPath.kind === 'handled') {
-                    const barrierChanged = await sourceBarrierChanged();
-                    if (barrierChanged) {
-                        releaseLease();
-                        if (sourceDriftRetryCount === 0) {
-                            return this.handleSearchCodeAttempt(args, 1);
-                        }
-                        const payload = this.toolResponseBuilders.buildSourceStateUnverifiedSearchPayload(
-                            effectiveRoot,
-                            {
-                                path: absolutePath,
-                                query: input.query,
-                                scope: input.scope,
-                                groupBy: input.groupBy,
-                                resultMode: input.resultMode,
-                                limit: input.limit,
-                            },
-                            "Source changed again while Satori was preparing this response.",
-                            "source_changed_during_request",
-                            {
-                                debugMode,
-                                freshnessDecision,
-                                readiness: readinessDebug,
-                            },
-                        );
-                        return {
-                            content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                            meta: { searchDiagnostics },
-                        };
-                    }
-                    let exactEnvelope = exactFastPath.finalized.envelope;
-                    if (
-                        (debugMode === 'freshness' || debugMode === 'full')
-                        && exactEnvelope.hints?.debugSearch
-                    ) {
-                        exactEnvelope = {
-                            ...exactEnvelope,
-                            hints: {
-                                ...exactEnvelope.hints,
-                                debugSearch: {
-                                    ...exactEnvelope.hints.debugSearch,
-                                    readiness: structuredClone(readinessDebug),
-                                },
-                            },
-                        };
-                    }
-                    if (
-                        exactFastPath.finalized.kind === "ok"
-                        && exactEnvelope.resultMode === "grouped"
-                    ) {
-                        if (vectorReceipt && preparedObservation) {
-                            exactEnvelope = attachSearchResultSet(
-                                exactEnvelope,
-                                exactFastPath.finalized.resultSet,
-                                false,
-                                "retrieval_order",
-                            );
-                        } else if (exactFastPath.finalized.resultSet) {
-                            const unboundEnvelope = { ...exactEnvelope };
-                            delete unboundEnvelope.continuation;
-                            delete unboundEnvelope.rankedSetDigest;
-                            delete unboundEnvelope.resultIndex;
-                            exactEnvelope = {
-                                ...unboundEnvelope,
-                                warnings: buildSearchWarningDetails([
-                                    ...(exactEnvelope.warnings?.map((warning) => warning.code) ?? []),
-                                    ...(exactEnvelope.continuation
-                                        ? [WARNING_CODES.SEARCH_RESULT_SET_NOT_CACHE_ADMISSIBLE]
-                                        : []),
-                                    ...(input.includeResultIndex === true
-                                        ? [WARNING_CODES.SEARCH_RESULT_INDEX_NOT_ADMISSIBLE]
-                                        : []),
-                                ]),
-                            };
-                        }
-                    }
-                    await this.touchWatchedCodebaseBestEffort(effectiveRoot);
-                    this.seedPreparedRead(preparedReadState, preservePreparedProofAge);
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(exactEnvelope) }],
-                        ...(exactFastPath.finalized.kind === "page_too_large" ? { isError: true } : {}),
-                        meta: {
-                            searchDiagnostics: {
-                                ...searchDiagnostics,
-                                resultsBeforeFilter: exactFastPath.resultsBeforeFilter,
-                                resultsAfterFilter: exactFastPath.resultsAfterFilter,
-                                searchPassCount: 0,
-                                searchPassSuccessCount: 0,
-                                searchPassFailureCount: 0,
-                            }
-                        }
-                    };
-                }
-
-                if (
-                    preparedObservation
-                    && this.getPreparedAuthorityObservation(effectiveRoot) !== preparedObservation
-                ) {
-                    this.evictPreparedRead(effectiveRoot);
-                    const payload = this.buildNotReadySearchPayload(effectiveRoot, {
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit,
-                    });
-                    return {
-                        content: [{ type: 'text', text: this.stringifyToolJson(payload) }],
-                        meta: { searchDiagnostics },
-                    };
-                }
-
-                let entrypointOwnerEvidence: EntrypointOwnerEvidenceResolution | undefined;
-                const completeEntrypointPublicationBinding = Boolean(
-                    generationReceipt
-                    && typeof generationReceipt.collectionName === "string"
-                    && typeof generationReceipt.marker?.runId === "string"
-                    && typeof generationReceipt.policyDocumentDigest === "string"
-                    && typeof generationReceipt.policy?.policyHash === "string"
-                    && typeof generationReceipt.navigation?.generationId === "string"
-                    && typeof generationReceipt.navigation?.symbolRegistryManifestHash === "string",
-                );
-                if (
-                    entrypointOwnerSeeking
-                    && completeEntrypointPublicationBinding
-                    && generationReceipt
-                    && navigationStatus === "valid"
-                ) {
-                    if (
-                        !searchSymbolRegistry
-                        || searchSymbolRegistryManifestHash
-                            !== generationReceipt.navigation.symbolRegistryManifestHash
-                    ) {
-                        const registryState = await this.loadPreparedNavigationManifest(
-                            preparedReadState,
-                            readinessDebug.operations,
-                        );
-                        if (
-                            registryState.status === "ok"
-                            && registryState.manifestHash
-                                === generationReceipt.navigation.symbolRegistryManifestHash
-                        ) {
-                            searchSymbolRegistry = registryState.registry;
-                            searchSymbolRegistryManifestHash = registryState.manifestHash;
-                        }
-                    }
-                    if (
-                        searchSymbolRegistry
-                        && searchSymbolRegistryManifestHash
-                            === generationReceipt.navigation.symbolRegistryManifestHash
-                    ) {
-                        const preparedEvidence = await prepareEntrypointOwnerEvidence({
-                            codebaseRoot: effectiveRoot,
-                            registry: searchSymbolRegistry,
-                            publication: {
-                                collectionName: generationReceipt.collectionName,
-                                markerRunId: generationReceipt.marker.runId,
-                                policyDocumentDigest: generationReceipt.policyDocumentDigest,
-                                policyHash: generationReceipt.policy.policyHash,
-                                navigationGenerationId: generationReceipt.navigation.generationId,
-                                symbolRegistryManifestHash:
-                                    generationReceipt.navigation.symbolRegistryManifestHash,
-                            },
-                        });
-                        if ("resolution" in preparedEvidence) {
-                            preparedEntrypointOwnerEvidence = preparedEvidence;
-                            const manifestComparison = await this.context
-                                .compareSourcePathsToFreshnessCheckpoint(
-                                    effectiveRoot,
-                                    ["pyproject.toml"],
-                                    generationReceipt,
-                                );
-                            if (manifestComparison.status === "matches") {
-                                entrypointOwnerEvidence = preparedEvidence.resolution;
-                            } else {
-                                entrypointOwnerEvidence = {
-                                    ...preparedEvidence.resolution,
-                                    status: "publication_incompatible",
-                                    owners: [],
-                                    resolvedOwnerCount: 0,
-                                    resolutionComplete: false,
-                                };
-                                await preparedEvidence.release();
-                                preparedEntrypointOwnerEvidence = undefined;
-                            }
-                        } else {
-                            entrypointOwnerEvidence = preparedEvidence;
-                        }
-                    }
-                }
-
-                const answerFocus = resolveSearchAnswerFocus(queryPlan).focus;
-                const resolvedRerankQuery = resolveSearchRerankQuery({
-                    semanticQuery: parsedOperators.semanticQuery,
-                    focusedQueryV1: buildSearchRerankQuery({
-                        semanticQuery: parsedOperators.semanticQuery,
-                        answerFocus,
-                    }),
-                    focusedQueryV2: buildSearchRerankQueryV2({
-                        semanticQuery: parsedOperators.semanticQuery,
-                        answerFocus,
-                    }),
-                    projectionIdentity: this.reranker?.getQueryProjectionVersion?.(),
-                });
-                const rerankerDocumentProjectionVersion: string | undefined = this.reranker?.getDocumentProjectionVersion?.();
-                const wantsV4StructuralContext = rerankerDocumentProjectionVersion
-                    === SEARCH_RERANK_DOCUMENT_V4_POLICY.id;
-                const execution = await runSearchExecution({
-                    effectiveRoot,
-                    scope: input.scope,
-                    rankingMode: input.rankingMode,
-                    resultMode: input.resultMode,
-                    limit: input.limit,
-                    debugMode,
-                    semanticQuery,
-                    answerFocus,
-                    rerankQuery: resolvedRerankQuery.query,
-                    rerankQueryProjectionIdentity: resolvedRerankQuery.queryProjectionIdentity,
-                    parsedOperators,
-                    queryPlan,
-                    exactRegistryEligible: exactRegistryFallbackForTrackedLexical,
-                    exactRegistryFallbackForTrackedLexical,
-                    freshnessMode: freshnessDecision.mode,
-                    observedChangedFilesState: initialObservedChangedFilesState,
-                    retrievalPolicy,
-                    entrypointOwnerEvidence,
-                    requestedSubdirectory,
-                }, {
-                    searchQuerySupport: this.searchQuerySupport,
-                    semanticSearch: (request) => {
-                        const lifecycle = this.contextLifecycle();
-                        if (
-                            vectorReceipt
-                            && debugMode === 'full'
-                            && lifecycle.semanticSearchWithCandidateTraceInProvenGeneration
-                        ) {
-                            return lifecycle.semanticSearchWithCandidateTraceInProvenGeneration(
-                                vectorReceipt,
-                                request,
-                                SEARCH_CANDIDATE_SURVIVAL_MAX_ENTRIES_PER_STAGE,
-                                retrievalPolicy.diagnosticCandidateLimit !== undefined
-                                    ? {
-                                        captureLexicalFallback: true,
-                                        diagnosticCandidateLimit: retrievalPolicy.diagnosticCandidateLimit,
-                                        ...(request.diagnosticLexicalFallbackTerms
-                                            ? { lexicalFallbackTerms: request.diagnosticLexicalFallbackTerms }
-                                            : {}),
-                                    }
-                                    : {},
-                            );
-                        }
-                        return vectorReceipt
-                            ? lifecycle.semanticSearchInProvenGeneration!(vectorReceipt, request)
-                            : this.context.semanticSearch(request);
-                    },
-                    reranker: this.reranker,
-                    ...(rerankerDocumentProjectionVersion === SEARCH_RERANK_DOCUMENT_V2_POLICY.id
-                        || rerankerDocumentProjectionVersion === SEARCH_RERANK_DOCUMENT_V3_POLICY.id
-                        || rerankerDocumentProjectionVersion === SEARCH_RERANK_DOCUMENT_V4_POLICY.id
-                        ? {
-                            buildRerankDocument: async (
-                                rerankQuery: string,
-                                result: SearchResultLike,
-                            ): Promise<SearchRerankProjectionResult> => {
-                                const candidateId = searchRerankCandidateId(result);
-                                if (!generationReceipt) {
-                                    return {
-                                        ok: false,
-                                        candidateId,
-                                        reason: "generation_receipt_missing",
-                                    };
-                                }
-                                if (navigationStatus !== "valid") {
-                                    return {
-                                        ok: false,
-                                        candidateId,
-                                        reason: "navigation_status_invalid",
-                                    };
-                                }
-                                if (
-                                    !searchSymbolRegistry
-                                    || searchSymbolRegistryManifestHash
-                                        !== generationReceipt.navigation.symbolRegistryManifestHash
-                                ) {
-                                    const registryState = await this.loadPreparedNavigationManifest(
-                                        preparedReadState,
-                                        readinessDebug.operations,
-                                    );
-                                    if (registryState.status !== "ok") {
-                                        return {
-                                            ok: false,
-                                            candidateId,
-                                            reason: "registry_load_failed",
-                                        };
-                                    }
-                                    if (
-                                        registryState.manifestHash
-                                            !== generationReceipt.navigation.symbolRegistryManifestHash
-                                    ) {
-                                        return {
-                                            ok: false,
-                                            candidateId,
-                                            reason: "registry_manifest_mismatch",
-                                        };
-                                    }
-                                    searchSymbolRegistry = registryState.registry;
-                                    searchSymbolRegistryManifestHash = registryState.manifestHash;
-                                }
-                                const structuralContext = wantsV4StructuralContext
-                                    ? await (structuralContextLoad ??= (async () => {
-                                        const compatibility = await this.loadPreparedNavigationCompatibility(
-                                            preparedReadState,
-                                            searchSymbolRegistryManifestHash
-                                                ?? generationReceipt.navigation.symbolRegistryManifestHash,
-                                            readinessDebug.operations,
-                                        );
-                                        const status = resolveSearchRerankStructuralContextStatus({
-                                            relationshipStatus: compatibility.relationships.status,
-                                            ...(compatibility.relationships.status === "ok"
-                                                ? { relationshipManifestHash: compatibility.relationships.manifestHash }
-                                                : {}),
-                                            expectedRelationshipManifestHash:
-                                                generationReceipt.navigation.relationshipManifestHash,
-                                        });
-                                        if (status !== "available" || compatibility.relationships.status !== "ok") {
-                                            return { status };
-                                        }
-                                        preparedSearchRerankStructuralRelationships
-                                            = prepareSearchRerankStructuralRelationships(
-                                                compatibility.relationships.records,
-                                            );
-                                        return {
-                                            status,
-                                            preparedRelationships: preparedSearchRerankStructuralRelationships,
-                                        };
-                                    })())
-                                    : undefined;
-                                return (rerankerDocumentProjectionVersion === SEARCH_RERANK_DOCUMENT_V4_POLICY.id
-                                    ? projectPublicationBoundSearchRerankDocumentV4
-                                    : rerankerDocumentProjectionVersion === SEARCH_RERANK_DOCUMENT_V3_POLICY.id
-                                        ? projectPublicationBoundSearchRerankDocumentV3
-                                        : projectPublicationBoundSearchRerankDocumentV2)({
-                                    candidateId,
-                                    codebaseRoot: effectiveRoot,
-                                    semanticQuery: rerankQuery,
-                                    maxSourceBytes: this.readFileMaxBytes,
-                                    result,
-                                    registry: searchSymbolRegistry,
-                                    ...(structuralContext?.preparedRelationships
-                                        ? { preparedStructuralRelationships: structuralContext.preparedRelationships }
-                                        : {}),
-                                    ...(structuralContext
-                                        ? { structuralContextStatus: structuralContext.status }
-                                        : {}),
-                                });
-                            },
-                        }
-                        : {}),
-                    shouldForceSearchPassFailure: (passId) => this.shouldForceSearchPassFailure(passId),
-                    classifyEmbeddingProviderError,
-                    classifyVectorBackendError,
-                    measureSearchPhase: (phase, run) => this.measureSearchPhase(phaseTimings, phase, run),
-                }, searchDiagnostics);
-
-                if (execution.kind === 'vector_backend_unavailable') {
-                    const payload = this.buildVectorBackendSearchPayload(execution.diagnostic, {
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit
-                    });
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                        meta: {
-                            searchDiagnostics: {
-                                ...searchDiagnostics,
-                                error: execution.diagnostic.code
-                            }
-                        }
-                    };
-                }
-
-                if (execution.kind === 'embedding_provider_unavailable') {
-                    const payload = this.buildEmbeddingProviderSearchPayload(execution.diagnostic, {
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit,
-                    });
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                        isError: !execution.diagnostic.retryable,
-                        meta: {
-                            searchDiagnostics: {
-                                ...searchDiagnostics,
-                                error: execution.diagnostic.code,
-                            },
-                        },
-                    };
-                }
-
-                if (execution.kind === 'all_semantic_passes_failed') {
-                    const payload = this.buildInvalidSearchRequestPayload({
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit
-                    }, "Search backend failed: all semantic search passes failed. Retry and verify embedding/vector backends are reachable.", "not_ready", "search_backend_failed");
-                    if (debugMode === 'full') {
-                        payload.hints = {
-                            ...(payload.hints || {}),
-                            debugSearch: {
-                                semanticPassFailures: execution.semanticPassFailures.map((failure) => ({ ...failure })),
-                            },
-                        };
-                    }
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                        isError: true,
-                        meta: { searchDiagnostics }
-                    };
-                }
-
-                if (exactFastPath.warning) {
-                    execution.searchWarnings.push(exactFastPath.warning);
-                }
-
-                const finalized = await finalizeSearchResults({
-                    absolutePath,
-                    effectiveRoot,
-                    query: input.query,
-                    scope: input.scope,
-                    groupBy: input.groupBy,
-                    resultMode: input.resultMode,
-                    limit: input.limit,
-                    disclosureLimit: retrievalPolicy.disclosureResultLimit,
-                    includeResultIndex: input.includeResultIndex === true,
-                    rerankerResultLimit: retrievalPolicy.rerankerResultLimit,
-                    debugMode,
-                    rankingMode: input.rankingMode,
-                    freshnessDecision,
-                    freshnessSummary: {
-                        ...execution.freshnessSummary,
-                        lastSyncAt: typeof freshnessDecision.lastSyncAt === 'string' ? freshnessDecision.lastSyncAt : null,
-                    },
-                    proofDebugHint,
-                    partialIndexSearchWarnings,
-                    phaseTimings,
-                    readiness: readinessDebug,
-                    parsedOperators,
-                    queryPlan,
-                    maxAttempts,
-                    exactRegistryDebug,
-                    searchSymbolRegistry,
-                    searchSymbolRegistryManifestHash,
-                    execution,
-                    navigationAuthority,
-                    navigationStatus,
-                }, {
-                    searchQuerySupport: this.searchQuerySupport,
-                    measureSearchPhase: (phase, run) => this.measureSearchPhase(phaseTimings, phase, run),
-                    loadRegistryManifest: () => this.loadPreparedNavigationManifest(
-                        preparedReadState,
-                        readinessDebug.operations,
-                    ),
-                    loadRegistryValidatedCallGraphSidecar: (finalizationInput) => this.loadRegistryValidatedCallGraphSidecar({
-                        ...finalizationInput,
-                        preparedRead: preparedReadState,
-                        operations: readinessDebug.operations,
-                    }),
-                    buildRequiresReindexPayload: (codebasePath, detail, searchContext) => this.buildRequiresReindexPayload(codebasePath, detail, searchContext) as unknown as SearchResponseEnvelope,
-                    buildChangedCodeDebug: (_codebaseRoot, changedFilesState) => this.buildChangedCodeDebug(preparedReadState, changedFilesState),
-                    buildGeneratedArtifactsVerificationHint: (codebaseRoot, results) => this.buildGeneratedArtifactsVerificationHint(codebaseRoot, results),
-                    getSearchNavigationHelpers: () => this.getSearchNavigationHelpers(),
-                    parseIndexedAtMs: (indexedAt?: string) => this.parseIndexedAtMs(indexedAt),
-                    resolveSearchOwnerFromRegistry: (result, registry, plan) => this.resolveSearchOwnerFromRegistry(result, registry, plan),
-                    now: this.now,
-                });
-                let envelope = finalized.envelope;
-                const initialPageTooLarge = finalized.kind === "page_too_large";
-                let barrierChanged = false;
-                if (preparedEntrypointOwnerEvidence) {
-                    const finalizedEntrypointEvidence = await preparedEntrypointOwnerEvidence.finalize({
-                        validatePreparedAuthority: async () => {
-                            barrierChanged = await sourceBarrierChanged();
-                            if (!barrierChanged) {
-                                const manifestComparison = await this.context
-                                    .compareSourcePathsToFreshnessCheckpoint(
-                                        effectiveRoot,
-                                        ["pyproject.toml"],
-                                        generationReceipt,
-                                    );
-                                barrierChanged = manifestComparison.status !== "matches";
-                            }
-                        },
-                    });
-                    if (finalizedEntrypointEvidence.status !== "available") {
-                        barrierChanged = true;
-                    }
-                } else {
-                    barrierChanged = await sourceBarrierChanged();
-                }
-                finalBarrierChanged = barrierChanged;
-                if (barrierChanged) {
-                    await preparedEntrypointOwnerEvidence?.release();
-                    preparedEntrypointOwnerEvidence = undefined;
-                    releaseLease();
-                    if (sourceDriftRetryCount === 0) {
-                        return this.handleSearchCodeAttempt(args, 1);
-                    }
-                    const payload = this.toolResponseBuilders.buildSourceStateUnverifiedSearchPayload(
-                        effectiveRoot,
-                        {
-                            path: absolutePath,
-                            query: input.query,
-                            scope: input.scope,
-                            groupBy: input.groupBy,
-                            resultMode: input.resultMode,
-                            limit: input.limit,
-                        },
-                        "Source changed again while Satori was preparing this response.",
-                        "source_changed_during_request",
-                        {
-                            debugMode,
-                            freshnessDecision,
-                            readiness: readinessDebug,
-                        },
-                    );
-                    return {
-                        content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                        meta: { searchDiagnostics },
-                    };
-                }
-                if (finalized.kind === "ok" && envelope.resultMode === "grouped") {
-                    envelope = attachSearchResultSet(
-                        envelope,
-                        finalized.resultSet,
-                        searchDiagnostics.rerankerUsed,
-                        execution.orderAuthority,
-                    );
-                }
-
-                await this.touchWatchedCodebaseBestEffort(effectiveRoot);
-                this.seedPreparedRead(preparedReadState, preservePreparedProofAge);
-                return {
-                    content: [{ type: "text", text: this.stringifyToolJson(envelope) }],
-                    ...(initialPageTooLarge ? { isError: true } : {}),
-                    meta: { searchDiagnostics }
-                };
-            });
-            if (outcome.status === 'stale') {
-                if (sourceDriftRetryCount === 0) {
-                    return this.handleSearchCodeAttempt(args, 1);
-                }
-                const payload = this.toolResponseBuilders.buildSourceStateUnverifiedSearchPayload(
-                    effectiveRoot,
-                    {
-                        path: absolutePath,
-                        query: input.query,
-                        scope: input.scope,
-                        groupBy: input.groupBy,
-                        resultMode: input.resultMode,
-                        limit: input.limit,
-                    },
-                    "Source changed again while Satori was preparing this response.",
-                    "source_changed_during_request",
-                    {
-                        debugMode,
-                        freshnessDecision,
-                        readiness: readinessDebug,
-                    },
-                );
-                return {
-                    content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                    meta: { searchDiagnostics },
-                };
-            }
-            return outcome.result;
-        } catch (error) {
-            const vectorBackendDiagnostic = classifyVectorBackendError(error);
-            if (vectorBackendDiagnostic) {
-                const payload = this.buildVectorBackendSearchPayload(vectorBackendDiagnostic, {
-                    path: absolutePathOrRaw(input.path),
-                    query: input.query,
-                    scope: input.scope,
-                    groupBy: input.groupBy,
-                    resultMode: input.resultMode,
-                    limit: input.limit
-                });
-                return {
-                    content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                    meta: {
-                        searchDiagnostics: {
-                            tool: 'search_codebase',
-                            error: vectorBackendDiagnostic.code
-                        }
-                    }
-                };
-            }
-            const errorMessage = typeof error === 'string' ? error : (error instanceof Error ? error.message : String(error));
-
-            if (errorMessage === COLLECTION_LIMIT_MESSAGE || errorMessage.includes(COLLECTION_LIMIT_MESSAGE)) {
-                const payload = this.buildInvalidSearchRequestPayload({
-                    path: typeof input.path === 'string' ? absolutePathOrRaw(input.path) : '',
-                    query: typeof input.query === 'string' ? input.query : '',
-                    scope: input.scope,
-                    groupBy: input.groupBy,
-                    resultMode: input.resultMode,
-                    limit: input.limit
-                }, COLLECTION_LIMIT_MESSAGE, 'not_ready', 'vector_backend_unavailable');
-                payload.hints = {
-                    ...(payload.hints || {}),
-                    backend: {
-                        provider: 'legacycloud',
-                        retryable: false,
-                        nextSteps: [
-                            'List current Satori-managed collections with manage_index status or retry create to get full collection-limit guidance.',
-                            'Ask the user which collection to delete.',
-                            'Retry manage_index create with legacycloudDropCollection set to the exact chosen collection name.',
-                        ],
-                    },
-                };
-                return {
-                    content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                    isError: true
-                };
-            }
-
-            const payload = this.buildInvalidSearchRequestPayload({
-                path: typeof input.path === 'string' ? absolutePathOrRaw(input.path) : '',
-                query: typeof input.query === 'string' ? input.query : '',
-                scope: input.scope,
-                groupBy: input.groupBy,
-                resultMode: input.resultMode,
-                limit: input.limit
-            }, `Unexpected search_codebase failure: ${errorMessage}`, 'not_ready');
-            return {
-                content: [{ type: "text", text: this.stringifyToolJson(payload) }],
-                isError: true
-            };
-        } finally {
-            await preparedEntrypointOwnerEvidence?.release();
-        }
+        return this.searchRequestCoordinator.attempt(args, 0);
     }
 
     public async handleContinueSearch(args: ToolArgs) {

@@ -1,4 +1,4 @@
-import type { EmbeddingProviderErrorCode } from "@zokizuan/satori-core";
+import type { EmbeddingProviderErrorCode } from "@satori-code/core";
 
 export type VectorBackendDiagnosticCode =
     | "LEGACY_CLOUD_CLUSTER_STOPPED"

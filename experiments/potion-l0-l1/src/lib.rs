@@ -1,5 +1,5 @@
 use anyhow::{anyhow, bail, Context, Result};
-use half::f16;
+use half::{f16, slice::HalfFloatSliceExt};
 use model2vec_rs::model::StaticModel;
 use safetensors::{tensor::Dtype, SafeTensors};
 use serde::{Deserialize, Serialize};
@@ -9,6 +9,9 @@ use std::fs;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tokenizers::Tokenizer;
+
+mod mapped_model;
+use mapped_model::MappedModelArtifact;
 
 pub const EXPECTED_DIMENSION: usize = 256;
 pub const DEFAULT_RETAINED_TOKEN_LIMIT: usize = 4096;
@@ -81,8 +84,8 @@ impl std::fmt::Display for StrictEncodeError {
 
 impl std::error::Error for StrictEncodeError {}
 
-/// Holds one embedding copy after load: the copied pooling data when the
-/// witness passes, otherwise the library model.
+/// Workers retain read-only artifact bytes and the strict tokenizer. The
+/// library/copy comparison remains an explicit qualification path.
 pub struct StrictPotionModel {
     model: Option<StaticModel>,
     tokenizer: Tokenizer,
@@ -93,26 +96,24 @@ pub struct StrictPotionModel {
     pooling_witness_passed: bool,
 }
 
-impl StrictPotionModel {
-    pub fn load(model_dir: &Path, retained_token_limit: usize) -> Result<Self> {
-        let mut loaded = Self::load_with_both_paths(model_dir, retained_token_limit)?;
-        if loaded.pooling_witness_passed {
-            loaded.model = None;
-        } else {
-            loaded.pooling = None;
-        }
-        Ok(loaded)
-    }
+struct StrictModelInputs {
+    tokenizer: Tokenizer,
+    tokenizer_bytes: Vec<u8>,
+    config_bytes: Vec<u8>,
+    unknown_token_id: Option<u32>,
+    unknown_token_rules_match: bool,
+    normalize: bool,
+}
 
-    /// Loads the library model and the copied pooling data, then runs the
-    /// witness. `load` keeps only the path the witness selected.
-    fn load_with_both_paths(model_dir: &Path, retained_token_limit: usize) -> Result<Self> {
+impl StrictModelInputs {
+    fn load(model_dir: &Path, retained_token_limit: usize) -> Result<Self> {
         if retained_token_limit == 0 {
             bail!("retained token limit must be positive");
         }
         let tokenizer_bytes = fs::read(model_dir.join("tokenizer.json"))
             .context("failed to read tokenizer artifact")?;
-        let strict_tokenizer_bytes = tokenizer_without_truncation_or_padding(&tokenizer_bytes)?;
+        let (strict_tokenizer_bytes, unknown_token) =
+            tokenizer_without_truncation_or_padding(&tokenizer_bytes)?;
         let tokenizer = Tokenizer::from_bytes(&strict_tokenizer_bytes)
             .map_err(|_| anyhow!("failed to load tokenizer artifact"))?;
         if tokenizer.get_truncation().is_some() {
@@ -121,20 +122,10 @@ impl StrictPotionModel {
         if tokenizer.get_padding().is_some() {
             bail!("strict tokenizer still has padding enabled");
         }
-
-        let tokenizer_spec: Value = serde_json::from_slice(&strict_tokenizer_bytes)
-            .context("failed to parse strict tokenizer specification")?;
-        let unknown_token = tokenizer_spec
-            .get("model")
-            .and_then(|model| model.get("unk_token"))
-            .and_then(Value::as_str);
-        let unknown_token_id = unknown_token.and_then(|token| tokenizer.token_to_id(token));
+        let unknown_token_id = unknown_token.as_deref().and_then(|token| tokenizer.token_to_id(token));
         let model2vec_unknown_token_id = compute_model2vec_unknown_token_id(&tokenizer)?;
         let unknown_token_rules_match =
             unknown_token_id.map(|id| id as usize) == model2vec_unknown_token_id;
-
-        let model_bytes = fs::read(model_dir.join("model.safetensors"))
-            .context("failed to read model artifact")?;
         let config_bytes = fs::read(model_dir.join("config.json"))
             .context("failed to read model configuration")?;
         let config: Value =
@@ -143,30 +134,72 @@ impl StrictPotionModel {
             .get("normalize")
             .and_then(Value::as_bool)
             .ok_or_else(|| anyhow!("model configuration does not declare normalize"))?;
-        let model =
-            StaticModel::from_bytes(&strict_tokenizer_bytes, &model_bytes, &config_bytes, None)
-                .context("failed to load pinned model2vec-rs model")?;
+        Ok(Self {
+            tokenizer,
+            tokenizer_bytes: strict_tokenizer_bytes,
+            config_bytes,
+            unknown_token_id,
+            unknown_token_rules_match,
+            normalize,
+        })
+    }
+}
 
-        let pooling = RawReferenceModel::from_bytes(&model_bytes, normalize)?;
+impl StrictPotionModel {
+    pub fn load(model_dir: &Path, retained_token_limit: usize) -> Result<Self> {
+        let inputs = StrictModelInputs::load(model_dir, retained_token_limit)?;
+        if !inputs.unknown_token_rules_match {
+            bail!("strict unknown-token rules do not match the qualified model contract");
+        }
+        let pooling = RawReferenceModel::from_mapped_file(
+            &model_dir.join("model.safetensors"), inputs.normalize,
+        )?;
         if pooling.columns != EXPECTED_DIMENSION {
             return Err(StrictEncodeError::WrongDimensions {
                 actual: pooling.columns,
                 expected: EXPECTED_DIMENSION,
-            }
-            .into());
+            }.into());
         }
+        Ok(Self {
+            model: None,
+            tokenizer: inputs.tokenizer,
+            pooling: Some(pooling),
+            unknown_token_id: inputs.unknown_token_id,
+            normalize: inputs.normalize,
+            retained_token_limit,
+            // The pinned helper/model closure must pass exact library parity
+            // during qualification. Workers do not allocate an F32 witness.
+            pooling_witness_passed: true,
+        })
+    }
 
+    /// Qualification-only library/reference paths. The existing witness and
+    /// fallback oracle remain executable without allocating them at worker load.
+    fn load_with_both_paths(model_dir: &Path, retained_token_limit: usize) -> Result<Self> {
+        let inputs = StrictModelInputs::load(model_dir, retained_token_limit)?;
+        let model_bytes = fs::read(model_dir.join("model.safetensors"))
+            .context("failed to read model artifact")?;
+        let model = StaticModel::from_bytes(
+            &inputs.tokenizer_bytes, &model_bytes, &inputs.config_bytes, None,
+        ).context("failed to load pinned model2vec-rs model")?;
+        let pooling = RawReferenceModel::from_bytes(&model_bytes, inputs.normalize)?;
+        if pooling.columns != EXPECTED_DIMENSION {
+            return Err(StrictEncodeError::WrongDimensions {
+                actual: pooling.columns,
+                expected: EXPECTED_DIMENSION,
+            }.into());
+        }
         let mut loaded = Self {
             model: Some(model),
-            tokenizer,
+            tokenizer: inputs.tokenizer,
             pooling: Some(pooling),
-            unknown_token_id,
-            normalize,
+            unknown_token_id: inputs.unknown_token_id,
+            normalize: inputs.normalize,
             retained_token_limit,
             pooling_witness_passed: false,
         };
         loaded.pooling_witness_passed =
-            unknown_token_rules_match && loaded.pooling_witness_passes();
+            inputs.unknown_token_rules_match && loaded.pooling_witness_passes();
         Ok(loaded)
     }
 
@@ -218,7 +251,8 @@ impl StrictPotionModel {
             .pooling
             .as_ref()
             .ok_or(StrictEncodeError::ModelEncodingFailed)?;
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pooling.mean_pool(ids)))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pooling.verified_mean_pool(ids)))
+            .map_err(|_| StrictEncodeError::ModelEncodingFailed)?
             .map_err(|_| StrictEncodeError::ModelEncodingFailed)
     }
 
@@ -471,7 +505,9 @@ pub fn validate_vector(
     Ok(())
 }
 
-fn tokenizer_without_truncation_or_padding(tokenizer_bytes: &[u8]) -> Result<Vec<u8>> {
+fn tokenizer_without_truncation_or_padding(
+    tokenizer_bytes: &[u8],
+) -> Result<(Vec<u8>, Option<String>)> {
     let mut specification: Value =
         serde_json::from_slice(tokenizer_bytes).context("failed to parse tokenizer artifact")?;
     let object = specification
@@ -479,11 +515,28 @@ fn tokenizer_without_truncation_or_padding(tokenizer_bytes: &[u8]) -> Result<Vec
         .ok_or_else(|| anyhow!("tokenizer artifact is not a JSON object"))?;
     object.insert("truncation".to_owned(), Value::Null);
     object.insert("padding".to_owned(), Value::Null);
-    serde_json::to_vec(&specification).context("failed to serialize strict tokenizer")
+    // Carry only the small input rule; do not parse another full vocabulary
+    // tree after constructing the tokenizer. The library rule witness still
+    // reads the loaded tokenizer independently.
+    let unknown_token = object.get("model")
+        .and_then(|model| model.get("unk_token"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let bytes = serde_json::to_vec(&specification).context("failed to serialize strict tokenizer")?;
+    Ok((bytes, unknown_token))
+}
+
+struct MappedEmbedding {
+    artifact: MappedModelArtifact,
+    data_offset: usize,
+    data_length: usize,
+    dtype: Dtype,
+    element_bytes: usize,
 }
 
 pub struct RawReferenceModel {
     embeddings: Vec<f32>,
+    mapped: Option<MappedEmbedding>,
     rows: usize,
     columns: usize,
     weights: Option<Vec<f32>>,
@@ -534,12 +587,64 @@ impl RawReferenceModel {
             .transpose()?;
         Ok(Self {
             embeddings,
+            mapped: None,
             rows,
             columns,
             weights,
             mapping,
             normalize,
         })
+    }
+
+    fn from_mapped_file(path: &Path, normalize: bool) -> Result<Self> {
+        let artifact = MappedModelArtifact::open(path)?;
+        let (rows, columns, data_offset, data_length, dtype, element_bytes, weights, mapping) =
+            artifact.with_verified(|bytes| {
+                let tensors = SafeTensors::deserialize(bytes)
+                    .context("failed to parse reference model artifact")?;
+                let embedding = tensors
+                    .tensor("embeddings")
+                    .or_else(|_| tensors.tensor("0"))
+                    .or_else(|_| tensors.tensor("embedding.weight"))
+                    .context("reference embedding tensor is missing")?;
+                let [rows, columns]: [usize; 2] = embedding.shape().try_into()
+                    .map_err(|_| anyhow!("reference embedding tensor is not two dimensional"))?;
+                let dtype = embedding.dtype();
+                let element_bytes = float_tensor_element_bytes(dtype)?;
+                let data_length = rows.checked_mul(columns)
+                    .and_then(|elements| elements.checked_mul(element_bytes))
+                    .ok_or_else(|| anyhow!("reference embedding tensor size overflows"))?;
+                if data_length != embedding.data().len() {
+                    bail!("reference embedding tensor length is inconsistent");
+                }
+                let data_offset = (embedding.data().as_ptr() as usize)
+                    .checked_sub(bytes.as_ptr() as usize)
+                    .ok_or_else(|| anyhow!("embedding tensor is outside its mapped artifact"))?;
+                if data_offset.checked_add(data_length).is_none_or(|end| end > bytes.len()) {
+                    bail!("embedding tensor is outside its mapped artifact");
+                }
+                let weights = tensors.tensor("weights").ok()
+                    .map(|tensor| decode_float_tensor(tensor.dtype(), tensor.data()))
+                    .transpose()?;
+                let mapping = tensors.tensor("mapping").ok()
+                    .map(|tensor| decode_mapping(tensor.dtype(), tensor.data()))
+                    .transpose()?;
+                Ok((rows, columns, data_offset, data_length, dtype, element_bytes, weights, mapping))
+            })?;
+        Ok(Self {
+            embeddings: Vec::new(),
+            mapped: Some(MappedEmbedding {
+                artifact, data_offset, data_length, dtype, element_bytes,
+            }),
+            rows, columns, weights, mapping, normalize,
+        })
+    }
+
+    fn verified_mean_pool(&self, ids: &[u32]) -> Result<Vec<f32>> {
+        match &self.mapped {
+            Some(mapped) => mapped.artifact.with_verified(|_| Ok(self.mean_pool(ids))),
+            None => Ok(self.mean_pool(ids)),
+        }
     }
 
     fn row_index(&self, token_id: usize) -> usize {
@@ -560,17 +665,18 @@ impl RawReferenceModel {
         {
             bail!("reference mapping points outside the embedding table");
         }
-        let pooled = self.mean_pool(original_token_ids);
+        let pooled = self.verified_mean_pool(original_token_ids)?;
         validate_vector(&pooled, EXPECTED_DIMENSION)?;
         Ok(pooled)
     }
 
     /// Mean pooling copied operation for operation from the pinned
     /// model2vec-rs `StaticModel::pool_ids`, so the result is bit-identical.
-    /// `StrictPotionModel` checks that claim at load against the library.
+    /// Explicit helper qualification checks that claim against the library.
     /// Panics when a row index is outside the table, as the library does.
     fn mean_pool(&self, ids: &[u32]) -> Vec<f32> {
         let mut sum = vec![0.0_f32; self.columns];
+        let mut row_scratch = MappedRowScratch::new();
         let mut count = 0usize;
         for &id in ids {
             let token_id = id as usize;
@@ -583,9 +689,16 @@ impl RawReferenceModel {
                 .unwrap_or(1.0);
             assert!(row_index < self.rows);
             let row_start = row_index * self.columns;
-            let row = &self.embeddings[row_start..row_start + self.columns];
-            for (total, &value) in sum.iter_mut().zip(row.iter()) {
-                *total += value * scale;
+            if let Some(mapped) = &self.mapped {
+                let table = &mapped.artifact.bytes()[mapped.data_offset..mapped.data_offset + mapped.data_length];
+                let byte_start = row_start * mapped.element_bytes;
+                let row = &table[byte_start..byte_start + self.columns * mapped.element_bytes];
+                add_mapped_float_row(&mut sum, mapped.dtype, row, scale, &mut row_scratch);
+            } else {
+                let row = &self.embeddings[row_start..row_start + self.columns];
+                for (total, &value) in sum.iter_mut().zip(row.iter()) {
+                    *total += value * scale;
+                }
             }
             count += 1;
         }
@@ -605,6 +718,69 @@ impl RawReferenceModel {
             }
         }
         sum
+    }
+}
+
+fn float_tensor_element_bytes(dtype: Dtype) -> Result<usize> {
+    match dtype {
+        Dtype::F64 => Ok(8),
+        Dtype::F32 => Ok(4),
+        Dtype::F16 => Ok(2),
+        Dtype::I8 => Ok(1),
+        other => bail!("unsupported reference float tensor dtype: {other:?}"),
+    }
+}
+
+struct MappedRowScratch {
+    halves: [f16; EXPECTED_DIMENSION],
+    floats: [f32; EXPECTED_DIMENSION],
+}
+
+impl MappedRowScratch {
+    fn new() -> Self {
+        Self { halves: [f16::ZERO; EXPECTED_DIMENSION], floats: [0.0; EXPECTED_DIMENSION] }
+    }
+}
+
+fn add_mapped_float_row(
+    sum: &mut [f32], dtype: Dtype, bytes: &[u8], scale: f32, scratch: &mut MappedRowScratch,
+) {
+    // Decode selected values exactly as decode_float_tensor does, then keep
+    // the pinned multiply/add order. Only one bounded stack row is expanded.
+    match dtype {
+        Dtype::F64 => {
+            for (total, chunk) in sum.iter_mut().zip(bytes.chunks_exact(8)) {
+                let value = f64::from_le_bytes(chunk.try_into().expect("fixed f64 width")) as f32;
+                *total += value * scale;
+            }
+        }
+        Dtype::F32 => {
+            for (total, chunk) in sum.iter_mut().zip(bytes.chunks_exact(4)) {
+                let value = f32::from_le_bytes(chunk.try_into().expect("fixed f32 width"));
+                *total += value * scale;
+            }
+        }
+        Dtype::F16 => {
+            for (totals, encoded) in sum.chunks_mut(EXPECTED_DIMENSION)
+                .zip(bytes.chunks(EXPECTED_DIMENSION * 2))
+            {
+                let length = totals.len();
+                for (half, chunk) in scratch.halves[..length].iter_mut().zip(encoded.chunks_exact(2)) {
+                    *half = f16::from_le_bytes(chunk.try_into().expect("fixed f16 width"));
+                }
+                scratch.halves[..length].convert_to_f32_slice(&mut scratch.floats[..length]);
+                for (total, &value) in totals.iter_mut().zip(&scratch.floats[..length]) {
+                    *total += value * scale;
+                }
+            }
+        }
+        Dtype::I8 => {
+            for (total, byte) in sum.iter_mut().zip(bytes) {
+                let value = f32::from(*byte as i8);
+                *total += value * scale;
+            }
+        }
+        _ => unreachable!("mapped tensor dtype was validated at load"),
     }
 }
 
@@ -776,6 +952,24 @@ pub struct ErrorBehavior {
     pub passed: bool,
 }
 
+fn require_bit_exact_encodings(
+    actual: &[StrictEncoding],
+    expected: &[StrictEncoding],
+    label: &str,
+) -> Result<()> {
+    if actual.len() != expected.len()
+        || actual.iter().zip(expected).any(|(actual, expected)| {
+            actual.retained_token_count != expected.retained_token_count
+                || actual.vector.len() != expected.vector.len()
+                || actual.vector.iter().zip(&expected.vector)
+                    .any(|(actual, expected)| actual.to_bits() != expected.to_bits())
+        })
+    {
+        bail!("exact model2vec-rs qualification failed for {label}");
+    }
+    Ok(())
+}
+
 pub fn verify_conformance(model_dir: &Path, fixtures_path: &Path) -> Result<ConformanceReport> {
     let fixtures: FrozenFixtures =
         serde_json::from_slice(&fs::read(fixtures_path).context("failed to read frozen fixtures")?)
@@ -789,6 +983,16 @@ pub fn verify_conformance(model_dir: &Path, fixtures_path: &Path) -> Result<Conf
         bail!("frozen fixture retained-token limit is not the selected contract limit");
     }
     let model = StrictPotionModel::load(model_dir, fixtures.retained_token_limit)?;
+    let library = StrictPotionModel::load_with_both_paths(model_dir, fixtures.retained_token_limit)?;
+    if !library.pooling_witness_passed {
+        bail!("pinned pooling/unknown-token witness failed during helper qualification");
+    }
+    let witness_texts = pooling_witness_texts();
+    require_bit_exact_encodings(
+        &model.encode_batch(&witness_texts)?,
+        &library.encode_batch_with_library(&witness_texts)?,
+        "pooling witness samples",
+    )?;
     let reference = RawReferenceModel::load(model_dir)?;
 
     let mut maximum_fixture_absolute_difference = 0.0_f32;
@@ -800,6 +1004,11 @@ pub fn verify_conformance(model_dir: &Path, fixtures_path: &Path) -> Result<Conf
             Role::Query => model.encode_query(&fixture.text),
             Role::Document => model.encode_document(&fixture.text),
         }?;
+        require_bit_exact_encodings(
+            std::slice::from_ref(&encoded),
+            &library.encode_batch_with_library(std::slice::from_ref(&fixture.text))?,
+            &fixture.id,
+        )?;
         if encoded.retained_token_count != fixture.retained_token_count {
             bail!("fixture retained-token count changed for {}", fixture.id);
         }

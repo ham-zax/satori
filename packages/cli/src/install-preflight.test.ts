@@ -904,7 +904,7 @@ test("ARM64 Potion manifest pins the same model identity and artifact closure", 
         {
             path: "satori-potion",
             bytes: 3937576,
-            sha256: "1ab2ef763651d7f73e4faa0904f7393184d8c476821441005f44439aefc203f2",
+            sha256: "a7f587f7d596b404b046b68b21ff309b1dc7ee36f86fb358fc5196439699ac61",
             executable: true,
         },
     );

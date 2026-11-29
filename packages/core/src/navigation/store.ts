@@ -2,11 +2,18 @@ import {
     readRelationshipAnalysisEvidence,
     readRelationshipManifestSidecar,
     readRelationshipSidecar,
+    readRelationshipSidecarProjection,
     readSymbolRegistrySidecar,
     resolveOwnerSymbolForChunk,
     verifyRelationshipSidecarChecksums,
 } from '../symbols';
 import { PublicationStateCache } from './publication-state-cache';
+import {
+    buildRelationshipAdjacency,
+    compareNavigationRelationshipRecords,
+    projectRelationshipAdjacencyShard,
+} from './relationship-adjacency';
+import type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './relationship-adjacency';
 import type { RelationshipAnalysisEvidence } from '../relationships';
 import type { ResolutionClaim } from '../relationships/resolution';
 import type {
@@ -71,6 +78,17 @@ export type NavigationResolutionClaimsState =
     }
     | NavigationStoreFailure;
 export type NavigationRelationshipsState = NavigationStoreRelationshipsOk | NavigationStoreFailure;
+
+export type NavigationRelationshipAdjacencyState =
+    | {
+        status: 'ok';
+        rootPath: string;
+        manifestHash: string;
+        manifest: RelationshipManifest;
+        adjacency: RelationshipAdjacency;
+        warnings: string[];
+    }
+    | NavigationStoreFailure;
 
 export type NavigationRelationshipManifestState =
     | {
@@ -177,23 +195,6 @@ function normalizeRelativeFilePath(filePath: string): string {
 
 function compareStrings(a: string, b: string): number {
     return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function compareRelationshipRecords(a: RelationshipRecord, b: RelationshipRecord): number {
-    if (a.file !== b.file) return compareStrings(a.file, b.file);
-    const aStart = a.span?.startLine ?? 0;
-    const bStart = b.span?.startLine ?? 0;
-    if (aStart !== bStart) return aStart - bStart;
-    const aEnd = a.span?.endLine ?? 0;
-    const bEnd = b.span?.endLine ?? 0;
-    if (aEnd !== bEnd) return aEnd - bEnd;
-    if (a.type !== b.type) return compareStrings(a.type, b.type);
-    const aSource = a.sourceInstanceId || a.sourceKey;
-    const bSource = b.sourceInstanceId || b.sourceKey;
-    if (aSource !== bSource) return compareStrings(aSource, bSource);
-    const aTarget = a.targetInstanceId || a.targetKey || a.targetPath || '';
-    const bTarget = b.targetInstanceId || b.targetKey || b.targetPath || '';
-    return compareStrings(aTarget, bTarget);
 }
 
 function matchesType(record: RelationshipRecord, types?: RelationshipType[]): boolean {
@@ -401,10 +402,40 @@ async function readRelationshipState(
         rootPath: result.rootPath,
         manifestHash: result.manifestHash,
         manifest: result.manifest,
-        records: result.records.sort(compareRelationshipRecords),
+        records: result.records.sort(compareNavigationRelationshipRecords),
         warnings: result.warnings,
         claimFilesByKey,
         shardsByReuseKey,
+    };
+}
+
+async function readRelationshipAdjacencyState(
+    input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+): Promise<NavigationRelationshipAdjacencyState> {
+    const projectedByFile = new Map<string, readonly RelationshipAdjacencyRecord[]>();
+    let validatedRecordCount = 0;
+    const result = await readRelationshipSidecarProjection({
+        ...input,
+        projectShard: (filePath, records) => {
+            validatedRecordCount += records.length;
+            projectedByFile.set(filePath, projectRelationshipAdjacencyShard(records));
+        },
+    });
+    if (result.status !== 'ok') {
+        return buildFailure(
+            result.rootPath,
+            result.reason,
+            result.status === 'corrupt' ? 'incompatible' : result.status,
+            result.status === 'corrupt' ? 'corrupt' : undefined,
+        );
+    }
+    return {
+        status: 'ok',
+        rootPath: result.rootPath,
+        manifestHash: result.manifestHash,
+        manifest: result.manifest,
+        adjacency: buildRelationshipAdjacency(projectedByFile, validatedRecordCount),
+        warnings: result.warnings,
     };
 }
 
@@ -499,6 +530,7 @@ export class JsonNavigationStore {
     private readonly relationshipManifests: PublicationStateCache<NavigationRelationshipManifestState>;
     private readonly relationshipVerifications: PublicationStateCache<NavigationRelationshipVerificationState>;
     private readonly relationships: PublicationStateCache<LoadedRelationshipState>;
+    private readonly relationshipAdjacencies: PublicationStateCache<NavigationRelationshipAdjacencyState>;
     private readonly shardReuseRetentionMs: number;
 
     public constructor(options: JsonNavigationStoreOptions = {}) {
@@ -533,6 +565,13 @@ export class JsonNavigationStore {
             lowMemoryThresholdBytes,
             availableMemoryBytes: options.availableMemoryBytes,
         });
+        this.relationshipAdjacencies = new PublicationStateCache({
+            maxRoots: options.maxRelationshipRoots ?? DEFAULT_MAX_RELATIONSHIP_ROOTS,
+            idleMs,
+            maxRootsUnderPressure: 1,
+            lowMemoryThresholdBytes,
+            availableMemoryBytes: options.availableMemoryBytes,
+        });
     }
 
     public hasResidentRegistry(input: NavigationStoreInput): boolean {
@@ -543,6 +582,40 @@ export class JsonNavigationStore {
         input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
     ): boolean {
         return this.relationships.has(input.normalizedRootPath, relationshipIdentity(input));
+    }
+
+    public hasResidentRelationshipAdjacency(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+    ): boolean {
+        return this.relationshipAdjacencies.has(input.normalizedRootPath, relationshipIdentity(input));
+    }
+
+    /**
+     * Shared exact-endpoint query indexes for one immutable Publication.
+     * Loading these indexes never hydrates the independently lazy full graph
+     * or its shard-reuse cache.
+     */
+    public async getRelationshipAdjacency(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash?: string },
+    ): Promise<NavigationRelationshipAdjacencyState> {
+        let expectedSymbolRegistryManifestHash = input.expectedSymbolRegistryManifestHash;
+        if (!expectedSymbolRegistryManifestHash) {
+            const registryState = await this.readRegistry(input);
+            if (registryState.status !== 'ok') return registryState;
+            expectedSymbolRegistryManifestHash = registryState.manifestHash;
+        }
+        const relationshipInput = {
+            normalizedRootPath: input.normalizedRootPath,
+            publicationId: input.publicationId,
+            navigationRoot: input.navigationRoot,
+            expectedSymbolRegistryManifestHash,
+        };
+        return this.relationshipAdjacencies.get(
+            input.normalizedRootPath,
+            relationshipIdentity(relationshipInput),
+            () => readRelationshipAdjacencyState(relationshipInput),
+            (state) => state.status === 'ok',
+        );
     }
 
     public async getManifest(input: NavigationStoreInput): Promise<NavigationRegistryState> {
@@ -798,7 +871,19 @@ export class JsonNavigationStore {
     public async getAnalysisEvidenceForFiles(
         input: NavigationStoreInput & { expectedSymbolRegistryManifestHash?: string; files: readonly string[] },
     ): Promise<NavigationAnalysisEvidenceState> {
-        const state = await this.readRelationships(input);
+        let expectedSymbolRegistryManifestHash = input.expectedSymbolRegistryManifestHash;
+        if (!expectedSymbolRegistryManifestHash) {
+            const registryState = await this.readRegistry(input);
+            if (registryState.status !== 'ok') return registryState;
+            expectedSymbolRegistryManifestHash = registryState.manifestHash;
+        }
+        const relationshipInput = { ...input, expectedSymbolRegistryManifestHash };
+        // Reuse a positive full-read proof when a genuine bulk consumer already
+        // loaded it. Otherwise validate every shard through the compact reader,
+        // including unselected analysis, before reading the requested evidence.
+        const state = this.hasResidentRelationships(relationshipInput)
+            ? await this.readRelationships(relationshipInput)
+            : await this.getRelationshipAdjacency(relationshipInput);
         if (state.status !== 'ok') return state;
         return this.readAnalysisEvidence(input, state, input.files.map(normalizeRelativeFilePath));
     }
@@ -969,7 +1054,7 @@ export class JsonNavigationStore {
 
     private async readAnalysisEvidence(
         input: NavigationStoreInput,
-        state: NavigationStoreRelationshipsOk,
+        state: Pick<NavigationStoreRelationshipsOk, 'rootPath' | 'manifestHash' | 'manifest'>,
         files: readonly string[],
     ): Promise<NavigationAnalysisEvidenceState> {
         if (files.length === 0) {

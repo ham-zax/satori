@@ -4,6 +4,18 @@
  * effects so the installer can read identity before managed core is installed.
  */
 
+/** Managed launcher process leases shared by CLI retention and native transport custody. */
+export const SATORI_MANAGED_RUNTIME_LEASE_VERSION = 1 as const;
+
+/** Private native relay/broker to engine wire; native builds inject this canonical value. */
+export const SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION = 3 as const;
+
+/** Fixed glibc mmap policy for the native engine only; explicit user settings take precedence. */
+export const SATORI_NATIVE_ENGINE_MMAP_THRESHOLD_BYTES = 128 * 1024;
+
+/** Opaque search continuation state carried across a drained engine replacement. */
+export const SATORI_SEARCH_CONTINUATION_CHECKPOINT_VERSION = 1 as const;
+
 export const EMBEDDING_PROJECTION_VERSION = 'embedding_projection_v3' as const;
 export const LEXICAL_PROJECTION_VERSION = 'lexical_projection_v2' as const;
 export const SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION = 'search_rerank_document_v6' as const;

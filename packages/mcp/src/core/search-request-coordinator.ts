@@ -120,6 +120,7 @@ import {
     SearchResultSetCoordinator,
     SearchResultSetCoordinatorPool,
     type SearchResultSetCoordinatorLookup,
+    type SearchContinuationOwnerBinding,
 } from "./search-result-set-cache.js";
 import {
     SEARCH_DISCLOSURE_POLICY_VERSION,
@@ -154,10 +155,7 @@ import {
     VerifiedRerankSourceCache,
 } from "./search-rerank-projection.js";
 import type { SearchRerankProjectionResult } from "./search-rerank-projection-result.js";
-import {
-    prepareSearchRerankStructuralRelationships,
-    type PreparedSearchRerankStructuralRelationships,
-} from "./search-rerank-structural-context.js";
+import { lookupOutgoingStructuralCalls, lookupOwnerStructuralRelationships } from "./search-rerank-adjacency.js";
 import { resolveSearchRerankStructuralContextStatus } from "./search-rerank-structural-status.js";
 import { resolveSearchAnswerFocus } from "./search-answer-focus.js";
 import {
@@ -231,8 +229,11 @@ export class SearchContinuationCoordinator extends SearchResultSetCoordinator<
     FrozenSearchResultSet,
     SearchRequestCoordinator
 > {
-    constructor(pool: SearchContinuationCoordinatorPool = new SearchContinuationCoordinatorPool()) {
-        super(pool);
+    constructor(
+        pool: SearchContinuationCoordinatorPool = new SearchContinuationCoordinatorPool(),
+        restoredScopeId?: string,
+    ) {
+        super(pool, restoredScopeId);
     }
 }
 
@@ -403,7 +404,7 @@ type CachedPreparedReadResult =
     };
 
 type NavigationManifestState = Awaited<ReturnType<JsonNavigationStore['getManifest']>>;
-type NavigationCompatibilityState = Awaited<ReturnType<JsonNavigationStore['getCompatibilityState']>>;
+type NavigationAdjacencyState = Awaited<ReturnType<JsonNavigationStore['getRelationshipAdjacency']>>;
 
 type CompletionProbeDebugHint = {
     ok: false;
@@ -543,11 +544,11 @@ export interface SearchPreparedReadCollaborator {
 
     evictPreparedRead(codebasePath: string): void;
 
-    loadPreparedNavigationCompatibility(
+    loadPreparedNavigationAdjacency(
         preparedRead: Extract<TrackedRootReadinessState, { state: 'ready' }>,
         expectedSymbolRegistryManifestHash: string,
         operations?: SearchReadinessDebugHint['operations'],
-    ): Promise<NavigationCompatibilityState>;
+    ): Promise<NavigationAdjacencyState>;
 
     getCachedPreparedRead(
         absolutePath: string,
@@ -646,10 +647,6 @@ export class SearchRequestCoordinator {
     private readonly freshness: SearchFreshnessCollaborator;
     private readonly environment: SearchEnvironmentCollaborator;
     private readonly verifiedRerankSourceCache = new VerifiedRerankSourceCache();
-    private readonly preparedRelationshipsByKey = new Map<
-        string,
-        PreparedSearchRerankStructuralRelationships
-    >();
     private cacheIdleTimer: ReturnType<typeof setTimeout> | undefined;
     private cacheIdleGeneration = 0;
     private activeSearchAttempts = 0;
@@ -673,10 +670,17 @@ export class SearchRequestCoordinator {
         this.continuationCoordinator.registerOwner(this);
     }
 
+    public getContinuationBinding(): SearchContinuationOwnerBinding {
+        return this.continuationCoordinator.getOwnerBinding(this);
+    }
+
+    public restoreContinuationBinding(binding: SearchContinuationOwnerBinding): void {
+        this.continuationCoordinator.restoreOwnerBinding(this, binding);
+    }
+
     public releaseContinuationOwnership(): void {
         this.cachesReleased = true;
         this.cancelCacheIdleEviction();
-        this.preparedRelationshipsByKey.clear();
         this.verifiedRerankSourceCache.dispose();
         this.continuationCoordinator.unregisterOwner(this);
     }
@@ -692,49 +696,35 @@ export class SearchRequestCoordinator {
     private finishSearchCacheUse(): void {
         this.activeSearchAttempts -= 1;
         if (this.activeSearchAttempts !== 0 || this.cachesReleased) return;
-        if (this.preparedRelationshipsByKey.size === 0 && this.verifiedRerankSourceCache.size === 0) return;
+        if (this.verifiedRerankSourceCache.size === 0) return;
         const generation = this.cacheIdleGeneration;
         this.cacheIdleTimer = (this.cacheLifecycle.setTimeout ?? setTimeout)(() => {
             if (generation !== this.cacheIdleGeneration || this.activeSearchAttempts !== 0 || this.cachesReleased) return;
             this.cacheIdleTimer = undefined;
             // These are rebuildable acceleration caches; frozen continuation
             // results retain their own lifetime and are never evicted here.
-            this.preparedRelationshipsByKey.clear();
             this.verifiedRerankSourceCache.clear();
         }, this.cacheLifecycle.idleMs ?? SEARCH_REQUEST_CACHE_IDLE_MS);
         this.cacheIdleTimer.unref?.();
     }
 
     private async loadRerankStructuralContext(
-        preparedRead: Parameters<SearchPreparedReadCollaborator["loadPreparedNavigationCompatibility"]>[0],
+        preparedRead: Parameters<SearchPreparedReadCollaborator["loadPreparedNavigationAdjacency"]>[0],
         symbolManifestHash: string,
         operations?: SearchReadinessDebugHint["operations"],
     ): Promise<{
         status: ReturnType<typeof resolveSearchRerankStructuralContextStatus>;
-        preparedRelationships?: PreparedSearchRerankStructuralRelationships;
+        adjacency?: Extract<NavigationAdjacencyState, { status: "ok" }>["adjacency"];
     }> {
-        const { relationships } = await this.preparedRead.loadPreparedNavigationCompatibility(
+        const relationships = await this.preparedRead.loadPreparedNavigationAdjacency(
             preparedRead,
             symbolManifestHash,
             operations,
         );
         const status = resolveSearchRerankStructuralContextStatus({ relationshipStatus: relationships.status });
         if (status !== "available" || relationships.status !== "ok") return { status };
-
-        // The relationship manifest seals the edges as well as their symbol registry.
-        const key = relationships.manifestHash;
-        if (!key || this.cachesReleased) {
-            return { status, preparedRelationships: prepareSearchRerankStructuralRelationships(relationships.records) };
-        }
-        let preparedRelationships = this.preparedRelationshipsByKey.get(key);
-        if (preparedRelationships) this.preparedRelationshipsByKey.delete(key);
-        else preparedRelationships = prepareSearchRerankStructuralRelationships(relationships.records);
-        this.preparedRelationshipsByKey.set(key, preparedRelationships);
-        if (this.preparedRelationshipsByKey.size > 8) {
-            const oldest = this.preparedRelationshipsByKey.keys().next();
-            if (!oldest.done) this.preparedRelationshipsByKey.delete(oldest.value);
-        }
-        return { status, preparedRelationships };
+        // The publication-bound navigation store owns the shared compact indexes.
+        return { status, adjacency: relationships.adjacency };
     }
 
     private createSearchPhaseTimings(): SearchPhaseTimings {
@@ -1925,6 +1915,7 @@ export class SearchRequestCoordinator {
                             }
                             return true;
                         };
+                        const adjacency = structuralContext?.adjacency;
                         return supplementSearchFileSymbols({
                             candidates,
                             lexicalTerms: queryPlan.lexicalTerms,
@@ -1932,9 +1923,13 @@ export class SearchRequestCoordinator {
                             codebaseRoot: effectiveRoot,
                             acceptsFile,
                             ...(signal ? { signal } : {}),
-                            ...(structuralContext?.preparedRelationships
-                                ? { preparedStructuralRelationships: structuralContext.preparedRelationships }
-                                : {}),
+                            ...(adjacency ? {
+                                preparedStructuralRelationships: {
+                                    outgoingCallsBySourceInstanceId: {
+                                        get: ownerId => lookupOutgoingStructuralCalls(adjacency, ownerId),
+                                    },
+                                },
+                            } : {}),
                         });
                     },
                     semanticSearch: (request) => {
@@ -2016,9 +2011,12 @@ export class SearchRequestCoordinator {
                                     result,
                                     registry: searchSymbolRegistry,
                                     requestCache: rerankProjectionRequestCache,
-                                    ...(structuralContext?.preparedRelationships
-                                        ? { preparedStructuralRelationships: structuralContext.preparedRelationships }
-                                        : {}),
+                                    ...(structuralContext?.adjacency ? {
+                                        relationships: lookupOwnerStructuralRelationships(
+                                            structuralContext.adjacency,
+                                            resolveCanonicalOwner(result, searchSymbolRegistry)?.symbolInstanceId,
+                                        ),
+                                    } : {}),
                                     ...(structuralContext
                                         ? { structuralContextStatus: structuralContext.status }
                                         : {}),
@@ -2346,7 +2344,7 @@ export class SearchRequestCoordinator {
             return fail("SEARCH_RESULT_SET_EXPIRED", "Search continuation handle has expired. Run search_codebase again.");
         }
         if (lookup.status === "not_found") {
-            return fail("SEARCH_RESULT_SET_NOT_FOUND", "Search continuation handle is unavailable in this process. Run search_codebase again.");
+            return fail("SEARCH_RESULT_SET_NOT_FOUND", "Search continuation handle is unavailable for this session. Run search_codebase again.");
         }
         if (lookup.status === "owner_unavailable") {
             return fail("SEARCH_RESULT_SET_STALE", "Search continuation runtime is no longer available. Run search_codebase again.");

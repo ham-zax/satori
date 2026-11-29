@@ -2,6 +2,7 @@ import type { ChildProcess } from "node:child_process";
 import { fork } from "node:child_process";
 import * as crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type {
@@ -11,6 +12,7 @@ import type {
     RerankResult,
 } from "@satori-code/core";
 import { SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION } from "@satori-code/core/runtime-contract";
+import { removeOwnedFileLockIfUnchanged } from "@satori-code/core/integration";
 import { serializeCanonicalJson } from "../core/canonical-json.js";
 import {
     resolveHostLateOnExecutionPlan,
@@ -89,6 +91,82 @@ const LATEON_DEFAULT_IDLE_SHUTDOWN_MS = 2 * 60_000;
 // not-ready failure and search degrades to unreranked results.
 const LATEON_MAXIMUM_QUEUED_REQUESTS = 16;
 
+export type LateOnExecutionPlanObservation = Readonly<LateOnExecutionPlan & {
+    /** Local sequence of actual worker initialization messages, including retries. */
+    sequence: number;
+    workerPid: number | null;
+    profileId: LateOnRuntimeProfileId;
+    profileDigest: string;
+    modelRevision: string;
+}>;
+
+const LATEON_PLAN_RECEIPT_MAX_BYTES = 64 * 1024;
+
+/**
+ * Harness-only observation output, shared by instrumented control/treatment.
+ * One append per actual initialization; failures never affect query authority.
+ */
+export function appendLateOnExecutionPlanReceipt(
+    observation: LateOnExecutionPlanObservation,
+    receiptPath = process.env.SATORI_LATEON_PLAN_RECEIPT_PATH,
+): boolean {
+    if (!receiptPath || process.platform !== "linux") return false;
+    let directoryDescriptor: number | undefined;
+    let lockDescriptor: number | undefined;
+    let outputDescriptor: number | undefined;
+    let lockPath: string | undefined;
+    let lockIdentity: fs.Stats | undefined;
+    let written = false;
+    try {
+        if (!path.isAbsolute(receiptPath) || path.resolve(receiptPath) !== receiptPath) return false;
+        const directory = path.dirname(receiptPath);
+        const temporaryRoot = fs.realpathSync(os.tmpdir());
+        if (!directory.startsWith(temporaryRoot + path.sep) || fs.realpathSync(directory) !== directory) return false;
+        directoryDescriptor = fs.openSync(directory, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+        const directoryStat = fs.fstatSync(directoryDescriptor);
+        if (!directoryStat.isDirectory() || directoryStat.uid !== process.getuid!() || (directoryStat.mode & 0o077) !== 0) return false;
+        // Retain the checked directory inode while opening children; no parent
+        // symlink substitution can redirect this diagnostic append.
+        const anchoredPath = path.join("/proc/self/fd", String(directoryDescriptor), path.basename(receiptPath));
+        lockPath = anchoredPath + ".lock";
+        lockDescriptor = fs.openSync(lockPath, "wx", 0o600);
+        lockIdentity = fs.fstatSync(lockDescriptor);
+        outputDescriptor = fs.openSync(
+            anchoredPath,
+            fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_NOFOLLOW,
+            0o600,
+        );
+        const outputStat = fs.fstatSync(outputDescriptor);
+        if (!outputStat.isFile() || outputStat.nlink !== 1 || outputStat.uid !== process.getuid!()
+            || (outputStat.mode & 0o077) !== 0) return false;
+        const bytes = Buffer.from(JSON.stringify({
+            enginePid: process.pid,
+            recordedAtMs: Date.now(),
+            ...observation,
+        }) + "\n");
+        if (outputStat.size + bytes.length > LATEON_PLAN_RECEIPT_MAX_BYTES) return false;
+        written = fs.writeSync(outputDescriptor, bytes) === bytes.length;
+    } catch {
+        // Missing, busy, unsafe, or full diagnostic output never changes search.
+    } finally {
+        if (outputDescriptor !== undefined) {
+            try { fs.closeSync(outputDescriptor); } catch { /* Diagnostic only. */ }
+        }
+        if (lockDescriptor !== undefined) {
+            try { fs.closeSync(lockDescriptor); } catch { /* Diagnostic only. */ }
+        }
+        if (lockPath && lockIdentity) {
+            try {
+                removeOwnedFileLockIfUnchanged(lockPath, lockIdentity);
+            } catch { /* Never remove a replacement lock. */ }
+        }
+        if (directoryDescriptor !== undefined) {
+            try { fs.closeSync(directoryDescriptor); } catch { /* Diagnostic only. */ }
+        }
+    }
+    return written;
+}
+
 export type LateOnRerankerConfig = Readonly<{
     modelDirectory: string;
     profileId?: LateOnRuntimeProfileId;
@@ -101,6 +179,8 @@ export type LateOnRerankerConfig = Readonly<{
     executionPlan?: LateOnExecutionPlan;
     /** Optional probe for active index/sync mutations to cap concurrent ONNX sessions. */
     getActiveMutationCount?: () => number;
+    /** Read-only, synchronous diagnostic observer; never participates in plan selection. */
+    onExecutionPlanSelected?: (observation: LateOnExecutionPlanObservation) => void;
 }>;
 
 function safeIntegerAtLeast(value: unknown, minimum: number, label: string): number {
@@ -200,6 +280,9 @@ export class LateOnReranker implements Reranker {
     private readonly modelDirectory: string;
     private readonly getActiveMutationCount?: () => number;
     private readonly resolveExecutionPlan: () => LateOnExecutionPlan;
+    private readonly onExecutionPlanSelected?: (observation: LateOnExecutionPlanObservation) => void;
+    private executionPlanObservation: LateOnExecutionPlanObservation | null = null;
+    private executionPlanSequence = 0;
     private readonly workerPath: string;
     private readonly idleShutdownMs: number;
     private readonly cooperativeCancelGraceMs: number;
@@ -234,6 +317,7 @@ export class LateOnReranker implements Reranker {
         const executionPlan = config.executionPlan;
         const getActiveMutationCount = config.getActiveMutationCount;
         this.getActiveMutationCount = getActiveMutationCount;
+        this.onExecutionPlanSelected = config.onExecutionPlanSelected;
         this.resolveExecutionPlan = executionPlan
             ? () => executionPlan
             : () => resolveHostLateOnExecutionPlan({
@@ -273,6 +357,11 @@ export class LateOnReranker implements Reranker {
 
     getProfileId(): LateOnRuntimeProfileId {
         return this.profile.profileId;
+    }
+
+    /** Last actual initialization sent; this does not imply current residency or readiness. */
+    getExecutionPlanObservation(): LateOnExecutionPlanObservation | null {
+        return this.executionPlanObservation;
     }
 
     getOperationalState(): WorkerState {
@@ -577,13 +666,30 @@ export class LateOnReranker implements Reranker {
         this.readinessTimer.unref();
         // Planned per start, so a restarted worker sizes itself to current free memory.
         const executionPlan = this.resolveExecutionPlan();
-        worker.send({
+        const initialization = {
             type: "initialize",
             modelDirectory: this.modelDirectory,
             profile: this.profile,
             encoderSessions: executionPlan.encoderSessions,
             intraOpThreads: executionPlan.intraOpThreads,
-        } satisfies LateOnWorkerRequest);
+        } satisfies LateOnWorkerRequest;
+        worker.send(initialization);
+        const observation = Object.freeze({
+            sequence: ++this.executionPlanSequence,
+            workerPid: worker.pid ?? null,
+            encoderSessions: initialization.encoderSessions,
+            intraOpThreads: initialization.intraOpThreads,
+            profileId: this.profile.profileId,
+            profileDigest: this.rawProfileDigest,
+            modelRevision: this.profile.identity.revision,
+        });
+        this.executionPlanObservation = observation;
+        appendLateOnExecutionPlanReceipt(observation);
+        try {
+            this.onExecutionPlanSelected?.(observation);
+        } catch {
+            // A diagnostic observer cannot change bootstrap, ranking, or cleanup.
+        }
     }
 
     private handleWorkerMessage(worker: ChildProcess, message: unknown): void {

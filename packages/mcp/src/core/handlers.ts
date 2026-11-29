@@ -122,6 +122,7 @@ export {
     SearchContinuationCoordinatorPool,
     type FrozenSearchResultSet,
 };
+import type { SearchContinuationOwnerBinding } from "./search-result-set-cache.js";
 import { VectorBackendMaintenance } from "./vector-backend-maintenance.js";
 import {
     RelationshipBackedCallGraph,
@@ -706,8 +707,8 @@ export class ToolHandlers {
                     this.seedPreparedRead(state, preserveProofAge, statusPrepared)
                 ),
                 evictPreparedRead: (codebasePath) => this.evictPreparedRead(codebasePath),
-                loadPreparedNavigationCompatibility: (preparedRead, expectedHash, operations) => (
-                    this.loadPreparedNavigationCompatibility(preparedRead, expectedHash, operations)
+                loadPreparedNavigationAdjacency: (preparedRead, expectedHash, operations) => (
+                    this.preparedReadCacheOwner.loadPreparedNavigationAdjacency(preparedRead, expectedHash, operations)
                 ),
                 getCachedPreparedRead: (absolutePath, operations, requireNavigation) => (
                     this.getCachedPreparedRead(absolutePath, operations, requireNavigation)
@@ -2080,6 +2081,14 @@ export class ToolHandlers {
 
     public async handleContinueSearch(args: ToolArgs, signal?: AbortSignal) {
         return this.searchRequestCoordinator.continueOwned(args, undefined, signal);
+    }
+
+    public getSearchContinuationBinding(): SearchContinuationOwnerBinding {
+        return this.searchRequestCoordinator.getContinuationBinding();
+    }
+
+    public restoreSearchContinuationBinding(binding: SearchContinuationOwnerBinding): void {
+        this.searchRequestCoordinator.restoreContinuationBinding(binding);
     }
 
     public releaseSearchContinuationOwnership(): void {

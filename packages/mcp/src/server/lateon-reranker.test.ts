@@ -10,6 +10,8 @@ import {
     LateOnOperationalError,
     LateOnReranker,
     loadLateOnRuntimeProfile,
+    appendLateOnExecutionPlanReceipt,
+    type LateOnExecutionPlanObservation,
 } from "./lateon-reranker.js";
 import { encodeTokenVectors, maxSimScore } from "./lateon-reranker-encoder.js";
 import {
@@ -41,6 +43,7 @@ type FakeWorkerOptions = Readonly<{
     readyDelayMilliseconds?: number;
     readinessMismatch?: boolean;
     pidLogPath?: string;
+    planLogPath?: string;
     bootstrapAttempts?: readonly (
         | "ready"
         | "exit"
@@ -104,6 +107,11 @@ process.on("message", (message) => {
             ? fs.readFileSync(options.attemptLogPath, "utf8").trim().split("\\n").filter(Boolean).length
             : 0;
         fs.appendFileSync(options.attemptLogPath, String(process.pid) + "\\n");
+        if (options.planLogPath) fs.appendFileSync(options.planLogPath, JSON.stringify({
+            pid: process.pid,
+            encoderSessions: message.encoderSessions,
+            intraOpThreads: message.intraOpThreads,
+        }) + "\\n");
         const bootstrapBehavior = options.bootstrapAttempts?.[previousAttempts] || "ready";
         if (bootstrapBehavior === "exit") {
             process.exit(42);
@@ -1598,6 +1606,126 @@ test("LateOn rerank serves repeated query and document pairs from cache without 
         remutated.find((row) => row.index === 0)?.relevanceScore,
         cold.find((row) => row.index === 0)?.relevanceScore,
     );
+});
+
+test("LateOn plan receipt is bounded, private, append-only and does not follow links", { skip: process.platform !== "linux" }, (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lateon-plan-receipt-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const receiptPath = path.join(directory, "plans.jsonl");
+    const observation: LateOnExecutionPlanObservation = {
+        sequence: 1, workerPid: 123, encoderSessions: 2, intraOpThreads: 3,
+        profileId: LATEON_RUNTIME_PROFILE_IDS.contextV7D24, profileDigest: "a".repeat(64), modelRevision: "frozen-model",
+    };
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, receiptPath), true);
+    assert.equal(appendLateOnExecutionPlanReceipt({ ...observation, sequence: 2 }, receiptPath), true);
+    const rows = fs.readFileSync(receiptPath, "utf8").trim().split("\n").map((row) => JSON.parse(row) as Record<string, unknown>);
+    assert.deepEqual(rows.map((row) => row.sequence), [1, 2]);
+    assert.ok(rows.every((row) => row.enginePid === process.pid));
+    assert.equal(fs.statSync(receiptPath).mode & 0o777, 0o600);
+    assert.equal(fs.existsSync(receiptPath + ".lock"), false);
+
+    const linkPath = path.join(directory, "link.jsonl");
+    fs.symlinkSync(receiptPath, linkPath);
+    const before = fs.readFileSync(receiptPath, "utf8");
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, linkPath), false);
+    assert.equal(fs.readFileSync(receiptPath, "utf8"), before);
+    fs.writeFileSync(receiptPath, "x".repeat(64 * 1024), { mode: 0o600 });
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, receiptPath), false);
+    assert.equal(fs.statSync(receiptPath).size, 64 * 1024);
+});
+
+test("LateOn plan receipt refuses unsafe or busy destinations without mutation", { skip: process.platform !== "linux" }, (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lateon-plan-receipt-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const receiptPath = path.join(directory, "plans.jsonl");
+    const observation: LateOnExecutionPlanObservation = {
+        sequence: 1, workerPid: 123, encoderSessions: 1, intraOpThreads: 2,
+        profileId: LATEON_RUNTIME_PROFILE_IDS.contextV7D24, profileDigest: "a".repeat(64), modelRevision: "frozen-model",
+    };
+    fs.writeFileSync(receiptPath + ".lock", "existing owner", { mode: 0o600 });
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, receiptPath), false);
+    assert.equal(fs.existsSync(receiptPath), false);
+    assert.equal(fs.readFileSync(receiptPath + ".lock", "utf8"), "existing owner");
+    fs.unlinkSync(receiptPath + ".lock");
+    fs.chmodSync(directory, 0o755);
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, receiptPath), false);
+    assert.equal(fs.existsSync(receiptPath), false);
+    assert.equal(appendLateOnExecutionPlanReceipt(observation, "relative.jsonl"), false);
+});
+
+test("LateOn plan observation matches actual initialization across an idle restart without retaining a worker", async (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lateon-plan-observation-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const planLogPath = path.join(directory, "plans.jsonl");
+    const receiptPath = path.join(directory, "observer.jsonl");
+    const previousReceiptPath = process.env.SATORI_LATEON_PLAN_RECEIPT_PATH;
+    process.env.SATORI_LATEON_PLAN_RECEIPT_PATH = receiptPath;
+    t.after(() => {
+        if (previousReceiptPath === undefined) delete process.env.SATORI_LATEON_PLAN_RECEIPT_PATH;
+        else process.env.SATORI_LATEON_PLAN_RECEIPT_PATH = previousReceiptPath;
+    });
+    const selectedPlan = { encoderSessions: 2, intraOpThreads: 3 };
+    const observations: LateOnExecutionPlanObservation[] = [];
+    const reranker = new LateOnReranker({
+        modelDirectory: "/unused/by/fake-worker",
+        workerPath: createFakeWorker(t, { planLogPath }),
+        executionPlan: selectedPlan,
+        onExecutionPlanSelected: (observation) => observations.push(observation),
+    });
+    t.after(() => reranker.close());
+    assert.equal(reranker.getExecutionPlanObservation(), null);
+    await reranker.waitUntilReady();
+    const first = reranker.getExecutionPlanObservation();
+    assert.ok(first);
+    assert.equal(Object.isFrozen(first), true);
+    await reranker.releaseIdleWorker();
+    assert.equal(reranker.getOperationalSnapshot().workerAttached, false);
+    assert.strictEqual(reranker.getExecutionPlanObservation(), first);
+
+    selectedPlan.encoderSessions = 1;
+    selectedPlan.intraOpThreads = 4;
+    assert.equal(first.encoderSessions, 2);
+    await reranker.rerank("restart", ["short", "longer source"]);
+    const received = fs.readFileSync(planLogPath, "utf8").trim().split("\n").map((line) =>
+        JSON.parse(line) as { pid: number; encoderSessions: number; intraOpThreads: number });
+    assert.equal(observations.length, 2);
+    if (process.platform === "linux") {
+        const receipts = fs.readFileSync(receiptPath, "utf8").trim().split("\n").map((row) =>
+            JSON.parse(row) as LateOnExecutionPlanObservation & { enginePid: number });
+        assert.equal(receipts.length, 2);
+        assert.ok(receipts.every((row) => row.enginePid === process.pid));
+        assert.deepEqual(receipts.map(({ workerPid, sequence, encoderSessions, intraOpThreads }) =>
+            ({ workerPid, sequence, encoderSessions, intraOpThreads })),
+        observations.map(({ workerPid, sequence, encoderSessions, intraOpThreads }) =>
+            ({ workerPid, sequence, encoderSessions, intraOpThreads })));
+    }
+    assert.deepEqual(observations.map((row) => ({
+        pid: row.workerPid, encoderSessions: row.encoderSessions, intraOpThreads: row.intraOpThreads,
+    })), received);
+    assert.deepEqual(observations.map((row) => row.sequence), [1, 2]);
+    assert.notEqual(observations[0]?.workerPid, observations[1]?.workerPid);
+    assert.equal(observations[0]?.profileDigest, reranker.getIdentity().profile);
+    assert.equal(observations[0]?.profileId, reranker.getProfileId());
+    assert.strictEqual(reranker.getExecutionPlanObservation(), observations[1]);
+});
+
+test("LateOn plan observation failure cannot change bootstrap or ranked results", async (t) => {
+    let observations = 0;
+    const reranker = new LateOnReranker({
+        modelDirectory: "/unused/by/fake-worker",
+        workerPath: createFakeWorker(t),
+        executionPlan: { encoderSessions: 1, intraOpThreads: 2 },
+        onExecutionPlanSelected: () => {
+            observations++;
+            throw new Error("diagnostic observer failed");
+        },
+    });
+    t.after(() => reranker.close());
+    const ranked = await reranker.rerank("test", ["short", "much longer source"]);
+    assert.equal(observations, 1);
+    assert.deepEqual(ranked.map((row) => row.index), [1, 0]);
+    assert.equal(reranker.getOperationalState(), "ready");
+    assert.equal(reranker.getExecutionPlanObservation()?.encoderSessions, 1);
 });
 
 test("LateOn releaseIdleWorker terminates an idle worker, respawns on next rerank, and is a no-op while busy or queued", async (t) => {

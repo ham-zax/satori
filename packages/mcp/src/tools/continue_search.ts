@@ -27,7 +27,7 @@ const buildContinueSearchSchema = (ctx: ToolContext) => z.object({
 export const continueSearchTool: McpTool = {
     name: "continue_search",
     description: () =>
-        "Reveal additional groups from the same frozen search_codebase ranking. Pass the response's exact handle and nextOffset; no new retrieval or reranking occurs. Handles are process-local and expire, so start a new search_codebase request when a handle is stale or unavailable.",
+        "Reveal additional groups from the same frozen search_codebase ranking. Pass the response's exact handle and nextOffset; no new retrieval or reranking occurs. Handles belong to this MCP session and expire, so start a new search_codebase request when a handle is stale or unavailable.",
     inputSchemaZod: (ctx: ToolContext) => buildContinueSearchSchema(ctx),
     execute: async (args: unknown, ctx: ToolContext) => {
         const schema = buildContinueSearchSchema(ctx);

@@ -149,6 +149,20 @@ export class PreparedReadCacheOwner {
         });
     }
 
+    public async loadPreparedNavigationAdjacency(
+        preparedRead: PreparedReadState,
+        expectedSymbolRegistryManifestHash: string,
+        operations?: SearchReadinessDebugHint["operations"],
+    ): ReturnType<JsonNavigationStore["getRelationshipAdjacency"]> {
+        const input = this.getPreparedNavigationInput(preparedRead);
+        if (!input) return this.missingNavigation(preparedRead.root.path);
+        const address = { ...input, expectedSymbolRegistryManifestHash };
+        if (operations && !this.dependencies.navigationStore.hasResidentRelationshipAdjacency(address)) {
+            operations.navigationValidationRuns += 1;
+        }
+        return this.dependencies.navigationStore.getRelationshipAdjacency(address);
+    }
+
     public async loadPreparedNavigationAnalysisEvidence(
         preparedRead: PreparedReadState,
         expectedSymbolRegistryManifestHash: string,

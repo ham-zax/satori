@@ -1748,6 +1748,43 @@ test("existing managed D24 stays D24", async () => {
     }
 });
 
+test("existing managed v6 D128 launcher migrates seamlessly to v7 D24 without explicit --reranker", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-matrix-v6-d128-migrates-"));
+    const launcherPath = path.join(homeDir, ".satori", "bin", "satori-mcp.js");
+    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
+    fs.writeFileSync(launcherPath, buildLauncherScript({
+        command: process.execPath,
+        args: ["/tmp/old-runtime.js"],
+        managedEnv: {
+            SATORI_RUNTIME_PROFILE: "offline",
+            VECTOR_STORE_PROVIDER: "LanceDB",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "lateon",
+            SATORI_LATEON_PROFILE: "lateon_offline_quality_projection_v6_d128_v1",
+            SATORI_LATEON_ACTIVATION_POLICY: "lateon_context_v6_d128_owner_default_v1",
+            SATORI_LATEON_MODEL_PATH: path.join(homeDir, ".satori", "models", "lateon", "current"),
+        },
+    }), "utf8");
+    try {
+        const result = await executeInstallCommand({
+            kind: "install",
+            client: "codex",
+            dryRun: true,
+            runtime: "offline",
+        }, {
+            homeDir,
+            env: {},
+            platform: "linux",
+            architecture: "x64",
+        });
+        assert.equal(result.runtimeEnvironment?.SATORI_RERANKER_PROVIDER, "lateon");
+        assert.equal(result.runtimeEnvironment?.SATORI_LATEON_PROFILE, LATEON_PROFILE_ID);
+        assert.equal(result.runtimeEnvironment?.SATORI_LATEON_ACTIVATION_POLICY, LATEON_ACTIVATION_POLICY);
+    } finally {
+        fs.rmSync(homeDir, { recursive: true, force: true });
+    }
+});
+
 test("--reranker none performs zero LateOn fetch calls", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-zero-fetch-"));
     let fetchCalls = 0;

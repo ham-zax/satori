@@ -4,7 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { LATEON_PROFILE_ID, resolveSatoriStateRoot } from "./local-runtime-contract.js";
+import {
+    LATEON_PROFILE_ID,
+    resolveSatoriStateRoot,
+} from "./local-runtime-contract.js";
+import {
+    resolveInstalledPackageLateOnContract,
+    type ExpectedLateOnContract,
+} from "./runtime-selection.js";
 import {
     readManagedRuntimeRelease,
     resolveCliPackageJsonPath,
@@ -160,6 +167,7 @@ export interface DoctorOptions {
 interface DoctorRuntimeContext {
     client: ManagedClientConfigProof["client"] | null;
     environment: NodeJS.ProcessEnv;
+    usesManagedLauncher: boolean;
 }
 
 interface EvaluatedDoctorRuntimeContext extends DoctorRuntimeContext {
@@ -248,10 +256,19 @@ function appendRuntimeConfigurationChecks(
     checks: DoctorCheck[],
     nextSteps: string[],
     runtimeContexts: DoctorRuntimeContext[],
+    expectedLateOn: ExpectedLateOnContract | null = null,
 ): EvaluatedDoctorRuntimeContext[] {
     const evaluated = runtimeContexts.map((context) => ({
         ...context,
-        staticChecks: evaluateStaticRuntimeConfig(context.environment),
+        staticChecks: evaluateStaticRuntimeConfig(
+            context.environment,
+            context.usesManagedLauncher && expectedLateOn
+                ? {
+                    expectedLateOnProfileId: expectedLateOn.profileId,
+                    expectedLateOnActivationPolicy: expectedLateOn.activationPolicy,
+                }
+                : undefined,
+        ),
     }));
 
     for (const context of evaluated) {
@@ -302,6 +319,7 @@ function appendRuntimeConfigurationChecks(
 function buildRuntimeConfigurationRows(
     clientProofs: readonly ManagedClientConfigProof[],
     runtimeContexts: readonly EvaluatedDoctorRuntimeContext[],
+    expectedLateOn: ExpectedLateOnContract | null = null,
 ): DoctorRuntimeConfiguration[] {
     const withoutSelection = (
         client: ManagedClientConfigProof["client"],
@@ -381,10 +399,14 @@ function buildRuntimeConfigurationRows(
                     ),
                 }
                 : {}),
-            rerankerProfile: selection.rerankerProvider === "lateon"
-                && (context.environment.SATORI_LATEON_PROFILE?.trim() ?? LATEON_PROFILE_ID) === LATEON_PROFILE_ID
-                ? LATEON_PROFILE_ID
-                : null,
+            rerankerProfile: (() => {
+                if (selection.rerankerProvider !== "lateon") return null;
+                const expectedProfile = context.usesManagedLauncher && expectedLateOn
+                    ? expectedLateOn.profileId
+                    : LATEON_PROFILE_ID;
+                const configuredProfile = context.environment.SATORI_LATEON_PROFILE?.trim() ?? expectedProfile;
+                return configuredProfile === expectedProfile ? expectedProfile : null;
+            })(),
             vectorStore: allowlistedValue(selection.vectorStore, DISPLAYED_VECTOR_STORES),
         };
     });
@@ -693,6 +715,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     const baseRuntimeContexts: DoctorRuntimeContext[] = authoritativeClientProofs.length > 0
         ? authoritativeClientProofs.map((proof) => ({
             client: proof.client,
+            usesManagedLauncher: proof.usesManagedLauncher === true,
             environment: {
                 ...env,
                 ...proof.runtimeEnvironment,
@@ -700,7 +723,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
             },
         }))
         : managedClientProofs.length === 0 && !notInstalled
-            ? [{ client: null, environment: runtimeEnv }]
+            ? [{ client: null, usesManagedLauncher: true, environment: runtimeEnv }]
             : [];
     const runtimeContexts = baseRuntimeContexts.map((context) => ({
         ...context,
@@ -780,8 +803,20 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         }
     }
 
-    const evaluatedRuntimeContexts = appendRuntimeConfigurationChecks(checks, nextSteps, runtimeContexts);
-    const runtimeConfigurations = buildRuntimeConfigurationRows(managedClientProofs, evaluatedRuntimeContexts);
+    const installedLateOnContract = activeManagedRuntime?.status === "active"
+        ? resolveInstalledPackageLateOnContract(activeManagedRuntime.mcpPackageRoot)
+        : null;
+    const evaluatedRuntimeContexts = appendRuntimeConfigurationChecks(
+        checks,
+        nextSteps,
+        runtimeContexts,
+        installedLateOnContract,
+    );
+    const runtimeConfigurations = buildRuntimeConfigurationRows(
+        managedClientProofs,
+        evaluatedRuntimeContexts,
+        installedLateOnContract,
+    );
 
     if (
         evaluatedRuntimeContexts.some((context) => selectedVectorStore(context.environment) === "LanceDB")

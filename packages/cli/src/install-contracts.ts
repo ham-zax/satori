@@ -226,6 +226,7 @@ export interface ManagedRerankerResult {
     runtime: InstallRuntime;
     /** Null only when the launcher leaves provider selection to the runtime environment. */
     reranker: InstallReranker | null;
+    profile?: string | null;
     model: string | null;
     network: "local" | "remote";
     modelPath: string | null;

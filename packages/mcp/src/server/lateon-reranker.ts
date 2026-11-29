@@ -10,6 +10,7 @@ import type {
     RerankOptions,
     RerankResult,
 } from "@satori-code/core";
+import { SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION } from "@satori-code/core/runtime-contract";
 import { serializeCanonicalJson } from "../core/canonical-json.js";
 import {
     resolveHostLateOnExecutionPlan,
@@ -67,6 +68,7 @@ type QueuedRerank = {
     reject: (error: Error) => void;
     signal?: AbortSignal;
     abortListener?: () => void;
+    cancelled?: boolean;
     executionStartedAt?: number;
     workerRequestId?: number;
     cancelGraceTimer?: NodeJS.Timeout;
@@ -143,7 +145,7 @@ export function loadLateOnRuntimeProfile(
     }
     if (
         parsed.profileId !== LATEON_RUNTIME_PROFILE_IDS.contextV7D24
-        || parsed.identity?.projectionVersion !== "search_rerank_document_v6"
+        || parsed.identity?.projectionVersion !== SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION
         || !/^[a-f0-9]{64}$/.test(parsed.identity?.projectionSha256 ?? "")
         || parsed.identity?.queryProjectionVersion !== "search_rerank_query_v2"
         || parsed.qualificationStatus !== "owner_activated_not_held_out"
@@ -472,6 +474,12 @@ export class LateOnReranker implements Reranker {
                 }
                 await this.waitUntilReadyOrCancelled(signal);
             }
+            if (this.closed || signal?.aborted) {
+                throw operationalError(
+                    "lateon_cancelled",
+                    this.closed ? "LateOn reranker is closed." : "LateOn rerank was cancelled.",
+                );
+            }
             if (this.active && this.queue.length >= LATEON_MAXIMUM_QUEUED_REQUESTS) {
                 throw operationalError(
                     "lateon_not_ready",
@@ -666,12 +674,22 @@ export class LateOnReranker implements Reranker {
         let task!: Promise<void>;
         task = (async () => {
             try {
-                const results = await this.rerankOnce(request);
-                if (!request.signal?.aborted) {
-                    request.resolve(results);
+                const outcome = await this.rerankOnce(request);
+                if (request.signal?.aborted || request.cancelled) {
+                    request.reject(operationalError("lateon_cancelled", "LateOn rerank was cancelled."));
+                } else if (outcome.ok) {
+                    this.reportExecutionDiagnostics(request, outcome.diagnostics);
+                    request.resolve(outcome.results);
+                } else {
+                    if (outcome.diagnostics) {
+                        this.reportExecutionDiagnostics(request, outcome.diagnostics);
+                    }
+                    request.reject(outcome.error);
                 }
             } catch (error) {
-                if (!request.signal?.aborted) {
+                if (request.signal?.aborted || request.cancelled) {
+                    request.reject(operationalError("lateon_cancelled", "LateOn rerank was cancelled."));
+                } else {
                     request.reject(error instanceof Error ? error : new Error(String(error)));
                 }
             } finally {
@@ -687,6 +705,7 @@ export class LateOnReranker implements Reranker {
     }
 
     private cancelRequest(request: QueuedRerank): void {
+        request.cancelled = true;
         const cancellation = operationalError(
             "lateon_cancelled",
             "LateOn rerank was cancelled.",
@@ -767,7 +786,12 @@ export class LateOnReranker implements Reranker {
         }
     }
 
-    private async rerankOnce(request: QueuedRerank): Promise<RerankResult[]> {
+    private async rerankOnce(
+        request: QueuedRerank,
+    ): Promise<
+        | { ok: true; results: RerankResult[]; diagnostics: RerankExecutionDiagnostics }
+        | { ok: false; error: LateOnOperationalError; diagnostics?: RerankExecutionDiagnostics }
+    > {
         if (request.signal?.aborted) {
             throw operationalError("lateon_cancelled", "LateOn rerank was cancelled.");
         }
@@ -825,23 +849,27 @@ export class LateOnReranker implements Reranker {
         try {
             const response = await Promise.race([operation, deadline]);
             const results = this.validateResponse(response, requestId, request.documents.length);
-            this.reportExecutionDiagnostics(request, {
-                attempts: 1,
-                retries: 0,
-                timeouts: 0,
-                queueWaitMs,
-                effectiveScoreDeadlineMs: timeoutMilliseconds,
-                observedWallMs: Date.now() - executionStartedAt,
-            });
-            return results;
+            return {
+                ok: true,
+                results,
+                diagnostics: {
+                    attempts: 1,
+                    retries: 0,
+                    timeouts: 0,
+                    queueWaitMs,
+                    effectiveScoreDeadlineMs: timeoutMilliseconds,
+                    observedWallMs: Date.now() - executionStartedAt,
+                },
+            };
         } catch (error) {
             if (terminationAfterTimeout) await terminationAfterTimeout;
             const classified = error instanceof LateOnOperationalError
                 ? error
                 : operationalError("lateon_invalid_output", "LateOn emitted invalid output.", error);
-            if (classified.reason !== "lateon_cancelled") {
-                const observedWallMs = Date.now() - executionStartedAt;
-                this.reportExecutionDiagnostics(request, {
+            const observedWallMs = Date.now() - executionStartedAt;
+            const diagnostics: RerankExecutionDiagnostics | undefined = classified.reason === "lateon_cancelled"
+                ? undefined
+                : {
                     attempts: 1,
                     retries: 0,
                     timeouts: classified.reason === "lateon_execution_timeout" ? 1 : 0,
@@ -851,15 +879,14 @@ export class LateOnReranker implements Reranker {
                     ...(classified.reason === "lateon_execution_timeout"
                         ? { deadlineLatenessMs: Math.max(0, observedWallMs - timeoutMilliseconds) }
                         : {}),
-                });
-            }
+                };
             if (
                 classified.reason === "lateon_invalid_output"
                 || classified.reason === "lateon_worker_failure"
             ) {
                 await this.stopWorker(classified, true);
             }
-            throw classified;
+            return { ok: false, error: classified, ...(diagnostics ? { diagnostics } : {}) };
         } finally {
             if (timeout) clearTimeout(timeout);
             if (request.cancelGraceTimer) {

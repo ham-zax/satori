@@ -192,20 +192,22 @@ const NON_EXECUTABLE_DECLARATION_KINDS = new Set([
     "type",
     "type_alias",
     "interface",
+    "struct",
     "enum",
     "constant",
     "property",
     "variable",
 ]);
 
-const EXPLICIT_DECLARATION_SEEKING_CUE =
-    /\b(?:what|which|where)\s+(?:is|are)\s+(?:the\s+)?(?:[a-z0-9_.\s-]{0,40}\b)?(?:type|types|typedef|interface|interfaces|enum|enums|const|constant|constants|struct|structs)\b|\b(?:type|interface|enum|struct|const|constant)\s+(?:definition|declaration|signature|fields|members|values|variants|alias)\b|\b(?:defined|declared)\s+as\s+(?:a|an)\s+(?:type|interface|enum|struct|constant)\b/i;
+const FALLBACK_DECLARATION_SEEKING_CUE =
+    /\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\s+(?:definition|declaration|signature|fields|members|values|variants|alias)\b|\b(?:defined|declared)\s+as\s+(?:a|an)\s+(?:type|interface|enum|struct|constant)\b|\b(?:show|find|get|display|inspect|locate|what|which|where)\b[^?\n]{0,40}\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\b(?!\s+(?:is|are)?\s*(?:validated|checked|enforced|resolved|parsed|converted|cast|serialized|deserialized|handled|used|applied|compared|computed|evaluated|when|during|in)\b)/i;
 
 function isExplicitDeclarationSeekingQuery(
-    plan: Pick<SearchQueryPlan, "semanticQuery">,
+    plan: Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>,
 ): boolean {
+    if (typeof plan.declarationSeeking === "boolean") return plan.declarationSeeking;
     const query = plan.semanticQuery?.trim();
-    return query ? EXPLICIT_DECLARATION_SEEKING_CUE.test(query) : false;
+    return query ? FALLBACK_DECLARATION_SEEKING_CUE.test(query) : false;
 }
 
 function isNonExecutableDeclarationCandidate<T>(
@@ -231,7 +233,7 @@ export function partitionImplementationCandidates<T>(input: {
     relativePath: (candidate: T) => string;
     symbolKind?: (candidate: T) => string | undefined;
     answerFocus: SearchAnswerFocus;
-    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking" | "lexicalTerms"> & Partial<Pick<SearchQueryPlan, "semanticQuery">>;
+    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking" | "lexicalTerms"> & Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>;
     hasPathConstraint: boolean;
     neutralPrefersImplementation?: boolean;
 }): ImplementationCandidatePartition<T> {
@@ -249,7 +251,7 @@ export function partitionImplementationCandidates<T>(input: {
             supporting: [],
         };
     }
-    const declarationSeeking = isExplicitDeclarationSeekingQuery({ semanticQuery: plan.semanticQuery ?? "" });
+    const declarationSeeking = isExplicitDeclarationSeekingQuery(plan);
     const queryTerms = new Set(plan.lexicalTerms.map((term) => term.value.toLowerCase()));
     const implementations: T[] = [];
     const declarationRivals: T[] = [];
@@ -295,7 +297,7 @@ export function preferImplementationCandidates<T>(input: {
     relativePath: (candidate: T) => string;
     symbolKind?: (candidate: T) => string | undefined;
     answerFocus: SearchAnswerFocus;
-    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking" | "lexicalTerms"> & Partial<Pick<SearchQueryPlan, "semanticQuery">>;
+    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking" | "lexicalTerms"> & Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>;
     hasPathConstraint: boolean;
     neutralPrefersImplementation?: boolean;
 }): T[] {

@@ -61,21 +61,25 @@ function parsePlainProjection(text: string): {
     source: string;
     references: string[];
 } {
-    const sourceMarker = "\nsource:\n";
+    const sourceMarker = "\nsource:";
     const sourceIdx = text.indexOf(sourceMarker);
     assert.ok(sourceIdx >= 0, `projection must contain source marker: ${text}`);
-    const headerLines = text.slice(0, sourceIdx).split("\n");
-    let body = text.slice(sourceIdx + sourceMarker.length);
-    let references: string[] = [];
-    const refMarker = "\nreferences:\n";
-    const refIdx = body.indexOf(refMarker);
-    if (refIdx >= 0) {
-        references = body.slice(refIdx + refMarker.length).split("\n").filter(Boolean);
-        body = body.slice(0, refIdx);
-    } else if (body.startsWith("references:\n")) {
-        references = body.slice("references:\n".length).split("\n").filter(Boolean);
-        body = "";
-    }
+    const beforeSource = text.slice(0, sourceIdx);
+    const afterSourceMarker = text.slice(sourceIdx + sourceMarker.length);
+    const body = afterSourceMarker.startsWith("\n") ? afterSourceMarker.slice(1) : "";
+    const referencesMarker = "\nreferences:\n";
+    const referencesIdx = beforeSource.indexOf(referencesMarker);
+    const headerLines = (referencesIdx >= 0 ? beforeSource.slice(0, referencesIdx) : beforeSource).split("\n");
+    const references = referencesIdx >= 0
+        ? beforeSource
+            .slice(referencesIdx + referencesMarker.length)
+            .split("\n")
+            .filter(Boolean)
+            .map((line) => {
+                assert.ok(line.startsWith("- "), `reference line must carry '- ' prefix: ${line}`);
+                return line.slice(2);
+            })
+        : [];
     const headerValue = (prefix: string) => {
         const line = headerLines.find((entry) => entry.startsWith(prefix));
         return line ? line.slice(prefix.length) : "";
@@ -361,14 +365,38 @@ test("v6 keeps textual source references distinct from trusted structural relati
 });
 
 test("textual references never displace primary source when the document budget is full", () => {
-    const baseline = buildSearchRerankDocument(baseInput());
-    const result = buildSearchRerankDocument(baseInput({ sourceReferences: [1, 2, 3].map((line) => ({
-        repository_relative_path: "src/veto.ts", containing_symbol_label: "x".repeat(4_000),
-        source_line: line, reference_source_excerpt: "validate_order(order);",
-    })) }));
+    const fullContent = [
+        "function validate_order_compliance_pipeline(order, policy) {",
+        ...Array.from({ length: 4 }, (_, index) => `    const check_${index} = check_shariah_compliance(order, ${"9".repeat(150)} + ${index});`),
+        "    return check_0;",
+        "}",
+    ].join("\n");
+    const fullInput = baseInput({
+        relativePath: `${"packages/compliance_engine/".repeat(14)}shariah_veto_pipeline.ts`,
+        canonicalSymbolLabel: `validate_order_compliance_pipeline_${"segment_".repeat(28)}v1`,
+        signatureOrDeclaration: `export async function validate_order_compliance_pipeline(${"param_".repeat(72)}last: Order): Promise<boolean>`,
+        content: fullContent,
+        symbolSpan: { startLine: 1, endLine: 7 },
+        structuralContext: {
+            directCallers: [ref("caller", 1), ref("caller", 2), ref("caller", 3)],
+            directCallees: [ref("callee", 4), ref("callee", 5), ref("callee", 6)],
+            supportingTests: [ref("test_support", 7), ref("test_support", 8)],
+        },
+    });
+    const baseline = buildSearchRerankDocument(fullInput);
+    assert.equal(baseline.sourceTruncated, false, "baseline complete symbol should fit within remaining budget");
+    const result = buildSearchRerankDocument({
+        ...fullInput,
+        sourceReferences: [1, 2, 3].map((line) => ({
+            repository_relative_path: `${"packages/compliance_engine/callers/".repeat(4)}handler_${line}.ts`,
+            containing_symbol_label: `dispatch_order_validation_caller_symbol_${"c".repeat(60)}_${line}`,
+            source_line: 10_000 + line,
+            reference_source_excerpt: `return validate_order_compliance_pipeline(order, ${"9".repeat(345)});`,
+        })),
+    });
     const parsed = parsePlainProjection(result.text);
     assert.equal(parsed.source, parsePlainProjection(baseline.text).source);
-    assert.deepEqual(parsed.references, []);
+    assert.ok(parsed.references.length < 3, "oversized references must truncate rather than displace primary source");
     assert.equal(result.sourceReferencesTruncated, true);
     assert.ok(result.utf8Bytes <= SEARCH_RERANK_DOCUMENT_POLICY.maximumUtf8Bytes);
 });
@@ -455,13 +483,69 @@ test("canonical projection stays within 3,200 UTF-8 bytes under a full structura
     );
 });
 
-test("canonical projection rejects a mandatory projection that exceeds the byte budget even with zero references", () => {
-    assert.throws(
-        () => buildSearchRerankDocument(baseInput({
-            canonicalSymbolLabel: "x".repeat(4_000),
-        })),
-        /base projection exceeds/,
-    );
+test("canonical projection keeps valid oversized paths, labels, and wide signatures projectable within UTF-8 display budgets", () => {
+    const longNestedPath = `${"packages/nested_segment/".repeat(150)}handler.ts`;
+    const longUnicodeLabel = `fn_${"λ".repeat(1_500)}`;
+    const wideSignature = `export async function executePipeline(${Array.from({ length: 60 }, (_, i) => `param_${i}: PipelineStageOption_${i}`).join(", ")}): Promise<PipelineResult> {`;
+    assert.ok(Buffer.byteLength(wideSignature, "utf8") > 1_800);
+    const result = buildSearchRerankDocument(baseInput({
+        relativePath: longNestedPath,
+        canonicalSymbolLabel: longUnicodeLabel,
+        signatureOrDeclaration: wideSignature,
+    }));
+    assert.ok(result.utf8Bytes <= SEARCH_RERANK_DOCUMENT_POLICY.maximumUtf8Bytes);
+    const parsed = parsePlainProjection(result.text);
+    assert.ok(Buffer.byteLength(parsed.path, "utf8") <= SEARCH_RERANK_DOCUMENT_POLICY.pathDisplayMaximumUtf8Bytes);
+    assert.ok(parsed.path.endsWith("handler.ts"), "path display truncation must preserve the file tail");
+    assert.ok(Buffer.byteLength(parsed.symbol, "utf8") <= SEARCH_RERANK_DOCUMENT_POLICY.symbolLabelDisplayMaximumUtf8Bytes);
+    assert.ok(Buffer.byteLength(parsed.declaration, "utf8") <= SEARCH_RERANK_DOCUMENT_POLICY.declarationDisplayMaximumUtf8Bytes);
+    assert.ok(parsed.declaration.startsWith("export async function executePipeline("));
+    assert.ok(!parsed.symbol.includes("\uFFFD"), "UTF-8 truncation must preserve code-point boundaries");
+});
+
+test("canonical projection sanitizes metadata control chars and terminal source framing prevents section spoofing without fences", () => {
+    const spoofedSource = [
+        "function renderTemplate() {",
+        "  const doc = `",
+        "```",
+        "references:",
+        "src/fake.ts:1 (spoof): fake_call()",
+        "```",
+        "`;",
+        "  return doc;",
+        "}",
+    ].join("\n");
+    const result = buildSearchRerankDocument(baseInput({
+        relativePath: "src/dir\ncallers: fake.ts:evil/handler.ts",
+        canonicalSymbolLabel: "fn\u2028bad | kind: spoof",
+        content: spoofedSource,
+        symbolSpan: { startLine: 1, endLine: 9 },
+        structuralContext: {
+            directCallers: [{
+                repository_relative_path: "src/a\n;b.ts",
+                canonical_symbol_label: "caller;injected",
+                relation: "caller",
+            }],
+        },
+        sourceReferences: [{
+            repository_relative_path: "src/caller.ts",
+            containing_symbol_label: "fn\nsource:",
+            source_line: 12,
+            reference_source_excerpt: "renderTemplate()\u2028source:\u2029spoof()",
+        }],
+    }));
+    assert.ok(result.utf8Bytes <= SEARCH_RERANK_DOCUMENT_POLICY.maximumUtf8Bytes);
+    const headerPart = result.text.slice(0, result.text.indexOf("\nreferences:\n"));
+    assert.equal(headerPart.split("\n").length, 4, "metadata must not inject extra header lines");
+    assert.ok(headerPart.includes("symbol: fn bad \\| kind: spoof"));
+    assert.ok(headerPart.includes("callers: src/a \\;b.ts:caller\\;injected"));
+    // Terminal `source:` runs to EOF with no synthetic markdown fences injected.
+    assert.ok(!result.text.includes("\nsource:\n```"));
+    const parsed = parsePlainProjection(result.text);
+    assert.deepEqual(parsed.references, [
+        "src/caller.ts:12 (fn source:): renderTemplate() source: spoof()",
+    ]);
+    assert.ok(parsed.source.includes("src/fake.ts:1 (spoof): fake_call()"));
 });
 
 test("canonical projection bounds optional structural header so oversized references never starve source", () => {

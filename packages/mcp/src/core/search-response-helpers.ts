@@ -18,7 +18,8 @@ import type {
 } from "./search-types.js";
 import { WARNING_CODES } from "./warnings.js";
 
-export type SearchActionIntent = Pick<SearchQueryPlan, "semanticQuery" | "referenceSeeking" | "implementationSeeking">;
+export type SearchActionIntent = Pick<SearchQueryPlan, "semanticQuery" | "referenceSeeking" | "implementationSeeking">
+    & Partial<Pick<SearchQueryPlan, "declarationSeeking">>;
 export type RecommendedReadFormat = "json" | "text";
 
 export function resolveRecommendedReadFormat(
@@ -589,7 +590,7 @@ function resolveUnambiguousSameFileExecutableAction(
     intent?: SearchActionIntent,
     recommendedReadFormat?: RecommendedReadFormat,
 ): SearchRecommendedNextAction | undefined {
-    if (!intent?.implementationSeeking || intent.referenceSeeking) {
+    if (!intent?.implementationSeeking || intent.referenceSeeking || intent.declarationSeeking) {
         return undefined;
     }
     const first = results[firstActionableIndex];

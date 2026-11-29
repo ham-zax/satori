@@ -6,7 +6,9 @@ import { satoriCliCommand } from "./cli-command.js";
 import type { RerankerOperation } from "./args.js";
 import { RERANKER_PROVIDERS, type InstallReranker } from "./reranker-providers.js";
 import type { InstallCommandOptions, ManagedRerankerResult } from "./install-contracts.js";
+import { LATEON_ACTIVATION_POLICY, LATEON_PROFILE_ID } from "./local-runtime-contract.js";
 import { resolveDefaultLateOnModelDirectory } from "./lateon-model-store.js";
+import { resolveInstalledPackageLateOnContract } from "./runtime-selection.js";
 import { managedRuntimeClosureMatches } from "./managed-runtime-closure.js";
 import { acquireManagedRuntimeMutationLock } from "./managed-runtime-store.js";
 import { resolveVoyageApiKey, type VoyageKeyInteraction } from "./voyage-api-key.js";
@@ -43,6 +45,11 @@ function describe(
     installed: InstalledManagedRuntime,
 ): Omit<ManagedRerankerResult, "operation" | "status" | "purgedModelPath" | "restartRequired"> {
     const reranker = launcherReranker(installed);
+    const profile = reranker === "lateon"
+        ? installed.managedEnv.SATORI_LATEON_PROFILE?.trim()
+            || resolveInstalledPackageLateOnContract(installed.mcpPackageRoot)?.profileId
+            || null
+        : null;
     const modelPath = reranker === "lateon"
         ? installed.managedEnv.SATORI_LATEON_MODEL_PATH ?? null
         : null;
@@ -52,6 +59,7 @@ function describe(
         action: "reranker",
         runtime,
         reranker,
+        ...(profile ? { profile } : {}),
         model: reranker === "voyage" ? launcherModel(installed) : null,
         network: reranker ? RERANKER_PROVIDERS[reranker].network : runtime === "voyage" ? "remote" : "local",
         modelPath,
@@ -108,6 +116,19 @@ export async function executeManagedRerankerCommand(
         }
         env = { ...env, [RERANKER_PROVIDERS.voyage.keyEnv]: apiKey };
     }
+    const installedContract = resolveInstalledPackageLateOnContract(installed.mcpPackageRoot);
+    if (
+        desired === "lateon"
+        && !options.lateOnAuthorityLoader
+        && installedContract
+        && installedContract.profileId !== LATEON_PROFILE_ID
+    ) {
+        throw new CliError(
+            "E_USAGE",
+            `Installed MCP runtime @satori-code/mcp@${installed.mcpVersion} uses ${installedContract.profileId} and does not include LateOn D24 (${LATEON_PROFILE_ID}). Run \`${satoriCliCommand("upgrade")}\` first.`,
+            2,
+        );
+    }
     const selection = upgradeRuntimeSelection(
         homeDir,
         installed.managedEnv,
@@ -119,8 +140,14 @@ export async function executeManagedRerankerCommand(
     );
     const currentModel = launcherModel(installed);
     const selectedModel = desired === "voyage" ? selection.rerankerModel ?? RERANKER_PROVIDERS.voyage.defaultModel : null;
+    const launcherLateOnContractCurrent = desired !== "lateon"
+        || (
+            installed.managedEnv.SATORI_LATEON_PROFILE?.trim() === LATEON_PROFILE_ID
+            && installed.managedEnv.SATORI_LATEON_ACTIVATION_POLICY?.trim() === LATEON_ACTIVATION_POLICY
+        );
     const unchanged = launcherReranker(installed) === desired
         && currentModel === selectedModel
+        && launcherLateOnContractCurrent
         && managedRuntimeClosureMatches(installed.runtimeRoot, managedRuntimeClosureFor(selection, options));
     if (!unchanged) {
         await activateManagedRuntimeSelection({
@@ -187,6 +214,7 @@ export function formatRerankerText(result: ManagedRerankerResult, showSwitchComm
                 ? "Satori reranker switch cancelled"
                 : "Satori reranker";
     const lines = [heading, "", `Reranker: ${state}`];
+    if (result.profile) lines.push(`Profile: ${result.profile}`);
     if (result.model) lines.push(`Model: ${result.model}`);
     else if (result.modelPath) lines.push(`Model: ${result.modelPath}`);
     if (result.reranker === "voyage" && result.network === "remote") {

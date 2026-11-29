@@ -58,7 +58,7 @@ import {
     type InstallPreflightDependencies,
 } from "./install-preflight.js";
 import { assertFileContentUnchanged, readTextIfExists } from "./client-config-mutations.js";
-import { LATEON_ACTIVATION_POLICY } from "./local-runtime-contract.js";
+import { LATEON_ACTIVATION_POLICY, LATEON_PROFILE_ID } from "./local-runtime-contract.js";
 import {
     managedRuntimeClosureMatches,
     type ManagedRuntimeClosure,
@@ -160,6 +160,7 @@ export interface InstalledManagedRuntime {
     launcherContent: string;
     managedEnv: Readonly<Record<string, string>>;
     runtimeRoot: string;
+    mcpPackageRoot: string;
     mcpVersion: string;
     coreVersion: string;
 }
@@ -235,6 +236,7 @@ export function readInstalledManagedRuntime(homeDir: string, missingMessage: str
         launcherContent,
         managedEnv: descriptor.managedEnv,
         runtimeRoot,
+        mcpPackageRoot: mcpIdentity.packageRoot,
         mcpVersion: mcpIdentity.version,
         coreVersion: coreIdentity.version,
     };
@@ -454,9 +456,15 @@ export async function executeManagedRuntimeUpgrade(
         packageSpecifier: target.mcpPackageSpecifier,
         configuredClients,
     } as const;
+    const launcherLateOnProfileMatches = selection.reranker !== "lateon"
+        || (
+            installed.managedEnv.SATORI_LATEON_PROFILE?.trim() === LATEON_PROFILE_ID
+            && installed.managedEnv.SATORI_LATEON_ACTIVATION_POLICY?.trim() === LATEON_ACTIVATION_POLICY
+        );
     if (
         mcpComparison === 0
         && fromCoreVersion === target.coreVersion
+        && launcherLateOnProfileMatches
         && managedRuntimeClosureMatches(installed.runtimeRoot, managedRuntimeClosureFor(selection, options))
     ) {
         const releaseRuntimeMutationLock = acquireManagedRuntimeMutationLock({ homeDir });

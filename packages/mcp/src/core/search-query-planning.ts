@@ -641,7 +641,12 @@ export function buildSearchQueryPlan(
     );
     const testSeeking = rawTestSeeking
         && !entrypointIntent.kinds.includes("development_execution");
-    const documentationSeeking = /\b(doc|docs|documentation|documented|readme|guide|manual)\b/.test(normalizedQuery);
+    const documentationSeeking = /\b(doc|docs|documentation|documented|explained|readme|guide|manual)\b/.test(normalizedQuery);
+    const declarationSeeking = !testSeeking && !documentationSeeking && (
+        /\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\s+(?:definition|declaration|signature|fields|members|values|variants|alias)\b/.test(normalizedQuery)
+        || /\b(?:defined|declared)\s+as\s+(?:a|an)\s+(?:type|interface|enum|struct|constant)\b/.test(normalizedQuery)
+        || /\b(?:show|find|get|display|inspect|locate|what|which|where)\b[^?\n]{0,40}\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\b(?!\s+(?:is|are)?\s*(?:validated|checked|enforced|resolved|parsed|converted|cast|serialized|deserialized|handled|used|applied|compared|computed|evaluated|when|during|in)\b)/.test(normalizedQuery)
+    );
     const writerSeeking = /\b(writes?|writing|written|updates?|updated|updating|creates?|created|creating|generates?|generated|generating|emits?|emitted|emitting|persists?|persisted|persisting|configures?|configured|configuring|installs?|installed|installing)\b/.test(normalizedQuery);
     const implementationCue = /\b(implement|implements|implemented|implementation|owner|owning|built|build|builds|builder|construct|constructed|create|creates|created|install|installs|installed|emit|emits|emitted|producer|produces|normalize|normalizes|normalized|cap|caps|capped|script|scripts|check|checks|checked|wire|wired|assemble|assembles|assembled|decide|decides|decided|deciding|freshness|reconcile|reconciles|reconciled|reconciliation|control)\b/.test(normalizedQuery);
     const behavioralHowCue = /\bhow\s+(?:does|do|is|are)\b[^\n?]*\b(?:send|sends|sending|reject|rejects|rejecting|drop|drops|dropping|cancel|cancels|cancelling|queue|queues|queuing|dispatch|dispatches|dispatching|route|routes|routing|handle|handles|handling|block|blocks|blocking|prevent|prevents|preventing|validate|validates|validating|gate|gates|gating|control|controls|controlling|decide|decides|deciding|determine|determines|determining|select|selects|selecting|choose|chooses|choosing)\b/.test(normalizedQuery);
@@ -725,6 +730,7 @@ export function buildSearchQueryPlan(
         referenceSeeking,
         testSeeking,
         documentationSeeking,
+        declarationSeeking,
         implementationSeeking,
         behavioralOwnerSeeking,
         writerSeeking,

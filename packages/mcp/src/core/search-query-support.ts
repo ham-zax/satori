@@ -293,7 +293,7 @@ export class SearchQuerySupport {
     public isExactSearchPathFilter(pattern: string): boolean {
         return !/[!*?[\]{}]/.test(pattern) && !pattern.endsWith('/');
     }
-    private buildActiveIgnoreMatcher(codebaseRoot: string): ((relativePath: string) => boolean) | undefined {
+    public buildActiveIgnoreMatcher(codebaseRoot: string): ((relativePath: string) => boolean) | undefined {
         const patterns = this.getContextActiveIgnorePatterns(codebaseRoot);
         if (!Array.isArray(patterns) || patterns.length === 0) {
             return undefined;

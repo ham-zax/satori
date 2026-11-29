@@ -7,7 +7,7 @@
     "revision": "07ef20f406c86badca122464808f4cac2f6e4b25",
     "license": "Apache-2.0",
     "projectionVersion": "search_rerank_document_v6",
-    "projectionSha256": "1df869d104dafeef17b7ad20c58310d2e4510fdfd4922a192b96ca3bb9347ee4",
+    "projectionSha256": "fe2e6bbe05a2dfffc9aed63ed40288d384907ac61f6ed448991dbd1de502a826",
     "queryProjectionVersion": "search_rerank_query_v2"
   },
   "artifacts": [

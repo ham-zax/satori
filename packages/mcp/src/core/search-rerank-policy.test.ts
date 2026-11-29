@@ -397,3 +397,45 @@ test("preferred reservation prioritizes distinct preferred families before dupli
     assert.ok(ids.includes("pref-c-1"));
     assert.equal(ids.includes("pref-a-2"), false);
 });
+
+test("preferred reservation overlapping primary owners preserves full 24-owner diversity at D24", () => {
+    const primary = Array.from({ length: 24 }, (_, index) => candidate({
+        id: `primary-${index}`,
+        ownerInstanceId: `owner-${index}`,
+        startLine: 10,
+    }));
+    const preferredWholeSymbols = Array.from({ length: 12 }, (_, index) => candidate({
+        id: `preferred-${index}`,
+        ownerInstanceId: `owner-${index}`,
+        startLine: 1,
+    }));
+    const selection = selectRerankCandidates({
+        candidates: [...primary, ...preferredWholeSymbols],
+        preferredCandidates: preferredWholeSymbols,
+        providerMaximumDocuments: 24,
+    });
+    assert.equal(selection.selected.length, 24);
+    const distinctOwners = new Set(selection.selected.map((row) => row.result.ownerSymbolInstanceId));
+    assert.equal(distinctOwners.size, 24, "owners 12..23 must not be crowded out by duplicate preferred chunks");
+});
+
+test("preferred reservation does not reserve overflow duplicates of one family ahead of distinct owners", () => {
+    const primary = Array.from({ length: 24 }, (_, index) => candidate({
+        id: `primary-${index}`,
+        ownerInstanceId: `owner-${index}`,
+        startLine: 10,
+    }));
+    const singleFamilyPreferred = Array.from({ length: 12 }, (_, index) => candidate({
+        id: `pref-dup-${index}`,
+        ownerInstanceId: "owner-0",
+        startLine: 100 + index * 10,
+    }));
+    const selection = selectRerankCandidates({
+        candidates: [...primary, ...singleFamilyPreferred],
+        preferredCandidates: singleFamilyPreferred,
+        providerMaximumDocuments: 24,
+    });
+    assert.equal(selection.selected.length, 24);
+    const distinctOwners = new Set(selection.selected.map((row) => row.result.ownerSymbolInstanceId));
+    assert.equal(distinctOwners.size, 24, "duplicate preferred chunks of owner-0 must not consume distinct family slots");
+});

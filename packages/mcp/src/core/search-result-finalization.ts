@@ -699,6 +699,7 @@ export async function finalizeSearchResults(
         implementationSeeking: input.answerFocus !== undefined
             ? input.answerFocus === "implementation"
             : input.queryPlan.implementationSeeking,
+        declarationSeeking: input.queryPlan.declarationSeeking,
     };
 
     const disclosureProjection = projectGroupedDisclosure({

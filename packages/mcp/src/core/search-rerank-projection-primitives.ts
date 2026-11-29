@@ -182,6 +182,15 @@ export function firstStructuralDeclaration(
             const standaloneAttributes = /^(?:@[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*(?:\([^()]*\))?\s*)+$/u;
             return candidates.find((line) => !standaloneAttributes.test(line)) ?? "";
         }
+        // Python decorated definitions start their symbol span on the leading
+        // decorator line(s). Require an explicit `def`/`class` anchor for
+        // callable/class owners so decorators are never labeled as declarations.
+        if (
+            (normalizedLanguage === "python" || /\.pyi?$/u.test(normalizedPath))
+            && ["function", "method", "class"].includes(symbolKind.toLowerCase())
+        ) {
+            return candidates.find((line) => /^(?:async\s+)?(?:def|class)\b/u.test(line)) ?? "";
+        }
         return candidates[0] ?? "";
     }
     if (

@@ -30,7 +30,6 @@ import {
 } from "./search-rerank-document.js";
 import {
     firstStructuralDeclaration,
-    MAXIMUM_DECLARATION_UTF8_BYTES,
     sourceLines as splitSourceLines,
 } from "./search-rerank-projection-primitives.js";
 import {
@@ -275,6 +274,7 @@ interface PublicationBoundSourceEvidence {
     readonly relativeFile: string;
     readonly source: string;
     readonly sourceLines?: readonly string[];
+    readonly ownerHeaderLines?: readonly string[];
     readonly observedHash: string;
     readonly sourceStartLine: number;
     readonly owner?: SymbolRecord;
@@ -423,9 +423,44 @@ async function resolvePublicationBoundEvidence(input: {
             ) {
                 return { ok: false, reason: "source_unavailable" };
             }
+            let ownerHeaderLines: readonly string[] | undefined;
+            if (
+                owner
+                && owner.kind !== "file"
+                && owner.span.startLine < (startLine as number)
+                && owner.span.startLine >= 1
+            ) {
+                const headerEndLine = Math.min(
+                    owner.span.endLine,
+                    owner.span.startLine + OWNER_DECLARATION_HEADER_SCAN_LINES - 1,
+                );
+                try {
+                    const headerWindow = await readStableRootBoundFileWindow({
+                        canonicalRoot,
+                        relativePath: expectedFile,
+                        requestedLineRange: {
+                            startLine: owner.span.startLine,
+                            endLine: headerEndLine,
+                        },
+                        maxFileBytes: input.maxSourceBytes ?? READ_FILE_MAX_BYTES_DEFAULT,
+                        maxWindowBytes: RERANK_PROJECTION_WINDOW_MAX_BYTES,
+                    });
+                    if (
+                        headerWindow.normalizedRelativePath === expectedFile
+                        && headerWindow.rawByteSha256 === expectedHash
+                        && headerWindow.originalLineRange?.startLine === owner.span.startLine
+                    ) {
+                        ownerHeaderLines = splitSourceLines(headerWindow.utf8Window);
+                    }
+                } catch {
+                    // Leave ownerHeaderLines undefined; resolveCanonicalOwnerDeclaration
+                    // emits an explicit unavailable marker rather than guessing from body lines.
+                }
+            }
             evidence = {
                 relativeFile: window.normalizedRelativePath,
                 source: window.utf8Window,
+                ...(ownerHeaderLines ? { ownerHeaderLines } : {}),
                 observedHash: window.rawByteSha256,
                 sourceStartLine: originalLineRange.startLine,
                 ...(owner ? { owner } : {}),
@@ -476,6 +511,7 @@ function success(
 }
 
 const OWNER_DECLARATION_HEADER_SCAN_LINES = 16;
+export const UNAVAILABLE_OWNER_DECLARATION = "(declaration unavailable)" as const;
 
 function resolveCanonicalOwnerDeclaration(input: {
     owner: SymbolRecord | undefined;
@@ -487,32 +523,39 @@ function resolveCanonicalOwnerDeclaration(input: {
     if (!owner || owner.kind === "file") return undefined;
     if (
         !Number.isSafeInteger(result.startLine)
-        || owner.span.startLine >= (result.startLine as number)
+        || owner.span.startLine > (result.startLine as number)
     ) {
         return undefined;
     }
-    if (owner.span.startLine < evidence.sourceStartLine) return undefined;
-    const lines = evidence.sourceLines ?? splitSourceLines(evidence.source);
-    const localStartIndex = owner.span.startLine - evidence.sourceStartLine;
-    if (localStartIndex < 0 || localStartIndex >= lines.length) return undefined;
-    const ownerEndLocalIndex = Math.min(
-        lines.length - 1,
-        owner.span.endLine - evidence.sourceStartLine,
-        localStartIndex + OWNER_DECLARATION_HEADER_SCAN_LINES - 1,
-    );
-    if (ownerEndLocalIndex < localStartIndex) return undefined;
+    const language = owner.language || result.language || "";
+    let headerLines: readonly string[] | undefined;
+    if (evidence.ownerHeaderLines && evidence.ownerHeaderLines.length > 0) {
+        headerLines = evidence.ownerHeaderLines;
+    } else if (owner.span.startLine >= evidence.sourceStartLine) {
+        const lines = evidence.sourceLines ?? splitSourceLines(evidence.source);
+        const localStartIndex = owner.span.startLine - evidence.sourceStartLine;
+        if (localStartIndex >= 0 && localStartIndex < lines.length) {
+            const ownerEndLocalIndex = Math.min(
+                lines.length - 1,
+                owner.span.endLine - evidence.sourceStartLine,
+                localStartIndex + OWNER_DECLARATION_HEADER_SCAN_LINES - 1,
+            );
+            if (ownerEndLocalIndex >= localStartIndex) {
+                headerLines = lines.slice(localStartIndex, ownerEndLocalIndex + 1);
+            }
+        }
+    }
+    if (!headerLines) {
+        return UNAVAILABLE_OWNER_DECLARATION;
+    }
     const declaration = firstStructuralDeclaration(
-        lines.slice(localStartIndex, ownerEndLocalIndex + 1),
-        result.language ?? owner.language,
+        headerLines,
+        language,
         symbolKind,
         result.relativePath,
     ).trim();
-    if (
-        !declaration
-        || /[\r\n]/.test(declaration)
-        || Buffer.byteLength(declaration, "utf8") > MAXIMUM_DECLARATION_UTF8_BYTES
-    ) {
-        return undefined;
+    if (!declaration || /[\r\n]/.test(declaration)) {
+        return UNAVAILABLE_OWNER_DECLARATION;
     }
     return declaration;
 }

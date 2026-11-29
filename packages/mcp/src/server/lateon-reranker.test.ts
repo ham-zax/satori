@@ -595,7 +595,7 @@ test("LateOn context-v6 profile keeps query-v2 and document-v5 semantic projecti
     assert.equal(v5.identity.queryProjectionVersion, "search_rerank_query_v2");
     assert.equal(
         v5.identity.projectionSha256,
-        "1df869d104dafeef17b7ad20c58310d2e4510fdfd4922a192b96ca3bb9347ee4",
+        "fe2e6bbe05a2dfffc9aed63ed40288d384907ac61f6ed448991dbd1de502a826",
     );
 });
 
@@ -1104,6 +1104,89 @@ test("LateOn cooperative cancellation preserves the warm worker and immediately 
     await assertOperationalReason(active, "lateon_cancelled");
     assert.deepEqual(await queued, [{ index: 0, relevanceScore: 8 }]);
     assert.equal(readWorkerPids(pidLogPath).length, 1, "cooperative cancel must keep the same warm worker alive");
+});
+
+test("LateOn abort racing right at worker readiness settles immediately, releases accounting, and emits no post-cancel diagnostics", async (t) => {
+    const reranker = new LateOnReranker({
+        modelDirectory: "/unused/by/fake-worker",
+        profileId: LATEON_RUNTIME_PROFILE_IDS.contextV7D24,
+        workerPath: createFakeWorker(t, { readyDelayMilliseconds: 10 }),
+    });
+    t.after(() => reranker.close());
+
+    const controller = new AbortController();
+    let diagnosticsCalls = 0;
+    const internals = reranker as unknown as {
+        waitUntilReadyOrCancelled: (signal: AbortSignal | undefined) => Promise<void>;
+        activeRerankCalls: number;
+    };
+    const origWait = internals.waitUntilReadyOrCancelled.bind(reranker);
+    internals.waitUntilReadyOrCancelled = async (signal) => {
+        await origWait(signal);
+        controller.abort();
+    };
+
+    await assertOperationalReason(
+        reranker.rerank("slow:20", ["document"], {
+            signal: controller.signal,
+            onExecutionDiagnostics: () => { diagnosticsCalls += 1; },
+        } as Parameters<LateOnReranker["rerank"]>[2]),
+        "lateon_cancelled",
+    );
+    assert.equal(internals.activeRerankCalls, 0, "activeRerankCalls must decrement to 0 on readiness-handoff abort");
+    assert.equal(diagnosticsCalls, 0, "cancelled request must not emit completion diagnostics");
+    assert.deepEqual(await reranker.rerank("healthy", ["document"]), [{ index: 0, relevanceScore: 8 }]);
+});
+
+test("LateOn suppresses diagnostics when abort races at result handoff or during error worker retirement", async (t) => {
+    const reranker = new LateOnReranker({
+        modelDirectory: "/unused/by/fake-worker",
+        profileId: LATEON_RUNTIME_PROFILE_IDS.contextV7D24,
+        workerPath: createFakeWorker(t),
+    });
+    t.after(() => reranker.close());
+    await reranker.waitUntilReady();
+
+    // 1. Result-handoff abort: worker finishes scoring, abort fires before public settlement.
+    const resultController = new AbortController();
+    let resultDiagnostics = 0;
+    const internals = reranker as unknown as {
+        validateResponse: (...args: unknown[]) => unknown;
+        stopWorker: (error: Error, force?: boolean) => Promise<void>;
+    };
+    const origValidate = internals.validateResponse.bind(reranker);
+    internals.validateResponse = (...args: unknown[]) => {
+        const res = origValidate(...args);
+        resultController.abort();
+        return res;
+    };
+    await assertOperationalReason(
+        reranker.rerank("fast", ["doc-a"], {
+            signal: resultController.signal,
+            onExecutionDiagnostics: () => { resultDiagnostics += 1; },
+        } as Parameters<LateOnReranker["rerank"]>[2]),
+        "lateon_cancelled",
+    );
+    assert.equal(resultDiagnostics, 0, "result-handoff abort must emit zero diagnostics");
+    internals.validateResponse = origValidate;
+
+    // 2. Error-path abort: worker fails and stopWorker awaits retirement while caller aborts.
+    const errorController = new AbortController();
+    let errorDiagnostics = 0;
+    const origStop = internals.stopWorker.bind(reranker);
+    internals.stopWorker = async (err: Error, force?: boolean) => {
+        errorController.abort();
+        return origStop(err, force);
+    };
+    await assertOperationalReason(
+        reranker.rerank("malformed", ["doc-a", "doc-b"], {
+            signal: errorController.signal,
+            onExecutionDiagnostics: () => { errorDiagnostics += 1; },
+        } as Parameters<LateOnReranker["rerank"]>[2]),
+        "lateon_cancelled",
+    );
+    assert.equal(errorDiagnostics, 0, "error-path abort during worker retirement must emit zero diagnostics");
+    internals.stopWorker = origStop;
 });
 
 test("LateOn falls back to worker recycle when a hung worker ignores cooperative cancel", async (t) => {

@@ -2,6 +2,7 @@ import { SATORI_CLI_NPX_COMMAND, type DoctorCheck, type DoctorResult } from "./d
 import type { CliWriters } from "./format.js";
 import { sanitizeTerminalText } from "./terminal-sanitize.js";
 import { LATEON_PROFILE_ID } from "./local-runtime-contract.js";
+import { PREVIOUS_MANAGED_LATEON_PROFILE_ID } from "./runtime-selection.js";
 
 export interface DoctorTextOptions {
     verbose: boolean;
@@ -74,7 +75,9 @@ function runtimeConfigurationTable(result: DoctorResult, verbose: boolean): stri
         configuration.rerankerProvider === "lateon"
             ? configuration.rerankerProfile === LATEON_PROFILE_ID
                 ? "LateOn · Code-edge D24"
-                : "LateOn · profile unknown"
+                : configuration.rerankerProfile === PREVIOUS_MANAGED_LATEON_PROFILE_ID
+                    ? "LateOn · Code-edge D128"
+                    : "LateOn · profile unknown"
             : configuration.rerankerProvider === "voyage"
                 ? `Voyage / ${modelLabel(configuration.rerankerModel ?? null) ?? "—"}`
                 : configuration.rerankerProvider ?? "—",

@@ -77,18 +77,30 @@ export type CurrentSourceSpanMapping = {
     resolutionEvidence: CurrentSourceSpanResolutionEvidence;
 };
 
+export interface ReadCurrentSourceEvidenceOptions {
+    maxBytes?: number;
+    signal?: AbortSignal;
+    onBytesRead?: (bytes: number) => void;
+}
+
 export async function readCurrentSourceEvidence(
     codebaseRoot: string,
     relativeFile: string,
+    options?: ReadCurrentSourceEvidenceOptions,
 ): Promise<CurrentSourceEvidence | undefined> {
+    const maxInspectableBytes = options?.maxBytes === undefined
+        ? CURRENT_SOURCE_MAX_BYTES
+        : Math.min(CURRENT_SOURCE_MAX_BYTES, Math.max(0, Math.floor(options.maxBytes)));
     const prepared = await prepareInspectableSource({
         codebaseRoot,
         relativeFile,
-        maxInspectableBytes: CURRENT_SOURCE_MAX_BYTES,
+        maxInspectableBytes,
+        ...(options?.signal ? { signal: options.signal } : {}),
     });
     if (prepared.status !== "available") {
         return undefined;
     }
+    options?.onBytesRead?.(prepared.evidence.sourceByteLength);
     try {
         const finalized = await prepared.finalizer.finalize();
         if (finalized.status !== "available") return undefined;

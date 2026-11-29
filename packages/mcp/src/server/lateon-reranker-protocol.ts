@@ -1,6 +1,7 @@
 import {
     LATEON_ACTIVATION_POLICY,
     LATEON_PROFILE_ID,
+    SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION,
 } from "@satori-code/core/runtime-contract";
 
 export const LATEON_RUNTIME_PROFILE_IDS = Object.freeze({
@@ -27,7 +28,7 @@ type LateOnRuntimeProfileBase = Readonly<{
         repository: string;
         revision: string;
         license: "Apache-2.0";
-        projectionVersion: "search_rerank_document_v6";
+        projectionVersion: typeof SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION;
         projectionSha256?: string;
     }>;
     artifacts: readonly LateOnArtifactContract[];
@@ -60,7 +61,7 @@ export type LateOnRuntimeProfileV7 = LateOnRuntimeProfileBase & Readonly<{
     profileId: typeof LATEON_RUNTIME_PROFILE_IDS.contextV7D24;
     qualificationStatus: "owner_activated_not_held_out";
     identity: LateOnRuntimeProfileBase["identity"] & Readonly<{
-        projectionVersion: "search_rerank_document_v6";
+        projectionVersion: typeof SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION;
         projectionSha256: string;
         queryProjectionVersion: "search_rerank_query_v2";
     }>;

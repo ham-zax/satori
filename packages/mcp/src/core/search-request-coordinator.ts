@@ -138,6 +138,11 @@ import {
     type SearchRerankerBindingIdentity,
 } from "./search-result-set-identity.js";
 import {
+    classifyPathCategory,
+    shouldIncludeCategoryInScope,
+} from "./search-ranking-policy.js";
+import { candidateWithinRequestedSubdirectory } from "./search-requested-scope.js";
+import {
     SEARCH_RERANK_DOCUMENT_POLICY,
     resolveSearchRerankDocumentProjectionIdentity,
 } from "./search-rerank-document.js";
@@ -1840,11 +1845,45 @@ export class SearchRequestCoordinator {
                                 readinessDebug.operations,
                             ))
                             : undefined;
+                        const activeIgnoreMatcher = this.searchQuerySupport.buildActiveIgnoreMatcher(effectiveRoot);
+                        const suppressedDirtyPaths = initialDirtyFilesNotFreshened
+                            ? initialObservedChangedFilesState.files
+                            : undefined;
+                        const acceptsFile = (relativePath: string, language?: string): boolean => {
+                            const normalized = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+                            if (activeIgnoreMatcher?.(normalized)) return false;
+                            if (suppressedDirtyPaths?.has(normalized)) return false;
+                            if (!shouldIncludeCategoryInScope(input.scope, classifyPathCategory(normalized))) {
+                                return false;
+                            }
+                            if (!candidateWithinRequestedSubdirectory(normalized, requestedSubdirectory ?? null)) {
+                                return false;
+                            }
+                            if (parsedOperators.lang.length > 0) {
+                                const lang = typeof language === "string" ? language.toLowerCase() : "unknown";
+                                if (!parsedOperators.lang.includes(lang)) return false;
+                            }
+                            if (
+                                parsedOperators.path.length > 0
+                                && !this.searchQuerySupport.pathMatchesAnyPattern(normalized, parsedOperators.path)
+                            ) {
+                                return false;
+                            }
+                            if (
+                                parsedOperators.excludePath.length > 0
+                                && this.searchQuerySupport.pathMatchesAnyPattern(normalized, parsedOperators.excludePath)
+                            ) {
+                                return false;
+                            }
+                            return true;
+                        };
                         return supplementSearchFileSymbols({
                             candidates,
                             lexicalTerms: queryPlan.lexicalTerms,
                             registry: searchSymbolRegistry,
                             codebaseRoot: effectiveRoot,
+                            acceptsFile,
+                            ...(signal ? { signal } : {}),
                             ...(structuralContext?.preparedRelationships
                                 ? { preparedStructuralRelationships: structuralContext.preparedRelationships }
                                 : {}),

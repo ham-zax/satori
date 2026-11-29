@@ -304,16 +304,16 @@ test("grouped finalization unifies actionIntent with resolved answerFocus for ho
     };
 
     // "how does ..." has queryPlan.implementationSeeking=false, but answerFocus="implementation".
-    // Unifying actionIntent with answerFocus must promote the unambiguous same-file executable
-    // and emit preset="implementation" on both the top recommendation and resultSet actions.
+    // Unified single ranking authority orders the executable function ahead of the non-executable
+    // type on fallback too, and emits preset="implementation" on both top and resultSet actions.
     const howDoes = await runGroupedForQuery("how does polars compute a rolling mean");
     assert.equal(howDoes.queryPlan.implementationSeeking, false);
     assert.equal(howDoes.answerFocus, "implementation");
     assert.equal(howDoes.finalized.kind, "ok");
     if (howDoes.finalized.kind !== "ok") throw new Error("expected ok");
     const howDoesEnvelope = howDoes.finalized.envelope as SearchGroupedResponseEnvelope;
-    assert.equal(howDoesEnvelope.results[0]?.symbolKind, "type");
-    assert.equal(howDoesEnvelope.recommendedNextAction?.resultIndex, 1);
+    assert.equal(howDoesEnvelope.results[0]?.symbolKind, "function");
+    assert.equal(howDoesEnvelope.recommendedNextAction?.resultIndex, 0);
     assert.ok(howDoesEnvelope.recommendedNextAction && "open_symbol" in howDoesEnvelope.recommendedNextAction.args);
     const openExec = exactSymbolOpenRequestSchema.parse(howDoesEnvelope.recommendedNextAction.args.open_symbol);
     assert.equal(openExec.symbolId, "sym_fn");
@@ -330,9 +330,24 @@ test("grouped finalization unifies actionIntent with resolved answerFocus for ho
     assert.equal(manifest.finalized.kind, "ok");
     if (manifest.finalized.kind !== "ok") throw new Error("expected ok");
     const manifestEnvelope = manifest.finalized.envelope as SearchGroupedResponseEnvelope;
+    assert.equal(manifestEnvelope.results[0]?.symbolKind, "type");
     assert.equal(manifestEnvelope.recommendedNextAction?.resultIndex, 0);
     assert.ok(manifestEnvelope.recommendedNextAction && "open_symbol" in manifestEnvelope.recommendedNextAction.args);
     const openManifest = exactSymbolOpenRequestSchema.parse(manifestEnvelope.recommendedNextAction.args.open_symbol);
     assert.equal(openManifest.symbolId, "sym_struct");
     assert.equal(openManifest.context?.preset, "definition");
+
+    // Explicit declaration-seeking query ("where is the Parser type defined") has
+    // answerFocus="implementation" and declarationSeeking=true: must keep the type
+    // at rank 1 AND emit recommendedNextAction targeting sym_struct (no executable promotion).
+    const decl = await runGroupedForQuery("where is the Parser type defined");
+    assert.equal(decl.queryPlan.declarationSeeking, true);
+    assert.equal(decl.finalized.kind, "ok");
+    if (decl.finalized.kind !== "ok") throw new Error("expected ok");
+    const declEnvelope = decl.finalized.envelope as SearchGroupedResponseEnvelope;
+    assert.equal(declEnvelope.results[0]?.symbolKind, "type");
+    assert.equal(declEnvelope.recommendedNextAction?.resultIndex, 0);
+    assert.ok(declEnvelope.recommendedNextAction && "open_symbol" in declEnvelope.recommendedNextAction.args);
+    const openDecl = exactSymbolOpenRequestSchema.parse(declEnvelope.recommendedNextAction.args.open_symbol);
+    assert.equal(openDecl.symbolId, "sym_struct");
 });

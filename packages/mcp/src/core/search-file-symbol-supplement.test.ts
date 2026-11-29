@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import type { RelationshipRecord, SymbolRecord, SymbolRegistry } from "@satori-code/core";
 import { supplementSearchFileSymbols } from "./search-file-symbol-supplement.js";
@@ -76,7 +79,7 @@ test("source mismatch fails closed and file names alone cannot supply relevance"
     assert.deepEqual(await supplementSearchFileSymbols({ ...input, readSourceEvidence: f.reader }), []);
     assert.deepEqual(await supplementSearchFileSymbols({
         ...input, lexicalTerms: buildSearchQueryPlan("run return", true).lexicalTerms,
-        readSourceEvidence: async (...args) => ({ ...await f.reader(...args), observedHash: "changed" }),
+        readSourceEvidence: async (root, relativeFile) => ({ ...await f.reader(root, relativeFile), observedHash: "changed" }),
     }), []);
 });
 
@@ -371,4 +374,244 @@ test("verified high-confidence CALLS edges admit matching callees from top retri
         readSourceEvidence,
     });
     assert.equal(withGraph.some((row) => row.ownerSymbolInstanceId === calleeSym.symbolInstanceId), true);
+});
+
+test("graph callee admission bounds disk reads independently of matches and filters ineligible files before reading", async () => {
+    const callerSource = "func Seed() { callMany() }";
+    const callerHash = crypto.createHash("sha256").update(callerSource).digest("hex");
+    const callerSym: SymbolRecord = {
+        symbolKey: "go:Seed",
+        symbolInstanceId: "inst-seed",
+        file: "pkg/seed.go",
+        fileHash: callerHash,
+        name: "Seed",
+        qualifiedName: "Seed",
+        label: "function Seed",
+        language: "go",
+        kind: "function",
+        parentQualifiedNamePath: [],
+        extractorVersion: "fixture",
+        span: { startLine: 1, endLine: 1 },
+    };
+    const manifestFiles = [{ path: callerSym.file, hash: callerHash, language: "go" }];
+    const symbolsByFile = new Map<string, SymbolRecord[]>([[callerSym.file, [callerSym]]]);
+    const symbolsByInstanceId = new Map<string, SymbolRecord>([[callerSym.symbolInstanceId, callerSym]]);
+    const relationships: RelationshipRecord[] = [];
+    const sourceByFile = new Map<string, { source: string; hash: string }>([
+        [callerSym.file, { source: callerSource, hash: callerHash }],
+    ]);
+
+    for (let i = 0; i < 40; i += 1) {
+        const file = i < 10 ? `ignored/skip_${i}.go` : `pkg/callee_${i}.go`;
+        const source = `func helper_${i}() { return ${i} }`;
+        const hash = crypto.createHash("sha256").update(source).digest("hex");
+        const sym: SymbolRecord = {
+            symbolKey: `go:helper_${i}`,
+            symbolInstanceId: `inst-callee-${i}`,
+            file,
+            fileHash: hash,
+            name: `helper_${i}`,
+            qualifiedName: `helper_${i}`,
+            label: `function helper_${i}`,
+            language: "go",
+            kind: "function",
+            parentQualifiedNamePath: [],
+            extractorVersion: "fixture",
+            span: { startLine: 1, endLine: 1 },
+        };
+        manifestFiles.push({ path: file, hash, language: "go" });
+        symbolsByFile.set(file, [sym]);
+        symbolsByInstanceId.set(sym.symbolInstanceId, sym);
+        sourceByFile.set(file, { source, hash });
+        relationships.push({
+            type: "CALLS",
+            sourceInstanceId: callerSym.symbolInstanceId,
+            targetInstanceId: sym.symbolInstanceId,
+            sourceKey: callerSym.symbolKey,
+            targetKey: sym.symbolKey,
+            sourceFile: callerSym.file,
+            targetFile: sym.file,
+            confidence: "high",
+            resolutionAuthority: "direct_binding",
+        } as unknown as RelationshipRecord);
+    }
+
+    const registry = {
+        manifest: { files: manifestFiles },
+        symbolsByFile,
+        symbolsByInstanceId,
+    } as unknown as SymbolRegistry;
+    const reads: string[] = [];
+    const preparedStructuralRelationships = prepareSearchRerankStructuralRelationships(relationships);
+    const lexicalTerms = buildSearchQueryPlan("build combinations of multiple named capture groups", true).lexicalTerms;
+
+    const results = await supplementSearchFileSymbols({
+        candidates: [{ relativePath: callerSym.file, ownerSymbolInstanceId: callerSym.symbolInstanceId }],
+        lexicalTerms,
+        registry,
+        codebaseRoot: "/repo",
+        preparedStructuralRelationships,
+        acceptsFile: (relativePath) => !relativePath.startsWith("ignored/"),
+        readSourceEvidence: async (_root, relativeFile) => {
+            reads.push(relativeFile);
+            const entry = sourceByFile.get(relativeFile)!;
+            return {
+                canonicalRoot: "/repo",
+                relativeFile,
+                source: entry.source,
+                sourceBytes: Buffer.from(entry.source),
+                observedHash: entry.hash,
+            };
+        },
+    });
+    assert.equal(results.length, 0);
+    assert.equal(reads.some((file) => file.startsWith("ignored/")), false, "ineligible files must never be read");
+    assert.ok(reads.length <= 9, `expected <=9 total file reads, got ${reads.length}`);
+
+    const abortController = new AbortController();
+    abortController.abort();
+    await assert.rejects(
+        () => supplementSearchFileSymbols({
+            candidates: [{ relativePath: callerSym.file, ownerSymbolInstanceId: callerSym.symbolInstanceId }],
+            lexicalTerms,
+            registry,
+            codebaseRoot: "/repo",
+            preparedStructuralRelationships,
+            signal: abortController.signal,
+            readSourceEvidence: async () => { throw new Error("must not read when aborted"); },
+        }),
+    );
+});
+
+test("graph callee admission enforces the 512 KiB byte cap before disk I/O and still inspects cached files", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-graph-byte-cap-"));
+    try {
+        const callerFile = "pkg/seed.go";
+        const callerSource = "func Seed() { callBig() }\nfunc cached_combinations_helper() { return capture_groups() }";
+        const callerHash = crypto.createHash("sha256").update(callerSource).digest("hex");
+        fs.mkdirSync(path.join(root, "pkg"), { recursive: true });
+        fs.writeFileSync(path.join(root, callerFile), callerSource, "utf8");
+
+        const callerSym: SymbolRecord = {
+            symbolKey: "go:Seed",
+            symbolInstanceId: "inst-seed",
+            file: callerFile,
+            fileHash: callerHash,
+            name: "Seed",
+            qualifiedName: "Seed",
+            label: "function Seed",
+            language: "go",
+            kind: "function",
+            parentQualifiedNamePath: [],
+            extractorVersion: "fixture",
+            span: { startLine: 1, endLine: 1 },
+        };
+        const cachedCalleeSym: SymbolRecord = {
+            symbolKey: "go:cached_combinations_helper",
+            symbolInstanceId: "inst-cached-callee",
+            file: callerFile,
+            fileHash: callerHash,
+            name: "cached_combinations_helper",
+            qualifiedName: "cached_combinations_helper",
+            label: "function cached_combinations_helper",
+            language: "go",
+            kind: "function",
+            parentQualifiedNamePath: [],
+            extractorVersion: "fixture",
+            span: { startLine: 2, endLine: 2 },
+        };
+        const manifestFiles = [{ path: callerFile, hash: callerHash, language: "go" }];
+        const symbolsByFile = new Map<string, SymbolRecord[]>([[callerFile, [callerSym, cachedCalleeSym]]]);
+        const symbolsByInstanceId = new Map<string, SymbolRecord>([
+            [callerSym.symbolInstanceId, callerSym],
+            [cachedCalleeSym.symbolInstanceId, cachedCalleeSym],
+        ]);
+        const relationships: RelationshipRecord[] = [];
+        const pad = "x".repeat(200 * 1024);
+        for (let i = 0; i < 3; i += 1) {
+            const file = `pkg/big_${i}.go`;
+            const source = `func big_${i}() {\n// ${pad}\n}\n`;
+            const hash = crypto.createHash("sha256").update(source).digest("hex");
+            fs.writeFileSync(path.join(root, file), source, "utf8");
+            const sym: SymbolRecord = {
+                symbolKey: `go:big_${i}`,
+                symbolInstanceId: `inst-big-${i}`,
+                file,
+                fileHash: hash,
+                name: `big_${i}`,
+                qualifiedName: `big_${i}`,
+                label: `function big_${i}`,
+                language: "go",
+                kind: "function",
+                parentQualifiedNamePath: [],
+                extractorVersion: "fixture",
+                span: { startLine: 1, endLine: 3 },
+            };
+            manifestFiles.push({ path: file, hash, language: "go" });
+            symbolsByFile.set(file, [sym]);
+            symbolsByInstanceId.set(sym.symbolInstanceId, sym);
+            relationships.push({
+                type: "CALLS",
+                sourceInstanceId: callerSym.symbolInstanceId,
+                targetInstanceId: sym.symbolInstanceId,
+                sourceKey: callerSym.symbolKey,
+                targetKey: sym.symbolKey,
+                sourceFile: callerSym.file,
+                targetFile: sym.file,
+                confidence: "high",
+                resolutionAuthority: "direct_binding",
+            } as unknown as RelationshipRecord);
+        }
+        // Fourth edge targets a symbol inside callerFile (already cached during primary file scan).
+        relationships.push({
+            type: "CALLS",
+            sourceInstanceId: callerSym.symbolInstanceId,
+            targetInstanceId: cachedCalleeSym.symbolInstanceId,
+            sourceKey: callerSym.symbolKey,
+            targetKey: cachedCalleeSym.symbolKey,
+            sourceFile: callerSym.file,
+            targetFile: cachedCalleeSym.file,
+            confidence: "high",
+            resolutionAuthority: "direct_binding",
+        } as unknown as RelationshipRecord);
+
+        const registry = {
+            manifest: { files: manifestFiles },
+            symbolsByFile,
+            symbolsByInstanceId,
+        } as unknown as SymbolRegistry;
+        const preparedStructuralRelationships = prepareSearchRerankStructuralRelationships(relationships);
+        const lexicalTerms = buildSearchQueryPlan("build combinations of capture groups", true).lexicalTerms;
+        let totalGraphBytesRead = 0;
+        const readCalls: Array<{ file: string; maxBytes?: number; readBytes: number }> = [];
+        const { readCurrentSourceEvidence } = await import("./current-source-symbols.js");
+        const results = await supplementSearchFileSymbols({
+            candidates: [{ relativePath: callerFile, ownerSymbolInstanceId: callerSym.symbolInstanceId }],
+            lexicalTerms,
+            registry,
+            codebaseRoot: root,
+            preparedStructuralRelationships,
+            readSourceEvidence: async (codebaseRoot, relativeFile, options) => {
+                let readBytes = 0;
+                const ev = await readCurrentSourceEvidence(codebaseRoot, relativeFile, {
+                    ...options,
+                    onBytesRead: (bytes) => {
+                        readBytes = bytes;
+                        if (relativeFile !== callerFile) totalGraphBytesRead += bytes;
+                        options?.onBytesRead?.(bytes);
+                    },
+                });
+                readCalls.push({ file: relativeFile, maxBytes: options?.maxBytes, readBytes });
+                return ev;
+            },
+        });
+        assert.ok(totalGraphBytesRead <= 512 * 1024, `graph bytes read must never exceed 512 KiB, got ${totalGraphBytesRead}`);
+        // Third 200 KiB file sees remaining budget ~112 KiB and is rejected before reading.
+        const thirdBig = readCalls.find((entry) => entry.file === "pkg/big_2.go");
+        assert.ok(thirdBig && (thirdBig.maxBytes ?? 0) < 200 * 1024 && thirdBig.readBytes === 0);
+        // Cached symbol in callerFile is still admitted cleanly.
+        assert.equal(results.some((row) => row.ownerSymbolInstanceId === cachedCalleeSym.symbolInstanceId), true);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });

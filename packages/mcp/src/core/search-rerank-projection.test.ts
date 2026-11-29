@@ -89,7 +89,10 @@ test("publication-bound projection adds same-file textual references without pub
     assert.equal(outcome.ok, true);
     if (!outcome.ok) return;
     assert.ok(!outcome.document.includes("\ncallers: "));
-    assert.match(outcome.document, /\nreferences:\nsrc\/owner\.ts:5 \(function useEffect\): function useEffect\(\) \{ return owner\(\); \}/);
+    assert.match(
+        outcome.document,
+        /\nreferences:\n- src\/owner\.ts:5 \(function useEffect\): function useEffect\(\) \{ return owner\(\); \}\nsource:\n/,
+    );
 });
 
 function ownedResult(overrides: Partial<SearchResultLike> = {}): SearchResultLike {
@@ -714,4 +717,239 @@ test("canonical projection binds verified registry owner identity and recovers o
     if (!outcome.ok) return;
     assert.equal(outcome.projectionIdentity, SEARCH_RERANK_DOCUMENT_POLICY.id);
     assert.match(outcome.document, /^path: src\/undo\.ts\nrole: implementation \| kind: function \| symbol: function undoAiBatch\ndeclaration: export async function undoAiBatch\(batchId: string\) \{\nsource:\n/);
+});
+
+test("large-file (>256 KiB) mid-function projection recovers the verified owner header declaration instead of a body line", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-large-mid-owner-"));
+    const relativeFile = "src/large-mid-owner.ts";
+    const absoluteFile = path.join(root, relativeFile);
+    try {
+        const prefixLines = Array.from({ length: 3_000 }, (_, index) => (
+            `// padding ${String(index).padStart(4, "0")} ${"x".repeat(90)}`
+        ));
+        const ownerLines = [
+            "export async function executeLargePipeline(input: PipelineSpec) {",
+            "  const prepared = prepare(input);",
+            "  // mid-function body comment that must never become the declaration",
+            "  const computed = runStage(prepared);",
+            "  return finalizeStage(computed);",
+            "}",
+        ];
+        const largeSource = [...prefixLines, ...ownerLines].join("\n");
+        const largeHash = crypto.createHash("sha256").update(largeSource, "utf8").digest("hex");
+        const largeOwner: SymbolRecord = {
+            symbolKey: `${relativeFile}:executeLargePipeline`,
+            symbolInstanceId: "large-mid-owner-instance",
+            language: "typescript",
+            kind: "function",
+            name: "executeLargePipeline",
+            qualifiedName: "executeLargePipeline",
+            label: "function executeLargePipeline",
+            file: relativeFile,
+            span: { startLine: 3_001, endLine: 3_006 },
+            parentQualifiedNamePath: [],
+            fileHash: largeHash,
+            extractorVersion: "test",
+        };
+        fs.mkdirSync(path.dirname(absoluteFile), { recursive: true });
+        fs.writeFileSync(absoluteFile, largeSource, "utf8");
+        assert.ok(fs.statSync(absoluteFile).size > 256 * 1024);
+        const reg = buildSymbolRegistry({
+            manifest: {
+                schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+                normalizedRootPath: root,
+                rootFingerprint: "fp",
+                indexPolicyHash: "policy",
+                languageRouterVersion: "test",
+                extractorVersion: "test",
+                relationshipVersion: "test",
+                builtAt: "2026-11-28T00:00:00.000Z",
+                files: [{
+                    path: relativeFile,
+                    hash: largeHash,
+                    language: "typescript",
+                    symbolCount: 1,
+                    definitionStatus: "definitions_present",
+                }],
+            },
+            symbols: [largeOwner],
+        });
+        const midChunkResult: SearchResultLike = {
+            content: ownerLines.slice(2, 5).join("\n"),
+            relativePath: relativeFile,
+            language: "typescript",
+            score: 1,
+            startLine: 3_003,
+            endLine: 3_005,
+            symbolKind: "function",
+            symbolLabel: "function executeLargePipeline",
+            ownerSymbolInstanceId: largeOwner.symbolInstanceId,
+        };
+        const outcome = await projectPublicationBoundSearchRerankDocument({
+            candidateId: searchRerankCandidateId(midChunkResult),
+            codebaseRoot: root,
+            semanticQuery: "finalize stage pipeline",
+            result: midChunkResult,
+            registry: reg,
+        });
+        assert.equal(outcome.ok, true, JSON.stringify(outcome));
+        if (!outcome.ok) return;
+        assert.match(
+            outcome.document,
+            /\ndeclaration: export async function executeLargePipeline\(input: PipelineSpec\) \{\n/,
+        );
+        assert.ok(!outcome.document.includes("declaration: // mid-function body comment"));
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("canonical projection skips Python decorators for owner-start and mid-body chunks and falls back to unavailable marker when no def is in header", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-rerank-py-decorated-"));
+    try {
+        const relativeFile = "pkg/loader.py";
+        const absoluteFile = path.join(root, relativeFile);
+        const prefix = Array.from({ length: 2_600 }, (_, i) => `# filler line ${i} ${"p".repeat(100)}`);
+        const decoratedFn = [
+            "@trace_calls",
+            "@retry(attempts=3)",
+            "async def load_checkpoint(path: str) -> dict:",
+            "    data = read_bytes(path)",
+            "    return parse_payload(data)",
+        ];
+        const heavyDecoratedFn = [
+            ...Array.from({ length: 18 }, (_, i) => `@decorator_${i}(arg=${i})`),
+            "def buried_fn():",
+            "    return 1",
+        ];
+        const fullSource = [...prefix, ...decoratedFn, ...heavyDecoratedFn].join("\n");
+        const fullHash = crypto.createHash("sha256").update(fullSource, "utf8").digest("hex");
+        fs.mkdirSync(path.dirname(absoluteFile), { recursive: true });
+        fs.writeFileSync(absoluteFile, fullSource, "utf8");
+        assert.ok(fs.statSync(absoluteFile).size > 256 * 1024);
+
+        const decoratedStart = prefix.length + 1;
+        const decoratedOwner: SymbolRecord = {
+            symbolKey: "py:load_checkpoint",
+            symbolInstanceId: "inst-load",
+            name: "load_checkpoint",
+            qualifiedName: "load_checkpoint",
+            label: "function load_checkpoint",
+            kind: "function",
+            language: "python",
+            file: relativeFile,
+            span: { startLine: decoratedStart, endLine: decoratedStart + decoratedFn.length - 1 },
+            parentQualifiedNamePath: [],
+            fileHash: fullHash,
+            extractorVersion: "test",
+        };
+        const buriedStart = decoratedStart + decoratedFn.length;
+        const buriedOwner: SymbolRecord = {
+            symbolKey: "py:buried_fn",
+            symbolInstanceId: "inst-buried",
+            name: "buried_fn",
+            qualifiedName: "buried_fn",
+            label: "function buried_fn",
+            kind: "function",
+            language: "python",
+            file: relativeFile,
+            span: { startLine: buriedStart, endLine: buriedStart + heavyDecoratedFn.length - 1 },
+            parentQualifiedNamePath: [],
+            fileHash: fullHash,
+            extractorVersion: "test",
+        };
+        const reg = buildSymbolRegistry({
+            manifest: {
+                schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+                normalizedRootPath: root,
+                rootFingerprint: "fp",
+                indexPolicyHash: "policy",
+                languageRouterVersion: "test",
+                extractorVersion: "test",
+                relationshipVersion: "test",
+                builtAt: "2026-11-28T00:00:00.000Z",
+                files: [{
+                    path: relativeFile,
+                    hash: fullHash,
+                    language: "python",
+                    symbolCount: 2,
+                    definitionStatus: "definitions_present",
+                }],
+            },
+            symbols: [decoratedOwner, buriedOwner],
+        });
+
+        // 1. Owner-start chunk on decorated Python function -> skips @trace_calls / @retry.
+        const startChunk: SearchResultLike = {
+            content: decoratedFn.slice(0, 3).join("\n"),
+            relativePath: relativeFile,
+            language: "python",
+            score: 1,
+            startLine: decoratedStart,
+            endLine: decoratedStart + 2,
+            symbolKind: "function",
+            symbolLabel: "function load_checkpoint",
+            ownerSymbolInstanceId: decoratedOwner.symbolInstanceId,
+        };
+        const startOutcome = await projectPublicationBoundSearchRerankDocument({
+            candidateId: searchRerankCandidateId(startChunk),
+            codebaseRoot: root,
+            semanticQuery: "load checkpoint payload",
+            result: startChunk,
+            registry: reg,
+        });
+        assert.equal(startOutcome.ok, true, JSON.stringify(startOutcome));
+        if (!startOutcome.ok) return;
+        assert.match(startOutcome.document, /\ndeclaration: async def load_checkpoint\(path: str\) -> dict:\n/);
+        assert.ok(!startOutcome.document.includes("declaration: @trace_calls"));
+
+        // 2. Mid-body chunk on >256 KiB decorated Python function -> owner-header read skips decorators.
+        const midChunk: SearchResultLike = {
+            content: decoratedFn.slice(3).join("\n"),
+            relativePath: relativeFile,
+            language: "python",
+            score: 1,
+            startLine: decoratedStart + 3,
+            endLine: decoratedStart + 4,
+            symbolKind: "function",
+            symbolLabel: "function load_checkpoint",
+            ownerSymbolInstanceId: decoratedOwner.symbolInstanceId,
+        };
+        const midOutcome = await projectPublicationBoundSearchRerankDocument({
+            candidateId: searchRerankCandidateId(midChunk),
+            codebaseRoot: root,
+            semanticQuery: "parse payload bytes",
+            result: midChunk,
+            registry: reg,
+        });
+        assert.equal(midOutcome.ok, true, JSON.stringify(midOutcome));
+        if (!midOutcome.ok) return;
+        assert.match(midOutcome.document, /\ndeclaration: async def load_checkpoint\(path: str\) -> dict:\n/);
+
+        // 3. Buried def beyond 16 decorator lines -> emits unavailable marker instead of decorator.
+        const buriedChunk: SearchResultLike = {
+            content: "    return 1",
+            relativePath: relativeFile,
+            language: "python",
+            score: 1,
+            startLine: buriedStart + heavyDecoratedFn.length - 1,
+            endLine: buriedStart + heavyDecoratedFn.length - 1,
+            symbolKind: "function",
+            symbolLabel: "function buried_fn",
+            ownerSymbolInstanceId: buriedOwner.symbolInstanceId,
+        };
+        const buriedOutcome = await projectPublicationBoundSearchRerankDocument({
+            candidateId: searchRerankCandidateId(buriedChunk),
+            codebaseRoot: root,
+            semanticQuery: "buried function",
+            result: buriedChunk,
+            registry: reg,
+        });
+        assert.equal(buriedOutcome.ok, true, JSON.stringify(buriedOutcome));
+        if (!buriedOutcome.ok) return;
+        assert.match(buriedOutcome.document, /\ndeclaration: \(declaration unavailable\)\n/);
+        assert.ok(!buriedOutcome.document.includes("declaration: @decorator_0"));
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });

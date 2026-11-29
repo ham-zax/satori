@@ -575,7 +575,17 @@ test("reranker status reports the provider and model for every provider", async 
                     SATORI_LATEON_MODEL_PATH: lateOnPath,
                     SATORI_LATEON_PROFILE: LATEON_PROFILE,
                 },
-                expected: `Satori reranker\n\nReranker: LateOn (enabled)\nModel: ${lateOnPath}\n`,
+                expected: `Satori reranker\n\nReranker: LateOn (enabled)\nProfile: ${LATEON_PROFILE}\nModel: ${lateOnPath}\n`,
+            },
+            {
+                name: "lateon-legacy-d128",
+                environment: {
+                    ...baseManagedEnvironment(homeDir),
+                    SATORI_RERANKER_PROVIDER: "lateon",
+                    SATORI_LATEON_MODEL_PATH: lateOnPath,
+                    SATORI_LATEON_PROFILE: "lateon_offline_quality_projection_v6_d128_v1",
+                },
+                expected: `Satori reranker\n\nReranker: LateOn (enabled)\nProfile: lateon_offline_quality_projection_v6_d128_v1\nModel: ${lateOnPath}\n`,
             },
             {
                 name: "voyage",

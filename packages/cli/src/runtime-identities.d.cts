@@ -5,4 +5,5 @@ export {
     LEXICAL_PROJECTION_VERSION,
     POTION_DIMENSION,
     POTION_MODEL_ID,
+    SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION,
 } from "@satori-code/core/runtime-contract";

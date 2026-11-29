@@ -98,6 +98,7 @@ test("neutral owner preference splits neutral queries by role without overriding
 test("implementation preference orders non-executable declarations behind executable code unless query seeks a declaration", () => {
     const candidates = [
         { path: "src/billing/stripe.ts", kind: "interface", name: "StripeWebhookResult" },
+        { path: "src/billing/stripe.ts", kind: "struct", name: "DecodableChunk" },
         { path: "src/billing/stripe.ts", kind: "constant", name: "MAX_RETRIES" },
         { path: "src/billing/stripe.ts", kind: "function", name: "handleWebhook" },
         { path: "src/billing/stripe.ts", kind: "method", name: "verifySignature" },
@@ -113,29 +114,33 @@ test("implementation preference orders non-executable declarations behind execut
             answerFocus: resolveSearchAnswerFocus(plan).focus,
             queryPlan: plan,
             hasPathConstraint: false,
+            neutralPrefersImplementation: true,
         }).map((candidate) => candidate.name);
     };
 
-    // Behavioral implementation query demotes interface/constant behind executable code.
+    // Behavioral implementation queries demote interface/struct/constant behind executable code.
     assert.deepEqual(
         orderNames("how does billing handle webhook signature verification"),
-        ["handleWebhook", "verifySignature", "StripeWebhookResult", "MAX_RETRIES", "testWebhook"],
+        ["handleWebhook", "verifySignature", "StripeWebhookResult", "DecodableChunk", "MAX_RETRIES", "testWebhook"],
     );
-    // Behavioral query mentioning a domain noun like "union type" still prefers executable code.
     assert.deepEqual(
-        orderNames("how does parser resolve a union type when parsing"),
-        ["handleWebhook", "verifySignature", "StripeWebhookResult", "MAX_RETRIES", "testWebhook"],
+        orderNames("where is the union type validated"),
+        ["handleWebhook", "verifySignature", "StripeWebhookResult", "DecodableChunk", "MAX_RETRIES", "testWebhook"],
     );
     // Explicit declaration-seeking queries preserve non-executable declarations in place.
     for (const query of [
-        "where is the StripeWebhookResult interface implemented",
+        "show me the RetryPolicy interface",
+        "where is the StripeWebhookResult interface",
         "how is the RetryPolicy type definition structured",
-        "what is the MAX_RETRIES constant controls",
     ]) {
         assert.deepEqual(
             orderNames(query),
-            ["StripeWebhookResult", "MAX_RETRIES", "handleWebhook", "verifySignature", "testWebhook"],
+            ["StripeWebhookResult", "DecodableChunk", "MAX_RETRIES", "handleWebhook", "verifySignature", "testWebhook"],
             query,
         );
     }
+    // Implicit explanation query routes to documentation focus rather than implementation.
+    const explainPlan = buildSearchQueryPlan("where is setup explained", true);
+    assert.equal(explainPlan.documentationSeeking, true);
+    assert.equal(resolveSearchAnswerFocus(explainPlan).focus, "documentation");
 });

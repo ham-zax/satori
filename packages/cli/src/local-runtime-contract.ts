@@ -8,6 +8,7 @@ export {
     LEXICAL_PROJECTION_VERSION,
     POTION_DIMENSION,
     POTION_MODEL_ID,
+    SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION,
 } from "./runtime-identities.cjs";
 
 export function resolveSatoriStateRoot(input: {

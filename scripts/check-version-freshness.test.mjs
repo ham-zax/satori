@@ -1,13 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  checkLateOnProfileDigests,
   checkSharedContractOwnership,
   checkVersionFreshness,
+  computeLateOnProjectionSha256,
   findSharedContractOwnershipViolations,
   findStalePackageVersionReferences,
+  LATEON_PROJECTION_DEPENDENCY_PATHS,
   parsePackageVersions
 } from './check-version-freshness.mjs';
 
@@ -189,6 +193,57 @@ test('checkSharedContractOwnership fails clearly when an expected source file is
     assert.throws(
       () => findSharedContractOwnershipViolations(new Map()),
       /Missing expected source file for shared runtime contract ownership check/,
+    );
+  } finally {
+    fs.rmSync(cwd, { recursive: true, force: true });
+  }
+});
+
+test('checkLateOnProfileDigests passes on the canonical repository and detects drifted digests', () => {
+  const repositoryRoot = path.resolve(import.meta.dirname, '..');
+  assert.deepEqual(checkLateOnProfileDigests({ cwd: repositoryRoot }), []);
+
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lateon-digest-'));
+  try {
+    fs.mkdirSync(path.join(cwd, 'packages/core/src'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'packages/mcp/src/core'), { recursive: true });
+    fs.mkdirSync(path.join(cwd, 'packages/mcp/assets/lateon'), { recursive: true });
+    fs.writeFileSync(
+      path.join(cwd, 'packages/core/src/runtime-contract.ts'),
+      "export const SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION = 'search_rerank_document_v6' as const;\n",
+    );
+    for (const relPath of LATEON_PROJECTION_DEPENDENCY_PATHS) {
+      fs.writeFileSync(path.join(cwd, relPath), `// baseline ${relPath}\n`);
+    }
+    const baseSha = computeLateOnProjectionSha256({ cwd });
+    const profileJson = JSON.stringify({
+      identity: {
+        projectionVersion: 'search_rerank_document_v6',
+        projectionSha256: baseSha,
+      },
+    });
+    fs.writeFileSync(path.join(cwd, 'packages/mcp/assets/lateon/runtime-profile-v7-d24.json'), profileJson);
+    const profileSha = crypto.createHash('sha256').update(profileJson).digest('hex');
+    fs.writeFileSync(
+      path.join(cwd, 'packages/mcp/assets/lateon/runtime-profile-v7-d24.acquisition.json'),
+      JSON.stringify({ runtimeProfileSha256: profileSha }),
+    );
+    assert.deepEqual(checkLateOnProfileDigests({ cwd }), []);
+
+    // Mutate a non-renderer projection dependency (selector) -> digest check must fail.
+    fs.writeFileSync(path.join(cwd, 'packages/mcp/src/core/bounded-source-selector.ts'), '// mutated selector\n');
+    const depDrift = checkLateOnProfileDigests({ cwd });
+    assert.deepEqual(depDrift.map((f) => f.field), ['identity.projectionSha256']);
+
+    // Mutate projectionVersion and acquisition digest -> both version and profile hash checks must fail.
+    fs.writeFileSync(
+      path.join(cwd, 'packages/mcp/assets/lateon/runtime-profile-v7-d24.json'),
+      JSON.stringify({ identity: { projectionVersion: 'search_rerank_document_v5', projectionSha256: '0'.repeat(64) } }),
+    );
+    const multiFindings = checkLateOnProfileDigests({ cwd });
+    assert.deepEqual(
+      multiFindings.map((f) => f.field),
+      ['identity.projectionVersion', 'identity.projectionSha256', 'runtimeProfileSha256'],
     );
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });

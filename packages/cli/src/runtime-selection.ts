@@ -1,5 +1,7 @@
+import fs from "node:fs";
 import path from "node:path";
 import {
+    LATEON_ACTIVATION_POLICY,
     LATEON_PROFILE_ID,
     POTION_DIMENSION,
     POTION_MODEL_ID,
@@ -31,10 +33,55 @@ import {
 } from "./lateon-model-store.js";
 import { ensureModel, type ModelProgressReporter } from "./model-store.js";
 
-/** The managed LateOn profile bound in the launcher when it is not the one current profile. */
+/** Exact previous shipped managed LateOn D128 profile/policy pair eligible for in-place upgrade to D24. */
+export const PREVIOUS_MANAGED_LATEON_PROFILE_ID = "lateon_offline_quality_projection_v6_d128_v1" as const;
+export const PREVIOUS_MANAGED_LATEON_ACTIVATION_POLICY = "lateon_context_v6_d128_owner_default_v1" as const;
+
+export type ExpectedLateOnContract = Readonly<{
+    profileId: string;
+    activationPolicy: string;
+}>;
+
+export function isMigratableManagedLateOnProfile(
+    managedEnvironment: Readonly<Record<string, string>>,
+): boolean {
+    if (managedEnvironment.SATORI_RERANKER_PROVIDER !== "lateon") return false;
+    const profile = managedEnvironment.SATORI_LATEON_PROFILE?.trim();
+    if (profile !== PREVIOUS_MANAGED_LATEON_PROFILE_ID) return false;
+    const policy = managedEnvironment.SATORI_LATEON_ACTIVATION_POLICY?.trim();
+    return !policy || policy === PREVIOUS_MANAGED_LATEON_ACTIVATION_POLICY;
+}
+
+/**
+ * Inspect an installed `@satori-code/mcp` package root to determine the LateOn
+ * profile contract that package actually ships. Returns null when no known
+ * profile asset exists so callers fall back to the CLI's current contract.
+ */
+export function resolveInstalledPackageLateOnContract(
+    mcpPackageRoot: string | undefined,
+): ExpectedLateOnContract | null {
+    if (!mcpPackageRoot) return null;
+    const assetsRoot = path.join(mcpPackageRoot, "assets", "lateon");
+    if (fs.existsSync(path.join(assetsRoot, "runtime-profile-v7-d24.json"))) {
+        return {
+            profileId: LATEON_PROFILE_ID,
+            activationPolicy: LATEON_ACTIVATION_POLICY,
+        };
+    }
+    if (fs.existsSync(path.join(assetsRoot, "runtime-profile-v6-d128.json"))) {
+        return {
+            profileId: PREVIOUS_MANAGED_LATEON_PROFILE_ID,
+            activationPolicy: PREVIOUS_MANAGED_LATEON_ACTIVATION_POLICY,
+        };
+    }
+    return null;
+}
+
+/** The managed LateOn profile bound in the launcher when it is not current or migratable. */
 function staleManagedLateOnProfile(
     managedEnvironment: Readonly<Record<string, string>>,
 ): string | null {
+    if (isMigratableManagedLateOnProfile(managedEnvironment)) return null;
     const managed = managedEnvironment.SATORI_RERANKER_PROVIDER;
     const profile = managedEnvironment.SATORI_LATEON_PROFILE?.trim();
     if (managed === "lateon" && profile !== LATEON_PROFILE_ID) {
@@ -112,7 +159,7 @@ export function resolveOfflineReranker(
         }
         if (managed === "lateon") {
             const profile = managedEnvironment.SATORI_LATEON_PROFILE?.trim();
-            if (profile !== LATEON_PROFILE_ID) {
+            if (profile !== LATEON_PROFILE_ID && !isMigratableManagedLateOnProfile(managedEnvironment)) {
                 throw staleLateOnProfileError(profile || "(missing)");
             }
             if (!isQualifiedPlatform) rejectUnsupportedLateOn();

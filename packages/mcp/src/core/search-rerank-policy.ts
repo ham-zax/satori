@@ -138,23 +138,32 @@ export function selectRerankCandidates<T extends RerankCandidateLike>(input: {
 
     let selected = candidatePool.slice(0, budget);
     if (preferred.length > 0) {
-        // Prioritize distinct preferred families first so multiple chunks from
-        // one owner cannot consume the preferred reservation and crowd out
-        // distinct owners from the rerank window.
+        // Reserve up to half the provider window for distinct preferred
+        // families, then fill remaining slots with unrepresented families from
+        // candidatePool before spending any leftover slots on extra chunks of
+        // already-represented owners.
         const preferredPrimary: T[] = [];
-        const preferredOverflow: T[] = [];
         const seenPreferredFamilies = new Set<string>();
         for (const candidate of preferred) {
             const familyKey = resolveRerankFamilyKey(candidate);
             if (!seenPreferredFamilies.has(familyKey)) {
                 seenPreferredFamilies.add(familyKey);
                 preferredPrimary.push(candidate);
-            } else {
-                preferredOverflow.push(candidate);
             }
         }
-        const orderedPreferred = [...preferredPrimary, ...preferredOverflow];
-        const selectedSet = new Set(orderedPreferred.slice(0, Math.floor(budget / 2)));
+        const preferredLimit = Math.floor(budget / 2);
+        const reserved = preferredPrimary.slice(0, preferredLimit);
+        const selectedSet = new Set<T>(reserved);
+        const representedFamilies = new Set<string>(
+            reserved.map((candidate) => resolveRerankFamilyKey(candidate)),
+        );
+        for (const candidate of candidatePool) {
+            if (selectedSet.size >= budget) break;
+            const familyKey = resolveRerankFamilyKey(candidate);
+            if (representedFamilies.has(familyKey)) continue;
+            selectedSet.add(candidate);
+            representedFamilies.add(familyKey);
+        }
         for (const candidate of candidatePool) {
             if (selectedSet.size >= budget) break;
             selectedSet.add(candidate);

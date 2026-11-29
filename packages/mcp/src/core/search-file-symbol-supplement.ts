@@ -8,6 +8,9 @@ const MAX_SYMBOL_LINES = 1_000;
 const MAX_CONTENT_PREVIEW_LINES = 400;
 const MAX_GRAPH_SEED_OWNERS = 6;
 const MAX_GRAPH_CALLEES = 6;
+const MAX_GRAPH_EDGES_EXAMINED = 24;
+const MAX_GRAPH_FILES_READ = 8;
+const MAX_GRAPH_BYTES_READ = 512 * 1024;
 
 function normalizedTerms(value: string): Set<string> {
     return new Set((value + " " + value.replace(/([a-z0-9])([A-Z])/g, "$1 $2")).toLowerCase()
@@ -32,31 +35,68 @@ export async function supplementSearchFileSymbols(input: {
     registry: SymbolRegistry;
     codebaseRoot: string;
     preparedStructuralRelationships?: PreparedSearchRerankStructuralRelationships;
+    acceptsFile?: (relativePath: string, language?: string) => boolean;
+    signal?: AbortSignal;
     readSourceEvidence?: typeof readCurrentSourceEvidence;
 }): Promise<SearchResultLike[]> {
+    input.signal?.throwIfAborted();
     const queryTerms = new Set(input.lexicalTerms.filter((term) => term.kind === "whole")
         .flatMap((term) => [...normalizedTerms(term.value)]));
     if (queryTerms.size < 2) return [];
     const readEvidence = input.readSourceEvidence ?? readCurrentSourceEvidence;
+    const manifestByPath = new Map(input.registry.manifest.files.map((entry) => [entry.path, entry]));
     const loadedEvidenceByFile = new Map<
         string,
         Readonly<{ evidence: CurrentSourceEvidence; lines: readonly string[] }> | null
     >();
+    let graphFilesRead = 0;
+    let graphBytesRead = 0;
     const loadVerifiedFile = async (
         file: string,
+        graphBudgeted = false,
     ): Promise<Readonly<{ evidence: CurrentSourceEvidence; lines: readonly string[] }> | null> => {
+        input.signal?.throwIfAborted();
         if (loadedEvidenceByFile.has(file)) return loadedEvidenceByFile.get(file) ?? null;
-        const manifestFile = input.registry.manifest.files.find((entry) => entry.path === file);
+        const remainingGraphBytes = Math.max(0, MAX_GRAPH_BYTES_READ - graphBytesRead);
+        if (graphBudgeted && (graphFilesRead >= MAX_GRAPH_FILES_READ || remainingGraphBytes <= 0)) {
+            return null;
+        }
+        const manifestFile = manifestByPath.get(file);
         if (!manifestFile) {
             loadedEvidenceByFile.set(file, null);
             return null;
         }
+        if (graphBudgeted) graphFilesRead += 1;
+        let chargedByReader = false;
         let evidence: CurrentSourceEvidence | undefined;
         try {
-            evidence = await readEvidence(input.codebaseRoot, file);
+            evidence = await readEvidence(
+                input.codebaseRoot,
+                file,
+                graphBudgeted
+                    ? {
+                        maxBytes: remainingGraphBytes,
+                        signal: input.signal,
+                        onBytesRead: (bytes) => {
+                            chargedByReader = true;
+                            graphBytesRead += bytes;
+                        },
+                    }
+                    : (input.signal ? { signal: input.signal } : undefined),
+            );
         } catch {
             loadedEvidenceByFile.set(file, null);
             return null;
+        }
+        if (graphBudgeted && evidence) {
+            const observedBytes = evidence.sourceBytes?.byteLength ?? Buffer.byteLength(evidence.source, "utf8");
+            if (!chargedByReader) {
+                graphBytesRead += observedBytes;
+            }
+            if (observedBytes > remainingGraphBytes) {
+                loadedEvidenceByFile.set(file, null);
+                return null;
+            }
         }
         if (!evidence || evidence.relativeFile !== file || evidence.observedHash !== manifestFile.hash) {
             loadedEvidenceByFile.set(file, null);
@@ -118,6 +158,10 @@ export async function supplementSearchFileSymbols(input: {
         .slice(0, MAX_FILES).map(({ file }) => file);
     files.push(...declarationFiles.filter((file) => !files.includes(file)));
     for (const file of files) {
+        input.signal?.throwIfAborted();
+        const manifestFile = manifestByPath.get(file);
+        if (!manifestFile) continue;
+        if (input.acceptsFile && !input.acceptsFile(file, manifestFile.language)) continue;
         const loaded = await loadVerifiedFile(file);
         if (!loaded) continue;
         const { evidence, lines } = loaded;
@@ -164,26 +208,48 @@ export async function supplementSearchFileSymbols(input: {
             if (seedOwnerIds.length >= MAX_GRAPH_SEED_OWNERS) break;
         }
         let admittedGraphCallees = 0;
+        let graphEdgesExamined = 0;
         for (const seedOwnerId of seedOwnerIds) {
-            if (admittedGraphCallees >= MAX_GRAPH_CALLEES) break;
+            if (
+                admittedGraphCallees >= MAX_GRAPH_CALLEES
+                || graphEdgesExamined >= MAX_GRAPH_EDGES_EXAMINED
+            ) {
+                break;
+            }
             const edges = outgoingCalls.get(seedOwnerId);
             if (!edges || edges.length === 0) continue;
             for (const edge of edges) {
-                if (admittedGraphCallees >= MAX_GRAPH_CALLEES) break;
+                input.signal?.throwIfAborted();
+                if (
+                    admittedGraphCallees >= MAX_GRAPH_CALLEES
+                    || graphEdgesExamined >= MAX_GRAPH_EDGES_EXAMINED
+                ) {
+                    break;
+                }
+                graphEdgesExamined += 1;
                 const targetId = typeof edge.targetInstanceId === "string"
                     ? edge.targetInstanceId.trim()
                     : "";
                 if (!targetId) continue;
                 const target = input.registry.symbolsByInstanceId.get(targetId);
-                if (!target || emittedKeys.has(symbolEmissionKey(target)) || !["function", "method"].includes(target.kind)) continue;
-                const loaded = await loadVerifiedFile(target.file);
+                if (
+                    !target
+                    || emittedKeys.has(symbolEmissionKey(target))
+                    || !["function", "method"].includes(target.kind)
+                    || target.span.startLine < 1
+                    || target.span.endLine - target.span.startLine + 1 > MAX_SYMBOL_LINES
+                ) {
+                    continue;
+                }
+                if (input.acceptsFile && !input.acceptsFile(target.file, target.language)) continue;
+                const manifestFile = manifestByPath.get(target.file);
+                if (!manifestFile || target.fileHash !== manifestFile.hash) continue;
+                const loaded = await loadVerifiedFile(target.file, true);
                 if (!loaded) continue;
                 const { evidence, lines } = loaded;
                 if (
                     target.fileHash !== evidence.observedHash
-                    || target.span.startLine < 1
                     || target.span.endLine > lines.length
-                    || target.span.endLine - target.span.startLine + 1 > MAX_SYMBOL_LINES
                 ) {
                     continue;
                 }

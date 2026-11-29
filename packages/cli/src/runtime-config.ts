@@ -92,7 +92,15 @@ function requiredEmbeddingEnv(provider: string): string | null {
     }
 }
 
-export function evaluateStaticRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConfigCheck[] {
+export interface StaticRuntimeConfigOptions {
+    expectedLateOnProfileId?: string;
+    expectedLateOnActivationPolicy?: string;
+}
+
+export function evaluateStaticRuntimeConfig(
+    env: NodeJS.ProcessEnv,
+    options?: StaticRuntimeConfigOptions,
+): RuntimeConfigCheck[] {
     if (env.SATORI_RERANK_APPLICATION_MODE !== undefined) {
         return [{
             name: "rerank_application_mode",
@@ -193,8 +201,10 @@ export function evaluateStaticRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConf
                 message: "LateOn requires an absolute SATORI_LATEON_MODEL_PATH.",
                 nextStep: "Set SATORI_LATEON_MODEL_PATH to the pinned shared model directory.",
             });
+        const expectedProfileId = options?.expectedLateOnProfileId ?? LATEON_PROFILE_ID;
+        const expectedActivationPolicy = options?.expectedLateOnActivationPolicy ?? LATEON_ACTIVATION_POLICY;
         const activationPolicy = env.SATORI_LATEON_ACTIVATION_POLICY?.trim();
-        if (activationPolicy && activationPolicy !== LATEON_ACTIVATION_POLICY) {
+        if (activationPolicy && activationPolicy !== expectedActivationPolicy) {
             checks.push({
                 name: "lateon_activation_policy",
                 status: "error",
@@ -202,8 +212,8 @@ export function evaluateStaticRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConf
                 nextStep: `Reinstall with \`${satoriCliCommand("install --reranker lateon")}\`.`,
             });
         } else if (activationPolicy) {
-            const lateOnProfileId = env.SATORI_LATEON_PROFILE?.trim() ?? LATEON_PROFILE_ID;
-            checks.push(lateOnProfileId === LATEON_PROFILE_ID
+            const lateOnProfileId = env.SATORI_LATEON_PROFILE?.trim() ?? expectedProfileId;
+            checks.push(lateOnProfileId === expectedProfileId
                 ? {
                     name: "lateon_activation_policy",
                     status: "ok",
@@ -212,7 +222,7 @@ export function evaluateStaticRuntimeConfig(env: NodeJS.ProcessEnv): RuntimeConf
                 : {
                     name: "lateon_activation_policy",
                     status: "error",
-                    message: `SATORI_LATEON_ACTIVATION_POLICY=${LATEON_ACTIVATION_POLICY} requires SATORI_LATEON_PROFILE=${LATEON_PROFILE_ID}; received ${lateOnProfileId}.`,
+                    message: `SATORI_LATEON_ACTIVATION_POLICY=${expectedActivationPolicy} requires SATORI_LATEON_PROFILE=${expectedProfileId}; received ${lateOnProfileId}.`,
                     nextStep: `Reinstall with \`${satoriCliCommand("install --reranker lateon")}\`.`,
                 });
         } else {

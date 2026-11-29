@@ -7,6 +7,7 @@
  * any provider call.
  */
 import { compareContractStrings } from "@satori-code/core";
+import { SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION } from "@satori-code/core/runtime-contract";
 import { serializeCanonicalJson } from "./canonical-json.js";
 import {
     isSearchCandidateRole,
@@ -26,7 +27,6 @@ import {
     type SourceLineSpan,
 } from "./bounded-source-selector.js";
 import {
-    MAXIMUM_DECLARATION_UTF8_BYTES,
     firstStructuralDeclaration,
     isRecord,
     normalizeEvidenceSpans,
@@ -50,9 +50,12 @@ export const SEARCH_RERANK_DOCUMENT_RAW_IDENTITY = "semantic_document_raw_v1" as
  * drop candidate identity or declaration metadata, without JSON escaping overhead.
  */
 export const SEARCH_RERANK_DOCUMENT_POLICY = Object.freeze({
-    id: "search_rerank_document_v6",
+    id: SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION,
     maximumUtf8Bytes: 3_200,
     structuralHeaderMaximumUtf8Bytes: 320,
+    pathDisplayMaximumUtf8Bytes: 384,
+    symbolLabelDisplayMaximumUtf8Bytes: 256,
+    declarationDisplayMaximumUtf8Bytes: 512,
     sourceReferenceLimit: SEARCH_RERANK_SOURCE_REFERENCE_LIMIT,
     sourceReferenceExcerptMaximumBytes: SEARCH_RERANK_SOURCE_REFERENCE_MAX_BYTES,
     directCallerLimit: 3,
@@ -234,11 +237,76 @@ function normalizeStructuralContext(
     };
 }
 
+// Collapse line breaks, Unicode line/paragraph separators, and ASCII control
+// characters so repository metadata can never inject synthetic section lines.
+function sanitizeMetadataText(value: string, options: { escapePipe?: boolean; escapeSemicolon?: boolean } = {}): string {
+    let out = "";
+    let inControlRun = false;
+    for (let index = 0; index < value.length; index += 1) {
+        const code = value.charCodeAt(index);
+        const isControl = code <= 0x1f || code === 0x7f || code === 0x2028 || code === 0x2029;
+        if (isControl) {
+            if (!inControlRun) {
+                out += " ";
+                inControlRun = true;
+            }
+            continue;
+        }
+        inControlRun = false;
+        const ch = value[index]!;
+        if (options.escapePipe && ch === "|") {
+            out += "\\|";
+        } else if (options.escapeSemicolon && ch === ";") {
+            out += "\\;";
+        } else {
+            out += ch;
+        }
+    }
+    return out.trim();
+}
+
+/** UTF-8-safe display truncation preserving code-point boundaries (full identity stays out of band). */
+function truncateUtf8Display(value: string, maxBytes: number, keepTail = false): string {
+    if (Buffer.byteLength(value, "utf8") <= maxBytes) return value;
+    const ellipsis = "...";
+    const budget = Math.max(0, maxBytes - Buffer.byteLength(ellipsis, "utf8"));
+    const chars = Array.from(value);
+    if (keepTail) {
+        let used = 0;
+        let start = chars.length;
+        while (start > 0) {
+            const nextBytes = Buffer.byteLength(chars[start - 1]!, "utf8");
+            if (used + nextBytes > budget) break;
+            used += nextBytes;
+            start -= 1;
+        }
+        return `${ellipsis}${chars.slice(start).join("")}`;
+    }
+    let used = 0;
+    let end = 0;
+    while (end < chars.length) {
+        const nextBytes = Buffer.byteLength(chars[end]!, "utf8");
+        if (used + nextBytes > budget) break;
+        used += nextBytes;
+        end += 1;
+    }
+    return `${chars.slice(0, end).join("")}${ellipsis}`;
+}
+
 function formatStructuralLines(context: SearchRerankStructuralContext): string[] {
     const lines: string[] = [];
-    const formatRef = (entry: SearchRerankStructuralReference): string => (
-        `${entry.repository_relative_path}:${entry.canonical_symbol_label}`
-    );
+    const formatRef = (entry: SearchRerankStructuralReference): string => {
+        const refPath = truncateUtf8Display(
+            sanitizeMetadataText(entry.repository_relative_path, { escapeSemicolon: true }),
+            120,
+            true,
+        );
+        const refLabel = truncateUtf8Display(
+            sanitizeMetadataText(entry.canonical_symbol_label, { escapeSemicolon: true }),
+            96,
+        );
+        return `${refPath}:${refLabel}`;
+    };
     if (context.directCallers.length > 0) {
         lines.push(`callers: ${context.directCallers.map(formatRef).join("; ")}`);
     }
@@ -295,17 +363,16 @@ function parseValidatedDocumentInput(rawInput: unknown): Readonly<{
     );
     const inferredOrFileHeading = inferredDeclaration
         || (["file", "module"].includes(symbolKind) ? canonicalSymbolLabel : "");
+    const requireDeclarationLine = (value: unknown, label: string): string => {
+        const line = requireString(value, label).trim();
+        if (/[\r\n]/.test(line)) {
+            throw new TypeError(`${label} must be one physical line.`);
+        }
+        return line;
+    };
     const signatureOrDeclaration = rawInput.signatureOrDeclaration === undefined
-        ? requireBoundedPhysicalLine(
-            inferredOrFileHeading,
-            "inferred signatureOrDeclaration",
-            MAXIMUM_DECLARATION_UTF8_BYTES,
-        )
-        : requireBoundedPhysicalLine(
-            rawInput.signatureOrDeclaration,
-            "signatureOrDeclaration",
-            MAXIMUM_DECLARATION_UTF8_BYTES,
-        );
+        ? requireDeclarationLine(inferredOrFileHeading, "inferred signatureOrDeclaration")
+        : requireDeclarationLine(rawInput.signatureOrDeclaration, "signatureOrDeclaration");
     const structural = normalizeStructuralContext(rawInput);
     const sourceReferences = normalizeSourceReferences(rawInput.sourceReferences);
     const normalized: NormalizedProjectionInput = {
@@ -350,6 +417,20 @@ export function buildSearchRerankDocument(rawInput: unknown): SearchRerankDocume
     } = normalized;
     const maxBytes = SEARCH_RERANK_DOCUMENT_POLICY.maximumUtf8Bytes;
     const maxStructuralBytes = SEARCH_RERANK_DOCUMENT_POLICY.structuralHeaderMaximumUtf8Bytes;
+    const displayPath = truncateUtf8Display(
+        sanitizeMetadataText(relativePath),
+        SEARCH_RERANK_DOCUMENT_POLICY.pathDisplayMaximumUtf8Bytes,
+        true,
+    );
+    const displayKind = sanitizeMetadataText(symbolKind, { escapePipe: true });
+    const displayLabel = truncateUtf8Display(
+        sanitizeMetadataText(canonicalSymbolLabel, { escapePipe: true }),
+        SEARCH_RERANK_DOCUMENT_POLICY.symbolLabelDisplayMaximumUtf8Bytes,
+    );
+    const displayDeclaration = truncateUtf8Display(
+        sanitizeMetadataText(signatureOrDeclaration),
+        SEARCH_RERANK_DOCUMENT_POLICY.declarationDisplayMaximumUtf8Bytes,
+    );
 
     const buildProjectionText = (
         context: SearchRerankStructuralContext,
@@ -357,22 +438,28 @@ export function buildSearchRerankDocument(rawInput: unknown): SearchRerankDocume
         references: readonly SearchRerankSourceReference[] = [],
     ): string => {
         const lines: string[] = [
-            `path: ${relativePath}`,
-            `role: ${candidateRole} | kind: ${symbolKind} | symbol: ${canonicalSymbolLabel}`,
-            `declaration: ${signatureOrDeclaration}`,
+            `path: ${displayPath}`,
+            `role: ${candidateRole} | kind: ${displayKind} | symbol: ${displayLabel}`,
+            `declaration: ${displayDeclaration}`,
             ...formatStructuralLines(context),
-            "source:",
         ];
-        if (queryRelevantSourceExcerpt.length > 0) {
-            lines.push(queryRelevantSourceExcerpt);
-        }
+        // Place admitted, single-line sanitized references ahead of the terminal
+        // `source:` section (selected strictly after primary source so references
+        // never displace source). Every reference line is prefixed with `- `, so
+        // neither references nor raw source can forge section boundaries without
+        // injecting synthetic markdown fences into the model token stream.
         if (references.length > 0) {
             lines.push("references:");
             for (const entry of references) {
-                lines.push(
-                    `${entry.repository_relative_path}:${entry.source_line} (${entry.containing_symbol_label}): ${entry.reference_source_excerpt}`,
-                );
+                const refPath = truncateUtf8Display(sanitizeMetadataText(entry.repository_relative_path), 120, true);
+                const refLabel = truncateUtf8Display(sanitizeMetadataText(entry.containing_symbol_label), 96);
+                const refExcerpt = sanitizeMetadataText(entry.reference_source_excerpt);
+                lines.push(`- ${refPath}:${entry.source_line} (${refLabel}): ${refExcerpt}`);
             }
+        }
+        lines.push("source:");
+        if (queryRelevantSourceExcerpt.length > 0) {
+            lines.push(queryRelevantSourceExcerpt);
         }
         return lines.join("\n");
     };
@@ -438,11 +525,21 @@ export function buildSearchRerankDocument(rawInput: unknown): SearchRerankDocume
         admittedReferences.pop();
     }
     const text = buildProjectionText(boundedContext, queryRelevantSourceExcerpt, admittedReferences);
+    const utf8Bytes = Buffer.byteLength(text, "utf8");
+    const finalStructuralBytes = Buffer.byteLength(
+        formatStructuralLines(boundedContext).join("\n"),
+        "utf8",
+    );
+    if (finalStructuralBytes > maxStructuralBytes || utf8Bytes > maxBytes) {
+        throw new RangeError(
+            `Rendered projection exceeded contract budget (bytes=${utf8Bytes}/${maxBytes}, structural=${finalStructuralBytes}/${maxStructuralBytes}).`,
+        );
+    }
 
     return {
         version: SEARCH_RERANK_DOCUMENT_POLICY.id,
         text,
-        utf8Bytes: Buffer.byteLength(text, "utf8"),
+        utf8Bytes,
         selectedSourceLineCount: sourceSelection.selectedSource?.returnedLines ?? 0,
         selectedSourceExcerptCount: sourceSelection.selectedSource?.excerptCount ?? 0,
         sourceTruncated: sourceSelection.selectedSource?.truncated ?? normalized.content.length > 0,

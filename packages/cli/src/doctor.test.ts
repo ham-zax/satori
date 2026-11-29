@@ -682,6 +682,86 @@ test("runDoctor flags a managed launcher whose LateOn activation policy contradi
     }
 });
 
+test("runDoctor accepts an active v6 D128 managed runtime when its installed MCP package ships v6 D128 assets", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-v6-d128-installed-"));
+    const packageRoot = path.join(tempDir, ".satori", "mcp-runtime", "node_modules", "@satori-code", "mcp");
+    const target = path.join(packageRoot, "dist", "index.js");
+    const launcherPath = path.join(tempDir, "satori-mcp.js");
+    try {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.mkdirSync(path.join(packageRoot, "assets", "lateon"), { recursive: true });
+        fs.writeFileSync(target, "// runtime");
+        fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({
+            name: "@satori-code/mcp",
+            version: "0.16.0",
+        }));
+        fs.writeFileSync(
+            path.join(packageRoot, "assets", "lateon", "runtime-profile-v6-d128.json"),
+            JSON.stringify({ schemaVersion: "satori_lateon_runtime_profile_v6" }),
+        );
+        fs.mkdirSync(path.join(tempDir, ".satori", "mcp-runtime", "node_modules", "@satori-code", "core"), { recursive: true });
+        fs.writeFileSync(path.join(tempDir, ".satori", "mcp-runtime", "node_modules", "@satori-code", "core", "package.json"), JSON.stringify({
+            name: "@satori-code/core",
+            version: "0.15.0",
+        }));
+        fs.writeFileSync(launcherPath, buildLauncherScript({
+            command: process.execPath,
+            args: [target],
+            managedEnv: {
+                SATORI_RUNTIME_PROFILE: "offline",
+                VECTOR_STORE_PROVIDER: "LanceDB",
+                LANCEDB_PATH: path.join(tempDir, "lancedb"),
+                EMBEDDING_PROVIDER: "Potion",
+                POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
+                POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
+                SATORI_RERANKER_PROVIDER: "lateon",
+                SATORI_LATEON_MODEL_PATH: path.join(tempDir, "lateon-model"),
+                SATORI_LATEON_PROFILE: "lateon_offline_quality_projection_v6_d128_v1",
+                SATORI_LATEON_ACTIVATION_POLICY: "lateon_context_v6_d128_owner_default_v1",
+            },
+        }));
+
+        const directD24Proof = {
+            client: "codex" as const,
+            configPath: path.join(tempDir, "codex.toml"),
+            status: "ok" as const,
+            message: "Direct D24 client configuration.",
+            usesManagedLauncher: false,
+            runtimeEnvironment: {
+                SATORI_RUNTIME_PROFILE: "offline",
+                VECTOR_STORE_PROVIDER: "LanceDB",
+                LANCEDB_PATH: path.join(tempDir, "lancedb-direct"),
+                EMBEDDING_PROVIDER: "Potion",
+                POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
+                POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
+                SATORI_RERANKER_PROVIDER: "lateon",
+                SATORI_LATEON_MODEL_PATH: path.join(tempDir, "lateon-model"),
+                SATORI_LATEON_PROFILE: "lateon_offline_quality_projection_v7_d24",
+                SATORI_LATEON_ACTIVATION_POLICY: "lateon_context_v7_d24_owner_default",
+            },
+        };
+        const result = await runDoctor(baseDoctorOptions({
+            env: { HOME: tempDir },
+            managedLauncherPath: launcherPath,
+            inspectManagedClients: () => [managedLauncherClientProof(), directD24Proof],
+            loadManagedLanceDb: async () => undefined,
+        }));
+
+        const policy = result.checks.find((check) => check.name === "lateon_activation_policy");
+        assert.equal(policy?.status, "ok");
+        assert.equal(
+            result.runtimeConfigurations?.find((configuration) => configuration.client === "opencode")?.rerankerProfile,
+            "lateon_offline_quality_projection_v6_d128_v1",
+        );
+        assert.equal(
+            result.runtimeConfigurations?.find((configuration) => configuration.client === "codex")?.rerankerProfile,
+            "lateon_offline_quality_projection_v7_d24",
+        );
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
 test("runDoctor includes the model for a Voyage reranker", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-voyage-reranker-"));
     try {

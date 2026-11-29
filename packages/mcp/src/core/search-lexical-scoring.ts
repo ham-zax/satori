@@ -63,6 +63,7 @@ export type SearchQueryPlan = {
     referenceSeeking: boolean;
     testSeeking: boolean;
     documentationSeeking: boolean;
+    declarationSeeking?: boolean;
     implementationSeeking: boolean;
     behavioralOwnerSeeking: boolean;
     writerSeeking: boolean;

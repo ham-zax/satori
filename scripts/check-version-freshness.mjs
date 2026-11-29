@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
@@ -88,6 +89,7 @@ export function checkVersionFreshness(options = {}) {
 const SHARED_RUNTIME_CONTRACT_NAMES = [
   'EMBEDDING_PROJECTION_VERSION',
   'LEXICAL_PROJECTION_VERSION',
+  'SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION',
   'POTION_MODEL_ID',
   'POTION_DIMENSION',
   'LATEON_PROFILE_ID',
@@ -95,6 +97,7 @@ const SHARED_RUNTIME_CONTRACT_NAMES = [
 ];
 
 const SHARED_RUNTIME_CONTRACT_OWNED_LITERALS = [
+  { name: 'SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION', value: 'search_rerank_document_v6' },
   { name: 'LATEON_PROFILE_ID', value: 'lateon_offline_quality_projection_v7_d24' },
   { name: 'LATEON_ACTIVATION_POLICY', value: 'lateon_context_v7_d24_owner_default' },
 ];
@@ -160,9 +163,74 @@ export function checkSharedContractOwnership(options = {}) {
   return findSharedContractOwnershipViolations(files);
 }
 
+export const LATEON_PROJECTION_DEPENDENCY_PATHS = Object.freeze([
+  'packages/mcp/src/core/bounded-source-selector.ts',
+  'packages/mcp/src/core/search-candidate-role.ts',
+  'packages/mcp/src/core/search-rerank-document.ts',
+  'packages/mcp/src/core/search-rerank-projection-primitives.ts',
+  'packages/mcp/src/core/search-rerank-projection.ts',
+  'packages/mcp/src/core/search-rerank-source-references.ts',
+  'packages/mcp/src/core/search-rerank-structural-context.ts',
+]);
+
+export function computeLateOnProjectionSha256(options = {}) {
+  const cwd = options.cwd || process.cwd();
+  const hash = crypto.createHash('sha256');
+  for (const relPath of LATEON_PROJECTION_DEPENDENCY_PATHS) {
+    const absPath = path.join(cwd, relPath);
+    const fileSha = crypto.createHash('sha256').update(fs.readFileSync(absPath)).digest('hex');
+    hash.update(`${relPath}\0${fileSha}\n`, 'utf8');
+  }
+  return hash.digest('hex');
+}
+
+export function checkLateOnProfileDigests(options = {}) {
+  const cwd = options.cwd || process.cwd();
+  const findings = [];
+  const contractPath = path.join(cwd, SHARED_RUNTIME_CONTRACT_CANONICAL_PATH);
+  const profilePath = path.join(cwd, 'packages/mcp/assets/lateon/runtime-profile-v7-d24.json');
+  const acqPath = path.join(cwd, 'packages/mcp/assets/lateon/runtime-profile-v7-d24.acquisition.json');
+  const actualProjectionSha = computeLateOnProjectionSha256({ cwd });
+  const profileBytes = fs.readFileSync(profilePath);
+  const acqBytes = fs.readFileSync(acqPath);
+  const actualProfileSha = crypto.createHash('sha256').update(profileBytes).digest('hex');
+  const profile = JSON.parse(profileBytes.toString('utf8'));
+  const acq = JSON.parse(acqBytes.toString('utf8'));
+  if (fs.existsSync(contractPath)) {
+    const contractText = fs.readFileSync(contractPath, 'utf8');
+    const versionMatch = contractText.match(/export const SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION\s*=\s*['"]([^'"]+)['"]/);
+    if (versionMatch && profile.identity?.projectionVersion !== versionMatch[1]) {
+      findings.push({
+        filePath: 'packages/mcp/assets/lateon/runtime-profile-v7-d24.json',
+        field: 'identity.projectionVersion',
+        found: profile.identity?.projectionVersion ?? null,
+        expected: versionMatch[1],
+      });
+    }
+  }
+  if (profile.identity?.projectionSha256 !== actualProjectionSha) {
+    findings.push({
+      filePath: 'packages/mcp/assets/lateon/runtime-profile-v7-d24.json',
+      field: 'identity.projectionSha256',
+      found: profile.identity?.projectionSha256 ?? null,
+      expected: actualProjectionSha,
+    });
+  }
+  if (acq.runtimeProfileSha256 !== actualProfileSha) {
+    findings.push({
+      filePath: 'packages/mcp/assets/lateon/runtime-profile-v7-d24.acquisition.json',
+      field: 'runtimeProfileSha256',
+      found: acq.runtimeProfileSha256 ?? null,
+      expected: actualProfileSha,
+    });
+  }
+  return findings;
+}
+
 if (import.meta.url === `file://${process.argv[1]}`) {
   const findings = checkVersionFreshness();
   const ownershipViolations = checkSharedContractOwnership();
+  const digestFindings = checkLateOnProfileDigests();
   let failed = false;
   if (findings.length > 0) {
     console.error('Stale package version references found:');
@@ -182,7 +250,17 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
     failed = true;
   }
+  if (digestFindings.length > 0) {
+    console.error('Stale LateOn profile/projection digests found:');
+    for (const finding of digestFindings) {
+      console.error(
+        `- ${finding.filePath} (${finding.field}): found ${finding.found}, expected ${finding.expected}`
+      );
+    }
+    failed = true;
+  }
   if (failed) process.exit(1);
   console.log('Package version references are fresh.');
   console.log('Shared runtime contract ownership is canonical.');
+  console.log('LateOn profile and projection digests match.');
 }

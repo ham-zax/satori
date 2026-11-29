@@ -878,12 +878,12 @@ export async function rerankSearchCandidates(
         });
         const hasPathConstraint = input.parsedOperators.path.length > 0
             || input.requestedSubdirectory != null;
-        // Keep unreranked fallback strictly path-role based (without symbolKind
-        // demotion) so first-stage type/struct anchors remain intact for
-        // grouped same-file executable action promotion.
+        // Apply the same authoritative implementation-role & declaration-kind
+        // ordering in unreranked fallback as on reranked paths.
         const reordered = preferImplementationCandidates({
             candidates: scored,
             relativePath: (candidate) => candidate.result.relativePath,
+            symbolKind: (candidate) => candidate.result.symbolKind,
             answerFocus: input.answerFocus,
             queryPlan: input.queryPlan,
             hasPathConstraint,

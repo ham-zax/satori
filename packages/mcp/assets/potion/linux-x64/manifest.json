@@ -11,7 +11,6 @@
   },
   "helper": {
     "sourceRepository": "satori/experiments/potion-l0-l1",
-    "sourceRevision": "e9f5f725610601a37103cb6fcb812092cbe04daa",
     "model2vecRsRevision": "6f51c7afe2436bcb76fc467bad54eaa94f8db30d",
     "rustToolchain": "1.97.1",
     "features": [
@@ -22,13 +21,68 @@
     "dynamicRuntime": [
       "glibc",
       "libgcc_s"
-    ]
+    ],
+    "sourceSha256": "d9db3905f43e88f57127bca3252d26c15ce39b677f3aa783860fc80ba21a62d0",
+    "sourceDigestFormat": "SHA-256 of compact JSON files array, preserving listed key order",
+    "sourceFiles": [
+      {
+        "path": "experiments/potion-l0-l1/Cargo.lock",
+        "bytes": 32242,
+        "sha256": "33fd778d26960f176c5f9f482b58d4d2b711077e486916ec14ba08a00761535c"
+      },
+      {
+        "path": "experiments/potion-l0-l1/Cargo.toml",
+        "bytes": 631,
+        "sha256": "6fc46204672dc3c8bb91f8f7dd278e873d83e137ac834062c4776921a4b5144e"
+      },
+      {
+        "path": "experiments/potion-l0-l1/fixtures/fixture-inputs.json",
+        "bytes": 775,
+        "sha256": "33112b5a1db20030eadca3a37d50c25f8f08fe4959189545ab9a5d4f0dcbe4b4"
+      },
+      {
+        "path": "experiments/potion-l0-l1/fixtures/inference-contract.canonical.json",
+        "bytes": 1837,
+        "sha256": "a0a3370228e172ffbed60f50807fe9238d4115c222b50680b1c3d57754fc151f"
+      },
+      {
+        "path": "experiments/potion-l0-l1/fixtures/reference-fixtures.json",
+        "bytes": 17829,
+        "sha256": "437b2fd2783c3a330a3a793d2e40bdc3a1b904cb0fb249f37efa3057cf48fe60"
+      },
+      {
+        "path": "experiments/potion-l0-l1/rust-toolchain.toml",
+        "bytes": 91,
+        "sha256": "a45426e2c9e14ad5446f645a98ff5fe1608592af052f64eb329f5d6cd74a1fa8"
+      },
+      {
+        "path": "experiments/potion-l0-l1/src/lib.rs",
+        "bytes": 50260,
+        "sha256": "a74b9ad366b0d9e482103e5538366c6d1fd3bd18a849970f387a0c2e4dc49dbe"
+      },
+      {
+        "path": "experiments/potion-l0-l1/src/lib_tests.rs",
+        "bytes": 28049,
+        "sha256": "d05c8dd88121a7e311152f1b90187960c851977db77ed2a7972d326c12a1fe95"
+      },
+      {
+        "path": "experiments/potion-l0-l1/src/main.rs",
+        "bytes": 13209,
+        "sha256": "1aa38881621ea9f6f078201b1433bb4af637b82a947a67893981ceb0f6477e18"
+      },
+      {
+        "path": "experiments/potion-l0-l1/src/mapped_model.rs",
+        "bytes": 7971,
+        "sha256": "458a8021edb23fcf3005864c3eee9b38f88dcbe684151983f0c774dfebeebbca"
+      }
+    ],
+    "buildCommand": "cargo build --offline --locked --release --bin satori-potion-l0-l1"
   },
   "files": [
     {
       "path": "satori-potion",
-      "bytes": 4325240,
-      "sha256": "1b2aa8b6a61a17135adc908a6904d8081e867d7d14cdf05cb1f476edda141b55",
+      "bytes": 4343792,
+      "sha256": "f069577fd53350fce6e16bf6cc1cf4de98ba5b0c8ecb3442075be0b9bb207ed5",
       "executable": true
     },
     {

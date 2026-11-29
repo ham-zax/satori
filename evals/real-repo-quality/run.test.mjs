@@ -69,6 +69,10 @@ function fixture(t) {
         export async function openLocalSession({ stateRoot }) {
             fs.appendFileSync(${JSON.stringify(path.join(root, 'sessions'))}, 'started\\n');
             const db = await lancedb.connect(path.join(stateRoot, 'vector/lancedb'));
+            const startupSync = process.env.SATORI_HARNESS_TEST_STARTUP_SYNC === '1';
+            let syncRequested = false;
+            let syncStatusPolls = 0;
+            let syncCompleted = false;
             return {
                 stderr: [], protocolErrors: [], async close() {},
                 async call(tool, args) {
@@ -82,9 +86,29 @@ function fixture(t) {
                             metadataJson: JSON.stringify({ codebasePath: args.path, symbolLabel: 'function owner' }),
                         }]);
                         const status = (await db.tableNames()).includes(repo) ? 'ok' : 'not_indexed';
-                        return { text: JSON.stringify({ status }), json: { status }, isError: false };
+                        let json = { status };
+                        if (startupSync && status === 'ok') {
+                            if (args.action === 'sync') {
+                                syncRequested = true;
+                                json = { status, operation: { id: 'sync-current', phase: process.env.SATORI_HARNESS_TEST_SYNC_FAIL === '1' ? 'failed' : 'running' } };
+                            } else if (args.action === 'status' && syncRequested) {
+                                syncStatusPolls += 1;
+                                if (syncStatusPolls === 1) {
+                                    json = { status, operation: { id: 'sync-old', phase: 'completed' } };
+                                } else if (syncStatusPolls === 2) {
+                                    json = { status, operation: { id: 'sync-current', phase: 'completed' }, pendingSync: { operationId: 'sync-next', phase: 'queued' } };
+                                } else {
+                                    syncCompleted = true;
+                                    json = { status, operation: { id: 'sync-current', phase: 'completed' }, publication: { publicationId: 'pub-ready' } };
+                                }
+                            } else {
+                                json = { status, operation: { id: 'startup-sync', phase: 'running' }, publication: { publicationId: 'pub-previous' } };
+                            }
+                        }
+                        return { text: JSON.stringify(json), json, isError: false };
                     }
                     if (tool !== 'search_codebase') throw new Error('unexpected tool: ' + tool);
+                    if (startupSync && !syncCompleted) throw new Error('search started before startup synchronization settled');
                     if (process.env.SATORI_HARNESS_TEST_FAIL_SEARCH === '1') {
                         const failed = {
                             status: 'not_ready', reason: 'search_backend_failed',
@@ -110,12 +134,17 @@ function fixture(t) {
             };
         }
     `);
+    fs.writeFileSync(path.join(root, 'sync.mjs'), `
+        import { settleSync as settle } from ${JSON.stringify(pathToFileURL(path.join(workspaceRoot, 'evals/reranker-benchmark/run.mjs')).href)};
+        export const settleSync = (session, repo, options) => settle(session, repo, { ...options, sleep: async () => {} });
+    `);
     fs.writeFileSync(path.join(root, 'loader.mjs'), `
         import { pathToFileURL } from 'node:url';
         const runner = ${JSON.stringify(pathToFileURL(runner).href)};
         const replacements = {
             'node:os': 'os.mjs', 'node:child_process': 'git.mjs',
             './session.mjs': 'session.mjs', './dist-freshness.mjs': 'dist.mjs',
+            '../reranker-benchmark/run.mjs': 'sync.mjs',
         };
         export function resolve(specifier, context, nextResolve) {
             if (context.parentURL === runner && replacements[specifier]) {
@@ -152,6 +181,27 @@ test('a fresh state indexes before resolving targets and searching', t => {
     assert.ok(repo.indexing.events.some(event => event.args.action === 'create'));
     assert.deepEqual(output['harness-log'][0].targets, ['chunk-react']);
     assert.equal(repo.queries[0].responseStatus, 'ok');
+});
+
+test('a readable previous publication waits for the exact sync before resolving targets and scoring', t => {
+    const output = fixture(t).run('react', '1', [], { SATORI_HARNESS_TEST_STARTUP_SYNC: '1' });
+    const repo = output.result.repos[0];
+    assert.equal(repo.indexing.succeeded, true, 'a readable publication can coexist with a running startup sync');
+    assert.equal(repo.sync.outcome, 'completed');
+    assert.equal(repo.sync.operationId, 'sync-current');
+    assert.equal(repo.sync.publicationId, 'pub-ready');
+    assert.equal(repo.queries[0].score.strictRank, 1);
+    assert.deepEqual(output['harness-log'][0].targets, ['chunk-react']);
+});
+
+test('a failed settling sync stops evaluation before any query is scored', t => {
+    assert.throws(
+        () => fixture(t).run('react', '1', [], {
+            SATORI_HARNESS_TEST_STARTUP_SYNC: '1',
+            SATORI_HARNESS_TEST_SYNC_FAIL: '1',
+        }),
+        /Sync request failed.*failed/,
+    );
 });
 
 test('reranker provenance records a model only for the Voyage provider', t => {

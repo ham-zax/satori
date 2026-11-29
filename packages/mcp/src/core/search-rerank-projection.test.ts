@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import * as fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -9,7 +10,7 @@ import {
     SYMBOL_REGISTRY_SCHEMA_VERSION,
     type SymbolRecord,
 } from "@satori-code/core";
-import type { CurrentSourceEvidence } from "./current-source-symbols.js";
+import { readCurrentSourceEvidence, type CurrentSourceEvidence } from "./current-source-symbols.js";
 import {
     SEARCH_RERANK_DOCUMENT_POLICY,
 } from "./search-rerank-document.js";
@@ -640,6 +641,40 @@ test("rerank projection request cache coalesces duplicate reads and VerifiedRera
     }
 });
 
+test("verified source cache releases retained bytes and fences reads spanning clear or disposal", async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-source-cache-release-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const relativeFile = "owner.ts";
+    fs.writeFileSync(path.join(root, relativeFile), source, "utf8");
+    const fresh = await readCurrentSourceEvidence(root, relativeFile);
+    assert.ok(fresh);
+    const cache = new VerifiedRerankSourceCache(1024 * 1024, () => Date.now() + 10_000);
+    let completeRead!: (value: CurrentSourceEvidence) => void;
+    const pending = cache.readVerifiedSource(root, root, relativeFile, () => new Promise(resolve => {
+        completeRead = resolve;
+    }));
+    cache.clear();
+    completeRead(fresh);
+    const completed = await pending;
+    assert.deepEqual(completed, { evidence: fresh, sourceLines: source.split("\n") });
+    assert.equal(cache.size, 0, "a read started before clear must not repopulate the cache");
+    assert.equal(cache.bytes, 0);
+
+    const retained = await cache.readVerifiedSource(root, root, relativeFile);
+    assert.deepEqual(retained, completed, "a cold read after eviction must preserve source evidence");
+    assert.equal(cache.size, 1);
+    assert.ok(cache.bytes > 0);
+    const validatingHit = cache.readVerifiedSource(root, root, relativeFile);
+    cache.dispose();
+    assert.equal(cache.size, 0);
+    assert.equal(cache.bytes, 0);
+    assert.deepEqual(await validatingHit, completed, "a hit validating during disposal cannot retain its old entry");
+    assert.equal(cache.size, 0);
+    assert.deepEqual(await cache.readVerifiedSource(root, root, relativeFile), completed);
+    assert.equal(cache.size, 0, "a disposed session may finish source reads without retaining them");
+    assert.equal(cache.bytes, 0);
+});
+
 test("canonical projection binds verified registry owner identity and recovers owner declaration for mid-function chunks", async () => {
     const multiLines = [
         "export async function undoAiBatch(batchId: string) {",
@@ -719,7 +754,7 @@ test("canonical projection binds verified registry owner identity and recovers o
     assert.match(outcome.document, /^path: src\/undo\.ts\nrole: implementation \| kind: function \| symbol: function undoAiBatch\ndeclaration: export async function undoAiBatch\(batchId: string\) \{\nsource:\n/);
 });
 
-test("large-file (>256 KiB) mid-function projection recovers the verified owner header declaration instead of a body line", async () => {
+test("large-file (>256 KiB) mid-function projection recovers the verified owner header declaration instead of a body line", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-large-mid-owner-"));
     const relativeFile = "src/large-mid-owner.ts";
     const absoluteFile = path.join(root, relativeFile);
@@ -774,6 +809,15 @@ test("large-file (>256 KiB) mid-function projection recovers the verified owner 
             },
             symbols: [largeOwner],
         });
+        const handle = await fsp.open(absoluteFile, "r");
+        const prototype = Object.getPrototypeOf(handle) as { createReadStream: fsp.FileHandle["createReadStream"] };
+        const original = prototype.createReadStream;
+        await handle.close();
+        let streamCount = 0;
+        t.mock.method(prototype, "createReadStream", function (this: fsp.FileHandle, options?: Parameters<fsp.FileHandle["createReadStream"]>[0]) {
+            streamCount += 1;
+            return original.call(this, options);
+        });
         const midChunkResult: SearchResultLike = {
             content: ownerLines.slice(2, 5).join("\n"),
             relativePath: relativeFile,
@@ -799,6 +843,7 @@ test("large-file (>256 KiB) mid-function projection recovers the verified owner 
             /\ndeclaration: export async function executeLargePipeline\(input: PipelineSpec\) \{\n/,
         );
         assert.ok(!outcome.document.includes("declaration: // mid-function body comment"));
+        assert.equal(streamCount, 1, "owner header and candidate window must share one verified whole-file read");
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }

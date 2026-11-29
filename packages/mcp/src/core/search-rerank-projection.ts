@@ -90,6 +90,8 @@ export class VerifiedRerankSourceCache {
     private readonly limitBytes: number;
     private readonly nowMs: () => number;
     private retainedBytes = 0;
+    private generation = 0;
+    private disposed = false;
 
     constructor(
         maxBytes = VERIFIED_RERANK_SOURCE_CACHE_MAX_BYTES,
@@ -108,6 +110,19 @@ export class VerifiedRerankSourceCache {
 
     get bytes(): number {
         return this.retainedBytes;
+    }
+
+    clear(): void {
+        // An async read may still return request-local evidence, but cannot
+        // repopulate a cache whose owner released that generation.
+        this.generation += 1;
+        this.entries.clear();
+        this.retainedBytes = 0;
+    }
+
+    dispose(): void {
+        this.disposed = true;
+        this.clear();
     }
 
     private keyFor(canonicalRoot: string, relativeFile: string): string {
@@ -154,6 +169,7 @@ export class VerifiedRerankSourceCache {
         relativeFile: string,
         readFallback: CurrentSourceEvidenceReader = readCurrentSourceEvidence,
     ): Promise<Readonly<{ evidence: CurrentSourceEvidence; sourceLines: readonly string[] }> | undefined> {
+        const generation = this.generation;
         const normalizedRelative = relativeFile.replace(/\\/g, "/");
         const key = this.keyFor(canonicalRoot, normalizedRelative);
         const cached = this.entries.get(key);
@@ -181,7 +197,9 @@ export class VerifiedRerankSourceCache {
                         && stat.mtimeMs === cached.observedStat.mtimeMs
                         && stat.ctimeMs === cached.observedStat.ctimeMs
                     ) {
-                        this.touch(key, cached);
+                        if (!this.disposed && generation === this.generation && this.entries.get(key) === cached) {
+                            this.touch(key, cached);
+                        }
                         return { evidence: cached.evidence, sourceLines: cached.sourceLines };
                     }
                 } catch {
@@ -190,13 +208,13 @@ export class VerifiedRerankSourceCache {
                     await opened?.handle.close().catch(() => undefined);
                 }
             }
-            this.evict(key);
+            if (this.entries.get(key) === cached) this.evict(key);
         }
 
         const fresh = await readFallback(codebaseRoot, relativeFile);
         if (!fresh) return undefined;
         const sourceLines = fresh.source.split(/\r?\n/);
-        this.store(key, fresh, sourceLines);
+        if (!this.disposed && generation === this.generation) this.store(key, fresh, sourceLines);
         return { evidence: fresh, sourceLines };
     }
 }
@@ -405,9 +423,19 @@ async function resolvePublicationBoundEvidence(input: {
             const canonicalRoot = input.requestCache
                 ? await input.requestCache.getCanonicalRoot(input.codebaseRoot)
                 : await fs.realpath(input.codebaseRoot);
+            const auxiliaryLineRange = owner
+                && owner.kind !== "file"
+                && owner.span.startLine < (startLine as number)
+                && owner.span.startLine >= 1
+                ? {
+                    startLine: owner.span.startLine,
+                    endLine: Math.min(owner.span.endLine, owner.span.startLine + OWNER_DECLARATION_HEADER_SCAN_LINES - 1),
+                }
+                : undefined;
             const window = await readStableRootBoundFileWindow({
                 canonicalRoot,
                 relativePath: expectedFile,
+                ...(auxiliaryLineRange ? { auxiliaryLineRange } : {}),
                 requestedLineRange: {
                     startLine: startLine as number,
                     endLine: endLine as number,
@@ -423,40 +451,12 @@ async function resolvePublicationBoundEvidence(input: {
             ) {
                 return { ok: false, reason: "source_unavailable" };
             }
-            let ownerHeaderLines: readonly string[] | undefined;
-            if (
-                owner
-                && owner.kind !== "file"
-                && owner.span.startLine < (startLine as number)
-                && owner.span.startLine >= 1
-            ) {
-                const headerEndLine = Math.min(
-                    owner.span.endLine,
-                    owner.span.startLine + OWNER_DECLARATION_HEADER_SCAN_LINES - 1,
-                );
-                try {
-                    const headerWindow = await readStableRootBoundFileWindow({
-                        canonicalRoot,
-                        relativePath: expectedFile,
-                        requestedLineRange: {
-                            startLine: owner.span.startLine,
-                            endLine: headerEndLine,
-                        },
-                        maxFileBytes: input.maxSourceBytes ?? READ_FILE_MAX_BYTES_DEFAULT,
-                        maxWindowBytes: RERANK_PROJECTION_WINDOW_MAX_BYTES,
-                    });
-                    if (
-                        headerWindow.normalizedRelativePath === expectedFile
-                        && headerWindow.rawByteSha256 === expectedHash
-                        && headerWindow.originalLineRange?.startLine === owner.span.startLine
-                    ) {
-                        ownerHeaderLines = splitSourceLines(headerWindow.utf8Window);
-                    }
-                } catch {
-                    // Leave ownerHeaderLines undefined; resolveCanonicalOwnerDeclaration
-                    // emits an explicit unavailable marker rather than guessing from body lines.
-                }
-            }
+            // Both windows belong to the same full-file hash and stable path
+            // observation. An oversized optional header remains unavailable.
+            const ownerHeaderLines = window.auxiliaryWindow
+                && window.auxiliaryWindow.originalLineRange?.startLine === owner?.span.startLine
+                ? splitSourceLines(window.auxiliaryWindow.utf8Window)
+                : undefined;
             evidence = {
                 relativeFile: window.normalizedRelativePath,
                 source: window.utf8Window,

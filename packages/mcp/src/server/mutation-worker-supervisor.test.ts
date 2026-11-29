@@ -17,6 +17,129 @@ function withDeadline<T>(promise: Promise<T>, milliseconds: number): Promise<T> 
     ]).finally(() => clearTimeout(timer));
 }
 
+function terminalReceiptFixture(messages: Array<Record<string, unknown>>) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-worker-terminal-receipt-'));
+    const workerPath = path.join(root, 'worker.cjs');
+    fs.writeFileSync(workerPath, [
+        "const operationId = process.env.SATORI_MUTATION_OPERATION_ID;",
+        "const messages = " + JSON.stringify(messages) + ";",
+        "process.on('SIGUSR1', () => process.exit(0));",
+        "process.on('message', message => {",
+        "  if (message.type === 'mutation_worker_cancel') { process.exit(0); return; }",
+        "  if (message.type !== 'mutation_worker_start') return;",
+        "  for (const packet of messages) process.send({ ...packet, operationId: packet.operationId === 'wrong-id' ? 'wrong-id' : operationId });",
+        "});",
+        "process.send({ type: 'mutation_worker_ready', operationId });",
+    ].join('\n'));
+    const release = (worker: ReturnType<typeof spawnSupervisedMutationWorker>) => {
+        try { process.kill(worker.executor.pid, 'SIGUSR1'); }
+        catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error; }
+    };
+    const cleanup = async (worker: ReturnType<typeof spawnSupervisedMutationWorker>) => {
+        worker.requestCancellation('fixture cleanup');
+        release(worker);
+        await worker.completion.catch(() => undefined);
+        fs.rmSync(root, { recursive: true, force: true });
+    };
+    return { workerPath, release, cleanup };
+}
+
+test('terminal receipt observer runs once before drain without changing progress sequence acceptance', { skip: process.platform !== 'linux' }, async () => {
+    const scope = terminalReceiptFixture([
+        { type: 'mutation_worker_progress', sequence: 2, phase: 'writing', progress: 40 },
+        { type: 'mutation_worker_progress', sequence: 1, phase: 'writing', progress: 5 },
+        { type: 'mutation_worker_completed' },
+        { type: 'mutation_worker_completed' },
+        { type: 'mutation_worker_failed', error: 'late duplicate' },
+    ]);
+    const receipts: string[] = [];
+    const sequences: number[] = [];
+    let completed = 0;
+    let observed!: () => void;
+    const receipt = new Promise<void>(resolve => { observed = resolve; });
+    const worker = spawnSupervisedMutationWorker({
+        operationId: 'terminal-receipt-fixture', workerPath: scope.workerPath,
+        onProgress: progress => { sequences.push(progress.sequence); },
+        onStopping: event => { receipts.push(event.kind === 'terminal' ? event.type : event.kind); observed(); },
+        onCompleted: () => { completed += 1; },
+    });
+    let settled = false;
+    const completion = worker.completion.then(() => { settled = true; });
+    void completion.catch(() => undefined);
+    try {
+        await worker.ready;
+        worker.start();
+        await withDeadline(receipt, 2_000);
+        assert.deepEqual(receipts, ['mutation_worker_completed']);
+        assert.deepEqual(sequences, [2]);
+        assert.equal(completed, 0);
+        assert.equal(settled, false);
+        assert.doesNotThrow(() => process.kill(-worker.executor.pid, 0));
+        scope.release(worker);
+        await completion;
+        assert.equal(completed, 1);
+        assert.deepEqual(receipts, ['mutation_worker_completed']);
+        assert.throws(() => process.kill(-worker.executor.pid, 0), { code: 'ESRCH' });
+    } finally {
+        await scope.cleanup(worker);
+    }
+});
+
+for (const [label, message] of [
+    ['wrong spawn identity', { type: 'mutation_worker_completed', operationId: 'wrong-id' }],
+    ['malformed terminal result', { type: 'mutation_worker_completed', result: [] }],
+] as const) {
+    test(label + ' cannot invoke the terminal receipt observer', { skip: process.platform !== 'linux' }, async () => {
+        const scope = terminalReceiptFixture([message]);
+        const stopping: Array<{ kind: string; reason?: string }> = [];
+        const worker = spawnSupervisedMutationWorker({
+            operationId: 'invalid-terminal-fixture', workerPath: scope.workerPath,
+            onStopping: event => { stopping.push(event); },
+        });
+        try {
+            await worker.ready;
+            worker.start();
+            await assert.rejects(withDeadline(worker.completion, 2_000), /worker_protocol_identity_mismatch/);
+            assert.deepEqual(stopping, [{ kind: 'cancellation', reason: 'worker_protocol_identity_mismatch' }], 'an invalid packet is never observed as a terminal receipt');
+            assert.throws(() => process.kill(-worker.executor.pid, 0), { code: 'ESRCH' });
+        } finally {
+            await scope.cleanup(worker);
+        }
+    });
+}
+
+test('terminal receipt observer failure rejects only after executor drain', { skip: process.platform !== 'linux' }, async () => {
+    const scope = terminalReceiptFixture([{ type: 'mutation_worker_completed' }]);
+    const failure = new Error('terminal observer failed');
+    let observed!: () => void;
+    const receipt = new Promise<void>(resolve => { observed = resolve; });
+    let completed = false;
+    const worker = spawnSupervisedMutationWorker({
+        operationId: 'terminal-observer-failure', workerPath: scope.workerPath,
+        onStopping: () => { observed(); throw failure; },
+        onCompleted: () => { completed = true; },
+    });
+    let settled = false;
+    const completion = worker.completion.then(
+        () => { settled = true; return undefined; },
+        error => { settled = true; return error; },
+    );
+    try {
+        await worker.ready;
+        worker.start();
+        await withDeadline(receipt, 2_000);
+        assert.equal(settled, false);
+        assert.equal(completed, false);
+        assert.doesNotThrow(() => process.kill(-worker.executor.pid, 0));
+        scope.release(worker);
+        assert.equal(await completion, failure);
+        assert.equal(completed, false);
+        assert.throws(() => process.kill(-worker.executor.pid, 0), { code: 'ESRCH' });
+    } finally {
+        await scope.cleanup(worker);
+    }
+});
+
 test('unexpected worker signal remains visible in the supervised failure', { skip: process.platform !== 'linux' }, async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-worker-signal-'));
     const workerPath = path.join(root, 'worker.cjs');

@@ -2,8 +2,7 @@ import { RootMutationRuntime, type MutationOperationPhase } from "@satori-code/c
 import { perfTrace } from "@satori-code/core";
 import { CapabilityResolver } from "../core/capabilities.js";
 import { createMcpConfig, resolveMcpRuntimeBootstrap } from "../config.js";
-import { ProviderRuntime } from "./provider-runtime.js";
-import type { ToolContext } from "../tools/types.js";
+import { ProviderRuntime, type ProviderSyncContext } from "./provider-runtime.js";
 import { createMutationWorkerRuntime } from "./mutation-worker-supervisor.js";
 
 const workerRuntime = createMutationWorkerRuntime();
@@ -64,7 +63,7 @@ function phaseForTiming(phase: string): MutationOperationPhase {
 
 type WorkerProvider = Readonly<{
     providerRuntime: ProviderRuntime;
-    toolContext: ToolContext;
+    syncContext: ProviderSyncContext;
 }>;
 
 async function createWorkerProvider(mutationRuntime: RootMutationRuntime): Promise<WorkerProvider> {
@@ -80,13 +79,13 @@ async function createWorkerProvider(mutationRuntime: RootMutationRuntime): Promi
         mutationRuntime,
     });
     try {
-        const toolContext = await providerRuntime.requireToolContext("embedding_vector");
-        if ("code" in toolContext) {
-            throw new Error(toolContext.message);
+        const syncContext = await providerRuntime.requireSyncContext();
+        if ("code" in syncContext) {
+            throw new Error(syncContext.message);
         }
         return {
             providerRuntime,
-            toolContext,
+            syncContext,
         };
     } catch (error) {
         await providerRuntime.shutdown();
@@ -100,9 +99,8 @@ async function main(): Promise<void> {
     const input = parseInput(process.argv[2]);
     assertNotCancelled();
 
-    // Defer heavy provider, embedding pool, and navigation state initialization
-    // until an actual sync starts so an idle standby process never duplicates
-    // hundreds of megabytes of search-side memory.
+    // Allocate provider resources only after the parent has bound this executor
+    // to the admitted mutation.
     await workerRuntime.started;
     assertNotCancelled();
 
@@ -112,7 +110,7 @@ async function main(): Promise<void> {
     let result: Readonly<Record<string, unknown>> | undefined;
     try {
         perfTrace("sync.worker.bootstrap", performance.now() - bootstrapStartedAt, { operationId: workerRuntime.operationId });
-        const { toolContext } = provider;
+        const { syncContext } = provider;
 
         await mutationRuntime.runBoundExecutor(
             input.path,
@@ -136,7 +134,7 @@ async function main(): Promise<void> {
                 };
 
                 const freshnessStartedAt = performance.now();
-                const decision = await toolContext.syncManager.ensureFreshness(input.path, 0, {
+                const decision = await syncContext.syncManager.ensureFreshness(input.path, 0, {
                     onSyncProgress: (progress) => {
                         publishRealProgress(
                             "writing",

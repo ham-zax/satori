@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import type { VerifiedRerankSourceCache } from "./search-rerank-projection.js";
 import {
     SYMBOL_REGISTRY_SCHEMA_VERSION,
     buildSymbolRegistry,
@@ -320,6 +324,136 @@ test("structural context is deterministically sorted and capped", () => {
         ["tests/veto-1.test.ts", "tests/veto-2.test.ts"],
         "tests are sorted by path and capped at 2",
     );
+});
+
+function cacheLifecycleFixture() {
+    let now = 0;
+    const scheduled = new Map<ReturnType<typeof setTimeout>, { due: number; run: () => void }>();
+    const timers = {
+        idleMs: 100,
+        setTimeout(run: () => void, delayMs: number) {
+            const timer = { unref() { return timer; } } as ReturnType<typeof setTimeout>;
+            scheduled.set(timer, { due: now + delayMs, run });
+            return timer;
+        },
+        clearTimeout(timer: ReturnType<typeof setTimeout>) {
+            scheduled.delete(timer);
+        },
+        advance(ms: number) {
+            now += ms;
+            for (const [timer, entry] of [...scheduled]) {
+                if (entry.due > now) continue;
+                scheduled.delete(timer);
+                entry.run();
+            }
+        },
+        get pending() { return scheduled.size; },
+        get nextCallback() { return scheduled.values().next().value?.run; },
+    };
+    const owner = createSymbol({ file: "src/owner.ts", name: "owner", startLine: 10, endLine: 20, fileHash: "owner" });
+    const caller = createSymbol({ file: "src/caller.ts", name: "caller", startLine: 1, endLine: 5, fileHash: "caller" });
+    const registry = buildRegistry([owner, caller]);
+    let beforeLoad = async () => {};
+    const coordinator = new SearchRequestCoordinator({
+        preparedRead: {
+            loadPreparedNavigationCompatibility: async () => {
+                await beforeLoad();
+                return { relationships: { status: "ok", manifestHash: "relationships", records: [calls(caller, owner)] } };
+            },
+        },
+    } as unknown as SearchRequestCoordinatorCollaborators, {} as SearchQuerySupport, null, undefined, timers);
+    const state = coordinator as unknown as {
+        preparedRelationshipsByKey: Map<string, ReturnType<typeof prepareSearchRerankStructuralRelationships>>;
+        verifiedRerankSourceCache: VerifiedRerankSourceCache;
+        validateSearchRequest(): object;
+        executeSearchAttempt(request: unknown, retry: number, signal?: AbortSignal): Promise<{
+            content: Array<{ type: "text"; text: string }>;
+        }>;
+        loadRerankStructuralContext(read: object, hash: string): Promise<{
+            preparedRelationships?: ReturnType<typeof prepareSearchRerankStructuralRelationships>;
+        }>;
+    };
+    state.validateSearchRequest = () => ({});
+    state.executeSearchAttempt = async (_request, _retry, signal) => {
+        signal?.throwIfAborted();
+        const loaded = await state.loadRerankStructuralContext({}, "symbols");
+        const result = buildSearchRerankStructuralContext({
+            candidate: candidateFor(owner), registry, preparedRelationships: loaded.preparedRelationships,
+        });
+        return { content: [{ type: "text", text: JSON.stringify(result) }] };
+    };
+    return {
+        coordinator, state, timers,
+        setBeforeLoad(callback: () => Promise<void>) { beforeLoad = callback; },
+        request(signal?: AbortSignal) { return coordinator.attempt({ path: "/repo", query: "owner" }, 0, signal); },
+    };
+}
+
+test("search session expires both caches after idle without changing reconstructed graph output", async (t) => {
+    const fixture = cacheLifecycleFixture();
+    t.after(() => fixture.coordinator.releaseContinuationOwnership());
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-cache-idle-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(root, "owner.ts"), "export function owner() { return 1; }");
+    await fixture.state.verifiedRerankSourceCache.readVerifiedSource(root, root, "owner.ts");
+    assert.ok(fixture.state.verifiedRerankSourceCache.bytes > 0);
+    const first = await fixture.request();
+    const firstPrepared = fixture.state.preparedRelationshipsByKey.get("relationships");
+    const staleCallback = fixture.timers.nextCallback;
+    assert.ok(staleCallback, "a settled search arms idle eviction");
+    fixture.timers.advance(99);
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 1);
+    assert.deepEqual(await fixture.request(), first);
+    assert.equal(fixture.state.preparedRelationshipsByKey.get("relationships"), firstPrepared);
+    staleCallback();
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 1, "an old idle callback cannot evict a renewed cache");
+    fixture.timers.advance(99);
+    assert.equal(fixture.state.verifiedRerankSourceCache.size, 1);
+    fixture.timers.advance(1);
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 0);
+    assert.equal(fixture.state.verifiedRerankSourceCache.size, 0);
+    assert.equal(fixture.state.verifiedRerankSourceCache.bytes, 0);
+    assert.deepEqual(await fixture.request(), first, "eviction changes retention, never published graph context");
+    assert.notEqual(fixture.state.preparedRelationshipsByKey.get("relationships"), firstPrepared);
+});
+
+test("search cache idle expiry waits for every concurrent attempt including cancellation", async (t) => {
+    const fixture = cacheLifecycleFixture();
+    t.after(() => fixture.coordinator.releaseContinuationOwnership());
+    await fixture.request();
+    const completions: Array<() => void> = [];
+    fixture.setBeforeLoad(() => new Promise<void>(resolve => { completions.push(resolve); }));
+    const abort = new AbortController();
+    const first = fixture.request();
+    const second = fixture.request(abort.signal);
+    const cancelled = assert.rejects(second, { name: "AbortError" });
+    fixture.timers.advance(1_000);
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 1);
+    completions[0]!();
+    await first;
+    assert.equal(fixture.timers.pending, 0, "a remaining active attempt still pins retained evidence");
+    abort.abort();
+    completions[1]!();
+    await cancelled;
+    assert.equal(fixture.timers.pending, 1);
+    fixture.timers.advance(100);
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 0);
+});
+
+test("session release clears caches and prevents an active search from retaining new graph state", async () => {
+    const fixture = cacheLifecycleFixture();
+    const first = await fixture.request();
+    let complete!: () => void;
+    fixture.setBeforeLoad(() => new Promise<void>(resolve => { complete = resolve; }));
+    const active = fixture.request();
+    fixture.coordinator.releaseContinuationOwnership();
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 0);
+    assert.equal(fixture.state.verifiedRerankSourceCache.size, 0);
+    complete();
+    assert.deepEqual(await active, first, "request-local graph state remains usable after session teardown");
+    assert.equal(fixture.state.preparedRelationshipsByKey.size, 0);
+    assert.equal(fixture.timers.pending, 0);
+    fixture.coordinator.releaseContinuationOwnership();
 });
 
 test("prepared structural context follows relationship publications sharing one symbol manifest", async (t) => {

@@ -28,6 +28,8 @@ export interface RootBoundFileWindowRequest {
     readonly canonicalRoot: string;
     readonly relativePath: string;
     readonly requestedLineRange: RootBoundFileLineRange;
+    /** Optional second window, omitted if it exceeds maxWindowBytes. Both share one file observation. */
+    readonly auxiliaryLineRange?: RootBoundFileLineRange;
     readonly maxFileBytes: number;
     readonly maxWindowBytes: number;
 }
@@ -54,17 +56,26 @@ export interface RootBoundFileWindowLineMapping {
     readonly endUtf16Offset: number;
 }
 
-export interface RootBoundFileWindowEvidence {
+export interface RootBoundFileWindowContent {
+    readonly requestedLineRange: RootBoundFileLineRange;
+    readonly originalLineRange: RootBoundFileLineRange | null;
+    readonly utf8Window: string;
+    readonly lineMappings: readonly RootBoundFileWindowLineMapping[];
+}
+
+export interface RootBoundFileWindowEvidence extends RootBoundFileWindowContent {
     readonly canonicalRoot: string;
     readonly normalizedRelativePath: RepositoryRelativePath;
     readonly rawByteSha256: string;
     readonly observedByteSize: number;
     readonly identity: RootBoundFileIdentity;
     readonly totalLineCount: number;
-    readonly requestedLineRange: RootBoundFileLineRange;
-    readonly originalLineRange: RootBoundFileLineRange | null;
-    readonly utf8Window: string;
-    readonly lineMappings: readonly RootBoundFileWindowLineMapping[];
+    readonly auxiliaryWindow?: RootBoundFileWindowContent;
+}
+
+interface CapturedFileWindow {
+    readonly capturedChunks: Buffer[];
+    capturedByteLength: number;
 }
 
 interface StreamedFileWindow {
@@ -72,6 +83,7 @@ interface StreamedFileWindow {
     readonly capturedChunks: readonly Buffer[];
     readonly capturedByteLength: number;
     readonly totalLineCount: number;
+    readonly auxiliaryWindow?: CapturedFileWindow;
 }
 
 interface StreamedLineState {
@@ -179,14 +191,14 @@ function captureRequestedChunkBytes(input: {
         };
     }
 
-    // Copy only the requested span so a tiny window cannot retain whole stream chunks.
-    const captured = Buffer.from(chunk.subarray(captureStart, captureEnd));
-    if (captured.length > input.remainingWindowBytes) {
+    if (captureEnd - captureStart > input.remainingWindowBytes) {
         throw new RootBoundFileWindowLimitError(
             'window_size_limit_exceeded',
             'Requested source window exceeds maxWindowBytes.',
         );
     }
+    // Copy only the requested span so a tiny window cannot retain whole stream chunks.
+    const captured = Buffer.from(chunk.subarray(captureStart, captureEnd));
     capturedChunks.push(captured);
     return {
         lineState: { currentLine, pendingCarriageReturn },
@@ -199,10 +211,14 @@ async function streamObservedFileWindow(
     observedByteSize: number,
     requestedLineRange: RootBoundFileLineRange,
     maxWindowBytes: number,
+    auxiliaryLineRange?: RootBoundFileLineRange,
 ): Promise<StreamedFileWindow> {
     const hash = crypto.createHash('sha256');
     const capturedChunks: Buffer[] = [];
     let capturedByteLength = 0;
+    let auxiliaryWindow: CapturedFileWindow | undefined = auxiliaryLineRange
+        ? { capturedChunks: [], capturedByteLength: 0 }
+        : undefined;
     let totalBytes = 0;
     let lineState: StreamedLineState = {
         currentLine: 1,
@@ -234,6 +250,23 @@ async function streamObservedFileWindow(
             capturedChunks,
             remainingWindowBytes: maxWindowBytes - capturedByteLength,
         });
+        if (auxiliaryLineRange && auxiliaryWindow) {
+            try {
+                const auxiliary = captureRequestedChunkBytes({
+                    chunk: buffer,
+                    lineState,
+                    requestedLineRange: auxiliaryLineRange,
+                    capturedChunks: auxiliaryWindow.capturedChunks,
+                    remainingWindowBytes: maxWindowBytes - auxiliaryWindow.capturedByteLength,
+                });
+                auxiliaryWindow.capturedByteLength += auxiliary.capturedByteLength;
+            } catch (error) {
+                if (!(error instanceof RootBoundFileWindowLimitError) || error.code !== 'window_size_limit_exceeded') throw error;
+                // The auxiliary header is optional. Drop its partial buffers,
+                // but still hash and revalidate the complete primary observation.
+                auxiliaryWindow = undefined;
+            }
+        }
         lineState = captured.lineState;
         capturedByteLength += captured.capturedByteLength;
         totalBytes = nextTotalBytes;
@@ -255,6 +288,7 @@ async function streamObservedFileWindow(
         capturedChunks,
         capturedByteLength,
         totalLineCount,
+        ...(auxiliaryWindow ? { auxiliaryWindow } : {}),
     };
 }
 
@@ -308,10 +342,30 @@ function buildLineMappings(
     return mappings;
 }
 
+function windowContent(
+    requestedLineRange: RootBoundFileLineRange,
+    totalLineCount: number,
+    capturedChunks: readonly Buffer[],
+    capturedByteLength: number,
+): RootBoundFileWindowContent {
+    const originalLineRange = resolveOriginalLineRange(requestedLineRange, totalLineCount);
+    const utf8Window = capturedByteLength === 0
+        ? ''
+        : Buffer.concat(capturedChunks, capturedByteLength).toString('utf8');
+    return {
+        requestedLineRange,
+        originalLineRange,
+        utf8Window,
+        lineMappings: buildLineMappings(utf8Window, originalLineRange),
+    };
+}
+
 /**
- * Hash a stable root-bound regular file while retaining only one requested
- * inclusive line window. Evidence is returned only after descriptor metadata
- * and the current no-follow pathname are rebound to the original observation.
+ * Hash a stable root-bound regular file while retaining a primary line window
+ * and, if requested, one optional auxiliary window. Each retained window is
+ * bounded by maxWindowBytes; maxFileBytes bounds their single shared read.
+ * Evidence is returned only after descriptor metadata and the current
+ * no-follow pathname are rebound to the original observation.
  */
 export async function readStableRootBoundFileWindow(
     request: RootBoundFileWindowRequest,
@@ -319,6 +373,9 @@ export async function readStableRootBoundFileWindow(
     const canonicalRoot = normalizeCanonicalRoot(request.canonicalRoot);
     const normalizedRelativePath = normalizeRelativePath(canonicalRoot, request.relativePath);
     const requestedLineRange = validateLineRange(request.requestedLineRange);
+    const auxiliaryLineRange = request.auxiliaryLineRange === undefined
+        ? undefined
+        : validateLineRange(request.auxiliaryLineRange);
     const maxFileBytes = validateMaximumBytes(request.maxFileBytes, 'maxFileBytes');
     const maxWindowBytes = validateMaximumBytes(request.maxWindowBytes, 'maxWindowBytes');
     const filePath = path.resolve(canonicalRoot, ...normalizedRelativePath.split('/'));
@@ -348,6 +405,7 @@ export async function readStableRootBoundFileWindow(
             observedStat.size,
             requestedLineRange,
             maxWindowBytes,
+            auxiliaryLineRange,
         );
         await verifyStableFileObservation(
             handle,
@@ -357,13 +415,20 @@ export async function readStableRootBoundFileWindow(
             { rejectFinalSymlink: true },
         );
 
-        const originalLineRange = resolveOriginalLineRange(
+        const primary = windowContent(
             requestedLineRange,
             streamed.totalLineCount,
+            streamed.capturedChunks,
+            streamed.capturedByteLength,
         );
-        const utf8Window = streamed.capturedByteLength === 0
-            ? ''
-            : Buffer.concat(streamed.capturedChunks, streamed.capturedByteLength).toString('utf8');
+        const auxiliaryWindow = auxiliaryLineRange && streamed.auxiliaryWindow
+            ? windowContent(
+                auxiliaryLineRange,
+                streamed.totalLineCount,
+                streamed.auxiliaryWindow.capturedChunks,
+                streamed.auxiliaryWindow.capturedByteLength,
+            )
+            : undefined;
         return {
             canonicalRoot,
             normalizedRelativePath,
@@ -371,10 +436,8 @@ export async function readStableRootBoundFileWindow(
             observedByteSize: observedStat.size,
             identity,
             totalLineCount: streamed.totalLineCount,
-            requestedLineRange,
-            originalLineRange,
-            utf8Window,
-            lineMappings: buildLineMappings(utf8Window, originalLineRange),
+            ...primary,
+            ...(auxiliaryWindow ? { auxiliaryWindow } : {}),
         };
     } finally {
         await handle.close().catch(() => undefined);

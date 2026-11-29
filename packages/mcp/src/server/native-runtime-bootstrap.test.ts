@@ -1,0 +1,36 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION } from "@satori-code/core/runtime-contract";
+import { resolveNativeRuntimeAsset } from "./native-runtime-bootstrap.js";
+
+test("native asset resolution fails closed on missing pin, tampering, wrong platform and symlink", t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-asset-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const directory = path.join(root, "assets", "runtime-transport", "linux-x64");
+    fs.mkdirSync(directory, { recursive: true });
+    const file = path.join(directory, "satori-runtime-transport");
+    const binary = Buffer.alloc(64); binary.write("\x7fELF"); binary[4] = 2; binary[5] = 1; binary.writeUInt16LE(62, 18);
+    fs.writeFileSync(file, binary, { mode: 0o644 });
+    const sha256 = crypto.createHash("sha256").update(binary).digest("hex");
+    const manifest = { formatVersion: 1, protocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION, platform: "linux", architecture: "x64", executable: "satori-runtime-transport", sha256 };
+    fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify(manifest));
+    const originalMode = fs.statSync(file).mode & 0o777;
+    assert.equal(resolveNativeRuntimeAsset(root, "x64", { x64: sha256 }), file);
+    assert.equal(fs.statSync(file).mode & 0o777, originalMode | 0o100);
+    assert.throws(() => resolveNativeRuntimeAsset(root, "x64", {}), /qualified|pin/i);
+    fs.chmodSync(file, originalMode);
+    fs.appendFileSync(file, "changed");
+    assert.throws(() => resolveNativeRuntimeAsset(root, "x64", { x64: sha256 }), /integrity/i);
+    assert.equal(fs.statSync(file).mode & 0o777, originalMode);
+    fs.writeFileSync(file, binary);
+    fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify({ ...manifest, architecture: "arm64" }));
+    assert.throws(() => resolveNativeRuntimeAsset(root, "x64", { x64: sha256 }), /manifest/i);
+    fs.writeFileSync(path.join(directory, "manifest.json"), JSON.stringify(manifest));
+    fs.renameSync(file, file + ".real");
+    fs.symlinkSync(file + ".real", file);
+    assert.throws(() => resolveNativeRuntimeAsset(root, "x64", { x64: sha256 }), /regular|symlink/i);
+});

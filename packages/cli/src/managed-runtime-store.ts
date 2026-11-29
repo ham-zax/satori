@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { discoverRuntimeOwnerRegistryPaths } from "./runtime-owner-path.js";
+import { SATORI_MANAGED_RUNTIME_LEASE_VERSION } from "./local-runtime-contract.js";
 
 const MANAGED_RUNTIME_DIRECTORY = "mcp-runtime";
 const LEASES_DIRECTORY = ".leases";
@@ -20,7 +21,7 @@ type ProcessIdentity = Readonly<{
 }>;
 
 export type RuntimeUseLease = Readonly<{
-    formatVersion: 1;
+    formatVersion: typeof SATORI_MANAGED_RUNTIME_LEASE_VERSION;
     leaseId: string;
     pid: number;
     bootId?: string;
@@ -213,7 +214,7 @@ function managedRuntimeRootContaining(
 function parseRuntimeUseLease(value: unknown): RuntimeUseLease | null {
     if (
         !isRecord(value)
-        || value.formatVersion !== 1
+        || value.formatVersion !== SATORI_MANAGED_RUNTIME_LEASE_VERSION
         || typeof value.leaseId !== "string"
         || !Number.isSafeInteger(value.pid)
         || Number(value.pid) <= 0
@@ -223,7 +224,7 @@ function parseRuntimeUseLease(value: unknown): RuntimeUseLease | null {
         return null;
     }
     return {
-        formatVersion: 1,
+        formatVersion: SATORI_MANAGED_RUNTIME_LEASE_VERSION,
         leaseId: value.leaseId,
         pid: Number(value.pid),
         ...(typeof value.bootId === "string" ? { bootId: value.bootId } : {}),

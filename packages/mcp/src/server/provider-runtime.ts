@@ -281,6 +281,8 @@ function missingRuntimeArtifacts(config: ContextMcpConfig): MissingProviderConfi
     );
 }
 
+export type NativeProviderSourceObservations = Partial<Record<ProviderBackedOperation | "sync", readonly import("../core/sync.js").SyncSourceObservationCheckpoint[]>>;
+
 export class ProviderRuntime {
     private readonly config: ContextMcpConfig;
     private readonly runtimeFingerprint: IndexFingerprint;
@@ -289,6 +291,10 @@ export class ProviderRuntime {
     private readonly readFileMaxBytes: number;
     private readonly watchSyncEnabled: boolean;
     private readonly startSyncLifecycle: boolean;
+    private readonly sourceObservation?: import("../core/source-observation-driver.js").SourceObservationDriver;
+    private readonly onExecutionPlanSelected?: (plan: import("./lateon-reranker.js").LateOnExecutionPlanObservation) => void;
+    private readonly lateOnExecutionPlan?: import("./lateon-execution-plan.js").LateOnExecutionPlan;
+    private restoredSourceObservations: NativeProviderSourceObservations = {};
     private readonly runtimeOwnerGate: RuntimeOwnerMutationGate | null;
     private readonly mutationRuntime: RootMutationRuntime;
     private readonly indexingResourcePlanner?: ContextConfig['indexingResourcePlanner'];
@@ -299,6 +305,7 @@ export class ProviderRuntime {
     private readonly indexMaintenanceCoordinator: IndexMaintenanceCoordinator;
     private embeddingRuntimePromise: Promise<ToolContext> | null = null;
     private vectorRuntimePromise: Promise<ToolContext> | null = null;
+    private readonly toolContextRoles = new WeakMap<ProviderSyncContext, ProviderBackedOperation>();
     private syncRuntimePromise: Promise<ProviderSyncContext> | null = null;
     private readonly pendingBootstraps = new Set<Promise<void>>();
     private shutdownStarted = false;
@@ -325,6 +332,9 @@ export class ProviderRuntime {
         readFileMaxBytes?: number;
         watchSyncEnabled: boolean;
         startSyncLifecycle?: boolean;
+        sourceObservation?: import("../core/source-observation-driver.js").SourceObservationDriver;
+        onExecutionPlanSelected?: (plan: import("./lateon-reranker.js").LateOnExecutionPlanObservation) => void;
+        lateOnExecutionPlan?: import("./lateon-execution-plan.js").LateOnExecutionPlan;
         runtimeOwnerGate?: RuntimeOwnerMutationGate | null;
         mutationRuntime?: RootMutationRuntime;
         indexingResourcePlanner?: ContextConfig['indexingResourcePlanner'];
@@ -340,6 +350,9 @@ export class ProviderRuntime {
         this.readFileMaxBytes = args.readFileMaxBytes ?? 8 * 1024 * 1024;
         this.watchSyncEnabled = args.watchSyncEnabled;
         this.startSyncLifecycle = args.startSyncLifecycle === true;
+        this.sourceObservation = args.sourceObservation;
+        this.onExecutionPlanSelected = args.onExecutionPlanSelected;
+        this.lateOnExecutionPlan = args.lateOnExecutionPlan;
         this.runtimeOwnerGate = args.runtimeOwnerGate || null;
         this.mutationRuntime = args.mutationRuntime || new RootMutationRuntime();
         this.indexingResourcePlanner = args.indexingResourcePlanner;
@@ -474,7 +487,37 @@ export class ProviderRuntime {
         return promise;
     }
 
-    public async requireToolContext(operation: ProviderBackedOperation): Promise<ToolContext | MissingProviderConfigIssue> {
+    public exportNativeSourceObservations(): NativeProviderSourceObservations {
+        const state: NativeProviderSourceObservations = { ...this.restoredSourceObservations };
+        for (const context of this.activeContexts) {
+            const role = "toolHandlers" in context ? this.getToolContextRole(context) : "sync";
+            state[role] = context.syncManager.exportSourceObservations();
+        }
+        return state;
+    }
+
+    public stageNativeSourceObservations(value: NativeProviderSourceObservations): void {
+        if (this.activeContexts.length || this.pendingBootstraps.size) {
+            throw new Error("Cannot restore native source state into an active provider runtime.");
+        }
+        for (const [role, records] of Object.entries(value)) {
+            if (!["embedding_vector", "vector_only", "sync"].includes(role) || !Array.isArray(records)) {
+                throw new Error("Invalid native provider source-observation role.");
+            }
+        }
+        this.restoredSourceObservations = { ...value };
+    }
+
+    public getToolContextRole(context: ProviderSyncContext): ProviderBackedOperation {
+        const role = this.toolContextRoles.get(context);
+        if (!role) throw new Error("Provider tool context has no registered capability owner.");
+        return role;
+    }
+
+    public async requireToolContext(
+        operation: ProviderBackedOperation,
+        restore?: { exactCapability: true },
+    ): Promise<ToolContext | MissingProviderConfigIssue> {
         if (this.shutdownStarted) {
             throw new Error("ProviderRuntime is shutting down.");
         }
@@ -490,11 +533,14 @@ export class ProviderRuntime {
         if (operation === "vector_only") {
             // Search prepares navigation authority in the embedding-capable context.
             // Reuse that capability superset so follow-up reads observe the same cache.
-            if (this.embeddingRuntimePromise) {
+            if (this.embeddingRuntimePromise && !restore?.exactCapability) {
                 return this.embeddingRuntimePromise;
             }
             if (!this.vectorRuntimePromise) {
-                this.vectorRuntimePromise = this.trackPendingBootstrap(this.createRuntime(false).catch((error) => {
+                this.vectorRuntimePromise = this.trackPendingBootstrap(this.createRuntime(false).then((context) => {
+                    this.toolContextRoles.set(context, "vector_only");
+                    return context;
+                }).catch((error) => {
                     this.vectorRuntimePromise = null;
                     throw error;
                 }));
@@ -503,7 +549,10 @@ export class ProviderRuntime {
         }
 
         if (!this.embeddingRuntimePromise) {
-            this.embeddingRuntimePromise = this.trackPendingBootstrap(this.createRuntime(true).catch((error) => {
+            this.embeddingRuntimePromise = this.trackPendingBootstrap(this.createRuntime(true).then((context) => {
+                this.toolContextRoles.set(context, "embedding_vector");
+                return context;
+            }).catch((error) => {
                 this.embeddingRuntimePromise = null;
                 throw error;
             }));
@@ -570,6 +619,7 @@ export class ProviderRuntime {
             } satisfies ContextConfig);
             syncManager = new SyncManager(context, {
                 watchEnabled: this.watchSyncEnabled,
+                sourceObservation: this.sourceObservation,
                 onSyncCompleted: this.createSyncCompletionHook(context),
                 mutationRuntime: this.mutationRuntime,
                 onLifecycleActivityChanged: this.onLifecycleActivityChanged,
@@ -626,6 +676,12 @@ export class ProviderRuntime {
                 embeddingCapable: bootstrap.embeddingCapable,
                 watcherEnabled: this.watchSyncEnabled,
             });
+            const observationRole = withTools ? (requireEmbedding ? "embedding_vector" : "vector_only") : "sync";
+            const restoredObservations = this.restoredSourceObservations[observationRole];
+            if (restoredObservations) {
+                await syncManager.restoreSourceObservations(restoredObservations);
+                delete this.restoredSourceObservations[observationRole];
+            }
             if (this.shutdownStarted) {
                 throw new Error("ProviderRuntime shut down during bootstrap.");
             }
@@ -843,6 +899,8 @@ export class ProviderRuntime {
                     modelDirectory: bootstrap.reranker.modelDirectory,
                     profileId: bootstrap.reranker.profileId,
                     getActiveMutationCount: () => this.mutationRuntime.listActiveMutations().length,
+                    onExecutionPlanSelected: this.onExecutionPlanSelected,
+                    executionPlan: this.lateOnExecutionPlan,
                 });
             }
         }

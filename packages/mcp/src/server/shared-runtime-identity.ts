@@ -1,10 +1,12 @@
 import { readCodeModeSettings } from "../codemode/settings.js";
 import crypto from "node:crypto";
+import { SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION } from "@satori-code/core/runtime-contract";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serializeCanonicalJson } from "../core/canonical-json.js";
+import { NATIVE_RUNTIME_ASSET_SHA256 } from "./native-runtime-assets.js";
 import {
     LATEON_ACTIVATION_POLICY_IDS,
     LATEON_RUNTIME_PROFILE_IDS,
@@ -19,6 +21,8 @@ export const SHARED_RUNTIME_IDLE_MS = 60_000;
 
 export type SharedRuntimeIdentity = Readonly<{
     protocolVersion: number;
+    nativeProtocolVersion: number;
+    nativeRuntimeAssetSha256: string;
     mcpVersion: string;
     installedRuntimeRoot: string;
     stateRoot: string;
@@ -178,6 +182,8 @@ export function buildSharedRuntimeIdentity(
     const codeMode = readCodeModeSettings((name) => env[name]);
     const payload = {
         protocolVersion: SHARED_RUNTIME_PROTOCOL_VERSION,
+        nativeProtocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION,
+        nativeRuntimeAssetSha256: NATIVE_RUNTIME_ASSET_SHA256[process.arch as "x64" | "arm64"] ?? "",
         mcpVersion: installed.version,
         installedRuntimeRoot: installed.packageRoot,
         stateRoot,

@@ -485,6 +485,7 @@ test("published reads retain request policy through session and provider resolut
         reranker: null, runtimeOwnerGate: resources.toolContext.runtimeOwnerGate, readFileMaxBytes: resources.toolContext.readFileMaxBytes,
     };
     t.mock.method(provider, "requireToolContext", async () => sharedProviderContext);
+    t.mock.method(provider, "getToolContextRole", () => "vector_only");
     const resolved = await resources.toolContext.providerRuntime!.requireToolContext("vector_only");
     assert.ok("toolHandlers" in resolved);
     const handlers = resolved.toolHandlers;
@@ -819,6 +820,7 @@ test("session ToolHandlers and localHandlers wire reclaimIdleMemoryForMutation t
         readFileMaxBytes: resources.toolContext.readFileMaxBytes,
     }));
 
+    t.mock.method(providerRuntime, "getToolContextRole", () => "embedding_vector");
     const sessionContext = await resources.providerRuntime.requireToolContext("embedding_vector");
     assert.ok("toolHandlers" in sessionContext);
 

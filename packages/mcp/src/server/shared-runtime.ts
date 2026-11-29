@@ -1,4 +1,4 @@
-import { Server, type CallToolResult, type Transport } from "@modelcontextprotocol/server";
+import type { Server, CallToolResult, Transport } from "@modelcontextprotocol/server";
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { Readable, Writable } from "node:stream";
 import fs from "node:fs";
@@ -42,7 +42,9 @@ import {
     resolveAllowBroadRoots,
     resolveSessionWorkspaceRoots,
 } from "../core/session-workspace-roots.js";
-import { SyncManager } from "../core/sync.js";
+import { SyncManager, type SyncSourceObservationCheckpoint } from "../core/sync.js";
+import type { SourceObservationDriver } from "../core/source-observation-driver.js";
+import type { LateOnExecutionPlanObservation } from "./lateon-reranker.js";
 import { getMcpToolList, isDirectMcpToolEnabled, resolveMcpTool, toolRegistry } from "../tools/registry.js";
 import { CODEMODE_AGENT_GUIDANCE } from "../codemode/tool-guide.js";
 import type {
@@ -52,10 +54,22 @@ import type {
     ToolContext,
     ToolResponse,
 } from "../tools/types.js";
-import { createLocalOnlyContext, ProviderRuntime } from "./provider-runtime.js";
+import { createLocalOnlyContext, ProviderRuntime, type NativeProviderSourceObservations } from "./provider-runtime.js";
 import { SHARED_RUNTIME_MAX_PENDING_REQUESTS } from "./shared-runtime-identity.js";
+import { parseNativeSessionState, type NativeSessionState } from "./native-session-state.js";
+import { NativeSessionServer } from "./native-session-transport.js";
+import {
+    encodeSearchResultSetCheckpoint, decodeSearchResultSetCheckpoint,
+    type SearchContinuationOwnerBinding,
+} from "../core/search-result-set-cache.js";
 
 export type ServerRunMode = "mcp" | "cli" | "postflight" | "host";
+
+type SessionOptions = {
+    autoIndexOnStart?: boolean;
+    compactToolProfile?: boolean;
+    nativeState?: NativeSessionState;
+};
 
 const PUBLISHED_READ_TOOLS = new Set([
     "architecture_overview", "call_graph", "detect_changes", "file_outline",
@@ -136,21 +150,29 @@ function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T
 class SessionProviderRuntime {
     private readonly contexts = new Map<ToolContext, ToolContext>();
     private readonly handlers = new Set<ToolHandlers>();
+    private readonly roleHandlers = new Map<ProviderBackedOperation, ToolHandlers>();
+    private readonly pendingBindings = new Map<ProviderBackedOperation, SearchContinuationOwnerBinding>();
 
     constructor(
         private readonly providerRuntime: ProviderRuntime,
         private readonly continuationCoordinator: SearchContinuationCoordinator,
         private readonly mutationRuntime: RootMutationRuntime,
         private readonly workspacePolicy: SessionWorkspacePolicy,
-    ) {}
+        restored?: NativeSessionState,
+    ) {
+        for (const role of ["vector_only", "embedding_vector"] as const) {
+            const binding = restored?.owners[role];
+            if (binding) this.pendingBindings.set(role, binding);
+        }
+    }
 
     async requireToolContext(
         operation: ProviderBackedOperation,
-        request: { signal?: AbortSignal } = {},
+        request: { signal?: AbortSignal; exactCapability?: true } = {},
     ): Promise<ToolContext | MissingProviderConfigIssue> {
         request.signal?.throwIfAborted();
         const shared = await awaitWithAbort(
-            this.providerRuntime.requireToolContext(operation),
+            this.providerRuntime.requireToolContext(operation, request.exactCapability ? { exactCapability: true } : undefined),
             request.signal,
         );
         request.signal?.throwIfAborted();
@@ -158,6 +180,7 @@ class SessionProviderRuntime {
             return shared;
         }
 
+        const role = this.providerRuntime.getToolContextRole(shared);
         const existing = this.contexts.get(shared);
         if (existing) {
             return request.signal
@@ -185,6 +208,12 @@ class SessionProviderRuntime {
                 reclaimIdleMemoryForMutation: () => this.providerRuntime.reclaimIdleMemoryForMutation(),
             },
         );
+        const restoredBinding = this.pendingBindings.get(role);
+        if (restoredBinding) {
+            toolHandlers.restoreSearchContinuationBinding(restoredBinding);
+            this.pendingBindings.delete(role);
+        }
+        this.roleHandlers.set(role, toolHandlers);
         const sessionContext: ToolContext = {
             ...shared,
             toolHandlers,
@@ -202,12 +231,31 @@ class SessionProviderRuntime {
             : sessionContext;
     }
 
+    exportBindings(): Partial<Record<ProviderBackedOperation, SearchContinuationOwnerBinding>> {
+        const bindings = Object.fromEntries(this.pendingBindings) as Partial<Record<ProviderBackedOperation, SearchContinuationOwnerBinding>>;
+        for (const [role, handler] of this.roleHandlers) bindings[role] = handler.getSearchContinuationBinding();
+        return bindings;
+    }
+
+    async restoreOwnerForHandle(handle: string, signal: AbortSignal): Promise<void> {
+        const lookup = this.continuationCoordinator.lookupOwnerBinding(handle, Date.now());
+        if (lookup.status !== "hit") return;
+        for (const [role, binding] of this.pendingBindings) {
+            if (binding.ownerId !== lookup.binding.ownerId) continue;
+            const context = await this.requireToolContext(role, { signal, exactCapability: true });
+            if (isMissingProviderConfigIssue(context)) throw new Error(context.message);
+            return;
+        }
+    }
+
     release(): void {
         for (const handler of this.handlers) {
             handler.releaseSearchContinuationOwnership();
         }
         this.handlers.clear();
         this.contexts.clear();
+        this.roleHandlers.clear();
+        this.pendingBindings.clear();
     }
 }
 
@@ -241,6 +289,11 @@ export class SharedRuntimeHost {
         readonly config: ContextMcpConfig,
         readonly runtimeFingerprint: IndexFingerprint,
         readonly runMode: ServerRunMode,
+        native?: {
+            sourceObservation: SourceObservationDriver;
+            onExecutionPlanSelected?: (plan: LateOnExecutionPlanObservation) => void;
+            lateOnExecutionPlan?: import("./lateon-execution-plan.js").LateOnExecutionPlan;
+        },
     ) {
         this.capabilities = new CapabilityResolver(config);
         this.readFileMaxLines = Math.max(1, config.readFileMaxLines ?? 1000);
@@ -285,6 +338,9 @@ export class SharedRuntimeHost {
             readFileMaxBytes: this.readFileMaxBytes,
             watchSyncEnabled: this.watchSyncEnabled,
             startSyncLifecycle: runMode === "mcp" || runMode === "host",
+            sourceObservation: native?.sourceObservation,
+            onExecutionPlanSelected: native?.onExecutionPlanSelected,
+            lateOnExecutionPlan: native?.lateOnExecutionPlan,
             runtimeOwnerGate: this.runtimeOwnerRegistry,
             mutationRuntime: this.mutationRuntime,
             publicationRuntime: this.publicationRuntime,
@@ -301,6 +357,7 @@ export class SharedRuntimeHost {
         );
         this.localSyncManager = new SyncManager(this.localContext, {
             watchEnabled: this.watchSyncEnabled,
+            sourceObservation: native?.sourceObservation,
             mutationRuntime: this.mutationRuntime,
             onLifecycleActivityChanged: () => this.notifyActivityChanged(),
             preparedReadObservationSource: (codebasePath) => this.providerRuntime.getPreparedReadObservation(codebasePath),
@@ -400,7 +457,7 @@ export class SharedRuntimeHost {
 
     createSession(
         workspacePolicy: SessionWorkspacePolicy,
-        options?: { autoIndexOnStart?: boolean; compactToolProfile?: boolean },
+        options?: SessionOptions,
     ): McpSession {
         if (this.shutdownStarted) {
             throw new Error("Shared Satori runtime host is shutting down.");
@@ -446,14 +503,63 @@ export class SharedRuntimeHost {
         }
     }
 
-    createSearchContinuationCoordinator(): SearchContinuationCoordinator {
-        return new SearchContinuationCoordinator(this.searchContinuationPool);
+    createSearchContinuationCoordinator(restoredScopeId?: string): SearchContinuationCoordinator {
+        return new SearchContinuationCoordinator(this.searchContinuationPool, restoredScopeId);
+    }
+
+    exportNativeCheckpoint(): { body: Buffer; custodyUntilMs: number } {
+        if (this.getActivity().operations !== 0 || this.mutationRuntime.listActiveMutations().length !== 0) {
+            throw new Error("Cannot checkpoint an active runtime or mutation lease owner.");
+        }
+        const checkpoint = this.searchContinuationPool.exportCheckpoint(Date.now());
+        return {
+            body: encodeSearchResultSetCheckpoint(checkpoint),
+            custodyUntilMs: Math.max(checkpoint.capturedAtMs, ...checkpoint.entries.map(entry => entry.expiresAtMs)),
+        };
+    }
+
+    exportNativeSourceObservations(): {
+        local: SyncSourceObservationCheckpoint[]; providers: NativeProviderSourceObservations;
+    } {
+        return {
+            local: this.localSyncManager.exportSourceObservations(),
+            providers: this.providerRuntime.exportNativeSourceObservations(),
+        };
+    }
+
+    async restoreNativeSourceObservations(state: {
+        local: SyncSourceObservationCheckpoint[]; providers: NativeProviderSourceObservations;
+    }): Promise<void> {
+        if (!state || !Array.isArray(state.local) || !state.providers || typeof state.providers !== "object") {
+            throw new Error("Invalid native source observation checkpoint.");
+        }
+        this.providerRuntime.stageNativeSourceObservations(state.providers);
+        await this.localSyncManager.restoreSourceObservations(state.local);
+    }
+
+    restoreNativeCheckpoint(body: Buffer, liveStates: readonly NativeSessionState[]): void {
+        const scopes = new Map<string, Set<string>>();
+        for (const value of liveStates) {
+            const state = parseNativeSessionState(value);
+            if (scopes.has(state.scopeId)) throw new Error("Duplicate restored session continuation scope.");
+            scopes.set(state.scopeId, new Set(Object.values(state.owners).map(binding => binding.ownerId)));
+        }
+        type Entry = ReturnType<SearchContinuationCoordinatorPool["exportCheckpoint"]>["entries"][number]["value"];
+        const checkpoint = decodeSearchResultSetCheckpoint<Entry>(body);
+        checkpoint.entries = checkpoint.entries.filter(entry => {
+            const owners = scopes.get(entry.value.scopeId);
+            if (!owners) return false; // A frontend closed while the opaque checkpoint was asleep.
+            if (!owners.has(entry.value.ownerId)) throw new Error("Checkpoint owner does not belong to a restored session role.");
+            return true;
+        });
+        this.searchContinuationPool.restoreCheckpoint(checkpoint, Date.now());
     }
 
     createSessionResources(
         continuationCoordinator: SearchContinuationCoordinator,
         workspacePolicy: SessionWorkspacePolicy,
         compactToolProfile?: boolean,
+        restored?: NativeSessionState,
     ): SessionResources {
         const localHandlers = new ToolHandlers(
             this.localContext,
@@ -482,11 +588,13 @@ export class SharedRuntimeHost {
                 reclaimIdleMemoryForMutation: () => this.providerRuntime.reclaimIdleMemoryForMutation(),
             },
         );
+        if (restored) localHandlers.restoreSearchContinuationBinding(restored.owners.local);
         const providerRuntime = new SessionProviderRuntime(
             this.providerRuntime,
             continuationCoordinator,
             this.mutationRuntime,
             workspacePolicy,
+            restored,
         );
         return {
             localHandlers,
@@ -615,11 +723,15 @@ export class McpSession {
     constructor(
         private readonly host: SharedRuntimeHost,
         private readonly workspacePolicy: SessionWorkspacePolicy,
-        options?: { autoIndexOnStart?: boolean; compactToolProfile?: boolean },
+        options?: SessionOptions,
     ) {
-        this.autoIndexOnStart = options?.autoIndexOnStart !== false;
-        this.continuationCoordinator = host.createSearchContinuationCoordinator();
-        this.server = new Server(
+        const nativeState = options?.nativeState ? parseNativeSessionState(options.nativeState) : undefined;
+        if (nativeState && JSON.stringify(nativeState.workspaceRoots) !== JSON.stringify(workspacePolicy.roots)) {
+            throw new Error("Restored session workspace roots differ from its original immutable scope.");
+        }
+        this.autoIndexOnStart = !nativeState && options?.autoIndexOnStart !== false;
+        this.continuationCoordinator = host.createSearchContinuationCoordinator(nativeState?.scopeId);
+        this.server = new NativeSessionServer(
             {
                 name: host.config.name,
                 version: host.config.version,
@@ -639,6 +751,7 @@ export class McpSession {
             this.continuationCoordinator,
             workspacePolicy,
             options?.compactToolProfile,
+            nativeState,
         );
         this.setupTools();
         this.server.oninitialized = () => {
@@ -660,6 +773,22 @@ export class McpSession {
         };
     }
 
+    exportNativeState(): NativeSessionState {
+        if (this.activeToolCalls !== 0 || this.closed) throw new Error("Cannot checkpoint an active or closed session.");
+        return {
+            scopeId: this.continuationCoordinator.getScopeId(),
+            workspaceRoots: [...this.workspacePolicy.roots],
+            owners: {
+                local: this.resources.localHandlers.getSearchContinuationBinding(),
+                ...this.resources.providerRuntime.exportBindings(),
+            },
+        };
+    }
+
+    getActiveToolCallCount(): number {
+        return this.activeToolCalls;
+    }
+
     private unknownTool(name: string): ToolResponse {
         const { toolContext } = this.resources;
         const scriptOnly = resolveMcpTool(name, toolContext) && !isDirectMcpToolEnabled(name, toolContext);
@@ -672,7 +801,11 @@ export class McpSession {
         };
     }
 
-    private invokeTool(tool: McpTool, args: unknown, signal: AbortSignal): Promise<ToolResponse> {
+    private async invokeTool(tool: McpTool, args: unknown, signal: AbortSignal): Promise<ToolResponse> {
+        if (tool.name === "continue_search" && args && typeof args === "object" && "handle" in args
+            && typeof args.handle === "string" && /^[a-f0-9]{48}$/.test(args.handle.trim())) {
+            await this.resources.providerRuntime.restoreOwnerForHandle(args.handle.trim(), signal);
+        }
         // Mixed-action tools retain the launcher policy and opt in after validating their read operation.
         const publishedReadPolicy = PUBLISHED_READ_TOOLS.has(tool.name)
             ? this.workspacePolicy.createPublishedReadPolicy?.() : undefined;
@@ -788,6 +921,7 @@ export class McpSession {
         this.resourcesReleased = true;
         this.resources.localHandlers.releaseSearchContinuationOwnership();
         this.resources.providerRuntime.release();
+        this.continuationCoordinator.releaseScope();
         this.resolveResourceRelease?.();
         this.resolveResourceRelease = null;
     }

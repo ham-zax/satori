@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION } from "@satori-code/core/runtime-contract";
+import { NativeSourceObservationDriver } from "./native-source-observation.js";
+import type { NativeFrame } from "./native-runtime-protocol.js";
+
+class Control {
+    listener: ((frame: NativeFrame) => void) | undefined;
+    requests: { type: string; payload: Record<string, unknown>; requestId: string | null }[] = [];
+    epoch = 1;
+    onFrame(listener: (frame: NativeFrame) => void) { this.listener = listener; return () => { this.listener = undefined; }; }
+    async send(type: string, payload: Record<string, unknown>, requestId: string | null = null) {
+        this.requests.push({ type, payload, requestId });
+        queueMicrotask(() => this.listener?.({ envelope: {
+            protocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION, engineEpoch: 1, requestId, type: "watch.ack",
+            payload: { stage: type === "watch.replace" ? "installed" : "parity", accepted: true,
+                roots: (payload.roots as { rootId: string }[]).map(root => ({
+                    rootId: root.rootId, generation: 1, dirtyEpoch: this.epoch, coverageLost: false,
+                    acknowledgedEpoch: type === "watch.replace" ? 0 : this.epoch,
+                })),
+            },
+        } }));
+    }
+    event(rootId: string, epoch: number) {
+        this.epoch = epoch;
+        this.listener?.({ envelope: {
+            protocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION, engineEpoch: 1, requestId: null,
+            type: "watch.event", payload: { rootId, generation: 1, dirtyEpoch: epoch, coverageLost: false,
+                relativePath: "main.ts", kind: "change", reason: "source" },
+        } });
+    }
+}
+
+test("native source driver shares one selected manifest and rejects a stale parity receipt", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-"));
+    fs.mkdirSync(path.join(root, "included"));
+    fs.mkdirSync(path.join(root, "ignored"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(async () => { driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const events: unknown[] = [];
+    const input = { canonicalRoot: root, shouldIgnorePath: (file: string) => file.endsWith("/ignored"),
+        onObservation: (event: unknown) => events.push(event), onError: (error: unknown) => { throw error; } };
+    const first = await driver.watch(input);
+    const second = await driver.watch(input);
+    assert.equal(control.requests.filter(request => request.type === "watch.replace").length, 1);
+    const manifest = (control.requests[0]!.payload.roots as { rootId: string; directories: string[] }[])[0]!;
+    assert.deepEqual(manifest.directories, [".", "included"]);
+    const before = first.getSnapshot();
+    control.event(manifest.rootId, before.dirtyEpoch + 1);
+    const result = await first.acknowledge(before);
+    assert.equal(result.accepted, false);
+    assert.equal(result.observation.dirtyEpoch, before.dirtyEpoch + 1);
+    assert.equal(second.getSnapshot().dirtyEpoch, before.dirtyEpoch + 1);
+    assert.ok(events.length >= 2);
+    await first.close(); await second.close();
+});
+
+test("native source driver restores current broker epochs rather than an old clean snapshot", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-restore-"));
+    const control = new Control();
+    const before = new NativeSourceObservationDriver(control);
+    const input = { canonicalRoot: root, shouldIgnorePath: () => false, onObservation: () => {}, onError: () => {} };
+    await before.watch(input);
+    const state = before.exportState();
+    const rootId = (control.requests[0]!.payload.roots as { rootId: string }[])[0]!.rootId;
+    before.close();
+    const after = new NativeSourceObservationDriver(control);
+    after.restoreState(state, [{ rootId, generation: 1, dirtyEpoch: 9, coverageLost: false }]);
+    const lease = await after.watch(input);
+    assert.equal(lease.getSnapshot().dirtyEpoch, 9);
+    assert.equal(control.requests.filter(request => request.type === "watch.replace").length, 1);
+    t.after(() => { after.close(); fs.rmSync(root, { recursive: true, force: true }); });
+});
+
+test("restored watch coverage skips the directory walk only with unchanged policy and broker parity", async t => {
+    for (const changed of ["none", "policy", "previous-event", "drain-event"] as const) {
+        await t.test(changed, async t => {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-handoff-"));
+            fs.mkdirSync(path.join(root, "ordinary"));
+            fs.mkdirSync(path.join(root, "excluded"));
+            const control = new Control();
+            const active = new NativeSourceObservationDriver(control);
+            const oldPolicy = { fingerprint: "a".repeat(64) };
+            const newPolicy = changed === "policy" ? { fingerprint: "b".repeat(64) } : oldPolicy;
+            const input = { canonicalRoot: root, shouldIgnorePath: (file: string) => file.endsWith("/excluded"),
+                getPolicyWitness: () => oldPolicy, onObservation: () => {}, onError: () => {} };
+            const lease = await active.watch(input);
+            const observation = lease.getSnapshot();
+            assert.equal((await lease.acknowledge(observation)).accepted, true);
+            const saved = active.exportState();
+            const manifest = (control.requests[0]!.payload.roots as { rootId: string }[])[0]!;
+            active.close();
+
+            const waking = new NativeSourceObservationDriver(control);
+            t.after(() => { waking.close(); fs.rmSync(root, { recursive: true, force: true }); });
+            if (changed === "previous-event") control.epoch += 1;
+            waking.restoreState(saved, [{ rootId: manifest.rootId, generation: observation.generation,
+                dirtyEpoch: control.epoch, acknowledgedEpoch: observation.dirtyEpoch, coverageLost: false }]);
+            if (changed === "drain-event") {
+                const send = control.send.bind(control);
+                t.mock.method(control, "send", async (...args: Parameters<typeof control.send>) => {
+                    if (args[0] === "watch.ack") control.event(manifest.rootId, control.epoch + 1);
+                    return send(...args);
+                });
+            }
+
+            let calls = 0;
+            const resumed = await waking.watch({
+                ...input,
+                getPolicyWitness: () => newPolicy,
+                shouldIgnorePath: file => {
+                    calls += 1;
+                    return changed !== "policy" && input.shouldIgnorePath(file);
+                },
+            });
+            const requests = control.requests.slice(2);
+            if (changed === "none") {
+                assert.equal(calls, 0);
+                assert.deepEqual(requests.map(request => request.type), ["watch.ack"]);
+                assert.deepEqual(resumed.getSnapshot(), observation);
+            } else {
+                assert.ok(calls > 0, "uncertain restored coverage must use the ordinary directory walk");
+            }
+            if (changed === "policy") {
+                assert.deepEqual(requests.at(-1)?.payload.roots, [
+                    { rootId: manifest.rootId, canonicalRoot: root, directories: [".", "excluded", "ordinary"] },
+                ]);
+            }
+        });
+    }
+});
+
+test("native source driver withholds ready coverage throughout collection and replacement", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-ready-"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(() => { driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const events: { ready: boolean }[] = [];
+    const input = { canonicalRoot: root, shouldIgnorePath: () => false,
+        onObservation: (observation: { ready: boolean }) => events.push(observation), onError: () => {} };
+    const lease = await driver.watch(input);
+    const captured = lease.getSnapshot();
+    const rootId = (control.requests[0]!.payload.roots as { rootId: string }[])[0]!.rootId;
+    fs.mkdirSync(path.join(root, "new-directory"));
+    let collecting!: () => void;
+    const collected = new Promise<void>(resolve => { collecting = resolve; });
+    let releaseCollection!: () => void;
+    const collection = new Promise<void>(resolve => { releaseCollection = resolve; });
+    const opendir = fs.promises.opendir.bind(fs.promises);
+    t.mock.method(fs.promises, "opendir", async (...args: Parameters<typeof fs.promises.opendir>) => {
+        collecting();
+        await collection;
+        return opendir(...args);
+    });
+    let replacing!: () => void;
+    const replaced = new Promise<void>(resolve => { replacing = resolve; });
+    let releaseReplacement!: () => void;
+    const replacement = new Promise<void>(resolve => { releaseReplacement = resolve; });
+    const send = control.send.bind(control);
+    t.mock.method(control, "send", async (...args: Parameters<typeof control.send>) => {
+        if (args[0] === "watch.replace") { replacing(); await replacement; }
+        return send(...args);
+    });
+    const adding = driver.watch({ ...input });
+    try {
+        await collected;
+        assert.equal(lease.getSnapshot().ready, false, "old coverage cannot admit a changed manifest while Node is collecting it");
+        assert.equal((await lease.acknowledge(captured)).accepted, false);
+        control.event(rootId, captured.dirtyEpoch + 1);
+        assert.equal(lease.getSnapshot().ready, false, "an event cannot restore ready during collection");
+        assert.equal(events.at(-1)?.ready, false);
+        releaseCollection();
+        await replaced;
+        assert.equal(lease.getSnapshot().ready, false, "selected directories must be installed before coverage is ready");
+        releaseReplacement();
+        const addedLease = await adding;
+        assert.equal(addedLease.getSnapshot().ready, true);
+        await addedLease.close();
+    } finally {
+        releaseCollection(); releaseReplacement();
+        await adding.catch(() => undefined);
+        await lease.close();
+    }
+});
+
+test("ordinary lease release updates the union and removes only the last lease's native root", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-release-"));
+    fs.mkdirSync(path.join(root, "extra"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(() => { driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const narrow = { canonicalRoot: root, shouldIgnorePath: (file: string) => file.endsWith("/extra"),
+        onObservation: () => {}, onError: () => {} };
+    const broad = { ...narrow, shouldIgnorePath: () => false };
+    const narrowLease = await driver.watch(narrow);
+    const broadLease = await driver.watch(broad);
+    assert.deepEqual((control.requests.at(-1)!.payload.roots as { directories: string[] }[])[0]!.directories, [".", "extra"]);
+    await broadLease.close();
+    assert.deepEqual((control.requests.at(-1)!.payload.roots as { directories: string[] }[])[0]!.directories, ["."]);
+    const duplicate = await driver.watch(narrow);
+    await narrowLease.close();
+    assert.equal(driver.hasUnacknowledgedRoots(), true, "closing one duplicate subscriber does not discard the live root");
+    assert.equal((driver.exportState() as { roots: unknown[] }).roots.length, 1);
+    await duplicate.close();
+    assert.deepEqual(control.requests.at(-1)!.payload.roots, []);
+    assert.equal(driver.hasUnacknowledgedRoots(), false);
+    assert.deepEqual(driver.exportState(), { roots: [] });
+});
+
+test("native parity ACK uses the complete broker WatchState contract", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-shape-"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(() => { driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const lease = await driver.watch({ canonicalRoot: root, shouldIgnorePath: () => false, onObservation: () => {}, onError: () => {} });
+    const observed = lease.getSnapshot();
+    assert.equal((await lease.acknowledge(observed)).accepted, true);
+    const acknowledgement = control.requests.find(request => request.type === "watch.ack")!;
+    assert.deepEqual(acknowledgement.payload.roots, [{
+        rootId: (control.requests[0]!.payload.roots as { rootId: string }[])[0]!.rootId,
+        generation: observed.generation, dirtyEpoch: observed.dirtyEpoch,
+        coverageLost: false, acknowledgedEpoch: 0,
+    }]);
+});
+
+test("directory creation during initial installation requires a new manifest and source proof", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-install-race-"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(() => { driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const send = control.send.bind(control);
+    let replacements = 0;
+    t.mock.method(control, "send", async (...args: Parameters<typeof control.send>) => {
+        if (args[0] === "watch.replace") {
+            replacements += 1;
+            if (replacements === 1) fs.mkdirSync(path.join(root, "arrived", "nested"), { recursive: true });
+            else control.epoch += 1;
+        }
+        return send(...args);
+    });
+    const lease = await driver.watch({ canonicalRoot: root, shouldIgnorePath: () => false, onObservation: () => {}, onError: () => {} });
+    const before = lease.getSnapshot();
+    assert.equal((await lease.acknowledge(before)).accepted, false,
+        "a source comparison cannot certify directories that escaped watch installation");
+    assert.equal(replacements, 2);
+    const latest = control.requests.filter(request => request.type === "watch.replace").at(-1)!;
+    assert.deepEqual((latest.payload.roots as { directories: string[] }[])[0]!.directories, [".", "arrived", "arrived/nested"]);
+    assert.equal(driver.hasUnacknowledgedRoots(), true);
+    assert.equal((await lease.acknowledge(lease.getSnapshot())).accepted, true);
+    assert.equal(driver.hasUnacknowledgedRoots(), false);
+    await lease.close();
+});
+
+test("committed park retains native root custody but ordinary or failed-channel close sends no orphan work", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-park-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    const input = { canonicalRoot: root, shouldIgnorePath: () => false, onObservation: () => {}, onError: () => {} };
+    const lease = await driver.watch(input);
+    assert.throws(() => driver.beginParkCustody(), /drained/);
+    await lease.acknowledge(lease.getSnapshot());
+    assert.equal(driver.hasUnacknowledgedRoots(), false);
+    driver.beginParkCustody();
+    const beforeClose = control.requests.length;
+    await lease.close();
+    assert.equal(control.requests.length, beforeClose, "committed park does not remove kernel watch custody");
+    assert.equal((driver.exportState() as { roots: unknown[] }).roots.length, 1);
+    await assert.rejects(() => driver.watch(input), /closed/);
+    driver.close();
+
+    const failureControl = new Control();
+    const failed = new NativeSourceObservationDriver(failureControl);
+    const failedLease = await failed.watch(input);
+    const beforeFailure = failureControl.requests.length;
+    failed.close();
+    await failedLease.close();
+    assert.equal(failureControl.requests.length, beforeFailure);
+});

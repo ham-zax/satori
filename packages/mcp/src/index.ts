@@ -14,7 +14,8 @@ const bootstrapKeepAlive = setInterval(() => {
     // The server owns steady-state lifetime after startMcpServerFromEnv resolves.
 }, 60 * 60 * 1000);
 
-function resolveRunMode(): "mcp" | "cli" | "postflight" | "host" {
+function resolveRunMode(): "mcp" | "cli" | "postflight" | "host" | "native-engine" {
+    if (process.env.SATORI_RUN_MODE === "native-engine") return "native-engine";
     if (process.env.SATORI_RUN_MODE === "host") {
         return "host";
     }
@@ -72,6 +73,13 @@ async function handleShutdown(reason: "SIGINT" | "SIGTERM" | "STDIN_EOF"): Promi
 
 async function main(): Promise<void> {
     const runMode = resolveRunMode();
+    if (runMode === "native-engine") {
+        const { installBootstrapStdioSafety } = await import("./server/bootstrap-stdio.js");
+        installBootstrapStdioSafety({ runMode: "mcp", guardMode: "drop" });
+        const { startNativeRuntimeEngineFromEnv } = await import("./server/native-runtime-engine.js");
+        activeServer = await startNativeRuntimeEngineFromEnv();
+        return;
+    }
     if (runMode === "host") {
         const { startSharedRuntimeHostFromEnv } = await import("./server/shared-runtime-host.js");
         activeServer = await startSharedRuntimeHostFromEnv();
@@ -108,7 +116,7 @@ process.on("SIGTERM", () => {
     void handleShutdown("SIGTERM");
 });
 
-if (resolveRunMode() !== "host") {
+if (resolveRunMode() !== "host" && resolveRunMode() !== "native-engine") {
     process.stdin.once("end", () => {
         void handleShutdown("STDIN_EOF");
     });

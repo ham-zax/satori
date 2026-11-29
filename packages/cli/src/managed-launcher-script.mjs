@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import runtimeIdentities from "./runtime-identities.cjs";
 
 export const DEFAULT_LAUNCHER_SHUTDOWN_GRACE_MS = 5_000;
 export const MANAGED_LAUNCHER_SCOPE_HEX_LENGTH = 24;
@@ -194,16 +195,14 @@ export function buildLauncherScript(options) {
     '    console.error("Managed shared Satori launcher has an unsupported runtime command.");',
     "    process.exit(1);",
     "  }",
-    '  const clientModule = path.join(path.dirname(runtimeEntry), "server", "shared-runtime-client.js");',
+    '  const clientModule = path.join(path.dirname(runtimeEntry), "server", "native-runtime-bootstrap.js");',
     "  import(pathToFileURL(clientModule).href)",
-    "    .then(({ runSharedRuntimeClient }) => runSharedRuntimeClient({",
+    "    .then(({ execNativeRuntimeRelay }) => execNativeRuntimeRelay({",
     "      runtimeEntry,",
     "      env: effectiveEnv,",
-    "      stdin: process.stdin,",
-    "      stdout: process.stdout,",
-    "      stderr: process.stderr,",
+    "      managedLeasePath: runtimeLeasePath,",
+    "      processTitle: process.title,",
     "    }))",
-    "    .then(() => process.exit(0))",
     "    .catch((error) => {",
     '      console.error(`Failed to attach Satori shared runtime: ${error instanceof Error ? error.message : String(error)}`);',
     "      process.exit(1);",
@@ -459,7 +458,7 @@ export function buildLauncherScript(options) {
     '    const leasePath = path.join(leasesRoot, `${leaseId}.json`);',
     "    const identity = currentProcessIdentity();",
     "    const payload = {",
-    "      formatVersion: 1,",
+    `      formatVersion: ${runtimeIdentities.SATORI_MANAGED_RUNTIME_LEASE_VERSION},`,
     "      leaseId,",
     "      ...identity,",
     "      runtimeRoot: managedRuntimeRoot,",

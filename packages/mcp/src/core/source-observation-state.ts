@@ -14,10 +14,17 @@ import type {
 
 export type SourceCheckpointObservationStatus = 'valid' | 'missing' | 'corrupt';
 
+
+export type SourceCheckpointObservationSnapshot = Readonly<{
+    status?: SourceCheckpointObservationStatus;
+    observationToken?: string;
+    handoffBarrier?: FullIndexSourceHandoffBarrierInput;
+}>;
+
 export interface SourceObservationStateDependencies {
     assertMutationCurrent(root: string): void;
     hasCurrentWatcherCapture(root: string, capture: WatcherBootstrapCapture): boolean;
-    coverWatcherObservation(root: string, observedEventEpoch: number | undefined): void;
+    coverWatcherObservation(root: string, observedEventEpoch: number | undefined): Promise<void> | void;
     inspectSourceFreshnessCheckpoint(root: string): Promise<ProvenSourceFreshnessCheckpointEvidence>;
     getCurrentPublicationSourceObservation(root: string): string | null;
     isPreparedReadAvailable(root: string): boolean;
@@ -60,6 +67,49 @@ export class SourceObservationState {
 
     hasHandoffBarrier(codebasePath: string): boolean {
         return this.fullIndexSourceHandoffBarriers.has(codebasePath);
+    }
+
+
+    exportCheckpoint(codebasePath: string): SourceCheckpointObservationSnapshot {
+        const status = this.sourceCheckpointStatuses.get(codebasePath);
+        const observationToken = this.sourceCheckpointObservations.get(codebasePath);
+        const handoffBarrier = this.fullIndexSourceHandoffBarriers.get(codebasePath);
+        return {
+            ...(status ? { status } : {}),
+            ...(observationToken ? { observationToken } : {}),
+            ...(handoffBarrier ? { handoffBarrier: { ...handoffBarrier } } : {}),
+        };
+    }
+
+    async restoreCheckpoint(
+        codebasePath: string,
+        snapshot: SourceCheckpointObservationSnapshot,
+        hasCurrentObservation: () => boolean,
+        isAttached: () => boolean = hasCurrentObservation,
+    ): Promise<boolean> {
+        if (!isAttached()) return false;
+        // A handoff barrier is restrictive state, never a proof of freshness.
+        if (snapshot.handoffBarrier) {
+            if (!snapshot.handoffBarrier.publicationId?.trim()) throw new Error('Invalid source handoff checkpoint.');
+            this.fullIndexSourceHandoffBarriers.set(codebasePath, Object.freeze({ ...snapshot.handoffBarrier }));
+        }
+        if (
+            !hasCurrentObservation() || snapshot.status !== 'valid'
+            || typeof snapshot.observationToken !== 'string' || !snapshot.observationToken
+        ) return false;
+        let current: ProvenSourceFreshnessCheckpointEvidence;
+        try {
+            current = await this.deps.inspectSourceFreshnessCheckpoint(codebasePath);
+        } catch {
+            return false;
+        }
+        if (
+            !hasCurrentObservation() || current.status !== 'valid'
+            || current.observationToken !== snapshot.observationToken
+            || this.deps.getCurrentPublicationSourceObservation(codebasePath) !== snapshot.observationToken
+        ) return false;
+        this.recordValidCheckpointObservation(codebasePath, snapshot.observationToken);
+        return true;
     }
 
     clearCodebase(codebasePath: string): void {
@@ -141,7 +191,10 @@ export class SourceObservationState {
         if (!this.deps.hasCurrentWatcherCapture(codebasePath, input.capture)) return false;
         this.sourceCheckpointStatuses.set(codebasePath, 'valid');
         this.sourceCheckpointObservations.set(codebasePath, input.checkpointObservation);
-        this.deps.coverWatcherObservation(codebasePath, input.capture.observedEventEpoch);
+        await this.deps.coverWatcherObservation(codebasePath, input.capture.observedEventEpoch);
+        this.deps.assertMutationCurrent(codebasePath);
+        if (!this.deps.hasCurrentWatcherCapture(codebasePath, input.capture)
+            || this.fullIndexSourceHandoffBarriers.get(codebasePath)?.publicationId !== input.publicationId) return false;
         this.fullIndexSourceHandoffBarriers.delete(codebasePath);
         return this.deps.isPreparedReadAvailable(codebasePath);
     }

@@ -34,7 +34,9 @@ export async function supplementSearchFileSymbols(input: {
     lexicalTerms: readonly SearchLexicalTerm[];
     registry: SymbolRegistry;
     codebaseRoot: string;
-    preparedStructuralRelationships?: PreparedSearchRerankStructuralRelationships;
+    preparedStructuralRelationships?: {
+        outgoingCallsBySourceInstanceId: Pick<PreparedSearchRerankStructuralRelationships["outgoingCallsBySourceInstanceId"], "get">;
+    };
     acceptsFile?: (relativePath: string, language?: string) => boolean;
     signal?: AbortSignal;
     readSourceEvidence?: typeof readCurrentSourceEvidence;
@@ -195,7 +197,7 @@ export async function supplementSearchFileSymbols(input: {
     // whose publication-verified body or name matches non-path query terms
     // (e.g. FromData -> permutateMatches).
     const outgoingCalls = input.preparedStructuralRelationships?.outgoingCallsBySourceInstanceId;
-    if (outgoingCalls && outgoingCalls.size > 0 && input.registry.symbolsByInstanceId) {
+    if (outgoingCalls && input.registry.symbolsByInstanceId) {
         const seedOwnerIds: string[] = [];
         const seenSeedOwners = new Set<string>();
         for (const candidate of input.candidates) {

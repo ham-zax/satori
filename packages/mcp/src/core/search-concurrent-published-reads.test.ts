@@ -303,7 +303,7 @@ test('SearchRequestCoordinator preserves pinned reader A on Gen N across Gen N+1
                 }),
                 seedPreparedRead: () => {},
                 evictPreparedRead: () => {},
-                loadPreparedNavigationCompatibility: async (): Promise<any> => ({ status: 'incompatible', reason: 'unsupported', rootPath: tempRoot, registry: { status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }, relationships: { status: 'unavailable', reason: 'unsupported', rootPath: tempRoot } }),
+                loadPreparedNavigationAdjacency: async (): Promise<any> => ({ status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }),
                 getCachedPreparedRead: async (): Promise<any> => ({ status: 'miss', reason: 'cold_initial' }),
                 acquirePublicationLease: (_codebasePath, publicationId) => {
                     const publication = publicationId === undefined
@@ -534,7 +534,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                 }),
                 seedPreparedRead: () => {},
                 evictPreparedRead: () => {},
-                loadPreparedNavigationCompatibility: async (): Promise<any> => ({ status: 'incompatible', reason: 'unsupported', rootPath: tempRoot, registry: { status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }, relationships: { status: 'unavailable', reason: 'unsupported', rootPath: tempRoot } }),
+                loadPreparedNavigationAdjacency: async (): Promise<any> => ({ status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }),
                 getCachedPreparedRead: async (): Promise<any> => ({ status: 'miss', reason: 'cold_initial' }),
                 acquirePublicationLease: (_codebasePath, publicationId) => {
                     const publication = publicationId === undefined

@@ -1,6 +1,14 @@
 import * as fs from "fs";
+import { createHash } from "node:crypto";
 import * as path from "path";
 import chokidar, { FSWatcher } from "chokidar";
+import type {
+    SourceObservationDriver,
+    SourceObservationEvent,
+    SourceObservationLease,
+    SourceObservationSnapshot,
+    WatchPolicyWitness,
+} from "./source-observation-driver.js";
 import {
     AtomicIncrementalPublicationUnsupportedError,
     computeIndexPolicyControlSignature,
@@ -26,6 +34,7 @@ import {
 } from "../config.js";
 import {
     SourceObservationState,
+    type SourceCheckpointObservationSnapshot,
 } from "./source-observation-state.js";
 
 /** Completes one externally executed sync against the watcher state captured before it started. */
@@ -35,6 +44,7 @@ export interface ExternalSyncFlight {
 
 interface SyncManagerOptions {
     watchEnabled?: boolean;
+    sourceObservation?: SourceObservationDriver;
     now?: () => number;
     onSyncCompleted?: (
         codebasePath: string,
@@ -337,6 +347,19 @@ interface RootWatcherObservation {
     };
 }
 
+
+export type SyncSourceObservationCheckpoint = Readonly<{
+    canonicalRoot: string;
+    observation: SourceObservationSnapshot;
+    comparedThroughEventEpoch: number;
+    latestEpochByReason: Readonly<Record<WatcherEventReason, number>>;
+    coverageGapSinceEpoch?: number;
+    lastEventAt?: number;
+    lastSyncAt?: number;
+    freshnessEpoch: number;
+    checkpoint: SourceCheckpointObservationSnapshot;
+}>;
+
 type ComparisonStartSnapshot = Readonly<{
     observation: RootWatcherObservation | undefined;
     coverage: WatcherObservationCoverage | undefined;
@@ -390,6 +413,8 @@ type SyncExecutionRequest = Pick<
     EnsureFreshnessOptions,
     'exactSourceComparisonPaths' | 'onSyncProgress' | 'onPhaseTiming'
 >;
+
+type WatchIgnoreMatcher = IndexIgnoreMatcher & WatchPolicyWitness;
 
 interface IgnoreReloadResult {
     previousMatcher?: IndexIgnoreMatcher;
@@ -448,14 +473,23 @@ export class SyncManager {
     private watchEnabled: boolean;
     private watchedCodebases: Set<string> = new Set();
     private readonly unwatchingCodebases = new Map<string, number>();
-    private watchers: Map<string, FSWatcher> = new Map();
+    private watchers: Map<string, Pick<FSWatcher, 'close'>> = new Map();
+    private readonly sourceObservation?: SourceObservationDriver;
+    private readonly sourceObservationLeases = new Map<string, {
+        lease: SourceObservationLease;
+        snapshot?: SourceObservationSnapshot;
+    }>();
+    private readonly sourceObservationFlights = new Set<Promise<unknown>>();
+    private readonly pendingSourceObservationCheckpoints = new Map<string, SyncSourceObservationCheckpoint>();
+    private sourceObservationLifecycle = 0;
+    private sourceObservationStopped = false;
     // A root has one registration owner until its async setup has settled.
     private pendingWatcherRegistrations: Map<string, WatcherRegistrationFlight> = new Map();
     // Keep a close owned and joinable after removing its watcher from the active map.
     private watcherCloseFlights: Map<string, Promise<void>> = new Map();
     private watcherLifecycleStates: Map<string, WatcherLifecycleState> = new Map();
     private watcherErrorCodes: Map<string, string> = new Map();
-    private watcherIgnoreMatchers: Map<string, IndexIgnoreMatcher> = new Map();
+    private watcherIgnoreMatchers: Map<string, WatchIgnoreMatcher> = new Map();
     private watcherCandidatePolicies: Map<string, CandidateWatcherPolicy> = new Map();
     private watcherGenerations: Map<string, number> = new Map();
     private nextWatcherGeneration = 0;
@@ -476,6 +510,7 @@ export class SyncManager {
     constructor(context: Context, options: SyncManagerOptions) {
         this.context = context;
         this.watchEnabled = options.watchEnabled === true;
+        this.sourceObservation = options.sourceObservation;
         this.now = options.now || (() => Date.now());
         this.onSyncCompleted = options.onSyncCompleted;
         this.mutationRuntime = options.mutationRuntime;
@@ -583,7 +618,12 @@ export class SyncManager {
             return null;
         }
         const observation = this.ensureWatcherObservation(root);
-        observation.observedEventEpoch += 1;
+        return this.recordWatcherEpoch(root, reason, observation.observedEventEpoch + 1);
+    }
+
+    private recordWatcherEpoch(root: string, reason: WatcherEventReason, epoch: number): number {
+        const observation = this.ensureWatcherObservation(root);
+        observation.observedEventEpoch = epoch;
         observation.latestEpochByReason.set(reason, observation.observedEventEpoch);
         observation.lastEventAt = this.now();
         this.bumpFreshnessEpoch(root);
@@ -632,6 +672,113 @@ export class SyncManager {
             pending: observation.observedEventEpoch > observation.comparedThroughEventEpoch
                 || observation.coverageGapSinceEpoch !== undefined,
         };
+    }
+
+
+    public exportSourceObservations(): SyncSourceObservationCheckpoint[] {
+        if (!this.sourceObservation) return [];
+        if (this.getActiveLifecycleOperationCount() !== 0 || this.activeSourceComparisons.size !== 0) {
+            throw new Error('Source observation checkpoint requires drained lifecycle work.');
+        }
+        const checkpoints: SyncSourceObservationCheckpoint[] = [...this.pendingSourceObservationCheckpoints]
+            .filter(([root]) => !this.sourceObservationLeases.has(root))
+            .map(([, checkpoint]) => structuredClone(checkpoint));
+        for (const [root, owner] of this.sourceObservationLeases) {
+            const native = owner.snapshot;
+            const observation = this.watcherObservations.get(root);
+            if (!native || !observation) continue;
+            const lastSyncAt = this.lastSyncTimes.get(root);
+            checkpoints.push({
+                canonicalRoot: root,
+                observation: { ...native },
+                comparedThroughEventEpoch: observation.comparedThroughEventEpoch,
+                latestEpochByReason: { ...this.getWatcherObservation(root).latestEpochByReason },
+                ...(observation.coverageGapSinceEpoch !== undefined
+                    ? { coverageGapSinceEpoch: observation.coverageGapSinceEpoch } : {}),
+                ...(observation.lastEventAt !== undefined ? { lastEventAt: observation.lastEventAt } : {}),
+                ...(lastSyncAt !== undefined ? { lastSyncAt } : {}),
+                freshnessEpoch: this.freshnessEpochs.get(root) ?? 0,
+                checkpoint: this.sourceObservationState.exportCheckpoint(root),
+            });
+        }
+        return checkpoints.sort((left, right) => left.canonicalRoot < right.canonicalRoot ? -1 : left.canonicalRoot > right.canonicalRoot ? 1 : 0);
+    }
+
+    public async restoreSourceObservations(checkpoints: readonly SyncSourceObservationCheckpoint[]): Promise<void> {
+        if (!this.sourceObservation || !this.watchEnabled || this.sourceObservationStopped) return;
+        const lifecycle = this.sourceObservationLifecycle;
+        const roots = new Set<string>();
+        for (const saved of checkpoints) {
+            if (
+                !saved || typeof saved.canonicalRoot !== 'string'
+                || this.canonicalWatcherRoot(saved.canonicalRoot) !== saved.canonicalRoot
+                || roots.has(saved.canonicalRoot)
+                || !saved.observation || !saved.checkpoint || !saved.latestEpochByReason
+            ) throw new Error('Invalid source observation checkpoint.');
+            roots.add(saved.canonicalRoot);
+            const numbers = [
+                saved.observation.generation, saved.observation.dirtyEpoch, saved.comparedThroughEventEpoch,
+                saved.freshnessEpoch, ...Object.values(saved.latestEpochByReason),
+                ...(saved.coverageGapSinceEpoch === undefined ? [] : [saved.coverageGapSinceEpoch]),
+                ...(saved.lastEventAt === undefined ? [] : [saved.lastEventAt]),
+                ...(saved.lastSyncAt === undefined ? [] : [saved.lastSyncAt]),
+            ];
+            if (
+                numbers.some(value => !Number.isSafeInteger(value) || value < 0)
+                || typeof saved.observation.ready !== 'boolean'
+                || typeof saved.observation.coverageLost !== 'boolean'
+                || saved.comparedThroughEventEpoch > saved.observation.dirtyEpoch
+                || Object.values(saved.latestEpochByReason).some(epoch => epoch > saved.observation.dirtyEpoch)
+                || (saved.coverageGapSinceEpoch !== undefined && saved.coverageGapSinceEpoch > saved.observation.dirtyEpoch)
+                || (saved.observation.coverageLost && saved.coverageGapSinceEpoch === undefined)
+                || (saved.checkpoint.status !== undefined && !['valid', 'missing', 'corrupt'].includes(saved.checkpoint.status))
+                || (saved.checkpoint.observationToken !== undefined && (typeof saved.checkpoint.observationToken !== 'string' || !saved.checkpoint.observationToken))
+                || (saved.checkpoint.status === 'valid' && !saved.checkpoint.observationToken)
+                || (saved.checkpoint.handoffBarrier !== undefined
+                    && (typeof saved.checkpoint.handoffBarrier?.publicationId !== 'string' || !saved.checkpoint.handoffBarrier.publicationId.trim()))
+            ) throw new Error('Invalid source observation checkpoint bounds.');
+        }
+        for (const saved of checkpoints) {
+            if (lifecycle !== this.sourceObservationLifecycle || this.sourceObservationStopped) return;
+            const root = saved.canonicalRoot;
+            const owner = this.sourceObservationLeases.get(root);
+            const observation = this.watcherObservations.get(root);
+            if (!owner || !observation) {
+                if (!this.pendingSourceObservationCheckpoints.has(root)) {
+                    this.pendingSourceObservationCheckpoints.set(root, structuredClone(saved));
+                }
+                continue;
+            }
+            this.pendingSourceObservationCheckpoints.delete(root);
+            // A newly acquired proof or mutation barrier supersedes a staged old-engine observation.
+            if (this.sourceObservationState.getCheckpointStatus(root) !== undefined
+                || this.sourceObservationState.hasHandoffBarrier(root)) continue;
+            const stillCurrent = () => {
+                const current = owner.snapshot;
+                return lifecycle === this.sourceObservationLifecycle && this.watcherModeStarted
+                    && this.watchedCodebases.has(root) && this.sourceObservationLeases.get(root) === owner
+                    && this.watchers.get(root) === owner.lease
+                    && this.watcherObservations.get(root) === observation
+                    && current?.ready === true && saved.observation.ready
+                    && current.generation === saved.observation.generation
+                    && current.dirtyEpoch === saved.observation.dirtyEpoch
+                    && current.coverageLost === saved.observation.coverageLost;
+            };
+            const restored = await this.ownSourceObservationWork(() => this.sourceObservationState.restoreCheckpoint(
+                root, saved.checkpoint, stillCurrent,
+                () => lifecycle === this.sourceObservationLifecycle && this.watchedCodebases.has(root)
+                    && this.sourceObservationLeases.get(root) === owner && this.watchers.get(root) === owner.lease,
+            ));
+            if (!restored || !stillCurrent()) continue;
+            observation.comparedThroughEventEpoch = saved.comparedThroughEventEpoch;
+            observation.latestEpochByReason = new Map(Object.entries(saved.latestEpochByReason) as Array<[WatcherEventReason, number]>);
+            if (saved.coverageGapSinceEpoch === undefined) delete observation.coverageGapSinceEpoch;
+            else observation.coverageGapSinceEpoch = saved.coverageGapSinceEpoch;
+            if (saved.lastEventAt === undefined) delete observation.lastEventAt;
+            else observation.lastEventAt = saved.lastEventAt;
+            if (saved.lastSyncAt !== undefined) this.lastSyncTimes.set(root, saved.lastSyncAt);
+            this.freshnessEpochs.set(root, Math.max(this.freshnessEpochs.get(root) ?? 0, saved.freshnessEpoch));
+        }
     }
 
     private captureWatcherFlightEpoch(codebasePath: string): number | undefined {
@@ -722,10 +869,32 @@ export class SyncManager {
                 || observation.coverageGapSinceEpoch !== undefined);
     }
 
-    private coverWatcherObservation(codebasePath: string, flightEpoch: number | undefined): void {
+    private async coverWatcherObservation(codebasePath: string, flightEpoch: number | undefined): Promise<void> {
         if (flightEpoch === undefined) return;
-        const observation = this.watcherObservations.get(this.canonicalWatcherRoot(codebasePath));
+        const root = this.canonicalWatcherRoot(codebasePath);
+        const observation = this.watcherObservations.get(root);
         if (!observation) return;
+        if (this.sourceObservation) {
+            const owner = this.sourceObservationLeases.get(root);
+            const captured = owner?.snapshot;
+            if (!owner || !captured?.ready || captured.dirtyEpoch !== flightEpoch) return;
+            try {
+                const receipt = await this.ownSourceObservationWork(() => owner.lease.acknowledge({
+                    generation: captured.generation, dirtyEpoch: flightEpoch,
+                }));
+                if (this.sourceObservationLeases.get(root) !== owner) return;
+                this.applySourceObservation(root, owner, receipt.observation);
+                const current = owner.snapshot!;
+                if (
+                    !receipt.accepted || !current.ready || current.coverageLost
+                    || current.generation !== captured.generation || current.dirtyEpoch !== flightEpoch
+                    || this.watcherObservations.get(root) !== observation
+                ) return;
+            } catch (error) {
+                if (this.sourceObservationLeases.get(root) === owner) await this.handleWatcherError(root, error);
+                return;
+            }
+        }
         observation.comparedThroughEventEpoch = Math.max(
             observation.comparedThroughEventEpoch,
             flightEpoch,
@@ -1135,7 +1304,7 @@ export class SyncManager {
                         if (comparison.status === 'matches') {
                             // Cover only watcher events captured before this complete source
                             // observation. Later events remain pending and still invalidate reads.
-                            this.coverWatcherObservation(codebasePath, start.observedEventEpoch);
+                            await this.coverWatcherObservation(codebasePath, start.observedEventEpoch);
                         }
                         if (comparison.status === 'differs') {
                             this.recordDifferingComparison(
@@ -1259,7 +1428,7 @@ export class SyncManager {
                     });
                 }
                 fullMatched = true;
-                this.coverWatcherObservation(codebasePath, start.observedEventEpoch);
+                await this.coverWatcherObservation(codebasePath, start.observedEventEpoch);
                 // A whole-tree match proves what a no-op sync would; without this
                 // the first periodic pass after a restart republishes unchanged source.
                 this.lastSyncTimes.set(codebasePath, checkedAtMs);
@@ -1274,7 +1443,7 @@ export class SyncManager {
                 });
             }
         } else if (exactMatched && !this.hasPendingWatcherObservation(codebasePath)) {
-            this.coverWatcherObservation(codebasePath, flightEpoch);
+            await this.coverWatcherObservation(codebasePath, flightEpoch);
         }
 
         if (exactComparisonUnverifiedReason && !fullMatched) {
@@ -1360,7 +1529,7 @@ export class SyncManager {
                 options,
             );
             if (decision.mode === 'reconciled_ignore_change') {
-                this.coverWatcherObservation(codebasePath, flightEpoch);
+                await this.coverWatcherObservation(codebasePath, flightEpoch);
             }
             return decision;
         }
@@ -1422,7 +1591,7 @@ export class SyncManager {
                     options,
                 );
                 if (decision.mode === 'reconciled_ignore_change') {
-                    this.coverWatcherObservation(codebasePath, flightEpoch);
+                    await this.coverWatcherObservation(codebasePath, flightEpoch);
                 }
                 return decision;
             }
@@ -1446,7 +1615,7 @@ export class SyncManager {
                     Math.max(0, Date.now() - exactComparisonStartedAt),
                 );
                 if (comparison.status === 'matches') {
-                    this.coverWatcherObservation(codebasePath, flightEpoch);
+                    await this.coverWatcherObservation(codebasePath, flightEpoch);
                     return {
                         mode: 'skipped_source_unchanged',
                         checkedAt,
@@ -1472,7 +1641,7 @@ export class SyncManager {
                     Math.max(0, Date.now() - fullComparisonStartedAt),
                 );
                 if (comparison.status === 'matches') {
-                    this.coverWatcherObservation(codebasePath, flightEpoch);
+                    await this.coverWatcherObservation(codebasePath, flightEpoch);
                     // A whole-tree match proves what a no-op sync would.
                     this.lastSyncTimes.set(codebasePath, checkedAtMs);
                     return {
@@ -1598,7 +1767,7 @@ export class SyncManager {
         }
         if (synced) {
             this.backgroundSyncRetryAfter.delete(codebasePath);
-            this.coverWatcherObservation(codebasePath, flightEpoch);
+            await this.coverWatcherObservation(codebasePath, flightEpoch);
             if (committedCheckpoint?.status === 'valid') {
                 this.supersedeFullIndexSourceHandoffAfterSync(
                     codebasePath,
@@ -2190,6 +2359,7 @@ export class SyncManager {
             for (const flight of this.activeIgnoreReconciles.values()) {
                 pending.add(flight);
             }
+            for (const flight of this.sourceObservationFlights) pending.add(flight);
             if (pending.size === 0) return;
             await Promise.allSettled(pending);
         }
@@ -2198,7 +2368,9 @@ export class SyncManager {
     public getActiveLifecycleOperationCount(): number {
         return (this.backgroundSyncFlight ? 1 : 0)
             + this.activeSyncs.size
-            + this.activeIgnoreReconciles.size;
+            + this.activeIgnoreReconciles.size
+            + this.sourceObservationFlights.size
+            + (this.sourceObservation ? this.pendingWatcherRegistrations.size + this.watcherCloseFlights.size : 0);
     }
 
     private canObserveRoot(codebasePath: string): boolean {
@@ -2227,15 +2399,18 @@ export class SyncManager {
         return { previousMatcher, matcher, version };
     }
 
-    private async buildIgnoreMatcherForCodebase(
+    private buildIgnoreMatcherForCodebase(
         codebasePath: string,
         effectiveIgnorePatterns?: readonly string[],
-    ): Promise<IndexIgnoreMatcher> {
-        // Context is the single source of truth for effective ignore rules.
-        const basePatterns = effectiveIgnorePatterns
+    ): WatchIgnoreMatcher {
+        // The fingerprint covers the ordered effective inputs used by the matcher.
+        const patterns = effectiveIgnorePatterns
             ?? this.context.getActiveIgnorePatterns?.(codebasePath)
             ?? [];
-        return createIndexIgnoreMatcher(basePatterns);
+        return {
+            ...createIndexIgnoreMatcher(patterns),
+            fingerprint: createHash("sha256").update(JSON.stringify(patterns)).digest("hex"),
+        };
     }
 
     private async computeIgnoreControlSignature(codebasePath: string): Promise<string> {
@@ -2277,14 +2452,13 @@ export class SyncManager {
         return matcher.ignores(withSlash);
     }
 
-    private getIgnoreMatcherForCodebase(codebasePath: string): IndexIgnoreMatcher {
+    private getIgnoreMatcherForCodebase(codebasePath: string): WatchIgnoreMatcher {
         const existing = this.watcherIgnoreMatchers.get(codebasePath);
         if (existing) {
             return existing;
         }
 
-        const patterns = this.context.getActiveIgnorePatterns?.(codebasePath) || [];
-        const matcher = createIndexIgnoreMatcher(patterns);
+        const matcher = this.buildIgnoreMatcherForCodebase(codebasePath);
         this.watcherIgnoreMatchers.set(codebasePath, matcher);
         return matcher;
     }
@@ -2381,6 +2555,7 @@ export class SyncManager {
 
     public async unwatchCodebase(codebasePath: string): Promise<void> {
         codebasePath = this.canonicalWatcherRoot(codebasePath);
+        this.pendingSourceObservationCheckpoints.delete(codebasePath);
         this.unwatchingCodebases.set(codebasePath, (this.unwatchingCodebases.get(codebasePath) ?? 0) + 1);
         try {
             this.watchedCodebases.delete(codebasePath);
@@ -2424,7 +2599,97 @@ export class SyncManager {
     ): void {
         if (this.pendingWatcherRegistrations.get(codebasePath) === registration) {
             this.pendingWatcherRegistrations.delete(codebasePath);
+            if (this.sourceObservation) this.onLifecycleActivityChanged?.();
         }
+    }
+
+
+    private ownSourceObservationWork<T>(work: () => Promise<T>): Promise<T> {
+        const flight = Promise.resolve().then(work);
+        this.sourceObservationFlights.add(flight);
+        this.onLifecycleActivityChanged?.();
+        const settled = () => {
+            this.sourceObservationFlights.delete(flight);
+            this.onLifecycleActivityChanged?.();
+        };
+        flight.then(settled, settled);
+        return flight;
+    }
+
+    private applySourceObservation(
+        root: string,
+        owner: { lease: SourceObservationLease; snapshot?: SourceObservationSnapshot },
+        next: SourceObservationEvent,
+    ): void {
+        if (this.sourceObservationLeases.get(root) !== owner || this.watchers.get(root) !== owner.lease) return;
+        if (
+            !Number.isSafeInteger(next.generation) || next.generation < 0
+            || !Number.isSafeInteger(next.dirtyEpoch) || next.dirtyEpoch < 0
+            || typeof next.coverageLost !== 'boolean' || typeof next.ready !== 'boolean'
+        ) {
+            throw new Error('Invalid source observation witness.');
+        }
+        const previous = owner.snapshot;
+        if (previous && (next.generation < previous.generation || next.dirtyEpoch < previous.dirtyEpoch)) return;
+        if (previous && next.generation !== previous.generation && next.dirtyEpoch <= previous.dirtyEpoch) {
+            throw new Error('Source observation replacement did not advance its epoch.');
+        }
+        owner.snapshot = { generation: next.generation, dirtyEpoch: next.dirtyEpoch,
+            coverageLost: next.coverageLost, ready: next.ready };
+        const observation = this.ensureWatcherObservation(root);
+        if (!previous || previous.generation !== next.generation) {
+            this.watcherGenerations.set(root, ++this.nextWatcherGeneration);
+            observation.coverageEpoch = (observation.coverageEpoch ?? 0) + 1;
+            observation.coverageGapSinceEpoch ??= next.dirtyEpoch;
+            delete observation.differingComparison;
+        }
+        this.setWatcherCoverage(root, next.ready ? 'ready' : 'starting');
+        if (next.coverageLost) observation.coverageGapSinceEpoch ??= next.dirtyEpoch;
+        if (next.dirtyEpoch > observation.observedEventEpoch) {
+            const relativePath = next.relativePath ?? '';
+            const reason: WatcherEventReason = this.isIgnoreRuleControlFile(relativePath)
+                ? 'ignore_rules_changed'
+                : next.kind === 'addDir' || next.kind === 'unlinkDir'
+                    ? 'directory_changed'
+                    : 'source_changed';
+            this.recordWatcherEpoch(root, reason, next.dirtyEpoch);
+        }
+    }
+
+    private async registerSourceObservation(
+        root: string,
+        registration: WatcherRegistrationFlight,
+    ): Promise<void> {
+        let owner: { lease: SourceObservationLease; snapshot?: SourceObservationSnapshot } | undefined;
+        const onError = (error: unknown) => {
+            if (!owner || this.sourceObservationLeases.get(root) !== owner) return;
+            void this.ownSourceObservationWork(() => this.handleWatcherError(root, error))
+                .catch(failure => console.error('[SYNC-WATCH] Source observation cleanup failed:', failure));
+        };
+        const lease = await this.sourceObservation!.watch({
+            canonicalRoot: root,
+            shouldIgnorePath: absolutePath => this.shouldIgnoreWatchPath(root, absolutePath),
+            getPolicyWitness: () => this.getIgnoreMatcherForCodebase(root),
+            onObservation: next => {
+                if (!owner) return;
+                try { this.applySourceObservation(root, owner, next); } catch (error) { onError(error); }
+            },
+            onError,
+        });
+        if (!this.isCurrentWatcherRegistration(root, registration)) {
+            await this.closeWatcher(root, lease);
+            return;
+        }
+        owner = { lease };
+        this.watcherErrorCodes.delete(root);
+        this.watchers.set(root, lease);
+        this.sourceObservationLeases.set(root, owner);
+        this.setWatcherCoverage(root, 'starting');
+        // The current snapshot covers events delivered before the lease was installed.
+        this.applySourceObservation(root, owner, lease.getSnapshot());
+        const pending = this.pendingSourceObservationCheckpoints.get(root);
+        if (pending) await this.restoreSourceObservations([pending]);
+        this.retireWatcherRegistration(root, registration);
     }
 
     private async performWatcherRegistration(
@@ -2466,6 +2731,10 @@ export class SyncManager {
                 return;
             }
             this.watcherIgnoreMatchers.set(codebasePath, matcher);
+            if (this.sourceObservation) {
+                await this.registerSourceObservation(codebasePath, registration);
+                return;
+            }
             watcher = chokidar.watch(codebasePath, {
                 persistent: true,
                 ignoreInitial: true,
@@ -2555,10 +2824,11 @@ export class SyncManager {
             .finally(() => this.retireWatcherRegistration(codebasePath, registration));
         registration.completion = completion;
         this.pendingWatcherRegistrations.set(codebasePath, registration);
+        if (this.sourceObservation) this.onLifecycleActivityChanged?.();
         await completion;
     }
 
-    private closeWatcher(codebasePath: string, watcher: FSWatcher): Promise<void> {
+    private closeWatcher(codebasePath: string, watcher: Pick<FSWatcher, 'close'>): Promise<void> {
         const existing = this.watcherCloseFlights.get(codebasePath);
         if (existing) {
             return existing;
@@ -2576,9 +2846,11 @@ export class SyncManager {
             .finally(() => {
                 if (this.watcherCloseFlights.get(codebasePath) === closing) {
                     this.watcherCloseFlights.delete(codebasePath);
+                    if (this.sourceObservation) this.onLifecycleActivityChanged?.();
                 }
             });
         this.watcherCloseFlights.set(codebasePath, closing);
+        if (this.sourceObservation) this.onLifecycleActivityChanged?.();
         return closing;
     }
 
@@ -2602,6 +2874,7 @@ export class SyncManager {
             this.setWatcherCoverage(codebasePath, 'stopped');
         }
         this.watchers.delete(codebasePath);
+        this.sourceObservationLeases.delete(codebasePath);
         await this.closeWatcher(codebasePath, watcher);
     }
 
@@ -2630,6 +2903,7 @@ export class SyncManager {
             return;
         }
 
+        this.sourceObservationStopped = false;
         this.watcherModeStarted = true;
         for (const publication of this.context.listCurrentPublications()) {
             this.watchedCodebases.add(this.canonicalWatcherRoot(publication.publication.canonicalRoot));
@@ -2639,6 +2913,9 @@ export class SyncManager {
     }
 
     public async stopWatcherMode(): Promise<void> {
+        this.sourceObservationStopped = true;
+        this.sourceObservationLifecycle += 1;
+        this.pendingSourceObservationCheckpoints.clear();
         this.watcherModeStarted = false;
         if (this.backgroundPendingFirstEventAt !== null && !this.backgroundSyncFlight) {
             this.backgroundPendingFirstEventAt = null;
@@ -2666,6 +2943,7 @@ export class SyncManager {
 
         const watchers = Array.from(this.watchers.entries());
         this.watchers.clear();
+        this.sourceObservationLeases.clear();
 
         const closing = watchers.map(([codebasePath, watcher]) => this.closeWatcher(codebasePath, watcher));
         await Promise.all([

@@ -69,6 +69,14 @@ export function planLateOnExecution(host: LateOnHostResources): LateOnExecutionP
     });
 }
 
+/** The native runtime owns one encoder session; its whole-runtime gates include concurrency and wake. */
+export function planNativeLateOnExecution(logicalCpus: number): LateOnExecutionPlan {
+    return Object.freeze({
+        encoderSessions: 1,
+        intraOpThreads: Math.min(LATEON_MAXIMUM_THREADS_PER_SESSION, wholeAtLeastOne(logicalCpus)),
+    });
+}
+
 /** Sizes the pool from this host's CPUs (affinity-aware), cgroup-aware free memory, and active mutations. */
 export function resolveHostLateOnExecutionPlan(
     options: Readonly<{ activeMutations?: number }> = {},

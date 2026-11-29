@@ -667,7 +667,7 @@ async function createEvaluationEnvironment(workspaceRoot: string): Promise<Evalu
                 getPreparedAuthorityObservation: () => publication.id,
                 getPublicationNavigationAddress: () => ({ publicationId: publication.id, navigationRoot }),
                 seedPreparedRead: () => {}, evictPreparedRead: () => {},
-                loadPreparedNavigationCompatibility: prepared.loadPreparedNavigationCompatibility.bind(prepared),
+                loadPreparedNavigationAdjacency: prepared.loadPreparedNavigationAdjacency.bind(prepared),
                 getCachedPreparedRead: async () => ({ status: 'miss', reason: 'cache_miss' }),
                 acquirePublicationLease: () => ({ ...publication, release: () => {} }),
                 isPublicationLeaseAdmitted: async () => true, isPublicationAdmitted: async () => true,

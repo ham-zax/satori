@@ -14,6 +14,11 @@ import {
 } from "./search-request-coordinator.js";
 import { SearchQuerySupport } from "./search-query-support.js";
 import {
+    MAX_RESULT_SET_ENTRY_BYTES,
+    MAX_RESULT_SET_CHECKPOINT_BYTES,
+    encodeSearchResultSetCheckpoint,
+    decodeSearchResultSetCheckpoint,
+    type ScopedOwnedSearchResultSet,
     SearchResultSetCache,
     SearchResultSetCoordinator,
     SearchResultSetCoordinatorPool,
@@ -821,4 +826,375 @@ test("inspection falls back to defensive copies for structured-clone exotic valu
         assert.equal(normalized.entry.accessed, "read once by structuredClone");
         assert.ok(Object.isFrozen(normalized.entry), "only the normalized cache-owned graph is frozen");
     }
+});
+
+test("checkpoint restore preserves handles, absolute expiry, LRU, cursor CAS, and exact replay", () => {
+    const options = { maxEntries: 2, maxEntryBytes: 1_000, maxCacheBytes: 2_000, ttlMs: 100 };
+    const original = new SearchResultSetCache<{ name: string }>(options);
+    const first = requireStored(original.store({
+        value: { name: "first" }, nextOffset: 1, reservedReplayBytes: 100, nowMs: 0,
+    }));
+    const second = requireStored(original.store({
+        value: { name: "second" }, nextOffset: 2, reservedReplayBytes: 100, nowMs: 5,
+    }));
+    const replay = { expectedOffset: 1, pageSize: 2, responseText: '{"results":["exact\\nbytes"],"cursor":3}' };
+    assert.equal(original.advance({
+        handle: first.handle, expectedOffset: 1, nextOffset: 3, nowMs: 10, replay,
+    }), "advanced");
+    const checkpoint = original.exportCheckpoint(20);
+    assert.deepEqual(checkpoint.entries.map(entry => entry.handle), [second.handle, first.handle]);
+    const restored = new SearchResultSetCache<{ name: string }>(options);
+    restored.restoreCheckpoint(checkpoint, 40);
+    assert.deepEqual(restored.exportCheckpoint(40).entries, checkpoint.entries);
+    assert.deepEqual(restored.lookup(first.handle, 41), original.lookup(first.handle, 41));
+    assert.equal(restored.advance({
+        handle: first.handle, expectedOffset: 1, nextOffset: 5, nowMs: 42, replay,
+    }), "conflict");
+    checkpoint.entries[1]!.value.name = "outside mutation";
+    const unaffected = restored.lookup(first.handle, 43);
+    assert.equal(unaffected.status, "hit");
+    if (unaffected.status === "hit") assert.equal(unaffected.entry.name, "first");
+    assert.equal(original.lookup(first.handle, 43).status, "hit");
+    const third = requireStored(restored.store({
+        value: { name: "third" }, nextOffset: 0, reservedReplayBytes: 100, nowMs: 50,
+    }));
+    assert.equal(restored.lookup(second.handle, 51).status, "not_found");
+    assert.equal(restored.lookup(first.handle, 99).status, "hit");
+    assert.equal(restored.lookup(first.handle, 100).status, "expired");
+    assert.equal(restored.lookup(third.handle, 100).status, "hit");
+});
+
+test("checkpoint restore rejects malformed state atomically and never replaces a live cache", async t => {
+    const options = { maxEntries: 2, maxEntryBytes: 300, maxCacheBytes: 500, ttlMs: 100 };
+    const source = new SearchResultSetCache<{ name: string }>(options);
+    const stored = requireStored(source.store({
+        value: { name: "kept" }, nextOffset: 2, reservedReplayBytes: 100, nowMs: 0,
+    }));
+    source.advance({
+        handle: stored.handle, expectedOffset: 2, nextOffset: 3, nowMs: 5,
+        replay: { expectedOffset: 2, pageSize: 1, responseText: '{"results":[1]}' },
+    });
+    const valid = source.exportCheckpoint(10);
+    const corruptions: Array<[string, (checkpoint: typeof valid) => void]> = [
+        ["duplicate handle", checkpoint => { checkpoint.entries.push(structuredClone(checkpoint.entries[0]!)); }],
+        ["invalid handle", checkpoint => { checkpoint.entries[0]!.handle = "foreign"; }],
+        ["negative offset", checkpoint => { checkpoint.entries[0]!.nextOffset = -1; }],
+        ["extended TTL", checkpoint => { checkpoint.entries[0]!.expiresAtMs = 111; }],
+        ["entry overflow", checkpoint => { checkpoint.entries[0]!.value.name = "x".repeat(300); }],
+        ["replay overflow", checkpoint => { checkpoint.entries[0]!.lastPage!.responseText = "x".repeat(101); }],
+        ["future replay offset", checkpoint => { checkpoint.entries[0]!.lastPage!.expectedOffset = 4; }],
+        ["negative reservation", checkpoint => { checkpoint.entries[0]!.reservedReplayBytes = -1; }],
+        ["aggregate overflow", checkpoint => {
+            checkpoint.entries[0]!.value.name = "x".repeat(180);
+            const second = structuredClone(checkpoint.entries[0]!);
+            second.handle = "f".repeat(48);
+            checkpoint.entries.push(second);
+        }],
+        ["entry count overflow", checkpoint => {
+            checkpoint.entries.push(...["a", "b"].map(prefix => ({
+                ...structuredClone(checkpoint.entries[0]!), handle: prefix.repeat(48),
+            })));
+        }],
+    ];
+    for (const [label, corrupt] of corruptions) {
+        await t.test(label, () => {
+            const candidate = structuredClone(valid);
+            corrupt(candidate);
+            const restored = new SearchResultSetCache<{ name: string }>(options);
+            assert.throws(() => restored.restoreCheckpoint(candidate, 20));
+            assert.deepEqual(restored.exportCheckpoint(20).entries, []);
+            restored.restoreCheckpoint(valid, 20);
+            assert.equal(restored.lookup(stored.handle, 21).status, "hit");
+        });
+    }
+    assert.throws(() => source.restoreCheckpoint(valid, 20), /empty/i);
+    assert.deepEqual(source.lookup(stored.handle, 21), {
+        status: "hit", entry: { name: "kept" }, nextOffset: 3, expiresAtMs: 100,
+        lastPage: { expectedOffset: 2, pageSize: 1, responseText: '{"results":[1]}' },
+    });
+    const expired = new SearchResultSetCache<{ name: string }>(options);
+    expired.restoreCheckpoint(valid, 100);
+    assert.deepEqual(expired.exportCheckpoint(100).entries, []);
+    assert.throws(
+        () => new SearchResultSetCache(options).restoreCheckpoint(valid, 9),
+        /clock|time/i,
+    );
+});
+
+test("restored coordinator binds original owners only inside the same logical session scope", () => {
+    const pool = new SearchResultSetCoordinatorPool<{ name: string }>();
+    const session = new SearchResultSetCoordinator<{ name: string }, object>(pool);
+    const owner = {};
+    session.registerOwner(owner);
+    const binding = session.getOwnerBinding(owner);
+    const stored = requireStored(session.store(owner, {
+        value: { name: "scoped" }, nextOffset: 1, reservedReplayBytes: 100, nowMs: 0,
+    }));
+    const checkpoint = pool.exportCheckpoint(10);
+    const restoredPool = new SearchResultSetCoordinatorPool<{ name: string }>();
+    const restored = new SearchResultSetCoordinator<{ name: string }, object>(
+        restoredPool, session.getScopeId(),
+    );
+    const restoredOwner = {};
+    restored.registerOwner(restoredOwner);
+    restored.restoreOwnerBinding(restoredOwner, binding);
+    restoredPool.restoreCheckpoint(checkpoint, 20);
+    const result = restored.lookup(stored.handle, 21);
+    assert.equal(result.status, "hit");
+    if (result.status === "hit") {
+        assert.equal(result.owner, restoredOwner);
+        assert.deepEqual(result.entry, { name: "scoped" });
+        assert.equal(result.expiresAtMs, stored.expiresAtMs);
+    }
+    const otherSession = new SearchResultSetCoordinator<{ name: string }, object>(restoredPool);
+    const otherOwner = {};
+    otherSession.registerOwner(otherOwner);
+    assert.throws(() => otherSession.restoreOwnerBinding(otherOwner, binding), /scope/i);
+    assert.equal(otherSession.lookup(stored.handle, 21).status, "not_found");
+    const impostor = {};
+    restored.registerOwner(impostor);
+    assert.throws(() => restored.restoreOwnerBinding(impostor, binding), /owner/i);
+    const fresh = requireStored(restored.store(impostor, {
+        value: { name: "new" }, nextOffset: 0, reservedReplayBytes: 10, nowMs: 21,
+    }));
+    assert.throws(
+        () => restored.restoreOwnerBinding(impostor, { scopeId: binding.scopeId, ownerId: "f".repeat(48) }),
+        /entries/i,
+    );
+    assert.equal(restored.lookup(fresh.handle, 22).status, "hit");
+    restored.unregisterOwner(restoredOwner);
+    assert.equal(restored.lookup(stored.handle, 22).status, "not_found");
+});
+
+test("checkpoint framing retains full raw replay reservations without JSON escape expansion", () => {
+    const source = new SearchResultSetCache<{ marker: string }>();
+    const value = { marker: "checkpoint" };
+    const reservedReplayBytes = MAX_RESULT_SET_ENTRY_BYTES - Buffer.byteLength(JSON.stringify(value), "utf8");
+    for (let i = 0; i < 2; i++) {
+        const stored = requireStored(source.store({
+            value, nextOffset: 0, reservedReplayBytes, nowMs: 0,
+        }));
+        assert.equal(source.advance({
+            handle: stored.handle, expectedOffset: 0, nextOffset: 1, nowMs: 1,
+            replay: { expectedOffset: 0, pageSize: 1, responseText: "\u0000".repeat(reservedReplayBytes) },
+        }), "advanced");
+    }
+    const checkpoint = source.exportCheckpoint(10);
+    const encoded = encodeSearchResultSetCheckpoint(checkpoint);
+    assert.ok(encoded.byteLength <= MAX_RESULT_SET_CHECKPOINT_BYTES);
+    assert.ok(encoded.byteLength > 16 * 1024 * 1024, "both full reservations plus metadata fit");
+    const decoded = decodeSearchResultSetCheckpoint<{ marker: string }>(encoded);
+    assert.deepEqual(decoded, checkpoint);
+    const restored = new SearchResultSetCache<{ marker: string }>();
+    restored.restoreCheckpoint(decoded, 20);
+    assert.deepEqual(restored.exportCheckpoint(20).entries, checkpoint.entries);
+});
+
+test("checkpoint framing rejects truncated, oversized, corrupt, and trailing bytes", async t => {
+    const source = new SearchResultSetCache<{ marker: string }>();
+    const stored = requireStored(source.store({
+        value: { marker: "valid" }, nextOffset: 0, reservedReplayBytes: 10, nowMs: 0,
+    }));
+    source.advance({
+        handle: stored.handle, expectedOffset: 0, nextOffset: 1, nowMs: 1,
+        replay: { expectedOffset: 0, pageSize: 1, responseText: "exact" },
+    });
+    const valid = encodeSearchResultSetCheckpoint(source.exportCheckpoint(10));
+    const invalidSignature = Buffer.from(valid);
+    invalidSignature[0] = 0;
+    const invalidMetadata = Buffer.from(valid);
+    invalidMetadata.writeUInt32BE(64 * 1024, 8);
+    const invalidUtf8 = Buffer.from(valid);
+    invalidUtf8[invalidUtf8.length - 1] = 0xff;
+    for (const [label, bytes] of [
+        ["truncated prefix", valid.subarray(0, 11)],
+        ["truncated replay", valid.subarray(0, valid.byteLength - 1)],
+        ["invalid signature", invalidSignature],
+        ["invalid metadata bounds", invalidMetadata],
+        ["invalid UTF-8", invalidUtf8],
+        ["trailing bytes", Buffer.concat([valid, Buffer.from("x")])],
+        ["oversized frame", Buffer.alloc(MAX_RESULT_SET_CHECKPOINT_BYTES + 1)],
+    ] as const) {
+        await t.test(label, () => assert.throws(() => decodeSearchResultSetCheckpoint(bytes)));
+    }
+    assert.equal(source.lookup(stored.handle, 11).status, "hit", "encoding failures cannot consume live authority");
+});
+
+test("checkpoint encoding refuses values or replay text that cannot round trip without semantic loss", () => {
+    const source = new SearchResultSetCache<unknown>();
+    source.store({ value: { date: new Date(0) }, nextOffset: 0, reservedReplayBytes: 0, nowMs: 0 });
+    assert.throws(() => encodeSearchResultSetCheckpoint(source.exportCheckpoint(1)), /JSON/i);
+    source.clear();
+    const stored = requireStored(source.store({
+        value: {}, nextOffset: 0, reservedReplayBytes: 10, nowMs: 0,
+    }));
+    source.advance({
+        handle: stored.handle, expectedOffset: 0, nextOffset: 1, nowMs: 1,
+        replay: { expectedOffset: 0, pageSize: 1, responseText: "\ud800" },
+    });
+    assert.throws(() => encodeSearchResultSetCheckpoint(source.exportCheckpoint(2)), /UTF-8/i);
+});
+
+function checkpointContinuationFixture() {
+    const publication = {
+        id: "checkpoint-publication",
+        publication: { vector: { collectionName: "collection" }, policy: { policyHash: "policy" } },
+    } as unknown as FrozenSearchResultSet["publication"];
+    const orderedResults = [1, 2, 3].map(index => ({
+        target: { file: `src/result${index}.ts`, span: { startLine: 1, endLine: 2 }, symbolId: `result-${index}` },
+        displayLabel: `result-${index}`,
+        language: "typescript", symbolKind: "function",
+        quality: { owner: "high", semantic: "high" },
+        evidenceChunks: 1, preview: `export function result${index}() {}`,
+        optionalField: undefined,
+    })) as unknown as FrozenSearchResultSet["orderedResults"];
+    const recommendedActions = [null, null, null];
+    const queryPolicyDigest = "c".repeat(64);
+    const rankedSetBinding = buildSearchRankedSetBinding({
+        queryPolicyDigest,
+        rankingPolicyIdentity: resolveSearchRankingPolicyIdentity({ orderAuthority: "retrieval_order" }),
+        disclosurePolicyVersion: SEARCH_DISCLOSURE_POLICY_VERSION,
+        publicationIdentity: {
+            publicationId: publication.id, collectionName: "collection", policyHash: "policy",
+            navigation: { status: "not_bound" },
+        },
+        rerankerIdentity: { kind: "deterministic_baseline", policy: "B" },
+        rerankerProjectionIdentity: "not_applicable", rerankerRequestIdentity: null,
+        orderedResults, recommendedActions,
+    });
+    const snapshot: FrozenSearchResultSet = {
+        canonicalRoot: "/repo", publication, queryPolicyDigest, rankedSetBinding,
+        responseByteLimit: 32_000, pageSize: 1,
+        baseEnvelope: {
+            query: "result", scope: "repository", rankedSetDigest: rankedSetBinding.rankedSetDigest,
+        } as unknown as FrozenSearchResultSet["baseEnvelope"],
+        orderedResults, recommendedActions,
+    };
+    const state = { admitted: true, admissionChecks: 0 };
+    const collaborators = {
+        readiness: {}, freshness: {},
+        hints: {
+            stringifyToolJson: (payload: unknown) => JSON.stringify(payload),
+            buildGeneratedArtifactsVerificationHint: () => undefined,
+        },
+        preparedRead: {
+            isPublicationAdmitted: async () => { state.admissionChecks++; return state.admitted; },
+        },
+        environment: {
+            now: () => 30,
+            getCapabilities: () => ({ getMaxFrozenSearchResults: () => 100 }),
+        },
+    } as unknown as SearchRequestCoordinatorCollaborators;
+    const support = {
+        parseSearchOperators: () => ({ path: [] }), buildNoiseMitigationHint: () => undefined,
+    } as unknown as SearchQuerySupport;
+    return { snapshot, state, collaborators, support };
+}
+
+test("continued output and exact retry remain equal after checkpoint restore while publication and rank guards remain active", async t => {
+    const fixture = checkpointContinuationFixture();
+    const pool = new SearchResultSetCoordinatorPool<FrozenSearchResultSet>();
+    const session = new SearchContinuationCoordinator(pool);
+    const owner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, session);
+    t.after(() => owner.releaseContinuationOwnership());
+    const binding = owner.getContinuationBinding();
+    const stored = requireStored(session.store(owner, {
+        value: fixture.snapshot, nextOffset: 0, reservedReplayBytes: 32_000, nowMs: 0,
+    }));
+    const first = await owner.continueOwned({ handle: stored.handle, expectedOffset: 0 });
+    const bytes = encodeSearchResultSetCheckpoint(pool.exportCheckpoint(30));
+
+    const restoredPool = new SearchResultSetCoordinatorPool<FrozenSearchResultSet>();
+    const restoredSession = new SearchContinuationCoordinator(restoredPool, binding.scopeId);
+    restoredPool.restoreCheckpoint(decodeSearchResultSetCheckpoint(bytes), 30);
+    assert.deepEqual(restoredSession.lookupOwnerBinding(stored.handle, 30), { status: "hit", binding });
+    const restoredOwner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, restoredSession);
+    t.after(() => restoredOwner.releaseContinuationOwnership());
+    restoredOwner.restoreContinuationBinding(binding);
+    const replay = await restoredOwner.continueOwned({ handle: stored.handle, expectedOffset: 0 });
+    assert.deepEqual(replay, first);
+    const originalNext = await owner.continueOwned({ handle: stored.handle, expectedOffset: 1 });
+    const restoredNext = await restoredOwner.continueOwned({ handle: stored.handle, expectedOffset: 1 });
+    assert.deepEqual(restoredNext, originalNext);
+    assert.equal(restoredNext.isError, undefined);
+    assert.ok(fixture.state.admissionChecks >= 7, "restore never bypasses publication admission");
+    fixture.state.admitted = false;
+    const stalePublication = await restoredOwner.continueOwned({ handle: stored.handle, expectedOffset: 1 });
+    assert.equal(JSON.parse(stalePublication.content[0]!.text).code, "SEARCH_RESULT_SET_STALE");
+
+    const altered = decodeSearchResultSetCheckpoint<ScopedOwnedSearchResultSet<FrozenSearchResultSet>>(bytes);
+    altered.entries[0]!.value.value.orderedResults.reverse();
+    const alteredPool = new SearchResultSetCoordinatorPool<FrozenSearchResultSet>();
+    const alteredSession = new SearchContinuationCoordinator(alteredPool, binding.scopeId);
+    const alteredOwner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, alteredSession);
+    t.after(() => alteredOwner.releaseContinuationOwnership());
+    alteredOwner.restoreContinuationBinding(binding);
+    alteredPool.restoreCheckpoint(altered, 30);
+    fixture.state.admitted = true;
+    const checksBeforeCorruption = fixture.state.admissionChecks;
+    const staleRanking = await alteredOwner.continueOwned({ handle: stored.handle, expectedOffset: 0 });
+    assert.equal(JSON.parse(staleRanking.content[0]!.text).code, "SEARCH_RESULT_SET_STALE");
+    assert.equal(fixture.state.admissionChecks, checksBeforeCorruption, "rank binding is checked before publication or replay");
+});
+
+test("owner routing metadata preserves an unbound restored handle and remains scoped and expiry bounded", () => {
+    const options = { ttlMs: 100 };
+    const sourcePool = new SearchResultSetCoordinatorPool<{ marker: string }>(options);
+    const source = new SearchResultSetCoordinator<{ marker: string }, object>(sourcePool);
+    const sourceOwner = {};
+    source.registerOwner(sourceOwner);
+    const binding = source.getOwnerBinding(sourceOwner);
+    const stored = requireStored(source.store(sourceOwner, {
+        value: { marker: "frozen" }, nextOffset: 0, reservedReplayBytes: 100, nowMs: 0,
+    }));
+    source.advance({
+        handle: stored.handle, expectedOffset: 0, nextOffset: 1, nowMs: 1,
+        replay: { expectedOffset: 0, pageSize: 1, responseText: "\ufeffexact\r\nbytes" },
+    });
+    const restoredPool = new SearchResultSetCoordinatorPool<{ marker: string }>(options);
+    restoredPool.restoreCheckpoint(
+        decodeSearchResultSetCheckpoint(encodeSearchResultSetCheckpoint(sourcePool.exportCheckpoint(10))), 20,
+    );
+    const restored = new SearchResultSetCoordinator<{ marker: string }, object>(restoredPool, source.getScopeId());
+    const other = new SearchResultSetCoordinator<{ marker: string }, object>(restoredPool);
+    assert.equal(other.lookupOwnerBinding(stored.handle, 21).status, "not_found");
+    assert.deepEqual(restored.lookupOwnerBinding(stored.handle, 21), { status: "hit", binding });
+    assert.equal(restoredPool.exportCheckpoint(21).entries.length, 1, "unbound routing does not remove the handle");
+    const newOwner = {};
+    restored.registerOwner(newOwner);
+    restored.restoreOwnerBinding(newOwner, binding);
+    const result = restored.lookup(stored.handle, 22);
+    assert.equal(result.status, "hit");
+    if (result.status === "hit") {
+        assert.equal(result.owner, newOwner);
+        assert.equal(result.nextOffset, 1);
+        assert.equal(result.lastPage?.responseText, "\ufeffexact\r\nbytes");
+    }
+    assert.equal(restored.lookupOwnerBinding(stored.handle, 100).status, "expired");
+    assert.equal(restored.lookupOwnerBinding(stored.handle, 101).status, "not_found");
+});
+
+test("releasing a restored session scope removes dormant owners without touching another session", () => {
+    const sourcePool = new SearchResultSetCoordinatorPool<{ marker: string }>();
+    const first = new SearchResultSetCoordinator<{ marker: string }, object>(sourcePool);
+    const second = new SearchResultSetCoordinator<{ marker: string }, object>(sourcePool);
+    const firstOwner = {}, secondOwner = {};
+    first.registerOwner(firstOwner); second.registerOwner(secondOwner);
+    const firstHandle = requireStored(first.store(firstOwner, {
+        value: { marker: "closed session" }, nextOffset: 1, reservedReplayBytes: 100, nowMs: 0,
+    })).handle;
+    const secondHandle = requireStored(second.store(secondOwner, {
+        value: { marker: "live session" }, nextOffset: 1, reservedReplayBytes: 100, nowMs: 0,
+    })).handle;
+    const restoredPool = new SearchResultSetCoordinatorPool<{ marker: string }>();
+    restoredPool.restoreCheckpoint(sourcePool.exportCheckpoint(10), 20);
+    const restoredFirst = new SearchResultSetCoordinator<{ marker: string }, object>(restoredPool, first.getScopeId());
+    const restoredSecond = new SearchResultSetCoordinator<{ marker: string }, object>(restoredPool, second.getScopeId());
+    assert.equal(restoredFirst.lookupOwnerBinding(firstHandle, 21).status, "hit");
+    restoredFirst.releaseScope();
+    restoredFirst.releaseScope();
+    assert.equal(restoredFirst.lookupOwnerBinding(firstHandle, 22).status, "not_found");
+    assert.equal(restoredSecond.lookupOwnerBinding(secondHandle, 22).status, "hit");
+    assert.equal(restoredPool.exportCheckpoint(22).entries.length, 1);
+    assert.throws(() => restoredFirst.registerOwner({}), /released/);
 });

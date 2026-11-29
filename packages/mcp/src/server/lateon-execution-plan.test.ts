@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planLateOnExecution } from "./lateon-execution-plan.js";
+import { planLateOnExecution, planNativeLateOnExecution } from "./lateon-execution-plan.js";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -52,4 +52,18 @@ test("LateOn execution plan caps to one session during active mutations and resp
         planLateOnExecution({ logicalCpus: 16, availableMemoryBytes: 3 * GIB, reserveMemoryBytes: 1.5 * GIB }),
         { encoderSessions: 1, intraOpThreads: 4 },
     );
+});
+
+test("native LateOn uses one session with affinity-aware threads while the direct planner stays adaptive", () => {
+    for (const logicalCpus of [1, 2, 3, 4, 8, 16, 64]) {
+        const plan = planNativeLateOnExecution(logicalCpus);
+        assert.deepEqual(plan, { encoderSessions: 1, intraOpThreads: Math.min(logicalCpus, 4) });
+        assert.ok(Object.isFrozen(plan));
+    }
+    assert.deepEqual(planNativeLateOnExecution(3.9), { encoderSessions: 1, intraOpThreads: 3 });
+    for (const logicalCpus of [0, -3, Number.NaN, Number.POSITIVE_INFINITY]) {
+        assert.deepEqual(planNativeLateOnExecution(logicalCpus), { encoderSessions: 1, intraOpThreads: 1 });
+    }
+    assert.deepEqual(planLateOnExecution({ logicalCpus: 16, availableMemoryBytes: 64 * GIB }),
+        { encoderSessions: 4, intraOpThreads: 2 });
 });

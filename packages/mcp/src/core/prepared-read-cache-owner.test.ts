@@ -85,3 +85,26 @@ test('prepared relationship readiness verifies the bound publication without loa
     }]);
     assert.equal(loadGraph.mock.callCount(), 0);
 });
+
+test('search adjacency binds the prepared publication and never loads a full relationship graph', async (t) => {
+    const state = prepared('adjacency-publication');
+    const navigationRoot = '/repo/state/adjacency-publication/navigation';
+    const navigationStore = new JsonNavigationStore();
+    const expected = {
+        status: 'missing', rootPath: navigationRoot, reason: 'relationship manifest is missing',
+    } as const;
+    const compact = t.mock.method(navigationStore, 'getRelationshipAdjacency', async () => expected);
+    const full = t.mock.method(navigationStore, 'getRelationships');
+    const compatibility = t.mock.method(navigationStore, 'getCompatibilityState');
+    const cache = new PreparedReadCacheOwner({
+        navigationStore, clock: { now: () => 0 }, getCurrentPublication: () => state.publication,
+        getPublicationNavigationAddress: () => ({ publicationId: state.publication.id, navigationRoot }),
+    });
+    assert.equal(await cache.loadPreparedNavigationAdjacency(state, 'registry-hash'), expected);
+    assert.deepEqual(compact.mock.calls.map(({ arguments: [input] }) => input), [{
+        normalizedRootPath: state.root.path, publicationId: state.publication.id,
+        navigationRoot, expectedSymbolRegistryManifestHash: 'registry-hash',
+    }]);
+    assert.equal(full.mock.callCount(), 0);
+    assert.equal(compatibility.mock.callCount(), 0);
+});

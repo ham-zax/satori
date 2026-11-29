@@ -305,7 +305,6 @@ export class SharedRuntimeHost {
             onLifecycleActivityChanged: () => this.notifyActivityChanged(),
             preparedReadObservationSource: (codebasePath) => this.providerRuntime.getPreparedReadObservation(codebasePath),
             externalSyncFlightSource: (codebasePath) => this.providerRuntime.captureExternalSyncFlight(codebasePath),
-            syncWorkerStandby: this.providerRuntime.externalSyncWorkerStandby,
         });
 
         if ((runMode === "mcp" || runMode === "host") && config.vectorStoreProvider === "LanceDB") {

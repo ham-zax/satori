@@ -17,7 +17,7 @@ const fs = require('node:fs');
 const { pathToFileURL } = require('node:url');
 (async () => {
     const { ProviderRuntime } = await import(pathToFileURL(${JSON.stringify(providerPath)}).href);
-    ProviderRuntime.prototype.requireToolContext = async function () {
+    ProviderRuntime.prototype.requireSyncContext = async function () {
         fs.appendFileSync(${JSON.stringify(calls)}, this.readFileMaxLines + '\\n');
         return { context: { prewarmSyncNavigationState: async () => {
             throw new Error('standby must not prewarm navigation state');

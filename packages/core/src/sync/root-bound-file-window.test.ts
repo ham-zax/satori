@@ -102,6 +102,122 @@ test('readStableRootBoundFileWindow hashes the complete file and retains only re
     }
 });
 
+test('auxiliary windows share one verified stream and match two independent window reads', async (t) => {
+    const fixture = createFixture();
+    t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+    const request = {
+        canonicalRoot: fixture.root,
+        relativePath: fixture.relativePath,
+        requestedLineRange: { startLine: 3_002, endLine: 3_003 },
+        maxFileBytes: 8 * 1024 * 1024,
+        maxWindowBytes: 4 * 1024,
+    };
+    const auxiliaryLineRange = { startLine: 5, endLine: 7 };
+    const expectedPrimary = await readStableRootBoundFileWindow(request);
+    const expectedAuxiliary = await readStableRootBoundFileWindow({
+        ...request, requestedLineRange: auxiliaryLineRange,
+    });
+    const handle = await fsp.open(fixture.absolutePath, 'r');
+    const prototype = Object.getPrototypeOf(handle) as { createReadStream: fsp.FileHandle['createReadStream'] };
+    const original = prototype.createReadStream;
+    await handle.close();
+    let streamCount = 0;
+    let streamedBytes = 0;
+    t.mock.method(prototype, 'createReadStream', function (this: fsp.FileHandle, options?: Parameters<fsp.FileHandle['createReadStream']>[0]) {
+        streamCount += 1;
+        const stream = original.call(this, options);
+        return Readable.from((async function* () {
+            for await (const chunk of stream) {
+                streamedBytes += chunk.length;
+                yield chunk;
+            }
+        })());
+    });
+    const { auxiliaryWindow, ...actualPrimary } = await readStableRootBoundFileWindow({
+        ...request, auxiliaryLineRange,
+    });
+    assert.deepEqual(actualPrimary, expectedPrimary);
+    assert.deepEqual(auxiliaryWindow, {
+        requestedLineRange: expectedAuxiliary.requestedLineRange,
+        originalLineRange: expectedAuxiliary.originalLineRange,
+        utf8Window: expectedAuxiliary.utf8Window,
+        lineMappings: expectedAuxiliary.lineMappings,
+    });
+    assert.equal(streamCount, 1);
+    assert.equal(streamedBytes, Buffer.byteLength(fixture.source), 'the whole-file hash consumes each source byte only once');
+    assert.ok(!actualPrimary.utf8Window.includes('padding'));
+});
+
+test('auxiliary window overflow is unavailable while primary and total-file limits remain fatal', async (t) => {
+    const fixture = createFixture();
+    t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+    const source = 'oversized header\nok';
+    fs.writeFileSync(fixture.absolutePath, source);
+    const request = {
+        canonicalRoot: fixture.root,
+        relativePath: fixture.relativePath,
+        requestedLineRange: { startLine: 2, endLine: 2 },
+        auxiliaryLineRange: { startLine: 1, endLine: 1 },
+        maxFileBytes: 1024,
+        maxWindowBytes: 4,
+    };
+    const evidence = await readStableRootBoundFileWindow(request);
+    assert.equal(evidence.utf8Window, 'ok');
+    assert.equal(evidence.auxiliaryWindow, undefined);
+    assert.equal(evidence.rawByteSha256, crypto.createHash('sha256').update(source).digest('hex'));
+    await assert.rejects(() => readStableRootBoundFileWindow({
+        ...request, requestedLineRange: { startLine: 1, endLine: 1 },
+    }), (error) => error instanceof RootBoundFileWindowLimitError && error.code === 'window_size_limit_exceeded');
+    await assert.rejects(() => readStableRootBoundFileWindow({
+        ...request, maxFileBytes: 1,
+    }), (error) => error instanceof RootBoundFileWindowLimitError && error.code === 'file_size_limit_exceeded');
+});
+
+test('auxiliary windows preserve universal newline and UTF-8 boundary semantics', async (t) => {
+    const fixture = createFixture();
+    t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+    for (const ending of ['\n', '\r', '\r\n']) {
+        const source = [`header ${'界'.repeat(22_000)}`, 'body', 'last', ''].join(ending);
+        fs.writeFileSync(fixture.absolutePath, source);
+        const request = {
+            canonicalRoot: fixture.root,
+            relativePath: fixture.relativePath,
+            requestedLineRange: { startLine: 2, endLine: 4 },
+            maxFileBytes: 256 * 1024,
+            maxWindowBytes: 128 * 1024,
+        };
+        const auxiliaryLineRange = { startLine: 1, endLine: 2 };
+        const expected = await readStableRootBoundFileWindow({ ...request, requestedLineRange: auxiliaryLineRange });
+        const actual = await readStableRootBoundFileWindow({ ...request, auxiliaryLineRange });
+        assert.deepEqual(actual.auxiliaryWindow, {
+            requestedLineRange: expected.requestedLineRange,
+            originalLineRange: expected.originalLineRange,
+            utf8Window: expected.utf8Window,
+            lineMappings: expected.lineMappings,
+        });
+        assert.equal(actual.utf8Window, ['body', 'last', ''].join(ending));
+    }
+});
+
+test('auxiliary windows reject a replaced pathname before returning either window', async (t) => {
+    const fixture = createFixture();
+    t.after(() => fs.rmSync(fixture.root, { recursive: true, force: true }));
+    const replacement = path.join(fixture.root, 'replacement.ts');
+    fs.writeFileSync(replacement, fixture.source);
+    await mutateAfterFirstStreamChunk(t, fixture.absolutePath, () => fs.renameSync(replacement, fixture.absolutePath));
+    await assert.rejects(() => readStableRootBoundFileWindow({
+        canonicalRoot: fixture.root,
+        relativePath: fixture.relativePath,
+        requestedLineRange: { startLine: 3_002, endLine: 3_003 },
+        auxiliaryLineRange: { startLine: 3_001, endLine: 3_001 },
+        maxFileBytes: 8 * 1024 * 1024,
+        maxWindowBytes: 4 * 1024,
+    }), (error) => error instanceof RootBoundFileError && (
+        error.code === 'source_changed_during_inspection'
+        || error.code === 'path_identity_changed_during_inspection'
+    ));
+});
+
 test('readStableRootBoundFileWindow distinguishes file and retained-window limits', async () => {
     const fixture = createFixture();
     try {

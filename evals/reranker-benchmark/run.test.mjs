@@ -122,6 +122,211 @@ test('settleSync and ensureIndexed enforce bounded overall deadline with last-st
   );
 });
 
+function refusedSync(json = {}, isError = false) {
+  return {
+    isError,
+    json: {
+      status: 'blocked',
+      reason: 'mutation_in_progress',
+      operation: null,
+      pendingSync: null,
+      hints: { activeMutation: { id: 'op-competing', action: 'sync' } },
+      ...json,
+    },
+    text: '',
+  };
+}
+
+test('settleSync waits after an admission refusal, then completes only its own accepted operation', async () => {
+  let clock = 0;
+  const session = makeMockSession([
+    refusedSync(),
+    { isError: false, json: { status: 'ok', operation: { id: 'op-old', phase: 'completed' }, pendingSync: { operationId: 'op-competing', phase: 'writing' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'running' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'completed' }, publication: { publicationId: 'pub-competing' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-own', phase: 'running' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'completed' }, publication: { publicationId: 'pub-competing' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-own', phase: 'completed' }, pendingSync: { operationId: 'op-next', phase: 'queued' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-own', phase: 'completed' }, publication: { publicationId: 'pub-own' } } },
+  ]);
+  const result = await settleSync(session, '/tmp/fake-repo', {
+    timeoutMs: 100,
+    pollIntervalMs: 10,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+  });
+  assert.equal(result.outcome, 'completed');
+  assert.equal(result.operationId, 'op-own');
+  assert.equal(result.publicationId, 'pub-own');
+  assert.deepEqual(session.calls.map(call => call.args.action), [
+    'sync', 'status', 'status', 'status', 'sync', 'status', 'status', 'status',
+  ]);
+});
+
+test('settleSync retries an omitted-receipt refusal and accepts only the retried explicit no-op', async () => {
+  const session = makeMockSession([
+    refusedSync({ operation: undefined, pendingSync: undefined }),
+    { isError: false, json: { status: 'ok', publication: { publicationId: 'pub-before-request' } } },
+    { isError: false, json: { status: 'ok', publication: { publicationId: 'pub-noop' } } },
+  ]);
+  const result = await settleSync(session, '/tmp/fake-repo', { sleep: async () => {} });
+  assert.equal(result.outcome, 'noop');
+  assert.equal(result.operationId, null);
+  assert.equal(result.publicationId, 'pub-noop');
+  assert.deepEqual(session.calls.map(call => call.args.action), ['sync', 'status', 'sync']);
+});
+
+test('settleSync repeated admission refusals share the original deadline', async () => {
+  let clock = 0;
+  const session = makeMockSession([(_name, args) => args.action === 'sync'
+    ? refusedSync()
+    : { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'completed' } } }]);
+  await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+    timeoutMs: 50,
+    pollIntervalMs: 10,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+  }), /Timed out waiting for sync admission.*50 ms.*last status=/);
+  assert.equal(clock, 50);
+  assert.equal(session.calls.filter(call => call.args.action === 'sync').length, 5);
+  assert.equal(session.calls.filter(call => call.args.action === 'status').length, 5);
+});
+
+test('settleSync does not retry admission while a competing operation remains pending', async () => {
+  let clock = 0;
+  const session = makeMockSession([
+    refusedSync(),
+    { isError: false, json: { status: 'ok', operation: { id: 'op-old', phase: 'completed' }, pendingSync: { operationId: 'op-competing', phase: 'writing' } } },
+  ]);
+  await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+    timeoutMs: 30,
+    pollIntervalMs: 10,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+  }), /Timed out waiting for sync admission.*op-competing/);
+  assert.equal(clock, 30);
+  assert.equal(session.calls.filter(call => call.args.action === 'sync').length, 1);
+  assert.equal(session.calls.filter(call => call.args.action === 'status').length, 3);
+});
+
+test('settleSync carries the admission deadline into exact-operation completion', async () => {
+  let clock = 0;
+  const session = makeMockSession([
+    refusedSync(),
+    { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'completed' } } },
+    { isError: false, json: { status: 'ok', operation: { id: 'op-own', phase: 'running' } } },
+  ]);
+  await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+    timeoutMs: 50,
+    pollIntervalMs: 25,
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+  }), /Timed out waiting for sync \(op-own\).*50 ms/);
+  assert.equal(clock, 50);
+  assert.deepEqual(session.calls.map(call => call.args.action), ['sync', 'status', 'sync', 'status']);
+});
+
+test('settleSync cancellation stops admission waits and ready-status retries', async t => {
+  for (const stage of ['before request', 'waiting', 'ready status']) {
+    await t.test(stage, async () => {
+      const controller = new AbortController();
+      const cancelled = new Error('cancelled during ' + stage);
+      if (stage === 'before request') controller.abort(cancelled);
+      const session = makeMockSession([
+        refusedSync(),
+        () => {
+          controller.abort(cancelled);
+          return { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase: 'completed' } } };
+        },
+      ]);
+      await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+        signal: controller.signal,
+        sleep: async (_ms, signal) => {
+          assert.equal(signal, controller.signal);
+          if (stage === 'waiting') controller.abort(cancelled);
+        },
+      }), error => error === cancelled);
+      assert.deepEqual(session.calls.map(call => call.args.action), stage === 'before request'
+        ? []
+        : stage === 'waiting' ? ['sync'] : ['sync', 'status']);
+    });
+  }
+});
+
+test('settleSync never retries error, terminal, or ambiguous admission responses', async t => {
+  const responses = [
+    ['tool error', refusedSync({}, true)],
+    ['missing non-error flag', { ...refusedSync(), isError: undefined }],
+    ['unrelated blocked reason', refusedSync({ reason: 'runtime_owner_conflict' })],
+    ['missing reason', refusedSync({ reason: undefined })],
+    ['error status', refusedSync({ status: 'error' })],
+    ['completed operation receipt', refusedSync({ operation: { id: 'op-existing', phase: 'completed' } })],
+    ['failed operation receipt', refusedSync({ operation: { id: 'op-existing', phase: 'failed' } })],
+    ['empty operation receipt', refusedSync({ operation: {} })],
+    ['false operation receipt', refusedSync({ operation: false })],
+    ['pending operation receipt', refusedSync({ pendingSync: { operationId: 'op-existing', phase: 'queued' } })],
+    ['empty pending receipt', refusedSync({ pendingSync: {} })],
+    ['false pending receipt', refusedSync({ pendingSync: false })],
+  ];
+  for (const [name, response] of responses) {
+    await t.test(name, async () => {
+      const session = makeMockSession([response]);
+      await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+        sleep: async () => assert.fail('a noncanonical refusal must not wait or retry'),
+      }), /Sync request failed/);
+      assert.deepEqual(session.calls.map(call => call.args.action), ['sync']);
+    });
+  }
+});
+
+test('settleSync keeps terminal failure handling while waiting for a refused admission', async t => {
+  const statuses = [
+    ['tool error', { isError: true, json: { status: 'ok' } }],
+    ['blocked status', refusedSync()],
+    ...['failed', 'blocked', 'cancelled'].map(phase => [
+      phase,
+      { isError: false, json: { status: 'ok', operation: { id: 'op-competing', phase } } },
+    ]),
+    ['failed pending sync', { isError: false, json: { status: 'ok', pendingSync: { operationId: 'op-competing', phase: 'failed' } } }],
+  ];
+  for (const [name, status] of statuses) {
+    await t.test(name, async () => {
+      const session = makeMockSession([refusedSync(), status]);
+      await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+        sleep: async () => {},
+      }), /Sync operation failed/);
+      assert.deepEqual(session.calls.map(call => call.args.action), ['sync', 'status']);
+    });
+  }
+});
+
+test('settleSync never re-admits after an accepted operation encounters a blocked status', async () => {
+  const session = makeMockSession([
+    { isError: false, json: { status: 'ok', pendingSync: { operationId: 'op-own', phase: 'queued' } } },
+    refusedSync(),
+  ]);
+  await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+    sleep: async () => {},
+  }), /Sync operation failed/);
+  assert.deepEqual(session.calls.map(call => call.args.action), ['sync', 'status']);
+});
+
+test('settleSync propagates transport errors without retrying admission', async t => {
+  for (const stage of ['request', 'status']) {
+    await t.test(stage, async () => {
+      const failure = new Error('transport failed during ' + stage);
+      const fail = () => { throw failure; };
+      const session = makeMockSession(stage === 'request' ? [fail] : [refusedSync(), fail]);
+      await assert.rejects(() => settleSync(session, '/tmp/fake-repo', {
+        sleep: async () => {},
+      }), error => error === failure);
+      assert.deepEqual(session.calls.map(call => call.args.action), stage === 'request'
+        ? ['sync']
+        : ['sync', 'status']);
+    });
+  }
+});
+
 test('local runtime mode requires explicit model paths and prevents env layering from defeating freshnessMode', () => {
   assert.throws(
     () => buildSessionEnvironment({

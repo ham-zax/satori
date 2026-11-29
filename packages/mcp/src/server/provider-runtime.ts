@@ -9,12 +9,12 @@ import {
     MilvusVectorDatabase,
     type Reranker,
     VectorDatabase,
-    VoyageAIReranker,
+    type VoyageAIReranker,
 } from "@satori-code/core";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import { CapabilityResolver } from "../core/capabilities.js";
-import {
+import type {
     SearchContinuationCoordinator,
     ToolHandlers,
 } from "../core/handlers.js";
@@ -48,9 +48,7 @@ import {
     type SessionWorkspacePolicy,
 } from "../core/session-workspace-policy.js";
 import { MissingProviderConfigIssue, ProviderBackedOperation, ToolContext } from "../tools/types.js";
-import { LateOnReranker } from "./lateon-reranker.js";
-import { startSupervisedSyncWorker, SyncWorkerStandby } from "./supervised-sync-worker.js";
-import { VoyageProjectionReranker } from "./voyage-reranker.js";
+import { startSupervisedSyncWorker } from "./supervised-sync-worker.js";
 import type { LateOnRuntimeProfileId } from "./lateon-reranker-protocol.js";
 
 /**
@@ -84,6 +82,9 @@ type ProviderSyncLifecycle = Pick<
 type SyncCompletionHook = NonNullable<
     NonNullable<ConstructorParameters<typeof SyncManager>[1]>['onSyncCompleted']
 >;
+
+export type ProviderSyncContext = Pick<ToolContext, "context" | "syncManager">;
+type OwnedProviderContext = ProviderSyncContext & { toolHandlers?: ToolHandlers };
 
 const requireFromProviderRuntime = createRequire(import.meta.url);
 
@@ -288,28 +289,22 @@ export class ProviderRuntime {
     private readonly readFileMaxBytes: number;
     private readonly watchSyncEnabled: boolean;
     private readonly startSyncLifecycle: boolean;
-    // Pre-started sync worker for the most recently active root (host only).
-    private readonly syncWorkerStandby = new SyncWorkerStandby();
-
-    /** The host's sync worker standby, for sync paths outside this runtime's SyncManager. */
-    public get externalSyncWorkerStandby(): Pick<SyncWorkerStandby, "take"> {
-        return this.syncWorkerStandby;
-    }
     private readonly runtimeOwnerGate: RuntimeOwnerMutationGate | null;
     private readonly mutationRuntime: RootMutationRuntime;
     private readonly indexingResourcePlanner?: ContextConfig['indexingResourcePlanner'];
     private readonly publicationRuntime?: SharedPublicationRuntime;
     private readonly now: () => number;
-    private readonly searchContinuationCoordinator: SearchContinuationCoordinator;
+    private searchContinuationCoordinator?: SearchContinuationCoordinator;
     private readonly onLifecycleActivityChanged?: () => void;
     private readonly indexMaintenanceCoordinator: IndexMaintenanceCoordinator;
     private embeddingRuntimePromise: Promise<ToolContext> | null = null;
     private vectorRuntimePromise: Promise<ToolContext> | null = null;
+    private syncRuntimePromise: Promise<ProviderSyncContext> | null = null;
     private readonly pendingBootstraps = new Set<Promise<void>>();
     private shutdownStarted = false;
     private sharedVectorBackendKey: string | null = null;
     private sharedVectorBackendPromise: Promise<VectorDatabase> | null = null;
-    private activeContexts: ToolContext[] = [];
+    private activeContexts: OwnedProviderContext[] = [];
     private readonly activeVectorBackends = new Set<VectorDatabase>();
     private readonly inFlightVectorBackendConsumers = new Map<VectorDatabase, number>();
     private readonly activeEmbeddings = new Set<Embedding>();
@@ -349,8 +344,7 @@ export class ProviderRuntime {
         this.mutationRuntime = args.mutationRuntime || new RootMutationRuntime();
         this.indexingResourcePlanner = args.indexingResourcePlanner;
         this.publicationRuntime = args.publicationRuntime;
-        this.searchContinuationCoordinator = args.searchContinuationCoordinator
-            ?? new SearchContinuationCoordinator();
+        this.searchContinuationCoordinator = args.searchContinuationCoordinator;
         this.onLifecycleActivityChanged = args.onLifecycleActivityChanged;
         this.now = args.now || (() => Date.now());
         this.indexMaintenanceCoordinator = new IndexMaintenanceCoordinator({
@@ -472,7 +466,7 @@ export class ProviderRuntime {
         return missing.length > 0 ? createMissingConfigIssue(missing) : null;
     }
 
-    private trackPendingBootstrap(promise: Promise<ToolContext>): Promise<ToolContext> {
+    private trackPendingBootstrap<T>(promise: Promise<T>): Promise<T> {
         const settled = promise.then(() => undefined, () => undefined).finally(() => {
             this.pendingBootstraps.delete(settled);
         });
@@ -517,7 +511,30 @@ export class ProviderRuntime {
         return this.embeddingRuntimePromise;
     }
 
-    private async createRuntime(requireEmbedding: boolean): Promise<ToolContext> {
+    /** Disposable mutation executors share provider ownership without allocating search services. */
+    public async requireSyncContext(): Promise<ProviderSyncContext | MissingProviderConfigIssue> {
+        if (this.shutdownStarted) {
+            throw new Error("ProviderRuntime is shutting down.");
+        }
+        const validation = this.validate("embedding_vector");
+        if (validation) return validation;
+        if (!this.syncRuntimePromise) {
+            const artifacts = missingRuntimeArtifacts(this.config);
+            if (artifacts) return artifacts;
+            this.syncRuntimePromise = this.trackPendingBootstrap(this.createRuntime(true, false).catch((error) => {
+                this.syncRuntimePromise = null;
+                throw error;
+            }));
+        }
+        return this.syncRuntimePromise;
+    }
+
+    private createRuntime(requireEmbedding: boolean): Promise<ToolContext>;
+    private createRuntime(requireEmbedding: true, withTools: false): Promise<ProviderSyncContext>;
+    private async createRuntime(
+        requireEmbedding: boolean,
+        withTools = true,
+    ): Promise<ToolContext | ProviderSyncContext> {
         const bootstrap = await this.resolveRuntimeBootstrap(requireEmbedding);
         if (this.shutdownStarted) {
             throw new Error("ProviderRuntime shut down during bootstrap.");
@@ -565,42 +582,44 @@ export class ProviderRuntime {
                                 codebasePath,
                                 execution,
                                 mutationRuntime: this.mutationRuntime,
-                                standby: this.syncWorkerStandby,
                             })
                         ).completion,
-                        syncWorkerWarmup: this.syncWorkerStandby,
                     }
                     : {}),
             });
-            reranker = this.createReranker(bootstrap);
-            if (reranker) {
-                console.log(
-                    `[RERANKER] ${bootstrap.reranker?.kind ?? "unknown"} reranker initialized.`,
+            if (withTools) {
+                reranker = await this.createReranker(bootstrap);
+                if (reranker) {
+                    console.log(
+                        `[RERANKER] ${bootstrap.reranker?.kind ?? "unknown"} reranker initialized.`,
+                    );
+                }
+                const { ToolHandlers, SearchContinuationCoordinator } = await import("../core/handlers.js");
+                this.searchContinuationCoordinator ??= new SearchContinuationCoordinator();
+                toolHandlers = new ToolHandlers(
+                    context,
+                    syncManager,
+                    this.runtimeFingerprint,
+                    this.capabilities,
+                    this.mutationRuntime,
+                    this.now,
+                    reranker,
+                    undefined,
+                    this.navigationStore,
+                    this.runtimeOwnerGate,
+                    this.searchContinuationCoordinator,
+                    {
+                        readFileMaxBytes: this.readFileMaxBytes,
+                        ownDetachedMutationCompletion: (completion) => this.ownDetachedMutationCompletion(completion),
+                        isAutomaticIndexing: (codebasePath) => this.isAutomaticIndexing(codebasePath),
+                        requestAutomaticCreate: (codebasePath) => this.requestAutomaticCreate(codebasePath),
+                        requestAutomaticReindex: (codebasePath, reason) => (
+                            this.requestAutomaticReindex(codebasePath, reason)
+                        ),
+                        reclaimIdleMemoryForMutation: () => this.reclaimIdleMemoryForMutation(),
+                    },
                 );
             }
-            toolHandlers = new ToolHandlers(
-                context,
-                syncManager,
-                this.runtimeFingerprint,
-                this.capabilities,
-                this.mutationRuntime,
-                this.now,
-                reranker,
-                undefined,
-                this.navigationStore,
-                this.runtimeOwnerGate,
-                this.searchContinuationCoordinator,
-                {
-                    readFileMaxBytes: this.readFileMaxBytes,
-                    ownDetachedMutationCompletion: (completion) => this.ownDetachedMutationCompletion(completion),
-                    isAutomaticIndexing: (codebasePath) => this.isAutomaticIndexing(codebasePath),
-                    requestAutomaticCreate: (codebasePath) => this.requestAutomaticCreate(codebasePath),
-                    requestAutomaticReindex: (codebasePath, reason) => (
-                        this.requestAutomaticReindex(codebasePath, reason)
-                    ),
-                    reclaimIdleMemoryForMutation: () => this.reclaimIdleMemoryForMutation(),
-                },
-            );
 
             await startProviderSyncLifecycle(syncManager, {
                 enabled: this.startSyncLifecycle,
@@ -611,7 +630,7 @@ export class ProviderRuntime {
                 throw new Error("ProviderRuntime shut down during bootstrap.");
             }
 
-            const toolContext = {
+            const toolContext = toolHandlers ? {
                 context,
                 mutationRuntime: this.mutationRuntime,
                 syncManager,
@@ -627,7 +646,7 @@ export class ProviderRuntime {
                 // session: deny-all until a session wrapper supplies the
                 // immutable per-session workspace policy.
                 workspacePolicy: UNBOUND_WORKSPACE_POLICY,
-            };
+            } : { context, syncManager };
             this.activeVectorBackends.add(vectorDatabase);
             if (vectorBackendTrackedInFlight) {
                 const remaining = (this.inFlightVectorBackendConsumers.get(vectorDatabase) ?? 1) - 1;
@@ -805,22 +824,27 @@ export class ProviderRuntime {
         }
     }
 
-    private createReranker(
+    private async createReranker(
         bootstrap: ResolvedProviderRuntimeBootstrap,
-    ): Reranker | null {
+    ): Promise<Reranker | null> {
         if (!bootstrap.reranker) return null;
         switch (bootstrap.reranker.kind) {
-            case 'voyage':
+            case 'voyage': {
+                const { VoyageAIReranker } = await import("@satori-code/core");
+                const { VoyageProjectionReranker } = await import("./voyage-reranker.js");
                 return new VoyageProjectionReranker(new VoyageAIReranker({
                     apiKey: bootstrap.reranker.apiKey,
                     model: bootstrap.reranker.model,
                 }));
-            case 'lateon':
+            }
+            case 'lateon': {
+                const { LateOnReranker } = await import("./lateon-reranker.js");
                 return new LateOnReranker({
                     modelDirectory: bootstrap.reranker.modelDirectory,
                     profileId: bootstrap.reranker.profileId,
                     getActiveMutationCount: () => this.mutationRuntime.listActiveMutations().length,
                 });
+            }
         }
     }
 
@@ -886,9 +910,7 @@ export class ProviderRuntime {
     }
 
     public async reclaimIdleMemoryForMutation(): Promise<void> {
-        const tasks: Array<Promise<void>> = [
-            this.syncWorkerStandby.releaseIdleStandby(),
-        ];
+        const tasks: Array<Promise<void>> = [];
         for (const reranker of this.activeRerankers) {
             const candidate = reranker as Reranker & { releaseIdleWorker?: () => Promise<void> };
             if (typeof candidate.releaseIdleWorker === "function") {
@@ -913,13 +935,13 @@ export class ProviderRuntime {
         }
         this.embeddingRuntimePromise = null;
         this.vectorRuntimePromise = null;
+        this.syncRuntimePromise = null;
         await this.drainDetachedMutationCompletions();
         // Synchronization can still use shared providers until every context has drained.
         await Promise.all(this.activeContexts.map(async (toolContext) => {
-            toolContext.toolHandlers.releaseSearchContinuationOwnership();
+            toolContext.toolHandlers?.releaseSearchContinuationOwnership();
             await toolContext.syncManager.stopAndDrainLifecycle();
         }));
-        await this.syncWorkerStandby.close();
         const vectorBackends = new Set<VectorDatabase>(this.activeVectorBackends);
         for (const toolContext of this.activeContexts) {
             vectorBackends.add(toolContext.context.getVectorStore());

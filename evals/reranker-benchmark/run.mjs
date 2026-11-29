@@ -254,7 +254,41 @@ export async function settleSync(session, repoPath, options = {}) {
   const deadline = now() + timeoutMs;
 
   signal?.throwIfAborted?.();
-  const resp = await session.call('manage_index', { action: 'sync', path: repoPath });
+  let resp = await session.call('manage_index', { action: 'sync', path: repoPath });
+  let lastStatus = resp;
+  const assertAdmissionTimeRemaining = () => {
+    if (now() >= deadline) {
+      throw new Error(
+        `Timed out waiting for sync admission on ${repoPath} after ${timeoutMs} ms; last status=${summarizeStatusSnapshot(lastStatus?.json, lastStatus?.text)}`,
+      );
+    }
+  };
+  // This refusal precedes admission: there is no requested operation to await.
+  // A ready status permits another request, never completion of this request.
+  while (
+    resp.isError === false
+    && resp.json?.status === 'blocked'
+    && resp.json?.reason === 'mutation_in_progress'
+    && resp.json.operation == null
+    && resp.json.pendingSync == null
+  ) {
+    assertAdmissionTimeRemaining();
+    await sleep(pollIntervalMs, signal);
+    signal?.throwIfAborted?.();
+    const st = await session.call('manage_index', { action: 'status', path: repoPath });
+    lastStatus = st;
+    if (st.isError || isTerminalFailureEnvelope(st.json)) {
+      throw new Error(
+        `Sync operation failed for ${repoPath}: ${summarizeStatusSnapshot(st.json, st.text)}`,
+      );
+    }
+    if (isReadyIndexEnvelope(st.json, null)) {
+      signal?.throwIfAborted?.();
+      assertAdmissionTimeRemaining();
+      resp = await session.call('manage_index', { action: 'sync', path: repoPath });
+      lastStatus = resp;
+    }
+  }
   if (resp.isError || isTerminalFailureEnvelope(resp.json)) {
     throw new Error(
       `Sync request failed for ${repoPath}: ${summarizeStatusSnapshot(resp.json, resp.text)}`,
@@ -281,7 +315,6 @@ export async function settleSync(session, repoPath, options = {}) {
     };
   }
 
-  let lastStatus = resp;
   for (;;) {
     if (now() >= deadline) {
       throw new Error(

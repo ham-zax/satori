@@ -106,6 +106,10 @@ export type MutationWorkerProgress = Readonly<{
     memoryBudget?: IndexingMemoryStatus;
 }>;
 
+export type MutationWorkerStoppingReason =
+    | Readonly<{ kind: "cancellation"; reason?: string }>
+    | Readonly<{ kind: "terminal"; type: WorkerTerminalMessage["type"] }>;
+
 export type SupervisedMutationWorkerOptions = Readonly<{
     operationId: string;
     workerPath: string;
@@ -120,6 +124,8 @@ export type SupervisedMutationWorkerOptions = Readonly<{
     onHeartbeat?: () => void;
     onProgress?: (progress: MutationWorkerProgress) => void;
     onNoProgress?: () => void;
+    /** Stops owned progress delivery; completion still waits for process-group drain. */
+    onStopping?: (reason: MutationWorkerStoppingReason) => void;
     onCompleted?: (result?: Readonly<Record<string, unknown>>) => void;
 }>;
 
@@ -330,6 +336,9 @@ export function spawnSupervisedMutationWorker(
     let terminalShutdownForced = false;
     let containmentViolation = false;
     let terminalMessage: WorkerTerminalMessage | undefined;
+    let stoppingNotified = false;
+    let stoppingObserverFailed = false;
+    let stoppingObserverError: unknown;
     let lastProgressSequence = -1;
     let noProgressTimer: NodeJS.Timeout | undefined;
     let cancelTimer: NodeJS.Timeout | undefined;
@@ -352,6 +361,17 @@ export function spawnSupervisedMutationWorker(
         rejectCompletion = reject;
     });
     void completion.catch(() => undefined);
+
+    const notifyStopping = (reason: MutationWorkerStoppingReason): void => {
+        if (stoppingNotified) return;
+        stoppingNotified = true;
+        try {
+            options.onStopping?.(reason);
+        } catch (error) {
+            stoppingObserverFailed = true;
+            stoppingObserverError = error;
+        }
+    };
 
     const resolveReadyIfContained = (): void => {
         if (readyResolved || readyFailed || !workerReadySeen || !watchdogReady) return;
@@ -411,6 +431,7 @@ export function spawnSupervisedMutationWorker(
         cancelRequested = true;
         cancelReason = reason;
         clearNoProgressTimer();
+        notifyStopping({ kind: "cancellation", ...(reason ? { reason } : {}) });
         safeSend({
             type: "mutation_worker_cancel",
             operationId: options.operationId,
@@ -464,6 +485,7 @@ export function spawnSupervisedMutationWorker(
                 terminalMessage = message;
                 clearNoProgressTimer();
                 clearCancelTimer();
+                notifyStopping({ kind: "terminal", type: message.type });
                 terminalShutdownTimer = setTimeout(() => {
                     terminalShutdownForced = true;
                     terminalCleanupPromise = forceAndProveProcessGroupQuiescence(executor.processGroupId);
@@ -532,6 +554,10 @@ export function spawnSupervisedMutationWorker(
                     options.operationId,
                     `Mutation worker exited while descendants were still live (${exitDetail}); the process group was forcibly quiesced.`,
                 ));
+                return;
+            }
+            if (stoppingObserverFailed) {
+                rejectCompletion(stoppingObserverError);
                 return;
             }
             if (terminalMessage?.type === "mutation_worker_completed" && !forced) {

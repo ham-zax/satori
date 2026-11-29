@@ -620,6 +620,14 @@ export interface SearchRequestCoordinatorCollaborators {
     readonly environment: SearchEnvironmentCollaborator;
 }
 
+export interface SearchRequestCacheLifecycle {
+    readonly idleMs?: number;
+    readonly setTimeout?: (callback: () => void, delayMs: number) => ReturnType<typeof setTimeout>;
+    readonly clearTimeout?: (timer: ReturnType<typeof setTimeout>) => void;
+}
+
+const SEARCH_REQUEST_CACHE_IDLE_MS = 2 * 60_000;
+
 type SearchContinuationLookup = SearchResultSetCoordinatorLookup<
     FrozenSearchResultSet,
     SearchRequestCoordinator
@@ -642,6 +650,10 @@ export class SearchRequestCoordinator {
         string,
         PreparedSearchRerankStructuralRelationships
     >();
+    private cacheIdleTimer: ReturnType<typeof setTimeout> | undefined;
+    private cacheIdleGeneration = 0;
+    private activeSearchAttempts = 0;
+    private cachesReleased = false;
 
     constructor(
         collaborators: SearchRequestCoordinatorCollaborators,
@@ -651,6 +663,7 @@ export class SearchRequestCoordinator {
             FrozenSearchResultSet,
             SearchRequestCoordinator
         > = new SearchContinuationCoordinator(),
+        private readonly cacheLifecycle: SearchRequestCacheLifecycle = {},
     ) {
         this.readiness = collaborators.readiness;
         this.hints = collaborators.hints;
@@ -661,8 +674,37 @@ export class SearchRequestCoordinator {
     }
 
     public releaseContinuationOwnership(): void {
+        this.cachesReleased = true;
+        this.cancelCacheIdleEviction();
+        this.preparedRelationshipsByKey.clear();
+        this.verifiedRerankSourceCache.dispose();
         this.continuationCoordinator.unregisterOwner(this);
     }
+
+    private cancelCacheIdleEviction(): void {
+        this.cacheIdleGeneration += 1;
+        if (this.cacheIdleTimer !== undefined) {
+            (this.cacheLifecycle.clearTimeout ?? clearTimeout)(this.cacheIdleTimer);
+            this.cacheIdleTimer = undefined;
+        }
+    }
+
+    private finishSearchCacheUse(): void {
+        this.activeSearchAttempts -= 1;
+        if (this.activeSearchAttempts !== 0 || this.cachesReleased) return;
+        if (this.preparedRelationshipsByKey.size === 0 && this.verifiedRerankSourceCache.size === 0) return;
+        const generation = this.cacheIdleGeneration;
+        this.cacheIdleTimer = (this.cacheLifecycle.setTimeout ?? setTimeout)(() => {
+            if (generation !== this.cacheIdleGeneration || this.activeSearchAttempts !== 0 || this.cachesReleased) return;
+            this.cacheIdleTimer = undefined;
+            // These are rebuildable acceleration caches; frozen continuation
+            // results retain their own lifetime and are never evicted here.
+            this.preparedRelationshipsByKey.clear();
+            this.verifiedRerankSourceCache.clear();
+        }, this.cacheLifecycle.idleMs ?? SEARCH_REQUEST_CACHE_IDLE_MS);
+        this.cacheIdleTimer.unref?.();
+    }
+
     private async loadRerankStructuralContext(
         preparedRead: Parameters<SearchPreparedReadCollaborator["loadPreparedNavigationCompatibility"]>[0],
         symbolManifestHash: string,
@@ -681,7 +723,7 @@ export class SearchRequestCoordinator {
 
         // The relationship manifest seals the edges as well as their symbol registry.
         const key = relationships.manifestHash;
-        if (!key) {
+        if (!key || this.cachesReleased) {
             return { status, preparedRelationships: prepareSearchRerankStructuralRelationships(relationships.records) };
         }
         let preparedRelationships = this.preparedRelationshipsByKey.get(key);
@@ -838,18 +880,24 @@ export class SearchRequestCoordinator {
         sourceDriftRetryCount: 0 | 1 = 0,
         signal?: AbortSignal,
     ): Promise<SearchToolTextResponse> {
-        return perfSpan('search.coordinator_total', async () => {
-            signal?.throwIfAborted();
-            const request = this.validateSearchRequest(args);
-            if ('content' in request) return request;
-            for (const retryCount of [0, 1] as const) {
-                if (retryCount < sourceDriftRetryCount) continue;
-                const response = await this.executeSearchAttempt(request, retryCount, signal);
+        this.activeSearchAttempts += 1;
+        this.cancelCacheIdleEviction();
+        try {
+            return await perfSpan('search.coordinator_total', async () => {
                 signal?.throwIfAborted();
-                if (response) return typeof response === "function" ? response() : response;
-            }
-            throw new Error('Search exhausted its source-drift retry without a response.');
-        });
+                const request = this.validateSearchRequest(args);
+                if ('content' in request) return request;
+                for (const retryCount of [0, 1] as const) {
+                    if (retryCount < sourceDriftRetryCount) continue;
+                    const response = await this.executeSearchAttempt(request, retryCount, signal);
+                    signal?.throwIfAborted();
+                    if (response) return typeof response === "function" ? response() : response;
+                }
+                throw new Error('Search exhausted its source-drift retry without a response.');
+            });
+        } finally {
+            this.finishSearchCacheUse();
+        }
     }
 
     private validateSearchRequest(args: ToolArgs): SearchToolTextResponse | ValidatedSearchRequest {

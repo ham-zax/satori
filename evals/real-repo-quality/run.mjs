@@ -9,6 +9,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { openLocalSession, localOfflineEnvironment, explicitRuntimeEnvironment } from './session.mjs';
 import { DistStaleError, assertRuntimeDistFresh, importFreshDist } from './dist-freshness.mjs';
+import { settleSync } from '../reranker-benchmark/run.mjs';
 import {
     buildFusedPoolEntries,
     buildQueryHarnessRecord,
@@ -340,6 +341,9 @@ async function main() {
             if (!entry.indexing.succeeded) {
                 throw new Error(`Cannot resolve evaluation targets: indexing did not succeed for ${repo.name}.`);
             }
+            // A readable publication can still be serving while startup sync runs.
+            // Bind the exact settled operation before freezing targets or scoring.
+            entry.sync = await settleSync(session, dir, { timeoutMs: indexTimeoutMs });
             const targetChunksMap = await resolveRepoTargetChunkIds(stateRoot, dir, repo.queries);
             const manifest = readManifestFiles(dir);
             if (manifest) {

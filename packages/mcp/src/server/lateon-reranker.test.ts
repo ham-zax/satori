@@ -586,7 +586,7 @@ test("LateOn native request scores all 24 candidates and rejects overflow before
     assert.equal(reranker.getOperationalSnapshot().pendingWorkerRequests, 0);
 });
 
-test("LateOn context-v6 profile keeps query-v2 and document-v5 semantic projections", () => {
+test("LateOn D24 profile binds the canonical query and document projections", () => {
     const v5 = loadLateOnRuntimeProfile(LATEON_RUNTIME_PROFILE_IDS.contextV7D24);
     assert.equal(v5.schemaVersion, "satori_lateon_runtime_profile_v7");
     assert.equal(v5.profileId, LATEON_PROFILE_ID);
@@ -595,7 +595,7 @@ test("LateOn context-v6 profile keeps query-v2 and document-v5 semantic projecti
     assert.equal(v5.identity.queryProjectionVersion, "search_rerank_query_v2");
     assert.equal(
         v5.identity.projectionSha256,
-        "fe2e6bbe05a2dfffc9aed63ed40288d384907ac61f6ed448991dbd1de502a826",
+        "fdd3ee981b0d6effba9b3483426ef262458505ba5a32b03f361f80c0356e8938",
     );
 });
 

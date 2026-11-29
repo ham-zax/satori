@@ -1,4 +1,8 @@
 import test, { type TestContext } from "node:test";
+import childProcess from "node:child_process";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import chokidar from "chokidar";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -82,7 +86,7 @@ class StartupTestEmbedding extends Embedding {
     getIdentity() { return this.buildIdentity("voyage-4-large"); }
 }
 
-function startupFixture(t: TestContext) {
+function startupFixture(t: TestContext, injectCoordinator = true) {
     const config = baseConfig({ voyageKey: "test", milvusEndpoint: "test" });
     const coordinator = new SearchContinuationCoordinator();
     const runtime = new ProviderRuntime({
@@ -92,7 +96,7 @@ function startupFixture(t: TestContext) {
         readFileMaxLines: 1000,
         watchSyncEnabled: true,
         startSyncLifecycle: true,
-        searchContinuationCoordinator: coordinator,
+        ...(injectCoordinator ? { searchContinuationCoordinator: coordinator } : {}),
     });
     const internals = runtime as unknown as {
         createEmbeddingProvider(): Promise<Embedding>;
@@ -167,6 +171,167 @@ function startupFixture(t: TestContext) {
     };
     return { runtime, events, state, startupError, owners, assertUnowned };
 }
+
+test("sync-only runtime reuses its context without search or reranker ownership", async (t) => {
+    const fixture = startupFixture(t);
+    fixture.state.failStartup = false;
+    fixture.state.failReranker = true;
+    const [first, second] = await Promise.all([
+        fixture.runtime.requireSyncContext(),
+        fixture.runtime.requireSyncContext(),
+    ]);
+    assert.equal(first, second);
+    assert.ok("syncManager" in first);
+    assert.deepEqual(Object.keys(first).sort(), ["context", "syncManager"]);
+    assert.equal(fixture.owners.size, 0);
+    await fixture.runtime.shutdown();
+    assert.deepEqual(fixture.events.slice(0, 2), ["drain_start", "drain_end"]);
+    assert.deepEqual(fixture.events.slice(2).sort(), ["backend", "context", "embedding"]);
+    fixture.assertUnowned();
+    const afterShutdown = [...fixture.events];
+    await fixture.runtime.shutdown();
+    assert.deepEqual(fixture.events, afterShutdown);
+});
+
+test("sync-only bootstrap failure drains acquired resources before rejecting and retrying", async (t) => {
+    const fixture = startupFixture(t);
+    const draining = deferred();
+    const releaseDrain = deferred();
+    fixture.state.drain = async () => { draining.resolve(); await releaseDrain.promise; };
+    let settled = false;
+    const outcome = fixture.runtime.requireSyncContext().then(
+        () => { settled = true; return undefined; },
+        (error: unknown) => { settled = true; return error; },
+    );
+    try {
+        assert.equal(await Promise.race([
+            draining.promise.then(() => "draining"),
+            outcome.then(() => "settled"),
+        ]), "draining");
+        assert.equal(settled, false);
+        assert.equal(fixture.owners.size, 0);
+        assert.deepEqual(fixture.events, ["drain_start"]);
+    } finally {
+        releaseDrain.resolve();
+        await outcome;
+    }
+    assert.equal(await outcome, fixture.startupError);
+    assert.deepEqual(fixture.events, ["drain_start", "drain_end", "backend", "context", "embedding"]);
+    fixture.assertUnowned();
+    fixture.state.failStartup = false;
+    fixture.events.splice(0);
+    const retried = await fixture.runtime.requireSyncContext();
+    assert.ok("syncManager" in retried);
+    await fixture.runtime.shutdown();
+    fixture.assertUnowned();
+    assert.deepEqual(fixture.events.slice(0, 2), ["drain_start", "drain_end"]);
+    assert.deepEqual(fixture.events.slice(2).sort(), ["backend", "context", "embedding"]);
+});
+
+test("shutdown waits for sync-only bootstrap and its acquired resource cleanup", async (t) => {
+    const fixture = startupFixture(t);
+    fixture.state.failStartup = false;
+    const started = deferred();
+    const release = deferred();
+    const internals = fixture.runtime as unknown as { createEmbeddingProvider(): Promise<Embedding> };
+    const createEmbedding = internals.createEmbeddingProvider.bind(internals);
+    t.mock.method(internals, "createEmbeddingProvider", async () => {
+        started.resolve();
+        await release.promise;
+        return createEmbedding();
+    });
+    const context = fixture.runtime.requireSyncContext();
+    const rejected = assert.rejects(context, /shut down during bootstrap/);
+    await started.promise;
+    let closed = false;
+    const closing = fixture.runtime.shutdown().then(() => { closed = true; });
+    await Promise.resolve();
+    assert.equal(closed, false);
+    release.resolve();
+    await Promise.all([closing, rejected]);
+    assert.deepEqual(fixture.events, ["embedding"]);
+    fixture.assertUnowned();
+    await assert.rejects(fixture.runtime.requireSyncContext(), /shutting down/);
+});
+
+test("sync-only context preserves provider and artifact validation", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-sync-validation-"));
+    try {
+        for (const config of [
+            baseConfig(),
+            baseConfig({ voyageKey: "test", milvusEndpoint: "test", rerankerProvider: "lateon", lateOnModelPath: path.join(root, "missing-lateon") }),
+        ]) {
+            const runtime = createRuntime(config);
+            const expected = await runtime.requireToolContext("embedding_vector");
+            assert.ok("code" in expected);
+            assert.deepEqual(await runtime.requireSyncContext(), expected);
+            await runtime.shutdown();
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test("sync-only startup leaves default search ownership lazy while full contexts retain it", async (t) => {
+    const fixture = startupFixture(t, false);
+    fixture.state.failStartup = false;
+    const internals = fixture.runtime as unknown as { searchContinuationCoordinator?: SearchContinuationCoordinator };
+    assert.equal(internals.searchContinuationCoordinator, undefined);
+    const sync = await fixture.runtime.requireSyncContext();
+    assert.ok("syncManager" in sync);
+    assert.equal(internals.searchContinuationCoordinator, undefined);
+    const full = await fixture.runtime.requireToolContext("embedding_vector");
+    assert.ok("toolHandlers" in full);
+    assert.equal(await fixture.runtime.requireToolContext("embedding_vector"), full);
+    const coordinator = internals.searchContinuationCoordinator;
+    assert.ok(coordinator);
+    const owners = (coordinator as unknown as { owners: Map<string, unknown> }).owners;
+    assert.equal(owners.size, 1);
+    await fixture.runtime.shutdown();
+    assert.equal(owners.size, 0);
+    fixture.assertUnowned();
+});
+
+test("watcher readiness and edits keep sync workers dormant until a mutation starts", { skip: process.platform !== "linux" }, async (t) => {
+    const startWatcherMode = SyncManager.prototype.startWatcherMode;
+    const stopWatcherMode = SyncManager.prototype.stopWatcherMode;
+    const { runtime, state } = startupFixture(t);
+    state.failStartup = false;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-watch-no-standby-"));
+    const publication = { publicationId: "publication-1", publication: { canonicalRoot: root } };
+    const watcher = new EventEmitter() as EventEmitter & { close(): Promise<void> };
+    watcher.close = async () => {};
+    t.mock.method(Context.prototype, "listCurrentPublications", () => [publication] as never);
+    t.mock.method(Context.prototype, "getCurrentPublication", () => publication as never);
+    t.mock.method(Context.prototype, "getActiveIgnorePatterns", () => []);
+    t.mock.method(chokidar, "watch", () => watcher as never);
+    t.mock.method(SyncManager.prototype, "startWatcherMode", startWatcherMode);
+    let forks = 0;
+    const fork = t.mock.method(childProcess, "fork", () => {
+        forks += 1;
+        throw new Error("watch observation must not start a sync process");
+    });
+    syncBuiltinESMExports();
+    let toolContext: ToolContext | undefined;
+    try {
+        const readyContext = await runtime.requireToolContext("embedding_vector");
+        if ("code" in readyContext) throw new Error(readyContext.message);
+        toolContext = readyContext;
+        watcher.emit("ready");
+        watcher.emit("change", path.join(root, "changed.ts"));
+        watcher.emit("add", path.join(root, "added.ts"));
+        assert.equal(forks, 0, "only an admitted mutation may allocate a supervised worker");
+        const observation = readyContext.syncManager.getWatcherObservation(root);
+        assert.equal(observation?.coverage, "ready");
+        assert.ok(observation && observation.observedEventEpoch > 0, "edits still invalidate freshness");
+    } finally {
+        if (toolContext) await stopWatcherMode.call(toolContext.syncManager);
+        await runtime.shutdown();
+        fork.mock.restore();
+        syncBuiltinESMExports();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
 
 test("failed provider startup waits for active work to drain and all cleanup before rejecting", async (t) => {
     const fixture = startupFixture(t);

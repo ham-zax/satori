@@ -1,0 +1,11 @@
+{
+  "protocolVersion": 3,
+  "sharedProtocolVersion": 2,
+  "platform": "linux",
+  "architecture": "arm64",
+  "executable": "satori-runtime-transport",
+  "sha256": "930b5ce321dd99d2132c7287bfee93986e913c51da35527c63af667a7e4ce8f2",
+  "sourceSha256": "ca7f0b7001d3bc39e0515a3ddbab0014dce337fab26e59a8f282c90782ccfea7",
+  "rustVersion": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: aarch64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6",
+  "target": "aarch64-unknown-linux-gnu"
+}

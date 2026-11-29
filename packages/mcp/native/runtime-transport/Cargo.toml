@@ -1,0 +1,17 @@
+[package]
+name = "satori-runtime-transport"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97.1"
+publish = false
+license = "AGPL-3.0-only"
+
+[dependencies]
+libc = "=0.2.191"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = { version = "=1.0.154", features = ["raw_value"] }
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+strip = "symbols"

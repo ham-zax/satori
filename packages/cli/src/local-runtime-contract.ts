@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 
 export {
+    SATORI_MANAGED_RUNTIME_LEASE_VERSION,
     EMBEDDING_PROJECTION_VERSION,
     LATEON_ACTIVATION_POLICY,
     LATEON_PROFILE_ID,

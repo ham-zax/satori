@@ -25,6 +25,7 @@ export {
     readRelationshipAnalysisEvidence,
     readRelationshipManifestSidecar,
     readRelationshipSidecar,
+    readRelationshipSidecarProjection,
     readSymbolRegistrySidecar,
     verifyRelationshipSidecarChecksums,
 } from './sidecar-reads';
@@ -34,6 +35,8 @@ export type {
     ReadRelationshipAnalysisEvidenceResult,
     ReadRelationshipManifestSidecarResult,
     ReadRelationshipSidecarInput,
+    ReadRelationshipSidecarProjectionInput,
+    ReadRelationshipSidecarProjectionResult,
     ReadRelationshipSidecarResult,
     ReadSymbolRegistrySidecarInput,
     ReadSymbolRegistrySidecarResult,

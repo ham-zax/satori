@@ -174,7 +174,9 @@ export type {
 export {
     JsonNavigationStore,
 } from './navigation/store';
+export type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './navigation/relationship-adjacency';
 export type {
+    NavigationRelationshipAdjacencyState,
     NavigationResolutionEvidenceMatch,
     NavigationResolutionEvidenceMatchKind,
     NavigationResolutionEvidenceQueryInput,
@@ -274,6 +276,8 @@ export {
 } from './sync/root-bound-file-window';
 export {
     RootBoundFileError,
+    descriptorPathInsideRootSync,
+    openDirectoryInsideRootSync,
     canPublishRootBoundFileIdentity,
     openRegularFileInsideRoot,
     openRegularFileWithIdentityInsideRoot,

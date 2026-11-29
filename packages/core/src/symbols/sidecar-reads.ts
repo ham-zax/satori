@@ -114,6 +114,33 @@ export interface RelationshipShardReuse {
     visitShard(filePath: string, key: string, records: readonly RelationshipRecord[], reused: boolean): void;
 }
 
+/**
+ * Fully validates every relationship shard in manifest order while retaining
+ * only a caller-owned projection. The visitor is synchronous and receives one
+ * parsed shard at a time; neither full records nor analysis are retained here.
+ * Callers must publish their projection only after an ok result.
+ */
+export interface ReadRelationshipSidecarProjectionInput extends Pick<
+    ReadRelationshipSidecarInput,
+    'normalizedRootPath' | 'expectedSymbolRegistryManifestHash' | 'publicationId' | 'navigationRoot'
+> {
+    projectShard(filePath: string, records: readonly RelationshipRecord[]): void;
+}
+
+export type ReadRelationshipSidecarProjectionResult =
+    | {
+        status: 'ok';
+        rootPath: string;
+        manifestHash: string;
+        manifest: RelationshipManifest;
+        warnings: string[];
+    }
+    | {
+        status: 'missing' | 'incompatible' | 'corrupt';
+        rootPath: string;
+        reason: string;
+    };
+
 export interface ReadRelationshipAnalysisEvidenceInput {
     normalizedRootPath: string;
     publicationId: string;
@@ -877,6 +904,43 @@ export async function readRelationshipSidecar(input: ReadRelationshipSidecarInpu
         analysisByFile,
         warnings: [...new Set(warnings)].sort(compareStrings),
     };
+}
+
+/**
+ * Uses the same layout check, byte-bounded visitation and full semantic parser
+ * as readRelationshipSidecar, without accumulating its full-record result or
+ * shard-reuse values. Even records discarded by a projection and unselected
+ * analysis evidence are validated before the visitor sees that shard.
+ */
+export async function readRelationshipSidecarProjection(
+    input: ReadRelationshipSidecarProjectionInput,
+): Promise<ReadRelationshipSidecarProjectionResult> {
+    const manifestLayout = await readRelationshipManifestSidecar(input);
+    if (manifestLayout.status !== 'ok') return manifestLayout;
+    const { rootPath, manifest, manifestHash } = manifestLayout;
+    try {
+        const shardResult = await visitShardsInByteBudget(
+            rootPath,
+            manifest.files,
+            (file) => file.shardPath,
+            (file, serializedShard) => {
+                const parsed = parseRelationshipShard(manifest, file, serializedShard);
+                if (parsed.status !== 'ok') return parsed;
+                input.projectShard(file.path, parsed.records);
+                return { status: 'ok' };
+            },
+        );
+        if (shardResult.status !== 'ok') {
+            return { status: 'incompatible', rootPath, reason: shardResult.reason };
+        }
+    } catch (error) {
+        return {
+            status: isCorruptShardError(error) ? 'corrupt' : 'incompatible',
+            rootPath,
+            reason: error instanceof Error ? error.message : String(error),
+        };
+    }
+    return { status: 'ok', rootPath, manifestHash, manifest, warnings: [] };
 }
 
 function relationshipShardReuseKey(

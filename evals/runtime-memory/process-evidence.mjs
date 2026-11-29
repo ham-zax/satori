@@ -1,0 +1,291 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { performance } from 'node:perf_hooks';
+
+const GONE = new Set(['ENOENT', 'ESRCH']);
+const numericPid = (pid) => Number.isSafeInteger(pid) && pid > 0;
+const keyOf = ({ pid, startTime, bootId }) => `${bootId}:${pid}:${startTime}`;
+
+export function parseProcessStat(text) {
+  const close = text.lastIndexOf(')');
+  const pid = Number(text.slice(0, text.indexOf(' ')));
+  const fields = text.slice(close + 2).trim().split(/\s+/);
+  if (close < 0 || !numericPid(pid) || fields.length < 20
+      || !/^\d+$/.test(fields[19]) || !/^\d+$/.test(fields[1])) {
+    throw new Error('Malformed Linux process stat');
+  }
+  return { pid, state: fields[0], parentPid: Number(fields[1]), startTime: fields[19] };
+}
+
+export function parseKiB(text, label, { required = true } = {}) {
+  const match = text.split('\n').find((line) => line.startsWith(label + ':'));
+  if (!match) {
+    if (!required) return null;
+    throw new Error('Missing Linux memory counter: ' + label);
+  }
+  const value = /^\S+:\s+(\d+)\s+kB\s*$/.exec(match);
+  if (!value) throw new Error('Malformed Linux memory counter: ' + label);
+  return Number(value[1]);
+}
+
+export function parseCpuAffinity(status) {
+  const match = /^Cpus_allowed_list:\s*([^\r\n]*)$/m.exec(status);
+  const allowedCpuList = match?.[1].trim();
+  if (!allowedCpuList) throw new Error('Missing Linux CPU affinity counter');
+  let previousEnd = -1;
+  let affinityCpuCount = 0;
+  for (const part of allowedCpuList.split(',')) {
+    const range = /^(\d+)(?:-(\d+))?$/.exec(part);
+    if (!range) throw new Error('Malformed Linux CPU affinity counter');
+    const first = Number(range[1]);
+    const last = Number(range[2] ?? range[1]);
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)
+        || first <= previousEnd || last < first || last > 1048575) {
+      throw new Error('Malformed Linux CPU affinity counter');
+    }
+    affinityCpuCount += last - first + 1;
+    previousEnd = last;
+  }
+  return { allowedCpuList, affinityCpuCount };
+}
+
+// Arguments are inspected only for a fixed role classification. They are never
+// returned, persisted or included in errors; arbitrary process arguments may
+// contain credentials.
+export function classifyProcessCommand(bytes) {
+  const args = String(bytes).split('\0');
+  const basenames = args.slice(0, 4).map((arg) => path.basename(arg));
+  if (basenames.includes('lateon-reranker-worker.js')) return 'lateon';
+  if (basenames.includes('satori-potion')) return 'potion';
+  if (basenames.includes('mutation-sync-worker.js')) return 'sync';
+  if (basenames.includes('mutation-worker-containment.js')) return 'containment';
+  if (basenames.includes('shared-relay.mjs')) return 'legacy-relay';
+  return 'other';
+}
+
+export class LinuxProcessLedger {
+  constructor({ procRoot = '/proc', now = () => performance.now(), load = () => os.loadavg() } = {}) {
+    this.procRoot = procRoot;
+    this.now = now;
+    this.load = load;
+    this.bootId = fs.readFileSync(path.join(procRoot, 'sys/kernel/random/boot_id'), 'utf8').trim();
+    if (!this.bootId) throw new Error('Linux boot identity is unavailable');
+    this.known = new Map();
+    this.roots = new Set();
+  }
+
+  identity(pid) {
+    if (!numericPid(pid)) throw new Error('Invalid owned process PID');
+    try {
+      const stat = parseProcessStat(fs.readFileSync(path.join(this.procRoot, String(pid), 'stat'), 'utf8'));
+      return { ...stat, bootId: this.bootId };
+    } catch (error) {
+      if (GONE.has(error.code)) return null;
+      throw error;
+    }
+  }
+
+  addRoot(pid, role, expected = {}) {
+    const identity = this.identity(pid);
+    if (!identity || identity.state === 'Z') throw new Error('Owned process is not live: ' + pid);
+    if ((expected.startTime !== undefined && String(expected.startTime) !== identity.startTime)
+        || (expected.bootId !== undefined && expected.bootId !== identity.bootId)) {
+      throw new Error('Owned process identity mismatch: ' + pid);
+    }
+    const entry = { ...identity, role, ownership: 'root' };
+    this.known.set(keyOf(entry), entry);
+    this.roots.add(keyOf(entry));
+    return entry;
+  }
+
+  // Diagnostic status can be delivered after an attested engine retires.
+  // Only an explicitly expected retirement may reuse that prior live identity.
+  // First admission and every unexpected disappearance remain strict.
+  observeRoot(pid, role, expected, { allowKnownRetirement = false } = {}) {
+    if (!expected || typeof expected.bootId !== 'string' || !expected.bootId
+        || typeof expected.startTime !== 'string' || !/^\d+$/.test(expected.startTime)) {
+      throw new Error('A complete expected root identity is required');
+    }
+    const key = keyOf({ pid, bootId: expected.bootId, startTime: expected.startTime });
+    const known = this.roots.has(key) ? this.known.get(key) : null;
+    if (known && known.role !== role) throw new Error('Attested root role changed');
+    const identity = this.identity(pid);
+    if (!identity || identity.state === 'Z' || keyOf(identity) !== key) {
+      if (allowKnownRetirement === true && known) {
+        return { observation: 'retired-known', identity: known,
+          reason: !identity ? 'gone' : keyOf(identity) !== key ? 'pid-reused' : 'zombie' };
+      }
+      if (!identity || identity.state === 'Z') throw new Error('Owned process is not live: ' + pid);
+      throw new Error('Owned process identity mismatch: ' + pid);
+    }
+    const entry = { ...identity, role, ownership: 'root' };
+    this.known.set(key, entry);
+    this.roots.add(key);
+    return { observation: 'live', identity: entry };
+  }
+
+  children(pid, errors) {
+    const result = new Set();
+    try {
+      // A child may be forked by any thread. Following only task/<pid>/children
+      // misses children created by a worker thread.
+      const tids = fs.readdirSync(path.join(this.procRoot, String(pid), 'task'))
+        .filter((name) => /^\d+$/.test(name));
+      for (const tid of tids) {
+        try {
+          const text = fs.readFileSync(path.join(this.procRoot, String(pid), 'task', tid, 'children'), 'utf8').trim();
+          for (const value of text ? text.split(/\s+/) : []) {
+            const child = Number(value);
+            if (!numericPid(child)) throw new Error('Malformed child PID');
+            result.add(child);
+          }
+        } catch (error) {
+          if (!GONE.has(error.code)) errors.push({ pid, counter: 'children', code: error.code ?? 'INVALID' });
+        }
+      }
+    } catch (error) {
+      if (!GONE.has(error.code)) errors.push({ pid, counter: 'tasks', code: error.code ?? 'INVALID' });
+    }
+    return [...result];
+  }
+
+  readOwned(entry, errors) {
+    const current = this.identity(entry.pid);
+    // A recycled PID is not ours. Never follow its children or signal it.
+    if (!current || current.state === 'Z' || keyOf(current) !== keyOf(entry)) return null;
+    const directory = path.join(this.procRoot, String(entry.pid));
+    try {
+      const status = fs.readFileSync(path.join(directory, 'status'), 'utf8');
+      const smaps = fs.readFileSync(path.join(directory, 'smaps_rollup'), 'utf8');
+      const threads = /^Threads:\s+(\d+)$/m.exec(status);
+      if (!threads) throw new Error('Missing thread count');
+      const row = {
+        pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
+        parentPid: current.parentPid, role: entry.role, ownership: entry.ownership,
+        executable: fs.readlinkSync(path.join(directory, 'exe')),
+        pssKiB: parseKiB(smaps, 'Pss'), rssKiB: parseKiB(status, 'VmRSS'),
+        swapKiB: parseKiB(status, 'VmSwap'), swapPssKiB: parseKiB(smaps, 'SwapPss'),
+        threads: Number(threads[1]),
+        ...parseCpuAffinity(status),
+      };
+      const after = this.identity(entry.pid);
+      if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
+        // The owned process exited (or its PID was recycled) during the read;
+        // omit the torn snapshot rather than treating normal worker exit as an error.
+        return null;
+      }
+      return row;
+    } catch (error) {
+      if (GONE.has(error.code)) {
+        const after = this.identity(entry.pid);
+        if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
+          return null;
+        }
+      }
+      // Missing PSS on a live process must not silently become zero and make a memory gate pass.
+      errors.push({ pid: entry.pid, counter: 'memory', code: error.code ?? 'INVALID' });
+      return null;
+    }
+  }
+
+  capture(phase) {
+    const startedMs = this.now();
+    const errors = [];
+    const pending = [...this.known.values()];
+    const seen = new Set();
+    const processes = [];
+    while (pending.length) {
+      const entry = pending.shift();
+      const key = keyOf(entry);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const row = this.readOwned(entry, errors);
+      if (!row) continue;
+      processes.push(row);
+      for (const pid of this.children(entry.pid, errors)) {
+        const child = this.identity(pid);
+        if (!child || child.state === 'Z') continue;
+        const childKey = keyOf(child);
+        let owned = this.known.get(childKey);
+        if (!owned) {
+          if (child.parentPid !== entry.pid) {
+            errors.push({ pid, counter: 'ownership', code: 'PARENT_CHANGED' });
+            continue;
+          }
+          let role = 'other';
+          try {
+            role = classifyProcessCommand(fs.readFileSync(path.join(this.procRoot, String(pid), 'cmdline')));
+          } catch (error) {
+            if (!GONE.has(error.code)) errors.push({ pid, counter: 'role', code: error.code ?? 'INVALID' });
+          }
+          owned = { ...child, role, ownership: 'descendant' };
+          this.known.set(childKey, owned);
+        }
+        pending.push(owned);
+      }
+    }
+    processes.sort((a, b) => a.pid - b.pid);
+    let memAvailableMiB = null;
+    let systemSwapFreeMiB = null;
+    try {
+      const mem = fs.readFileSync(path.join(this.procRoot, 'meminfo'), 'utf8');
+      memAvailableMiB = parseKiB(mem, 'MemAvailable') / 1024;
+      systemSwapFreeMiB = parseKiB(mem, 'SwapFree') / 1024;
+    } catch (error) {
+      errors.push({ counter: 'system-memory', code: error.code ?? 'INVALID' });
+    }
+    return {
+      phase, at: new Date().toISOString(), elapsedMs: startedMs,
+      sampleDurationMs: this.now() - startedMs, processes, complete: errors.length === 0, errors,
+      pssMiB: processes.reduce((sum, row) => sum + row.pssKiB, 0) / 1024,
+      rssMiB: processes.reduce((sum, row) => sum + row.rssKiB, 0) / 1024,
+      swapMiB: processes.reduce((sum, row) => sum + row.swapKiB, 0) / 1024,
+      swapPssMiB: processes.reduce((sum, row) => sum + row.swapPssKiB, 0) / 1024,
+      memAvailableMiB, systemSwapFreeMiB, load: this.load(),
+    };
+  }
+
+  remaining() {
+    return [...this.known.values()].flatMap((entry) => {
+      const current = this.identity(entry.pid);
+      return current && current.state !== 'Z' && keyOf(current) === keyOf(entry)
+        ? [{ pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId, role: entry.role }]
+        : [];
+    });
+  }
+
+  inventory() {
+    return [...this.known.values()].map(({ pid, startTime, bootId, role, ownership }) =>
+      ({ pid, startTime, bootId, role, ownership }));
+  }
+}
+
+export function startBufferedSampling(ledger, phase, { intervalMs = 200, maxSamples = 30_000 } = {}) {
+  if (!Number.isSafeInteger(intervalMs) || intervalMs < 1
+      || !Number.isSafeInteger(maxSamples) || maxSamples < 1) {
+    throw new Error('Invalid process sampling bounds');
+  }
+  const samples = [];
+  const errors = [];
+  let lostSamples = 0;
+  const sample = () => {
+    if (samples.length >= maxSamples) { lostSamples++; return; }
+    try {
+      const row = ledger.capture(phase());
+      samples.push(row);
+      return row;
+    } catch (error) { errors.push({ code: error.code ?? 'SAMPLE_FAILED' }); }
+  };
+  const timer = setInterval(sample, intervalMs);
+  timer.unref();
+  sample();
+  let stopped = false;
+  return {
+    sample,
+    stop() {
+      if (!stopped) { clearInterval(timer); stopped = true; }
+      return { intervalMs, maxSamples, samples, errors, lostSamples };
+    },
+  };
+}

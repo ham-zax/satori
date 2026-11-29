@@ -1,0 +1,212 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  LinuxProcessLedger, classifyProcessCommand, parseKiB, parseProcessStat,
+} from './process-evidence.mjs';
+
+function fixture(t) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-memory-proc-test-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'sys/kernel/random'), { recursive: true });
+  fs.writeFileSync(path.join(root, 'sys/kernel/random/boot_id'), 'test-boot\n');
+  fs.writeFileSync(path.join(root, 'meminfo'), 'MemAvailable: 8192 kB\nSwapFree: 4096 kB\n');
+  function process(pid, {
+    start = '1234', parent = 1, children = [], threadChildren = [], pss = 1024, state = 'S',
+  } = {}) {
+    const dir = path.join(root, String(pid));
+    fs.mkdirSync(path.join(dir, 'task', String(pid)), { recursive: true });
+    const fields = [state, String(parent), ...Array(17).fill('0'), start];
+    fs.writeFileSync(path.join(dir, 'stat'), pid + ' (node ) worker) ' + fields.join(' ') + '\n');
+    fs.writeFileSync(path.join(dir, 'status'), 'VmRSS: 2048 kB\nVmSwap: 0 kB\nThreads: 3\nCpus_allowed_list: 0-3,8-9\n');
+    fs.writeFileSync(path.join(dir, 'smaps_rollup'), 'Pss: ' + pss + ' kB\nSwapPss: 0 kB\n');
+    if (!fs.readdirSync(dir).includes('exe')) fs.symlinkSync('/fixture/node', path.join(dir, 'exe'));
+    fs.writeFileSync(path.join(dir, 'cmdline'), 'node\0/private/lateon-reranker-worker.js\0token=DO_NOT_RECORD\0');
+    fs.writeFileSync(path.join(dir, 'task', String(pid), 'children'), children.join(' '));
+    if (threadChildren.length) {
+      fs.mkdirSync(path.join(dir, 'task', String(pid + 10)), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'task', String(pid + 10), 'children'), threadChildren.join(' '));
+    }
+    return dir;
+  }
+  return { root, process, ledger: new LinuxProcessLedger({ procRoot: root, load: () => [0, 0, 0] }) };
+}
+
+test('Linux stat parsing handles parentheses in the command name without changing PID identity', () => {
+  const fields = ['S', '42', ...Array(17).fill('0'), '987654'];
+  assert.deepEqual(parseProcessStat('73 (name ) with ( parentheses) ' + fields.join(' ')), {
+    pid: 73, state: 'S', parentPid: 42, startTime: '987654',
+  });
+  assert.throws(() => parseProcessStat('73 broken'), /Malformed/);
+});
+
+test('missing memory counters fail instead of becoming zero', () => {
+  assert.equal(parseKiB('Pss: 128 kB\n', 'Pss'), 128);
+  assert.throws(() => parseKiB('Rss: 128 kB\n', 'Pss'), /Missing/);
+  assert.throws(() => parseKiB('Pss: NaN kB\n', 'Pss'), /Malformed/);
+});
+
+test('PSS ledger follows children of every thread once and retains reparented owned children', (t) => {
+  const f = fixture(t);
+  f.process(100, { children: [200], threadChildren: [200, 300], pss: 2048 });
+  f.process(200, { parent: 100, pss: 1024 });
+  f.process(300, { parent: 100, pss: 512 });
+  f.ledger.addRoot(100, 'engine');
+  const first = f.ledger.capture('active');
+  assert.equal(first.complete, true);
+  assert.deepEqual(first.processes.map((row) => row.pid), [100, 200, 300]);
+  assert.equal(first.pssMiB, 3.5);
+  assert.equal(first.memAvailableMiB, 8);
+  assert.equal(first.processes[1].role, 'lateon');
+  fs.rmSync(path.join(f.root, '100'), { recursive: true });
+  f.process(200, { parent: 1, pss: 1024 });
+  const second = f.ledger.capture('cleanup');
+  assert.deepEqual(second.processes.map((row) => row.pid), [200, 300]);
+  assert.equal(f.ledger.remaining().length, 2);
+  assert.equal(JSON.stringify(second).includes('DO_NOT_RECORD'), false);
+});
+
+test('the existing status read records exact engine CPU affinity and rejects missing or malformed counters', (t) => {
+  const f = fixture(t);
+  const directory = f.process(100);
+  f.ledger.addRoot(100, 'engine');
+  const captured = f.ledger.capture('active');
+  assert.equal(captured.processes[0].affinityCpuCount, 6);
+  assert.equal(captured.processes[0].allowedCpuList, '0-3,8-9');
+  for (const value of ['', 'broken', '3-1', '0-3,2-4', '0,0', '1-9007199254740991']) {
+    fs.writeFileSync(path.join(directory, 'status'), 'VmRSS: 2048 kB\nVmSwap: 0 kB\nThreads: 3\n'
+      + (value ? 'Cpus_allowed_list: ' + value + '\n' : ''));
+    const rejected = f.ledger.capture('active');
+    assert.equal(rejected.complete, false, value || 'missing');
+    assert.equal(rejected.processes.length, 0);
+  }
+});
+
+test('PID reuse never makes a foreign process or its children owned', (t) => {
+  const f = fixture(t);
+  f.process(100, { start: '1' });
+  f.ledger.addRoot(100, 'broker');
+  f.process(100, { start: '2', children: [200] });
+  f.process(200, { parent: 100 });
+  assert.deepEqual(f.ledger.remaining(), []);
+  const sample = f.ledger.capture('cleanup');
+  assert.equal(sample.processes.length, 0);
+  assert.equal(f.ledger.inventory().length, 1);
+});
+
+test('a missing live process PSS record is visible as an incomplete sample', (t) => {
+  const f = fixture(t);
+  const dir = f.process(100);
+  f.ledger.addRoot(100, 'broker');
+  fs.unlinkSync(path.join(dir, 'smaps_rollup'));
+  const sample = f.ledger.capture('active');
+  assert.equal(sample.complete, false);
+  assert.deepEqual(sample.errors, [{ pid: 100, counter: 'memory', code: 'ENOENT' }]);
+});
+
+test('a process that exits mid-sample is omitted cleanly without failing the sample', (t) => {
+  const f = fixture(t);
+  const dir = f.process(100);
+  f.ledger.addRoot(100, 'lateon');
+  const origIdentity = f.ledger.identity.bind(f.ledger);
+  let calls = 0;
+  f.ledger.identity = (pid) => {
+    const res = origIdentity(pid);
+    if (pid === 100 && calls === 0) {
+      calls += 1;
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+    return res;
+  };
+  const sample = f.ledger.capture('connected-idle');
+  assert.equal(sample.complete, true);
+  assert.deepEqual(sample.errors, []);
+  assert.deepEqual(sample.processes, []);
+});
+
+test('a declared root must match the expected boot and start identities', (t) => {
+  const f = fixture(t);
+  f.process(100);
+  assert.throws(() => f.ledger.addRoot(100, 'engine', { startTime: 'different' }), /mismatch/);
+  assert.throws(() => f.ledger.addRoot(100, 'engine', { bootId: 'different' }), /mismatch/);
+  assert.equal(f.ledger.inventory().length, 0);
+});
+
+test('retirement observation admits a new root only while its exact birth identity is live', (t) => {
+  const f = fixture(t);
+  const expected = { bootId: 'test-boot', startTime: '1234' };
+  assert.throws(() => f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true }), /not live/);
+  assert.equal(f.ledger.inventory().length, 0);
+  f.process(100);
+  const live = f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true });
+  assert.equal(live.observation, 'live');
+  assert.equal(live.identity.pid, 100);
+});
+
+test('a previously attested root may retire after a preparing status was sent without weakening strict admission', (t) => {
+  const f = fixture(t);
+  const expected = { bootId: 'test-boot', startTime: '1234' };
+  const directory = f.process(100);
+  f.ledger.addRoot(100, 'engine', expected);
+  fs.rmSync(directory, { recursive: true });
+  assert.throws(() => f.ledger.addRoot(100, 'engine', expected), /not live/);
+  assert.throws(() => f.ledger.observeRoot(100, 'engine', expected), /not live/);
+  const observed = f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true });
+  assert.equal(observed.observation, 'retired-known');
+  assert.equal(observed.reason, 'gone');
+  assert.equal(observed.identity.startTime, expected.startTime);
+  assert.equal(f.ledger.inventory().length, 1);
+  assert.deepEqual(f.ledger.remaining(), []);
+});
+
+test('known zombie retirement is explicit and cannot admit a never-seen zombie', (t) => {
+  const f = fixture(t);
+  const expected = { bootId: 'test-boot', startTime: '1234' };
+  f.process(100);
+  f.ledger.addRoot(100, 'engine', expected);
+  f.process(100, { state: 'Z' });
+  assert.equal(f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true }).reason, 'zombie');
+  f.process(200, { state: 'Z' });
+  assert.throws(() => f.ledger.observeRoot(200, 'engine', expected, { allowKnownRetirement: true }), /not live/);
+  assert.equal(f.ledger.inventory().length, 1);
+});
+
+test('retired known identity never acquires a recycled PID or follows its foreign children', (t) => {
+  const f = fixture(t);
+  const expected = { bootId: 'test-boot', startTime: '1' };
+  f.process(100, { start: '1' });
+  f.ledger.addRoot(100, 'engine', expected);
+  f.process(100, { start: '2', children: [200] });
+  f.process(200, { parent: 100 });
+  const observed = f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true });
+  assert.equal(observed.observation, 'retired-known');
+  assert.equal(observed.reason, 'pid-reused');
+  assert.equal(observed.identity.startTime, '1');
+  assert.deepEqual(f.ledger.remaining(), []);
+  assert.equal(f.ledger.capture('parked').processes.length, 0);
+  assert.equal(f.ledger.inventory().length, 1);
+});
+
+test('retirement cannot relax expected boot/start identity, root role, or first root attestation', (t) => {
+  const f = fixture(t);
+  f.process(100, { children: [200] });
+  f.process(200, { parent: 100 });
+  const expected = { bootId: 'test-boot', startTime: '1234' };
+  f.ledger.addRoot(100, 'broker', expected);
+  f.ledger.capture('active');
+  fs.rmSync(path.join(f.root, '100'), { recursive: true });
+  fs.rmSync(path.join(f.root, '200'), { recursive: true });
+  assert.throws(() => f.ledger.observeRoot(100, 'engine', expected, { allowKnownRetirement: true }), /role/);
+  assert.throws(() => f.ledger.observeRoot(100, 'broker', { ...expected, bootId: 'wrong' }, { allowKnownRetirement: true }), /not live/);
+  assert.throws(() => f.ledger.observeRoot(100, 'broker', { ...expected, startTime: 'wrong' }, { allowKnownRetirement: true }), /identity/);
+  assert.throws(() => f.ledger.observeRoot(200, 'engine', expected, { allowKnownRetirement: true }), /not live/);
+  assert.throws(() => f.ledger.observeRoot(999, 'broker', { ...expected, pid: 100 }, { allowKnownRetirement: true }), /not live/);
+});
+
+test('fixed process-role matching emits no raw argument content', () => {
+  assert.equal(classifyProcessCommand('node\0/a/lateon-reranker-worker.js\0API_KEY=secret'), 'lateon');
+  assert.equal(classifyProcessCommand('/a/satori-potion\0secret'), 'potion');
+  assert.equal(classifyProcessCommand('node\0/a/not-a-worker.js\0--secret=token'), 'other');
+});

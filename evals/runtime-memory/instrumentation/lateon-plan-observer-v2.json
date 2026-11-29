@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 2,
+  "registeredAt": "2026-11-29T04:45:51.345301+00:00",
+  "baseSourceHead": "1747421f0e0786030d6a316b3f7ec724180dfa29",
+  "supersedesRegistration": "lateon-plan-observer.json",
+  "files": [
+    {
+      "role": "production",
+      "path": "packages/mcp/src/server/lateon-reranker.ts",
+      "beforeSha256": "6230913579cd17fe18b50fd8c54f6926064a5e8f3efa4634fdbacdc28ece9784",
+      "afterSha256": "4ada70bf8543378547d68fd04432631b28392feb83cc19db773aeea0846e72d6",
+      "patch": "lateon-plan-observer-v2.patch",
+      "patchSha256": "a1a63060a231d28f1a38574c53088c3b9421811a786e1ad3d7a7fab2755217f3"
+    },
+    {
+      "role": "test",
+      "path": "packages/mcp/src/server/lateon-reranker.test.ts",
+      "beforeSha256": "cc36bc071c6414240d0f50c33bb95163e8336f88253d6c3f5b010e8d1cafcfa4",
+      "afterSha256": "786a0c951f0500d7ffac21e7fb5426e2e029105dcef32322ae363e4411aff07a",
+      "patch": "lateon-plan-observer-v2-tests.patch",
+      "patchSha256": "4cfbff0c4f3105721966b6847a0158ed07b17e11f7fd05e69cc7f6e2c74248ae"
+    }
+  ],
+  "contract": "Exact initialize-plan immutable snapshot/getter/callback plus a common harness-only receipt output. No plan-selection, model/profile, queue/cancellation or ranking policy changes.",
+  "output": {
+    "environment": "SATORI_LATEON_PLAN_RECEIPT_PATH",
+    "scope": "explicit absolute canonical path beneath the system temporary root in a same-UID private directory; no symlink or multiply linked destination",
+    "maxBytes": 65536,
+    "writes": "one bounded append per actual worker initialization, protected by a nonblocking exclusive owned lock and directory inode anchor; no per-query writes",
+    "fields": [
+      "enginePid",
+      "recordedAtMs",
+      "sequence",
+      "workerPid",
+      "encoderSessions",
+      "intraOpThreads",
+      "profileId",
+      "profileDigest",
+      "modelRevision"
+    ],
+    "errors": "diagnostic-only; missing, unsafe, busy, full or failed receipts cannot change search; qualification refuses missing plan evidence"
+  },
+  "focusedTests": {
+    "passed": 4,
+    "failed": 0,
+    "command": [
+      "node",
+      "--import",
+      "tsx",
+      "--import",
+      "./src/test-state-root.ts",
+      "--test",
+      "--test-name-pattern",
+      "LateOn plan (observation|receipt)",
+      "src/server/lateon-reranker.test.ts"
+    ]
+  },
+  "baselinePolicy": "Apply the exact production observation-only patch in a separate baseline checkout and build normally with a new source/artifact receipt. Same bounded output is enabled in both arms. Preserve the immutable raw Phase 1 snapshot and do not label the instrumented runtime byte-identical to it."
+}

@@ -1,0 +1,541 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Durable Phase 1 measurements and decisions. Descriptive historical evidence, not a substitute for the newly registered paired Phase 2 acceptance workload.",
+  "sourceHead": "1747421f0e0786030d6a316b3f7ec724180dfa29",
+  "builtRuntime707Digest": "fcc071407944885a31b7b91d20f7abc30dfbc81e41edfbdacce08d1d7a9103b8",
+  "measuredRuntime707Digest": "2eea47f3ebdb3c2061ef4ffb2af919ddf4e1777d4adf8437fe4f928020bd8fd1",
+  "productionByteBridge": "The final 707-file identity differs from the measured identity only in the excluded mutation-sync-worker.test.js fixture; all other 706 runtime files and all 831 selected packed artifacts are byte-identical.",
+  "packedSubsetDigest": "37c1359f5a426ac4336051ba381f2b2d70251a023a8c10fa62598f9b9dba9220",
+  "memory": {
+    "method": "Three fresh shared hosts. Three production stdio relay clients per host. Copied task-owned indexes. 45 clean requests, then 45 separate debug qualification requests. Attached idle snapshots after 65 and 130 seconds; Potion idle expiry is longer. PSS is summed over unique host, relay and child process identities. 200 ms sampling; filesystem page cache is not flushed.",
+    "interpretation": "Descriptive before/after matched-input medians, not a controlled causal performance or RAM improvement claim.",
+    "summary": {
+      "trials": 3,
+      "medianPostburstPssMiB": 2043.7763671875,
+      "medianIdle130PssMiB": 1085.197265625,
+      "medianPeakPssMiB": 2061.94140625,
+      "medianCleanP50Ms": 426.159954999981,
+      "medianWakeMs": 2179.6585900000064
+    },
+    "trials": [
+      {
+        "trial": 1,
+        "clients": 3,
+        "cleanP50Ms": 447.20476800000324,
+        "cleanP95Ms": 1038.8590459999978,
+        "fullDebugP50Ms": 250.42312900000252,
+        "fullDebugP95Ms": 816.1622120000029,
+        "wakeMs": 2179.6585900000064,
+        "wakeStatus": "ok",
+        "peakPssMiB": 2061.94140625,
+        "loadBefore": [
+          1.44,
+          1.94,
+          1.54
+        ],
+        "loadAfter": [
+          0.56,
+          1.66,
+          1.54
+        ],
+        "availableMiBBefore": 6237.06640625,
+        "quality": {
+          "queries": 45,
+          "strictAt1": 36,
+          "hitAt5": 41,
+          "strictAt5": 40,
+          "rerankApplied": 45,
+          "failed": 0,
+          "stale": 0
+        },
+        "remainingPids": [],
+        "protocolErrors": [],
+        "termination": "terminated",
+        "postburstPssMiB": 2061.94140625,
+        "idle130PssMiB": 1111.455078125,
+        "idle130Components": {
+          "relay": {
+            "count": 3,
+            "pssMiB": 88.603515625,
+            "rssMiB": 189.5859375,
+            "swapMiB": 0
+          },
+          "host": {
+            "count": 1,
+            "pssMiB": 920.5966796875,
+            "rssMiB": 961.6484375,
+            "swapMiB": 0
+          },
+          "potion": {
+            "count": 1,
+            "pssMiB": 102.2548828125,
+            "rssMiB": 104.07421875,
+            "swapMiB": 0
+          }
+        }
+      },
+      {
+        "trial": 2,
+        "clients": 3,
+        "cleanP50Ms": 416.29763400001684,
+        "cleanP95Ms": 952.1673310000042,
+        "fullDebugP50Ms": 239.74683799999184,
+        "fullDebugP95Ms": 796.8087599999853,
+        "wakeMs": 2174.0881700000027,
+        "wakeStatus": "ok",
+        "peakPssMiB": 2072.685546875,
+        "loadBefore": [
+          0.67,
+          1.66,
+          1.54
+        ],
+        "loadAfter": [
+          0.66,
+          1.7,
+          1.62
+        ],
+        "availableMiBBefore": 5918.87890625,
+        "quality": {
+          "queries": 45,
+          "strictAt1": 36,
+          "hitAt5": 41,
+          "strictAt5": 40,
+          "rerankApplied": 45,
+          "failed": 0,
+          "stale": 0
+        },
+        "remainingPids": [],
+        "protocolErrors": [],
+        "termination": "terminated",
+        "postburstPssMiB": 2024.779296875,
+        "idle130PssMiB": 1068.7529296875,
+        "idle130Components": {
+          "relay": {
+            "count": 3,
+            "pssMiB": 90.53515625,
+            "rssMiB": 197.21875,
+            "swapMiB": 0
+          },
+          "host": {
+            "count": 1,
+            "pssMiB": 875.94140625,
+            "rssMiB": 919.0390625,
+            "swapMiB": 0
+          },
+          "potion": {
+            "count": 1,
+            "pssMiB": 102.2763671875,
+            "rssMiB": 104.09765625,
+            "swapMiB": 0
+          }
+        }
+      },
+      {
+        "trial": 3,
+        "clients": 3,
+        "cleanP50Ms": 426.159954999981,
+        "cleanP95Ms": 953.2470969999558,
+        "fullDebugP50Ms": 234.60885799996322,
+        "fullDebugP95Ms": 762.8017230000114,
+        "wakeMs": 2193.7032539999345,
+        "wakeStatus": "ok",
+        "peakPssMiB": 2043.8037109375,
+        "loadBefore": [
+          0.66,
+          1.7,
+          1.62
+        ],
+        "loadAfter": [
+          0.71,
+          1.52,
+          1.59
+        ],
+        "availableMiBBefore": 6030.484375,
+        "quality": {
+          "queries": 45,
+          "strictAt1": 36,
+          "hitAt5": 41,
+          "strictAt5": 40,
+          "rerankApplied": 45,
+          "failed": 0,
+          "stale": 0
+        },
+        "remainingPids": [],
+        "protocolErrors": [],
+        "termination": "terminated",
+        "postburstPssMiB": 2043.7763671875,
+        "idle130PssMiB": 1085.197265625,
+        "idle130Components": {
+          "relay": {
+            "count": 3,
+            "pssMiB": 90.7109375,
+            "rssMiB": 198.16015625,
+            "swapMiB": 0
+          },
+          "host": {
+            "count": 1,
+            "pssMiB": 892.2412109375,
+            "rssMiB": 935.5,
+            "swapMiB": 0
+          },
+          "potion": {
+            "count": 1,
+            "pssMiB": 102.2451171875,
+            "rssMiB": 104.06640625,
+            "swapMiB": 0
+          }
+        }
+      }
+    ],
+    "medianComponents": {
+      "postburst": {
+        "relay": {
+          "medianPssMiB": 87.8935546875,
+          "processCounts": [
+            3,
+            3,
+            3
+          ]
+        },
+        "host": {
+          "medianPssMiB": 1108.2431640625,
+          "processCounts": [
+            1,
+            1,
+            1
+          ]
+        },
+        "potion": {
+          "medianPssMiB": 102.25,
+          "processCounts": [
+            1,
+            1,
+            1
+          ]
+        },
+        "lateon": {
+          "medianPssMiB": 745.8828125,
+          "processCounts": [
+            1,
+            1,
+            1
+          ]
+        }
+      },
+      "idle130": {
+        "relay": {
+          "medianPssMiB": 90.53515625,
+          "processCounts": [
+            3,
+            3,
+            3
+          ]
+        },
+        "host": {
+          "medianPssMiB": 892.2412109375,
+          "processCounts": [
+            1,
+            1,
+            1
+          ]
+        },
+        "potion": {
+          "medianPssMiB": 102.2548828125,
+          "processCounts": [
+            1,
+            1,
+            1
+          ]
+        }
+      }
+    },
+    "limitations": [
+      "Original baseline lacks per-process swap counters and actual internal runtime lane/session execution-plan telemetry. Adaptive resource plans cannot be verified as matched from these runs.",
+      "Original baseline showed heterogeneous child residency under system memory pressure; the third baseline Potion process remained alive while its PSS fell below1MiB. Do not treat that as a clean child exit or guaranteed idle memory floor.",
+      "Peak is sampled at200ms and can miss shorter transients. Filesystem page cache was not flushed.",
+      "Candidate adds read-only thread/swap/load/system-memory telemetry; no extra observer process ran during these memory trials.",
+      "The<=40MiB whole-runtime connected-idle target is not met by the retained Node shared-host/relay architecture. These source repairs do not implement engine hibernation or the native transport prototype."
+    ],
+    "wholeRuntime40MiBTargetMet": false
+  },
+  "quality": {
+    "reranker45": {
+      "strictAt1": 36,
+      "hitAt5": 41,
+      "strictAt5": 40,
+      "total": 45
+    },
+    "main28": {
+      "queries": 28,
+      "strictAt1": 14,
+      "hitAt5": 20,
+      "strictAt5": 20
+    },
+    "heldout30": {
+      "queries": 30,
+      "strictAt1": 13,
+      "hitAt5": 24,
+      "strictAt5": 23
+    },
+    "allPerQueryRanksTop3AndRecommendedActionsPreserved": true,
+    "heldoutRerankApplied": 28,
+    "unchangedUnattemptedHeldoutReranks": [
+      "flask/f7",
+      "flask/f10"
+    ],
+    "noTuningFromHeldout": true
+  },
+  "watcher": {
+    "method": "Three fresh shared hosts per arm, alternating baseline/candidate by pair. One attached real relay per host. Initial indexing, explicit settle and query warmup are untimed setup. Each run applies the same twenty sequential complete server.ts edits with fresh exact executable symbol names, no explicit sync in timed workload. Poll status every50ms until a different ready Publication, then verify a fresh indexed search returns the expected owner. editToVisibleMs includes edit, watcher/debounce, on-demand mutation, publication, polling and clean search RPC. Exact artifacts and owned-process cleanup checked.",
+    "editsPerRun": 20,
+    "pairs": 3,
+    "pollMs": 50,
+    "thresholdAddedP95Ms": 250,
+    "registeredPassCondition": "Pooled added p95 <=250 ms AND median of three paired added p95 values <=250 ms AND every edited expected owner/source is visible. No samples excluded.",
+    "summary": {
+      "baseline": {
+        "runs": 3,
+        "samples": 60,
+        "p50VisibleMs": 3151.7443319999993,
+        "p95VisibleMs": 3255.4776490000077,
+        "p95PublicationMs": 3243.7907750000013,
+        "perRunP95VisibleMs": [
+          3204.900494999998,
+          3205.3295119999966,
+          3289.9774730000063
+        ],
+        "allVisible": true
+      },
+      "candidate": {
+        "runs": 3,
+        "samples": 60,
+        "p50VisibleMs": 3283.671662000008,
+        "p95VisibleMs": 3370.0448689999757,
+        "p95PublicationMs": 3357.900716999953,
+        "perRunP95VisibleMs": [
+          3339.3136449999874,
+          3328.551699999982,
+          3404.076436000003
+        ],
+        "allVisible": true
+      },
+      "addedPooledP95VisibleMs": 114.56721999996807,
+      "addedPerPairP95VisibleMs": [
+        134.4131499999894,
+        123.22218799998518,
+        114.09896299999673
+      ],
+      "medianAddedPairP95VisibleMs": 123.22218799998518,
+      "passedAdded250msGate": true
+    }
+  },
+  "rejectedArena2": {
+    "decision": "reject_as_production_default",
+    "reason": "Host residency improves, but both plan-matched pairs regress concurrent-wave latency; third pair changed the adaptive encoder plan and cannot supply the required third matched observation. No production default is justified.",
+    "runtimeDigest": "7e9892172b5ecc651b4ced98d59a2ad4ef359ca38ddfcee746c5019d49be5f2f",
+    "runtimeUnchanged": true,
+    "pairs": [
+      {
+        "pair": 1,
+        "plansMatched": true,
+        "controlPlans": [
+          "{\"encoderSessions\":4,\"intraOpThreads\":2}"
+        ],
+        "arenaPlans": [
+          "{\"encoderSessions\":4,\"intraOpThreads\":2}"
+        ],
+        "control": {
+          "hostPostburstPssMiB": 1024.244140625,
+          "aggregatePostburstPssMiB": 2184.404296875,
+          "cleanP50Ms": 393.8156940000008,
+          "cleanP95Ms": 974.9959860000017,
+          "concurrent": {
+            "waveP50Ms": 2229.554566999999,
+            "waveP95Ms": 2937.6030709999977,
+            "requestP50Ms": 1356.992290999995,
+            "requestP95Ms": 2319.7048270000014
+          }
+        },
+        "arena2": {
+          "hostPostburstPssMiB": 616.986328125,
+          "aggregatePostburstPssMiB": 1776.470703125,
+          "cleanP50Ms": 417.124496000004,
+          "cleanP95Ms": 944.7209620000067,
+          "concurrent": {
+            "waveP50Ms": 2837.1115590000118,
+            "waveP95Ms": 2958.717806999979,
+            "requestP50Ms": 1800.2652379999927,
+            "requestP95Ms": 2952.9328479999967
+          }
+        },
+        "qualificationRanksEqual": true,
+        "cleanRanksAndTop3Equal": true,
+        "concurrentScoresEqual": true,
+        "childScopeVerified": true,
+        "maxOwnedSwapKiB": 0,
+        "remainingPids": []
+      },
+      {
+        "pair": 2,
+        "plansMatched": true,
+        "controlPlans": [
+          "{\"encoderSessions\":4,\"intraOpThreads\":2}"
+        ],
+        "arenaPlans": [
+          "{\"encoderSessions\":4,\"intraOpThreads\":2}"
+        ],
+        "control": {
+          "hostPostburstPssMiB": 1024.451171875,
+          "aggregatePostburstPssMiB": 2185.486328125,
+          "cleanP50Ms": 400.40294800000265,
+          "cleanP95Ms": 1045.5274619999982,
+          "concurrent": {
+            "waveP50Ms": 1735.654863999982,
+            "waveP95Ms": 2998.9939599999925,
+            "requestP50Ms": 1342.1993409999995,
+            "requestP95Ms": 2302.348879999976
+          }
+        },
+        "arena2": {
+          "hostPostburstPssMiB": 582.197265625,
+          "aggregatePostburstPssMiB": 1738.3408203125,
+          "cleanP50Ms": 418.08382100000745,
+          "cleanP95Ms": 946.8991810000152,
+          "concurrent": {
+            "waveP50Ms": 2853.3675309999962,
+            "waveP95Ms": 2941.4580480000004,
+            "requestP50Ms": 1760.253144999966,
+            "requestP95Ms": 2933.5566419999814
+          }
+        },
+        "qualificationRanksEqual": true,
+        "cleanRanksAndTop3Equal": true,
+        "concurrentScoresEqual": true,
+        "childScopeVerified": true,
+        "maxOwnedSwapKiB": 0,
+        "remainingPids": []
+      },
+      {
+        "pair": 3,
+        "plansMatched": false,
+        "controlPlans": [
+          "{\"encoderSessions\":4,\"intraOpThreads\":2}"
+        ],
+        "arenaPlans": [
+          "{\"encoderSessions\":3,\"intraOpThreads\":4}"
+        ],
+        "control": {
+          "hostPostburstPssMiB": 1069.310546875,
+          "aggregatePostburstPssMiB": 2221.7724609375,
+          "cleanP50Ms": 395.7951260000118,
+          "cleanP95Ms": 936.835533000005,
+          "concurrent": {
+            "waveP50Ms": 2322.029319000023,
+            "waveP95Ms": 3719.1895220000297,
+            "requestP50Ms": 1582.9741700000013,
+            "requestP95Ms": 2991.159553000005
+          }
+        },
+        "arena2": {
+          "hostPostburstPssMiB": 599.86328125,
+          "aggregatePostburstPssMiB": 1590.5908203125,
+          "cleanP50Ms": 442.9980740000028,
+          "cleanP95Ms": 927.4840620000032,
+          "concurrent": {
+            "waveP50Ms": 2912.0724479999626,
+            "waveP95Ms": 3140.562638000003,
+            "requestP50Ms": 1844.2125160000287,
+            "requestP95Ms": 3105.5118320000474
+          }
+        },
+        "qualificationRanksEqual": true,
+        "cleanRanksAndTop3Equal": true,
+        "concurrentScoresEqual": true,
+        "childScopeVerified": true,
+        "maxOwnedSwapKiB": 0,
+        "remainingPids": []
+      }
+    ]
+  },
+  "historicReceipts": [
+    {
+      "name": "final-candidate-freeze-qualified.json",
+      "sha256": "f882d9bab0dac9cbb0bbdf5b7f72521dcaa98463862e14927e152364e6b3793e"
+    },
+    {
+      "name": "worker-fixture-final-artifact-delta.json",
+      "sha256": "f46edfa9286ac42e228cb29d0b80feff66eda61ccaa9d9a2636ea095188cc118"
+    },
+    {
+      "name": "postfix-memory-gate-summary.json",
+      "sha256": "5005ffa33cd9f38e42c8158de2c3169261165a35e1e52a734bb52445c347a661"
+    },
+    {
+      "name": "postfix-memory-summary.json",
+      "sha256": "f932aff4a3a8f0f7127fd0873417f6dd5a112947389ecfcfb313bbc1900112ac"
+    },
+    {
+      "name": "postfix.json",
+      "sha256": "b09a24655963898724fdb18f0a36b908d0f5d2a9f139ac09177e4c459db9cb98"
+    },
+    {
+      "name": "candidate45-r3-comparison.json",
+      "sha256": "0b62363a5373dabee16000615b80ef9758253c0164e461de98afb0f190210c94"
+    },
+    {
+      "name": "offline-quality-r4-main-summary.json",
+      "sha256": "5e6dcbb4611c7b44ec101a8d85debe7ddedd3abfac7e7fe1d84d4c7d171db60e"
+    },
+    {
+      "name": "offline-quality-r4-heldout-summary.json",
+      "sha256": "6c04164da44f2d780c9afbb365c46eebb4e18ae1f854ed1c8a9248bbda391e8b"
+    },
+    {
+      "name": "watch-r5-gate-summary.json",
+      "sha256": "263ca8bf27bc8c1acefd2b99a5e9b115fe2b110a8afb622d8161c4a84c80fe97"
+    },
+    {
+      "name": "watch-paired-r5.json",
+      "sha256": "a87e68ae1ef3afeab77ad533b42687bacde2c9bc09c25d55b79e9cd4a37d99f1"
+    },
+    {
+      "name": "allocator-decision.json",
+      "sha256": "5c095bd2148083c016e3c1f0824c3f3a3139f207c2cf0c0e50cade22a2b15cd7"
+    },
+    {
+      "name": "allocator-paired.json",
+      "sha256": "0ddffbc16928e88552481bb7910a9aa871e79b37f8ed5e68beea63a7a40aeb50"
+    },
+    {
+      "name": "phase2-baseline-1747421f/receipt.json",
+      "sha256": "000ae0b13286a022fab7fadc540a32e0f480defa41deb449b5609f33c12bdec7"
+    }
+  ],
+  "preservationNote": "Original task outputs remain under /tmp/satori-memory-completion-20261129 until the user-authorized final cleanup. This committed contract preserves accepted numbers, identities, sample counts, limitations and all three rejected allocator pairs independently of those paths.",
+  "registeredCommonInstrumentation": {
+    "receipt": "instrumentation/lateon-plan-observer-v3.json",
+    "receiptSha256": "9a643002cb8f088bb8e433c3f9b04963639e4443844be3a0432ca43ca09a6bd0",
+    "productionPatch": "lateon-plan-observer-v3.patch",
+    "productionPatchSha256": "bb20b3ef215ea7da7c2d6ad0371341a17073e73858df91f9da1e167c146a8ee4",
+    "policy": "Apply the exact production observation-only patch in a separate baseline checkout and build normally with a new source/artifact receipt. Same bounded output is enabled in both arms. Preserve the immutable raw Phase 1 snapshot and do not label the instrumented runtime byte-identical to it.",
+    "registrationIsBeforePhase2Measurements": true
+  },
+  "priorCommonInstrumentationRegistrations": [
+    {
+      "receipt": "instrumentation/lateon-plan-observer.json",
+      "receiptSha256": "35c8355395ac6657d055eb6f9631f1830969aab3df1c714b2e6f65f9000cce78",
+      "productionPatch": "lateon-plan-observer.patch",
+      "productionPatchSha256": "6e8c09fcf84a5c44982712d23f19bba4a0c34d5bfd2f1d246be83642b2df1584",
+      "policy": "The raw Phase 1 snapshot remains immutable. Apply the production patch only in a separate disposable baseline checkout, build normally, verify the exact declared source/artifact delta and record the new identity. Both paired arms include this same observer behavior. Never label the instrumented runtime byte-identical to raw Phase 1.",
+      "registrationIsBeforePhase2Measurements": true
+    },
+    {
+      "receipt": "instrumentation/lateon-plan-observer-v2.json",
+      "receiptSha256": "b7b1dc4b0c9d21c4e1822bac144f2c5eab1b9b10e296806cd849f65df7bcb5ab",
+      "productionPatch": "lateon-plan-observer-v2.patch",
+      "productionPatchSha256": "a1a63060a231d28f1a38574c53088c3b9421811a786e1ad3d7a7fab2755217f3",
+      "policy": "Apply the exact production observation-only patch in a separate baseline checkout and build normally with a new source/artifact receipt. Same bounded output is enabled in both arms. Preserve the immutable raw Phase 1 snapshot and do not label the instrumented runtime byte-identical to it.",
+      "registrationIsBeforePhase2Measurements": true
+    }
+  ]
+}

@@ -1,0 +1,91 @@
+diff --git a/packages/mcp/src/server/lateon-reranker.ts b/packages/mcp/src/server/lateon-reranker.ts
+index 6f36f82e..32dea41f 100644
+--- a/packages/mcp/src/server/lateon-reranker.ts
++++ b/packages/mcp/src/server/lateon-reranker.ts
+@@ -89,6 +89,15 @@ const LATEON_DEFAULT_IDLE_SHUTDOWN_MS = 2 * 60_000;
+ // not-ready failure and search degrades to unreranked results.
+ const LATEON_MAXIMUM_QUEUED_REQUESTS = 16;
+ 
++export type LateOnExecutionPlanObservation = Readonly<LateOnExecutionPlan & {
++    /** Local sequence of actual worker initialization messages, including retries. */
++    sequence: number;
++    workerPid: number | null;
++    profileId: LateOnRuntimeProfileId;
++    profileDigest: string;
++    modelRevision: string;
++}>;
++
+ export type LateOnRerankerConfig = Readonly<{
+     modelDirectory: string;
+     profileId?: LateOnRuntimeProfileId;
+@@ -101,6 +110,8 @@ export type LateOnRerankerConfig = Readonly<{
+     executionPlan?: LateOnExecutionPlan;
+     /** Optional probe for active index/sync mutations to cap concurrent ONNX sessions. */
+     getActiveMutationCount?: () => number;
++    /** Read-only, synchronous diagnostic observer; never participates in plan selection. */
++    onExecutionPlanSelected?: (observation: LateOnExecutionPlanObservation) => void;
+ }>;
+ 
+ function safeIntegerAtLeast(value: unknown, minimum: number, label: string): number {
+@@ -200,6 +211,9 @@ export class LateOnReranker implements Reranker {
+     private readonly modelDirectory: string;
+     private readonly getActiveMutationCount?: () => number;
+     private readonly resolveExecutionPlan: () => LateOnExecutionPlan;
++    private readonly onExecutionPlanSelected?: (observation: LateOnExecutionPlanObservation) => void;
++    private executionPlanObservation: LateOnExecutionPlanObservation | null = null;
++    private executionPlanSequence = 0;
+     private readonly workerPath: string;
+     private readonly idleShutdownMs: number;
+     private readonly cooperativeCancelGraceMs: number;
+@@ -234,6 +248,7 @@ export class LateOnReranker implements Reranker {
+         const executionPlan = config.executionPlan;
+         const getActiveMutationCount = config.getActiveMutationCount;
+         this.getActiveMutationCount = getActiveMutationCount;
++        this.onExecutionPlanSelected = config.onExecutionPlanSelected;
+         this.resolveExecutionPlan = executionPlan
+             ? () => executionPlan
+             : () => resolveHostLateOnExecutionPlan({
+@@ -275,6 +290,11 @@ export class LateOnReranker implements Reranker {
+         return this.profile.profileId;
+     }
+ 
++    /** Last actual initialization sent; this does not imply current residency or readiness. */
++    getExecutionPlanObservation(): LateOnExecutionPlanObservation | null {
++        return this.executionPlanObservation;
++    }
++
+     getOperationalState(): WorkerState {
+         return this.workerState;
+     }
+@@ -577,13 +597,29 @@ export class LateOnReranker implements Reranker {
+         this.readinessTimer.unref();
+         // Planned per start, so a restarted worker sizes itself to current free memory.
+         const executionPlan = this.resolveExecutionPlan();
+-        worker.send({
++        const initialization = {
+             type: "initialize",
+             modelDirectory: this.modelDirectory,
+             profile: this.profile,
+             encoderSessions: executionPlan.encoderSessions,
+             intraOpThreads: executionPlan.intraOpThreads,
+-        } satisfies LateOnWorkerRequest);
++        } satisfies LateOnWorkerRequest;
++        worker.send(initialization);
++        const observation = Object.freeze({
++            sequence: ++this.executionPlanSequence,
++            workerPid: worker.pid ?? null,
++            encoderSessions: initialization.encoderSessions,
++            intraOpThreads: initialization.intraOpThreads,
++            profileId: this.profile.profileId,
++            profileDigest: this.rawProfileDigest,
++            modelRevision: this.profile.identity.revision,
++        });
++        this.executionPlanObservation = observation;
++        try {
++            this.onExecutionPlanSelected?.(observation);
++        } catch {
++            // A diagnostic observer cannot change bootstrap, ranking, or cleanup.
++        }
+     }
+ 
+     private handleWorkerMessage(worker: ChildProcess, message: unknown): void {

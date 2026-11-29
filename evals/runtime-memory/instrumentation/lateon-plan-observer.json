@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "registeredAt": "2026-11-29T04:42:45.534653+00:00",
+  "baseSourceHead": "1747421f0e0786030d6a316b3f7ec724180dfa29",
+  "files": [
+    {
+      "role": "production",
+      "path": "packages/mcp/src/server/lateon-reranker.ts",
+      "beforeSha256": "6230913579cd17fe18b50fd8c54f6926064a5e8f3efa4634fdbacdc28ece9784",
+      "afterSha256": "1b636373887dcd696d9f7b3700ff5fe94502d15c545c6a76f20f2ce534a58eb6",
+      "patch": "lateon-plan-observer.patch",
+      "patchSha256": "6e8c09fcf84a5c44982712d23f19bba4a0c34d5bfd2f1d246be83642b2df1584"
+    },
+    {
+      "role": "test",
+      "path": "packages/mcp/src/server/lateon-reranker.test.ts",
+      "beforeSha256": "cc36bc071c6414240d0f50c33bb95163e8336f88253d6c3f5b010e8d1cafcfa4",
+      "afterSha256": "d70037bb802ae3caf625203fc5701b41b5a1af64890b3369950a76759790115e",
+      "patch": "lateon-plan-observer-tests.patch",
+      "patchSha256": "2f7d981bcbc7ab02a8d234dcaaccee9a39744a3cc7a8ebaf0e86f54027f51f8d"
+    }
+  ],
+  "contract": "One immutable last selected initialize-plan snapshot, optional synchronous read-only callback, and getter. No plan-selection, model, runtime-profile, queue, cancellation, readiness or ranking changes.",
+  "observationFields": [
+    "sequence",
+    "workerPid",
+    "encoderSessions",
+    "intraOpThreads",
+    "profileId",
+    "profileDigest",
+    "modelRevision"
+  ],
+  "tests": {
+    "before": {
+      "passed": 0,
+      "failed": 2,
+      "causes": [
+        "missing observation getter",
+        "observer never called"
+      ]
+    },
+    "after": {
+      "passed": 2,
+      "failed": 0
+    },
+    "command": [
+      "node",
+      "--import",
+      "tsx",
+      "--import",
+      "./src/test-state-root.ts",
+      "--test",
+      "--test-name-pattern",
+      "LateOn plan observation",
+      "src/server/lateon-reranker.test.ts"
+    ]
+  },
+  "baselinePolicy": "The raw Phase 1 snapshot remains immutable. Apply the production patch only in a separate disposable baseline checkout, build normally, verify the exact declared source/artifact delta and record the new identity. Both paired arms include this same observer behavior. Never label the instrumented runtime byte-identical to raw Phase 1."
+}

@@ -7,6 +7,8 @@ import {
     SYMBOL_METADATA_BM25_LIMIT,
     rankSymbolMetadataBm25,
     retrieveSymbolMetadataBm25Candidates,
+    splitIdentifierComponents,
+    tokenizeMetadataField,
 } from "./search-symbol-metadata-bm25.js";
 
 type SymbolDef = {
@@ -642,4 +644,27 @@ test("cancellation propagates instead of returning an empty success", async () =
             readSourceEvidence,
         }),
     );
+});
+
+test("ASCII fast-path metadata tokenizer matches Unicode regex reference across edge cases", () => {
+    const IDENTIFIER_TOKEN_PATTERN = /[\p{L}\p{N}_$]+/gu;
+    const reference = (value: string): string[] => {
+        const terms: string[] = [];
+        for (const token of value.match(IDENTIFIER_TOKEN_PATTERN) ?? []) {
+            const original = token.toLowerCase();
+            terms.push(original);
+            for (const part of splitIdentifierComponents(token)) {
+                const term = part.toLowerCase();
+                if (term.length > 0 && term !== original) terms.push(term);
+            }
+        }
+        return terms;
+    };
+    for (const sample of [
+        "", "a", "ABC", "HTTPServer", "getHTML5URL", "XMLHttpRequest", "foo_bar$Baz",
+        "__init__", "$foo_Bar2Baz", "v2APIHandler", "a1B2c3", "___", "URLs",
+        "caféHTTPServer", "pkg/detectors/aws/aws_access_key.go", "MySQL2DB", "OAuth2Token",
+    ]) {
+        assert.deepEqual(tokenizeMetadataField(sample), reference(sample), `mismatch for ${sample}`);
+    }
 });

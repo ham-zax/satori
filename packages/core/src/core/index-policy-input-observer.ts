@@ -95,25 +95,73 @@ function buildControlSignature(inputs: ObservedControlInputs): string {
  * that saw a timestamp close to its own start is not reused, because a later
  * write within the same timestamp tick would be invisible.
  */
-type ControlInputsWitness = ReadonlyArray<readonly [relativePath: string, signature: string]>;
+type ControlInputWitnessEntry =
+    | Readonly<{ fullPath: string; absent: true }>
+    | Readonly<{
+        fullPath: string;
+        absent: false;
+        dev: bigint;
+        ino: bigint;
+        mode: bigint;
+        size: bigint;
+        mtimeNs: bigint;
+        ctimeNs: bigint;
+    }>;
+
+type ControlInputsWitness = ReadonlyArray<ControlInputWitnessEntry>;
 
 const CONTROL_INPUTS_CACHE_ENTRIES = 8;
 const RACY_TIMESTAMP_MARGIN_NS = 1_000_000_000n;
-const controlInputsCache = new Map<string, { witness: ControlInputsWitness; inputs: ObservedControlInputs }>();
+const controlInputsCache = new Map<string, {
+    witness: ControlInputsWitness;
+    inputs: ObservedControlInputs;
+    controlSignature: string;
+}>();
 
 /** Returns null when a timestamp is at or after `racyAfterNs`. */
-function witnessSignature(canonicalRoot: string, relativePath: string, racyAfterNs: bigint | null): string | null {
-    const stat = lstatSync(path.join(canonicalRoot, relativePath), { bigint: true, throwIfNoEntry: false });
-    if (!stat) return 'absent';
-    if (racyAfterNs !== null && (stat.mtimeNs >= racyAfterNs || stat.ctimeNs >= racyAfterNs)) return null;
-    return `${stat.dev}:${stat.ino}:${stat.mode}:${stat.size}:${stat.mtimeNs}:${stat.ctimeNs}`;
+function captureWitnessEntry(
+    canonicalRoot: string,
+    relativePath: string,
+    racyAfterNs: bigint,
+): ControlInputWitnessEntry | null {
+    const fullPath = relativePath ? path.join(canonicalRoot, relativePath) : canonicalRoot;
+    const stat = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
+    if (!stat) return { fullPath, absent: true };
+    if (stat.mtimeNs >= racyAfterNs || stat.ctimeNs >= racyAfterNs) return null;
+    return {
+        fullPath,
+        absent: false,
+        dev: stat.dev,
+        ino: stat.ino,
+        mode: stat.mode,
+        size: stat.size,
+        mtimeNs: stat.mtimeNs,
+        ctimeNs: stat.ctimeNs,
+    };
 }
 
-function isWitnessCurrent(canonicalRoot: string, witness: ControlInputsWitness): boolean {
+function isWitnessCurrent(witness: ControlInputsWitness): boolean {
     try {
-        return witness.every(([relativePath, signature]) => (
-            witnessSignature(canonicalRoot, relativePath, null) === signature
-        ));
+        for (let index = 0; index < witness.length; index += 1) {
+            const entry = witness[index]!;
+            const stat = lstatSync(entry.fullPath, { bigint: true, throwIfNoEntry: false });
+            if (entry.absent) {
+                if (stat !== undefined) return false;
+                continue;
+            }
+            if (
+                !stat
+                || stat.dev !== entry.dev
+                || stat.ino !== entry.ino
+                || stat.mode !== entry.mode
+                || stat.size !== entry.size
+                || stat.mtimeNs !== entry.mtimeNs
+                || stat.ctimeNs !== entry.ctimeNs
+            ) {
+                return false;
+            }
+        }
+        return true;
     } catch {
         return false;
     }
@@ -125,12 +173,12 @@ function recordWitness(
     observationStartedAtMs: number,
 ): ControlInputsWitness | null {
     const racyAfterNs = BigInt(observationStartedAtMs) * 1_000_000n - RACY_TIMESTAMP_MARGIN_NS;
-    const witness: Array<readonly [string, string]> = [];
+    const witness: ControlInputWitnessEntry[] = [];
     try {
         for (const relativePath of new Set(relativePaths)) {
-            const signature = witnessSignature(canonicalRoot, relativePath, racyAfterNs);
-            if (signature === null || (relativePath === '' && signature === 'absent')) return null;
-            witness.push([relativePath, signature]);
+            const entry = captureWitnessEntry(canonicalRoot, relativePath, racyAfterNs);
+            if (entry === null || (relativePath === '' && entry.absent)) return null;
+            witness.push(entry);
         }
     } catch {
         return null;
@@ -138,12 +186,15 @@ function recordWitness(
     return witness;
 }
 
-async function observeControlInputs(canonicalRoot: string): Promise<ObservedControlInputs> {
+async function observeControlInputs(canonicalRoot: string): Promise<{
+    inputs: ObservedControlInputs;
+    controlSignature: string;
+}> {
     const cached = controlInputsCache.get(canonicalRoot);
-    if (cached && isWitnessCurrent(canonicalRoot, cached.witness)) {
+    if (cached && isWitnessCurrent(cached.witness)) {
         controlInputsCache.delete(canonicalRoot);
         controlInputsCache.set(canonicalRoot, cached);
-        return cached.inputs;
+        return { inputs: cached.inputs, controlSignature: cached.controlSignature };
     }
     controlInputsCache.delete(canonicalRoot);
 
@@ -152,6 +203,7 @@ async function observeControlInputs(canonicalRoot: string): Promise<ObservedCont
     const inputs = await observeControlInputsUncached(canonicalRoot, (directory) => {
         visitedDirectories.push(directory);
     });
+    const controlSignature = buildControlSignature(inputs);
     const witness = recordWitness(canonicalRoot, [
         '',
         ...INDEX_POLICY_CONTROL_FILE_NAMES,
@@ -161,13 +213,13 @@ async function observeControlInputs(canonicalRoot: string): Promise<ObservedCont
         ...inputs.additionalIgnoreFiles.map((file) => file.relativePath),
     ], observationStartedAtMs);
     if (witness) {
-        controlInputsCache.set(canonicalRoot, { witness, inputs });
+        controlInputsCache.set(canonicalRoot, { witness, inputs, controlSignature });
         for (const key of controlInputsCache.keys()) {
             if (controlInputsCache.size <= CONTROL_INPUTS_CACHE_ENTRIES) break;
             controlInputsCache.delete(key);
         }
     }
-    return inputs;
+    return { inputs, controlSignature };
 }
 
 async function observeControlInputsUncached(
@@ -206,11 +258,11 @@ export async function observeFileBasedIgnorePatterns(canonicalRoot: string): Pro
 }
 
 export async function computeIndexPolicyControlSignature(canonicalRoot: string): Promise<string> {
-    return buildControlSignature(await observeControlInputs(canonicalRoot));
+    return (await observeControlInputs(canonicalRoot)).controlSignature;
 }
 
 export async function observeIndexPolicyInputs(canonicalRoot: string): Promise<ObservedIndexPolicyInputs> {
-    const inputs = await observeControlInputs(canonicalRoot);
+    const { inputs, controlSignature } = await observeControlInputs(canonicalRoot);
     const profileContent = inputs.files.find((file) => file.name === SATORI_REPO_CONFIG_FILENAME)?.content ?? null;
     const profileConfig = profileContent === null
         ? { profile: 'default' as const }
@@ -222,6 +274,6 @@ export async function observeIndexPolicyInputs(canonicalRoot: string): Promise<O
     return {
         profileConfig,
         fileBasedIgnorePatterns: [...inputs.fileBasedIgnorePatterns],
-        controlSignature: buildControlSignature(inputs),
+        controlSignature,
     };
 }

@@ -703,24 +703,102 @@ export async function runSearchExecution(
         };
         searchDiagnostics.semanticExpansionAttempted ||= shouldExpand;
         searchDiagnostics.semanticExpansionReason = semanticExpansion.reason;
+        const definitionMetadataEnabled = host.definitionMetadata && allowsDefinitionDiscovery({
+            enabled: flags.definition_discovery === true,
+            queryPlan: input.queryPlan,
+            answerFocus: input.answerFocus,
+            scope: input.scope,
+            hasPathConstraint: input.parsedOperators.path.length > 0 || input.requestedSubdirectory != null,
+            hasMustConstraint: input.parsedOperators.must.length > 0,
+        });
+        const { symbolMetadataSearch } = host;
+        const shouldRunSymbolMetadata = Boolean(
+            (flags.symbol_metadata_bm25 || definitionMetadataEnabled)
+            && symbolMetadataSearch
+            && !publicationOnlyStaleRead
+            && input.scope !== "docs"
+            && (input.queryPlan.route.kind === "conceptual"
+                || input.queryPlan.route.kind === "mixed"
+                || definitionMetadataEnabled)
+            && !input.queryPlan.testSeeking
+            && !input.queryPlan.documentationSeeking
+            && !input.queryPlan.referenceSeeking
+            && input.parsedOperators.must.length === 0
+            && input.parsedOperators.path.length === 0
+            && input.requestedSubdirectory == null,
+        );
+
         const passDescriptors: Array<{ id: SearchPassId; query: string }> = [primaryDescriptor];
         const passSettled = [...primarySettled];
+        let prefetchedTrackedLexical:
+            | Promise<Awaited<ReturnType<typeof runTrackedLexicalPass>>>
+            | undefined;
+        let prefetchedSymbolMetadata:
+            | Promise<Awaited<ReturnType<typeof runSymbolMetadataPasses>>>
+            | undefined;
         if (shouldExpand) {
             input.signal?.throwIfAborted();
             const expandedDescriptor = { id: "expanded" as const, query: expandedQuery };
             passDescriptors.push(expandedDescriptor);
-            passSettled.push(...await runSemanticSearchPasses({
-                host,
-                diagnostics: searchDiagnostics,
-                codebasePath: input.effectiveRoot,
-                retrievalMode: input.queryPlan.retrievalMode,
-                scorePolicyKind: input.queryPlan.scorePolicyKind,
-                compoundJoin: Boolean(flags.compound_join),
-                retrievalFilter: input.retrievalFilter,
-                candidateLimit,
-                passDescriptors: [expandedDescriptor],
-                signal: input.signal,
-            }));
+            // When primary already succeeded, all_semantic_passes_failed is
+            // impossible, so tracked-lexical and symbol-metadata passes can
+            // overlap with the expanded semantic pass without altering call
+            // counts on failure or fusion order.
+            if (primaryResult.status === "fulfilled") {
+                const expandedPromise = runSemanticSearchPasses({
+                    host,
+                    diagnostics: searchDiagnostics,
+                    codebasePath: input.effectiveRoot,
+                    retrievalMode: input.queryPlan.retrievalMode,
+                    scorePolicyKind: input.queryPlan.scorePolicyKind,
+                    compoundJoin: Boolean(flags.compound_join),
+                    retrievalFilter: input.retrievalFilter,
+                    candidateLimit,
+                    passDescriptors: [expandedDescriptor],
+                    signal: input.signal,
+                });
+                prefetchedTrackedLexical = !publicationOnlyStaleRead
+                    ? runTrackedLexicalPass({
+                        host,
+                        effectiveRoot: input.effectiveRoot,
+                        parsedOperators: input.parsedOperators,
+                        queryPlan: input.queryPlan,
+                        scope: input.scope,
+                        limit: candidateLimit,
+                        exactRegistryFallback: input.exactRegistryFallbackForTrackedLexical,
+                        signal: input.signal,
+                    })
+                    : undefined;
+                prefetchedSymbolMetadata = shouldRunSymbolMetadata
+                    ? runSymbolMetadataPasses({
+                        host,
+                        signal: input.signal,
+                        ...(flags.definition_alt_terms && callerAltTerms.length > 0
+                            ? { altQuery: callerAltTerms.join(" ") }
+                            : {}),
+                    })
+                    : undefined;
+                const [expandedSettled] = await Promise.allSettled([
+                    expandedPromise,
+                    ...(prefetchedTrackedLexical ? [prefetchedTrackedLexical] : []),
+                    ...(prefetchedSymbolMetadata ? [prefetchedSymbolMetadata] : []),
+                ]);
+                if (expandedSettled.status === "rejected") throw expandedSettled.reason;
+                passSettled.push(...expandedSettled.value);
+            } else {
+                passSettled.push(...await runSemanticSearchPasses({
+                    host,
+                    diagnostics: searchDiagnostics,
+                    codebasePath: input.effectiveRoot,
+                    retrievalMode: input.queryPlan.retrievalMode,
+                    scorePolicyKind: input.queryPlan.scorePolicyKind,
+                    compoundJoin: Boolean(flags.compound_join),
+                    retrievalFilter: input.retrievalFilter,
+                    candidateLimit,
+                    passDescriptors: [expandedDescriptor],
+                    signal: input.signal,
+                }));
+            }
             input.signal?.throwIfAborted();
         }
 
@@ -870,18 +948,20 @@ export async function runSearchExecution(
         }
 
         input.signal?.throwIfAborted();
-        const trackedLexical = !publicationOnlyStaleRead
-            ? await runTrackedLexicalPass({
-                host,
-                effectiveRoot: input.effectiveRoot,
-                parsedOperators: input.parsedOperators,
-                queryPlan: input.queryPlan,
-                scope: input.scope,
-                limit: candidateLimit,
-                exactRegistryFallback: input.exactRegistryFallbackForTrackedLexical,
-                signal: input.signal,
-            })
-            : { results: [], debug: undefined };
+        const trackedLexical = prefetchedTrackedLexical
+            ? await prefetchedTrackedLexical
+            : !publicationOnlyStaleRead
+                ? await runTrackedLexicalPass({
+                    host,
+                    effectiveRoot: input.effectiveRoot,
+                    parsedOperators: input.parsedOperators,
+                    queryPlan: input.queryPlan,
+                    scope: input.scope,
+                    limit: candidateLimit,
+                    exactRegistryFallback: input.exactRegistryFallbackForTrackedLexical,
+                    signal: input.signal,
+                })
+                : { results: [], debug: undefined };
         input.signal?.throwIfAborted();
         trackedLexicalDebug = trackedLexical.debug;
         if (trackedLexical.results.length > 0) {
@@ -1073,28 +1153,16 @@ export async function runSearchExecution(
             mustConstraintRetrievalOutcome = mustLane.outcome;
         }
 
-        const definitionMetadataEnabled = host.definitionMetadata && allowsDefinitionDiscovery({
-            enabled: flags.definition_discovery === true,
-            queryPlan: input.queryPlan,
-            answerFocus: input.answerFocus,
-            scope: input.scope,
-            hasPathConstraint: input.parsedOperators.path.length > 0 || input.requestedSubdirectory != null,
-            hasMustConstraint: input.parsedOperators.must.length > 0,
-        });
-        const { symbolMetadataSearch } = host;
-        if ((flags.symbol_metadata_bm25 || definitionMetadataEnabled) && symbolMetadataSearch
-            && !publicationOnlyStaleRead && input.scope !== "docs"
-            && (input.queryPlan.route.kind === "conceptual" || input.queryPlan.route.kind === "mixed" || definitionMetadataEnabled)
-            && !input.queryPlan.testSeeking && !input.queryPlan.documentationSeeking
-            && !input.queryPlan.referenceSeeking && input.parsedOperators.must.length === 0
-            && input.parsedOperators.path.length === 0 && input.requestedSubdirectory == null) {
-            const symbolMetadata = await runSymbolMetadataPasses({
-                host,
-                signal: input.signal,
-                ...(flags.definition_alt_terms && callerAltTerms.length > 0
-                    ? { altQuery: callerAltTerms.join(" ") }
-                    : {}),
-            });
+        if (shouldRunSymbolMetadata) {
+            const symbolMetadata = prefetchedSymbolMetadata
+                ? await prefetchedSymbolMetadata
+                : await runSymbolMetadataPasses({
+                    host,
+                    signal: input.signal,
+                    ...(flags.definition_alt_terms && callerAltTerms.length > 0
+                        ? { altQuery: callerAltTerms.join(" ") }
+                        : {}),
+                });
             const metadataResults = symbolMetadata.metadataResults;
             if (candidateSurvival) {
                 appendSearchCandidatePass(candidateSurvival, metadataResults,

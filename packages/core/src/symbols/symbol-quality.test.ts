@@ -2,10 +2,12 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
     computeSymbolQualitySummary,
+    computeSymbolQualitySummaryFromRegistry,
     formatSymbolQualityMarker,
     isLanguageSymbolEligible,
     unknownSymbolQualitySummary,
 } from './symbol-quality';
+import type { SymbolRegistry } from './registry';
 
 test('typescript is symbol-eligible; markdown/json-style search_only are not', () => {
     assert.equal(isLanguageSymbolEligible('typescript'), true);
@@ -222,4 +224,30 @@ test('missing and unverified publication evidence keeps unknown coverage', () =>
             completeFiles: 0, recoveredFiles: 0, searchOnlyFiles: 0, unknownFiles: 0, reasons: [],
         });
     }
+});
+
+test('computeSymbolQualitySummaryFromRegistry memoizes immutable registries while isolating caller mutations', () => {
+    const registry = {
+        manifest: {
+            files: [
+                { path: 'a.ts', language: 'typescript', structuralStatus: 'complete' },
+                { path: 'b.ts', language: 'typescript', structuralStatus: 'complete' },
+            ],
+        },
+        symbols: [
+            { file: 'a.ts', kind: 'file' },
+            { file: 'a.ts', kind: 'function' },
+            { file: 'b.ts', kind: 'file' },
+        ],
+    } as unknown as SymbolRegistry;
+    const first = computeSymbolQualitySummaryFromRegistry(registry);
+    assert.equal(first.status, 'mixed');
+    // Caller mutation must not corrupt cached summary.
+    first.structuralAnalysis.completeFiles = 999;
+    const second = computeSymbolQualitySummaryFromRegistry(registry);
+    assert.equal(second.structuralAnalysis.completeFiles, 2);
+    // Extending symbols invalidates the cached summary.
+    (registry.symbols as Array<{ file: string; kind: string }>).push({ file: 'b.ts', kind: 'function' });
+    const third = computeSymbolQualitySummaryFromRegistry(registry);
+    assert.equal(third.status, 'symbol_rich');
 });

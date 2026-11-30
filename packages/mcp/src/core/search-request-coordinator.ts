@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { readCurrentSourceEvidence } from "./current-source-symbols.js";
 import { supplementSearchFileSymbols } from "./search-file-symbol-supplement.js";
 import { retrieveSymbolMetadataBm25Candidates } from "./search-symbol-metadata-bm25.js";
 import { resolveSearchFlags } from './search-flags.js';
@@ -1819,6 +1820,19 @@ export class SearchRequestCoordinator {
                 const rerankProjectionRequestCache = createSearchRerankProjectionRequestCache(
                     this.verifiedRerankSourceCache,
                 );
+                const readCachedSourceEvidence: typeof readCurrentSourceEvidence = async (
+                    codebaseRoot,
+                    relativeFile,
+                    options,
+                ) => {
+                    options?.signal?.throwIfAborted();
+                    if (options?.maxBytes !== undefined || options?.onBytesRead !== undefined) {
+                        return readCurrentSourceEvidence(codebaseRoot, relativeFile, options);
+                    }
+                    const loaded = await rerankProjectionRequestCache.readSource(codebaseRoot, relativeFile);
+                    options?.signal?.throwIfAborted();
+                    return loaded?.evidence;
+                };
                 const retrievalFilter = searchSymbolRegistry
                     ? buildSearchRetrievalScope({
                         files: searchSymbolRegistry.manifest.files,
@@ -1870,6 +1884,7 @@ export class SearchRequestCoordinator {
                             query,
                             codebaseRoot: effectiveRoot,
                             accepts: vocabularyFilter,
+                            readSourceEvidence: readCachedSourceEvidence,
                             ...(signal ? { signal } : {}),
                         });
                     },
@@ -1922,6 +1937,7 @@ export class SearchRequestCoordinator {
                             registry: searchSymbolRegistry,
                             codebaseRoot: effectiveRoot,
                             acceptsFile,
+                            readSourceEvidence: readCachedSourceEvidence,
                             ...(signal ? { signal } : {}),
                             ...(adjacency ? {
                                 preparedStructuralRelationships: {

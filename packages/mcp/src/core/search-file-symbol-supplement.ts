@@ -12,10 +12,56 @@ const MAX_GRAPH_EDGES_EXAMINED = 24;
 const MAX_GRAPH_FILES_READ = 8;
 const MAX_GRAPH_BYTES_READ = 512 * 1024;
 
+function stemNormalizedTerm(term: string): string {
+    const len = term.length;
+    if (len >= 3 && term.endsWith("ing")) return term.slice(0, len - 3);
+    if (len >= 2 && term.endsWith("ed")) return term.slice(0, len - 2);
+    if (len >= 1 && term.endsWith("s")) return term.slice(0, len - 1);
+    return term;
+}
+
 function normalizedTerms(value: string): Set<string> {
-    return new Set((value + " " + value.replace(/([a-z0-9])([A-Z])/g, "$1 $2")).toLowerCase()
-        .split(/[^a-z0-9]+/).filter(Boolean)
-        .map((term) => term.replace(/(?:ing|ed|s)$/, "")));
+    const out = new Set<string>();
+    const len = value.length;
+    let i = 0;
+    while (i < len) {
+        while (i < len) {
+            const c = value.charCodeAt(i);
+            if ((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)) break;
+            i += 1;
+        }
+        if (i >= len) break;
+        const start = i;
+        let hasCamelSplit = false;
+        let prevLowerOrDigit = false;
+        while (i < len) {
+            const c = value.charCodeAt(i);
+            const isLowerOrDigit = (c >= 97 && c <= 122) || (c >= 48 && c <= 57);
+            const isUpper = c >= 65 && c <= 90;
+            if (!isLowerOrDigit && !isUpper) break;
+            if (prevLowerOrDigit && isUpper) hasCamelSplit = true;
+            prevLowerOrDigit = isLowerOrDigit;
+            i += 1;
+        }
+        const whole = value.slice(start, i).toLowerCase();
+        out.add(stemNormalizedTerm(whole));
+        if (!hasCamelSplit) continue;
+        // Also emit camelCase sub-tokens matching `value.replace(/([a-z0-9])([A-Z])/g, "$1 $2")`.
+        let segStart = start;
+        for (let j = start + 1; j < i; j += 1) {
+            const prev = value.charCodeAt(j - 1);
+            const cur = value.charCodeAt(j);
+            const prevLD = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+            if (prevLD && cur >= 65 && cur <= 90) {
+                out.add(stemNormalizedTerm(whole.slice(segStart - start, j - start)));
+                segStart = j;
+            }
+        }
+        if (segStart < i) {
+            out.add(stemNormalizedTerm(whole.slice(segStart - start)));
+        }
+    }
+    return out;
 }
 
 function pathContextScore(file: string, queryTerms: Set<string>): number {
@@ -159,11 +205,15 @@ export async function supplementSearchFileSymbols(input: {
         .sort((a, b) => b.context - a.context || b.matches - a.matches || a.rank - b.rank)
         .slice(0, MAX_FILES).map(({ file }) => file);
     files.push(...declarationFiles.filter((file) => !files.includes(file)));
-    for (const file of files) {
-        input.signal?.throwIfAborted();
+    // Pre-verify and load the bounded candidate files (at most 6) concurrently,
+    // then iterate in exact original order so emitted symbols stay identical.
+    const acceptedFiles = files.filter((file) => {
         const manifestFile = manifestByPath.get(file);
-        if (!manifestFile) continue;
-        if (input.acceptsFile && !input.acceptsFile(file, manifestFile.language)) continue;
+        return Boolean(manifestFile && (!input.acceptsFile || input.acceptsFile(file, manifestFile.language)));
+    });
+    await Promise.all(acceptedFiles.map((file) => loadVerifiedFile(file)));
+    for (const file of acceptedFiles) {
+        input.signal?.throwIfAborted();
         const loaded = await loadVerifiedFile(file);
         if (!loaded) continue;
         const { evidence, lines } = loaded;

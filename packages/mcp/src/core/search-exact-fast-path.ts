@@ -1,3 +1,4 @@
+import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { perfSpan, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
 import {
     SEARCH_CHANGED_FIRST_MAX_CHANGED_FILES,
@@ -625,9 +626,9 @@ export async function runExactRegistryFastPath(
         limit: input.limit,
         disclosureLimit: input.disclosureLimit,
         includeResultIndex: input.includeResultIndex,
-        maxResponseBytes: input.debugMode === "full"
+        maxResponseBytes: (input.debugMode === "full"
             ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES,
+            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom(),
         freshnessDecision: input.freshnessDecision,
         freshnessSummary: input.freshnessSummary,
         proofDebugHint: input.proofDebugHint,

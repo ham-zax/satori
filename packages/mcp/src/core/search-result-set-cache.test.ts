@@ -1,3 +1,5 @@
+import { continueSearchTool } from "../tools/continue_search.js";
+import type { ToolContext } from "../tools/types.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { serializeCanonicalJson } from "./canonical-json.js";
@@ -1082,7 +1084,7 @@ function checkpointContinuationFixture() {
         },
         environment: {
             now: () => 30,
-            getCapabilities: () => ({ getMaxFrozenSearchResults: () => 100 }),
+            getCapabilities: () => ({ getMaxFrozenSearchResults: () => 100, getMaxSearchPageSize: () => 100 }),
         },
     } as unknown as SearchRequestCoordinatorCollaborators;
     const support = {
@@ -1197,4 +1199,25 @@ test("releasing a restored session scope removes dormant owners without touching
     assert.equal(restoredSecond.lookupOwnerBinding(secondHandle, 22).status, "hit");
     assert.equal(restoredPool.exportCheckpoint(22).entries.length, 1);
     assert.throws(() => restoredFirst.registerOwner({}), /released/);
+});
+
+test("cursor-only tool calls and legacy calls share actual continuation replay", async t => {
+    const fixture = checkpointContinuationFixture();
+    const session = new SearchContinuationCoordinator();
+    const owner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, session);
+    t.after(() => owner.releaseContinuationOwnership());
+    const { handle } = requireStored(session.store(owner, {
+        value: fixture.snapshot, nextOffset: 0, reservedReplayBytes: 32_000, nowMs: 0,
+    }));
+    const ctx = {
+        capabilities: { getMaxFrozenSearchResults: () => 100, getMaxSearchPageSize: () => 100 },
+        toolHandlers: { handleContinueSearch: (args: Record<string, unknown>) => owner.continueOwned(args) },
+    } as unknown as ToolContext;
+    const cursor = `${handle}:0`;
+    const first = await continueSearchTool.execute({ cursor }, ctx);
+    assert.equal(first.isError, undefined);
+    assert.equal(JSON.parse(first.content[0]!.text).continuation.cursor, `${handle}:1`);
+    assert.deepEqual(await continueSearchTool.execute({ handle, expectedOffset: 0 }, ctx), first);
+    const wrongPageSize = await continueSearchTool.execute({ cursor, limit: 2 }, ctx);
+    assert.equal(JSON.parse(wrongPageSize.content[0]!.text).code, "SEARCH_RESULT_SET_CONFLICT");
 });

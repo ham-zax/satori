@@ -85,6 +85,7 @@ test('call_graph description is capability-based and calibrates conservative CAL
     const callGraphTool = tools.find((tool) => tool.name === 'call_graph');
     assert.ok(callGraphTool);
 
+    assert.match(callGraphTool!.description, /^Use \{ file, symbolLabel \} directly as symbolRef, or pass a grouped result target/);
     assert.match(callGraphTool!.description, /canonical language capability/i);
     assert.match(callGraphTool!.description, /current Publication/i);
     assert.match(callGraphTool!.description, /heuristic/i);
@@ -147,9 +148,11 @@ test('search_codebase schema exposes scoped grouped/raw controls', () => {
     assert.ok(properties.resultMode);
     assert.ok(properties.groupBy);
     assert.ok(properties.rankingMode);
+    assert.equal(properties.reservation_policy, undefined);
+    assert.equal(properties.flags, undefined);
     assert.equal(properties.debug, undefined);
     assert.ok(properties.debugMode);
-    assert.ok(properties.debugCandidateLimit);
+    assert.equal(properties.debugCandidateLimit, undefined);
     assert.equal(properties.scope.default, 'runtime');
     assert.equal(properties.resultMode.default, 'grouped');
     assert.equal(properties.groupBy.default, 'symbol');
@@ -162,7 +165,6 @@ test('search_codebase schema exposes scoped grouped/raw controls', () => {
     assert.match(String(properties.limit.description), /raw mode: maximum returned chunk count/i);
     assert.match(String(properties.disclosureLimit.description), /limit=100 and disclosureLimit=20 returns up to 20 initially and freezes up to 100 total/i);
     assert.deepEqual(properties.debugMode.enum, ['summary', 'ranking', 'freshness', 'full']);
-    assert.equal(properties.debugCandidateLimit.maximum, 160);
     assert.equal(Object.prototype.hasOwnProperty.call(properties, 'useReranker'), false);
 
     const required = searchTool!.inputSchema.required as string[];
@@ -170,19 +172,43 @@ test('search_codebase schema exposes scoped grouped/raw controls', () => {
     assert.ok(required.includes('query'));
 });
 
-test('continue_search schema requires an idempotent cursor offset and bounds its optional page limit', () => {
+test('read_file advertises shallow typed symbol requests', () => {
+    const schema = getMcpToolList(buildContext()).find((tool) => tool.name === 'read_file')!.inputSchema;
+    const fields = (schema.properties!.open_symbol as SchemaProperty).properties as Record<string, SchemaProperty>;
+    assert.deepEqual(fields.contractVersion.enum, [2]);
+    for (const field of [fields.symbolId, fields.symbolLabel]) {
+        assert.equal(field.type, 'string');
+        assert.equal(field.minLength, 1);
+        assert.equal(field.maxLength, 512);
+    }
+    assert.equal(fields.startLine.type, 'integer');
+    assert.equal(fields.endLine.minimum, 1);
+    const context = fields.context.properties as Record<string, SchemaProperty>;
+    assert.deepEqual(context.preset.enum, ['definition', 'implementation', 'call_context']);
+    assert.equal(context.query.type, 'string');
+    assert.equal(context.include.type, 'object');
+    assert.equal(context.budgets.type, 'object');
+    const continuation = fields.continuation.properties as Record<string, SchemaProperty>;
+    assert.deepEqual(continuation.kind.enum, ['source_range', 'caller_page', 'callee_page']);
+    assert.deepEqual(Object.values(continuation).map((field) => field.type),
+        ['string', 'string', 'integer', 'integer', 'string', 'integer']);
+    assert.equal(fields.continuation.anyOf, undefined);
+});
+
+test('continue_search advertises an opaque cursor and bounded legacy controls', () => {
     const tools = getMcpToolList(buildContext());
     const continueTool = tools.find((tool) => tool.name === 'continue_search');
     assert.ok(continueTool);
 
     const properties = continueTool!.inputSchema.properties as Record<string, SchemaProperty>;
-    assert.deepEqual(Object.keys(properties), ['handle', 'expectedOffset', 'limit']);
+    assert.deepEqual(Object.keys(properties), ['cursor', 'handle', 'expectedOffset', 'limit']);
+    assert.equal(properties.cursor.type, 'string');
+    assert.equal(properties.handle.type, 'string');
     assert.equal(properties.expectedOffset.minimum, 0);
     assert.equal(properties.expectedOffset.maximum, 200);
     assert.equal(properties.limit.maximum, 200);
 
-    const required = continueTool!.inputSchema.required as string[];
-    assert.deepEqual(required, ['handle', 'expectedOffset']);
+    assert.deepEqual(continueTool!.inputSchema.required ?? [], []);
 });
 
 test('read_file schema includes optional start_line and end_line parameters', () => {
@@ -340,4 +366,22 @@ test("tool advertisements are cached by capability and profile while CodeMode di
     assert.match(compactList.find(({ name }) => name === "run_script")!.description, /tools\.trace_path\(/);
     assert.doesNotMatch(fullList.find(({ name }) => name === "run_script")!.description, /tools\.trace_path\(/);
     assert.equal(getMcpToolList(disabled).some((tool) => tool.name === "run_script"), false);
+});
+
+test("advertised catalog avoids unsupported integer-bound and const keywords across profiles", () => {
+    const visit = (value: unknown): void => {
+        if (value === null || typeof value !== "object") return;
+        if (Array.isArray(value)) {
+            value.forEach(visit);
+            return;
+        }
+        const schema = value as Record<string, unknown>;
+        assert.equal(schema.const, undefined);
+        assert.notEqual(schema.exclusiveMinimum, 0);
+        Object.values(schema).forEach(visit);
+    };
+    for (const mode of [{ enabled: true, compact: false }, { enabled: true, compact: true }, { enabled: false, compact: false }]) {
+        const ctx = { ...buildContext(), codeMode: mode } as ToolContext;
+        for (const tool of getMcpToolList(ctx)) visit(tool.inputSchema);
+    }
 });

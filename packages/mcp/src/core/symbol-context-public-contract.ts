@@ -141,6 +141,25 @@ export const directSpanOpenRequestSchema = z.object({
 
 const symbolIdentityFieldSchema = z.string().trim().min(1).max(512);
 
+// The wire description is shallow. Runtime validation below owns mode-specific
+// requirements and the stable diagnostic paths.
+export const openSymbolAdvertisedSchema = z.strictObject({
+    contractVersion: z.literal(SYMBOL_CONTEXT_FORMAT_VERSION).optional(),
+    symbolId: symbolIdentityFieldSchema.optional(),
+    symbolLabel: symbolIdentityFieldSchema.optional(),
+    context: symbolContextRequestSchema.optional(),
+    continuation: z.strictObject({
+        kind: z.enum(["source_range", "caller_page", "callee_page"]),
+        fingerprint: boundedFingerprintSchema,
+        startLine: sourceContinuationSchema.shape.startLine.optional(),
+        endLine: sourceContinuationSchema.shape.endLine.optional(),
+        cursor: boundedCursorSchema.optional(),
+        pageSize: relationshipContinuationSchema.shape.pageSize,
+    }).optional(),
+    startLine: directSpanOpenRequestSchema.shape.startLine.optional(),
+    endLine: directSpanOpenRequestSchema.shape.endLine.optional(),
+});
+
 export function hasExactSymbolMarker(value: unknown): boolean {
     if (value === null || typeof value !== "object" || Array.isArray(value)) {
         return false;

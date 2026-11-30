@@ -46,6 +46,7 @@ import {
     SYMBOL_CONTEXT_LIMITS,
     composePublicSymbolContextEnvelope,
     exactSymbolOpenRequestSchema,
+    openSymbolAdvertisedSchema,
     openSymbolRequestSchema,
     resolveSymbolContextOperation,
     type ExactSymbolOpenRequest,
@@ -56,6 +57,8 @@ import {
     renderOrdinaryRangeText,
     renderSymbolContextText,
 } from "../core/symbol-context-text-renderer.js";
+
+const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts using {contractVersion:2, symbolId}; context defaults to {preset:definition}. Explicit context and continuation are mutually exclusive. Direct spans use one-based inclusive startLine/endLine.";
 
 export const readFileInputSchema = z.object({
     path: absoluteFilesystemPathSchema(
@@ -69,7 +72,7 @@ export const readFileInputSchema = z.object({
     mode: z.enum(["plain", "annotated"]).optional().describe("Output mode. Defaults to plain, including exact-symbol requests."),
     format: z.enum(["json", "text"]).optional().describe("Response format. Defaults to json; text renders compact line-numbered source and metadata in a single text block."),
     presentation: z.enum(["compact", "full"]).optional().describe("Ordinary-read presentation. Omit or use full for raw multiline source; use compact to wrap an ordinary read in a one-line JSON envelope."),
-    open_symbol: openSymbolRequestSchema.optional().describe("Read bounded symbol source with continuation-aware excerpts using {contractVersion:2, symbolId}; context defaults to {preset:definition}. Explicit context and continuation are mutually exclusive. Direct spans use one-based inclusive startLine/endLine.")
+    open_symbol: openSymbolRequestSchema.optional().describe(openSymbolDescription)
 }).strict().superRefine((input, ctx) => {
     if (input.start_line !== undefined && input.end_line !== undefined && input.start_line > input.end_line) {
         ctx.addIssue({
@@ -632,6 +635,10 @@ export const readFileTool: McpTool = {
     description: () =>
         "Read exact source within a current Satori Publication (prefer canonical read_file requests from search_codebase). open_symbol / symbol_context returns bounded symbol source with continuation-aware excerpts and relationships. Explicit start_line/end_line reads return the exact requested source range; presentation=\"full\" returns raw multiline source. Restricted to published files plus searchable, non-ignored git-changed/untracked files.",
     inputSchemaZod: () => readFileInputSchema,
+    advertisedInputSchemaZod: () => z.strictObject({
+        ...readFileInputSchema.shape,
+        open_symbol: openSymbolAdvertisedSchema.optional().describe(openSymbolDescription),
+    }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = readFileInputSchema.safeParse(args || {});
         if (!parsed.success) {

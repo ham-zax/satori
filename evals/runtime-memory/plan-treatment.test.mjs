@@ -15,16 +15,22 @@ function trial(pair, { candidate = false, cpus = 8 } = {}) {
   const plan = { encoderSessions: candidate ? 1 : 4, intraOpThreads: candidate ? Math.min(4, cpus) : 2, ...model };
   return {
     pair, scenario: 'three', workloadDigest: 'fixture',
+    host: { platform: 'linux', architecture: 'x64', kernel: 'kernel', node: 'version', cpu: 'cpu', availableParallelism: cpus },
+    engineHistory: [{ pid: 100, epoch: 1, bootId: 'boot', processStartTime: '123' }],
     inferencePlans: [plan], planReceipt: { rows: [{ ...plan, enginePid: 100, workerPid: 200, sequence: 1 }] },
     samples: [{ processes: [{ pid: 100, startTime: '123', bootId: 'boot', role: 'engine', affinityCpuCount: cpus }] }],
-    concurrentWaves: [{ id: 'wave-1', elapsedMs: 100, requests: [{ ...request }, { ...request }, { ...request }] }],
+    concurrentWaves: [{ id: 'wave-1', elapsedMs: 100, requests: ['a', 'b', 'c'].map(caseId => ({ caseId, ...request })) }],
   };
 }
 function pairSet(cpus = 8) {
   return {
     baseline: [1, 2, 3].map(pair => trial(pair, { cpus })),
     candidate: [1, 2, 3].map(pair => trial(pair, { candidate: true, cpus })),
-    registration: { workloadDigest: 'fixture', concurrentWaves: 1, inferencePlanTreatment: structuredClone(treatment) },
+    registration: {
+      workloadDigest: 'fixture', concurrentWaves: 1,
+      workload: { concurrency: [{ id: 'wave-1', cases: ['a', 'b', 'c'] }] },
+      inferencePlanTreatment: structuredClone(treatment),
+    },
   };
 }
 
@@ -70,6 +76,7 @@ test('candidate sessions and threads must match every attested initialization, i
   }
   const wake = pairSet(2);
   const badWake = { ...wake.candidate[0].planReceipt.rows[0], enginePid: 101, workerPid: 201, intraOpThreads: 4 };
+  wake.candidate[0].engineHistory.push({ pid: 101, epoch: 2, bootId: 'boot', processStartTime: '124' });
   wake.candidate[0].planReceipt.rows.push(badWake);
   wake.candidate[0].samples.push({ processes: [{ pid: 101, startTime: '124', bootId: 'boot', role: 'engine', affinityCpuCount: 2 }] });
   assert.equal(compareConcurrency(wake).passed, false);
@@ -94,8 +101,9 @@ test('wake samples captured before engine discovery need the same attested proce
   const candidate = input.candidate[0];
   const process = candidate.samples[0].processes[0];
   process.role = 'other';
+  candidate.engineHistory = [];
   assert.equal(compareConcurrency(input).passed, false);
-  candidate.engineHistory = [{ pid: process.pid, bootId: process.bootId, processStartTime: process.startTime }];
+  candidate.engineHistory = [{ pid: process.pid, epoch: 1, bootId: process.bootId, processStartTime: process.startTime }];
   assert.equal(compareConcurrency(input).passed, true);
   candidate.engineHistory[0].processStartTime = '124';
   assert.equal(compareConcurrency(input).passed, false);

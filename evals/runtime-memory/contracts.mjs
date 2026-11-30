@@ -108,12 +108,15 @@ export function assessDeclaredCandidatePlans(trial, declaration) {
     // Bind those samples to the broker's attested PID, boot ID and start time.
     const engine = enginesByPid.get(row.enginePid);
     const observed = (trial.samples ?? []).flatMap(sample => sample.processes ?? [])
-      .filter(process => process.pid === row.enginePid && engine
-        && (process.role === 'engine' || process.role === 'other')
-        && engine.bootId === process.bootId && engine.processStartTime === process.startTime);
+      .filter(process => process.pid === row.enginePid && engine && (
+        process.role === 'engine'
+        || (process.role === 'other'
+          && engine.bootId === process.bootId && engine.processStartTime === process.startTime)
+      ));
     const cpuCounts = new Set(observed.map(process => process.affinityCpuCount));
     if (!observed.length || cpuCounts.size !== 1
-        || observed.some(process => typeof process.bootId !== 'string' || !process.bootId
+        || observed.some(process => process.bootId !== engine.bootId || process.startTime !== engine.processStartTime
+          || typeof process.bootId !== 'string' || !process.bootId
           || typeof process.startTime !== 'string' || !/^\d+$/.test(process.startTime)
           || !positiveInteger(process.affinityCpuCount))) {
       failures.push({ code: 'unattested_candidate_engine_affinity', enginePid: row.enginePid });

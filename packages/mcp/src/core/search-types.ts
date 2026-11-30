@@ -98,8 +98,45 @@ export interface SearchWarningDetail {
     action?: string;
 }
 
+/** Exact source occurrence, independently observed in an admitted path. Byte offsets are zero-based, end exclusive. */
+export interface SearchLiteralEvidence {
+    matchClass: "full_phrase";
+    matchedText: string;
+    startByte: number;
+    endByte: number;
+    sourceHash: string;
+    sourceAuthority: "publication_hash_matched" | "current_source_text";
+    contextTruncated: boolean;
+}
+
+export interface SearchLiteralCoverage {
+    status: "complete" | "partial";
+    inspectionStatus: "complete" | "partial";
+    scope: "published_paths";
+    semantics: "case_sensitive_utf8_substring";
+    publicationId: string;
+    requestKind: "quoted" | "diagnostic";
+    phrasesTruncated: boolean;
+    eligibleFiles: number | null;
+    inspectedFiles: number;
+    skippedFiles: number | null;
+    bytesBudgeted: number;
+    cappedByFiles: boolean;
+    cappedByBytes: boolean;
+    cappedByOccurrences: boolean;
+    invalidatedFiles: number;
+    /** Some oversized contexts could not prove content filters. */
+    unverifiedFilterOccurrences: number;
+    matchedOccurrences: number;
+    returnedOccurrences: number;
+    omittedOccurrences: number;
+    resultsTruncated: boolean;
+    unavailableReason?: string;
+}
+
 export interface SearchChunkResult {
     kind: "chunk";
+    literalEvidence?: SearchLiteralEvidence;
     file: string;
     span: SearchSpan;
     language: string;
@@ -201,6 +238,7 @@ export interface SearchGroupedDebugV2 {
 }
 
 export interface SearchGroupedResultV2 {
+    literalEvidence?: SearchLiteralEvidence;
     registryBuiltAt?: string | null;
     indexedAt?: string | null;
     stalenessBucket?: StalenessBucket;
@@ -758,6 +796,7 @@ export type SearchMustCoverage = Readonly<{
 }>;
 
 export interface SearchResponseHints extends Record<string, unknown> {
+    literalCoverage?: SearchLiteralCoverage;
     version?: 1;
     mustConstraint?: SearchMustConstraintHint;
     mustCoverage?: SearchMustCoverage;

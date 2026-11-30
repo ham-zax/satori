@@ -694,6 +694,10 @@ export class ToolHandlers {
                     this.context.getPublicationSourceCheckpoint?.(publication)?.fileHashes
                         .some(([publishedFile, publishedHash]) => file === publishedFile && hash === publishedHash) === true
                 ),
+                getPublicationSourceHashes: (publication) => {
+                    const checkpoint = this.context.getPublicationSourceCheckpoint?.(publication);
+                    return checkpoint ? new Map(checkpoint.fileHashes) : null;
+                },
                 loadPreparedNavigationManifest: (preparedRead, operations) => (
                     this.loadPreparedNavigationManifest(preparedRead, operations)
                 ),
@@ -2075,8 +2079,8 @@ export class ToolHandlers {
         return this.manageIndexingHandlers.startAutomaticReindex(codebasePath);
     }
 
-    public async handleSearchCode(args: ToolArgs, signal?: AbortSignal): Promise<SearchToolTextResponse> {
-        return this.searchRequestCoordinator.attempt(args, 0, signal);
+    public async handleSearchCode(args: ToolArgs, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy): Promise<SearchToolTextResponse> {
+        return this.searchRequestCoordinator.attempt(args, 0, signal, workspacePolicy);
     }
 
     public async handleContinueSearch(args: ToolArgs, signal?: AbortSignal) {

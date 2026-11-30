@@ -202,6 +202,46 @@ fn a_new_frontend_can_attach_and_wait_without_waking_the_sleeping_engine() {
 }
 
 #[test]
+fn closing_an_unready_frontend_during_restore_unblocks_its_ready_peer() {
+    let harness = Harness::new("hold-new-session-on-wake");
+    let mut original = harness.connect();
+    original.ping(1);
+    assert_eq!(harness.diagnostic("request-park").unwrap()["accepted"], true);
+    harness.wait_status(|status| status["phase"] == "sleeping");
+
+    let attached = harness.connect();
+    original.send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    harness.wait_status(|status| {
+        let sessions = status["sessions"].as_array().unwrap();
+        status["phase"] == "restoring" && sessions.len() == 2
+            && sessions.iter().any(|session| session["ready"] == true && session["clientPending"] == 1)
+            && sessions.iter().any(|session| session["ready"] == false)
+    });
+
+    drop(attached);
+    let remaining = harness.wait_status(|status| status["sessions"].as_array().unwrap().len() == 1);
+    assert_eq!(remaining["phase"], "active", "the surviving session is ready");
+    let response = original.receive();
+    assert_eq!(response["id"], 2);
+    assert_eq!(response["result"], json!({}));
+    original.ping(3);
+}
+
+#[test]
+fn shutdown_accepts_an_outstanding_checkpoint_acknowledgement() {
+    let mut harness = Harness::new("restore-ack-on-shutdown");
+    let mut front = harness.connect();
+    front.ping(1);
+    assert_eq!(harness.diagnostic("request-park").unwrap()["accepted"], true);
+    harness.wait_status(|status| status["phase"] == "sleeping");
+
+    front.send(json!({"jsonrpc": "2.0", "id": 2, "method": "ping"}));
+    harness.wait_status(|status| status["phase"] == "restoring" && status["sessions"][0]["ready"] == true);
+    assert_eq!(harness.diagnostic("shutdown").unwrap()["accepted"], true);
+    harness.wait_for_clean_broker_exit();
+}
+
+#[test]
 fn failed_engine_spawn_on_frontend_work_is_a_broker_failure() {
     let mut harness = Harness::new("missing-executable-on-wake");
     let mut front = harness.connect();

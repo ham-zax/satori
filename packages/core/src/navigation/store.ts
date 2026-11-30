@@ -646,17 +646,17 @@ export class JsonNavigationStore {
     }
 
     public async drainPendingSnapshotWrites(): Promise<void> {
-        for (const key of [...this.loadedSnapshots.keys()]) {
-            this.clearLoadedSnapshot(key);
-        }
-        for (const key of [...this.coldSnapshotBuilds.keys()]) {
-            this.clearColdSnapshotBuild(key);
-        }
         while (this.snapshotReadFlights.size > 0 || this.pendingSnapshotWrites.size > 0) {
             await Promise.allSettled([
                 ...this.snapshotReadFlights.values(),
                 ...this.pendingSnapshotWrites,
             ]);
+        }
+        for (const key of [...this.loadedSnapshots.keys()]) {
+            this.clearLoadedSnapshot(key);
+        }
+        for (const key of [...this.coldSnapshotBuilds.keys()]) {
+            this.clearColdSnapshotBuild(key);
         }
     }
 
@@ -667,6 +667,8 @@ export class JsonNavigationStore {
      */
     public prefetchSnapshot(input: NavigationStoreInput): void {
         if (!this.persistentSnapshots) return;
+        // Prefetch is optional and shares the store-wide handoff budget.
+        if (this.snapshotReadFlights.size + this.loadedSnapshots.size >= MAX_SNAPSHOT_HANDOFF_ENTRIES) return;
         const key = registryIdentity(input);
         if (this.registries.hasRetained(input.normalizedRootPath, key)) return;
         void this.loadSnapshotForPublication(input);

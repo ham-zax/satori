@@ -4,7 +4,7 @@
  */
 import type { StructuralReason } from '../language-analysis/types';
 import { getLanguageCapabilityDeclaration } from '../languages/capabilities';
-import type { SymbolKind, SymbolRecord, SymbolRegistryManifestFile } from './contracts';
+import type { SymbolRegistryManifestFile } from './contracts';
 import type { SymbolRegistry } from './registry';
 import type { ReadSymbolRegistrySidecarResult } from './sidecar';
 
@@ -276,49 +276,8 @@ export function computeSymbolQualitySummary(input: {
     };
 }
 
-type CachedRegistryQualitySummary = {
-    files: readonly SymbolRegistryManifestFile[];
-    filesLength: number;
-    symbols: readonly SymbolRecord[];
-    symbolsLength: number;
-    summary: SymbolQualitySummary;
-};
-
-const symbolQualitySummaryByRegistry = new WeakMap<SymbolRegistry, CachedRegistryQualitySummary>();
-
 export function computeSymbolQualitySummaryFromRegistry(registry: SymbolRegistry): SymbolQualitySummary {
-    const files = registry.manifest.files;
-    const symbols = registry.symbols;
-    const cached = symbolQualitySummaryByRegistry.get(registry);
-    if (
-        cached
-        && cached.files === files
-        && cached.filesLength === files.length
-        && cached.symbols === symbols
-        && cached.symbolsLength === symbols.length
-    ) {
-        return structuredClone(cached.summary);
-    }
-    const summary = computeSymbolQualitySummary({
-        files: files.map((file: SymbolRegistryManifestFile) => ({
-            path: file.path,
-            language: file.language,
-            structuralStatus: file.structuralStatus,
-            structuralReason: file.structuralReason,
-        })),
-        symbols: symbols.map((symbol: SymbolRecord) => ({
-            file: symbol.file,
-            kind: symbol.kind as SymbolKind | string,
-        })),
-    });
-    symbolQualitySummaryByRegistry.set(registry, {
-        files,
-        filesLength: files.length,
-        symbols,
-        symbolsLength: symbols.length,
-        summary,
-    });
-    return structuredClone(summary);
+    return computeSymbolQualitySummary({ files: registry.manifest.files, symbols: registry.symbols });
 }
 
 export function unknownSymbolQualitySummary(

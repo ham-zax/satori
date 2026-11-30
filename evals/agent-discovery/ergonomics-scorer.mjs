@@ -1287,6 +1287,9 @@ export function classifyTrajectoryTransitions(tools, { repoRoot, sessionCwd = nu
             // Only a provably identical explicit literal and a source-bearing
             // fixed-string result support a visible fallback omission. No token
             // overlap, implicit search scope, or completion-time inference.
+            // Published-path coverage reports aggregate counts. It cannot
+            // establish whether a file absent from the response was eligible.
+            if (payload.hints?.literalCoverage !== undefined) return "unknown";
             const literal = exactQuotedQuery(prior.input?.query ?? payload.query);
             const grep = fixedStringSearch(current);
             if (!literal || !grep || grep.literal !== literal || current.status === "error"

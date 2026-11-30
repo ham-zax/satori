@@ -1,35 +1,15 @@
-import { compareContractStrings, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
 import { buildGroupedSearchEnvelope, buildRawSearchEnvelope } from "./search-response-envelopes.js";
-import { literalCoverageForDelivery, type LiteralOccurrence, type LiteralScan } from "./search-literal-occurrences.js";
+import { literalCoverageForDelivery, type LiteralScan } from "./search-literal-occurrences.js";
 import type { SearchChunkResult, SearchGroupResult, SearchResponseEnvelope } from "./search-types.js";
 import type { SearchResponseCommonInput } from "./search-response-envelopes.js";
 import { WARNING_CODES } from "./warnings.js";
 
-function findPublishedEnclosingSymbol(registry: SymbolRegistry | undefined, hit: LiteralOccurrence): SymbolRecord | undefined {
-    if (!registry || hit.literalEvidence.sourceAuthority !== "publication_hash_matched") return undefined;
-    return [...(registry.symbolsByFile.get(hit.file) ?? [])]
-        .filter(symbol => (
-            symbol.kind !== "file"
-            && symbol.fileHash === hit.literalEvidence.sourceHash
-            && symbol.span.startLine <= hit.span.startLine
-            && hit.span.endLine <= symbol.span.endLine
-        ))
-        .sort((left, right) => (
-            (left.span.endLine - left.span.startLine) - (right.span.endLine - right.span.startLine)
-            || right.parentQualifiedNamePath.length - left.parentQualifiedNamePath.length
-            || compareContractStrings(left.symbolInstanceId, right.symbolInstanceId)
-        ))[0];
-}
-
 export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
     scan: LiteralScan;
-    registry?: SymbolRegistry;
     resultMode: "grouped" | "raw";
     includeResultIndex: boolean;
     maxResponseBytes: number;
 }): SearchResponseEnvelope {
-    // Only publication_hash_matched hits can carry a verified enclosing symbol.
-    // A dirty file never receives a stale registry symbol ID or graph hint.
     const build = (count: number): SearchResponseEnvelope => {
         const occurrences = input.scan.occurrences.slice(0, count);
         const common = {
@@ -42,7 +22,7 @@ export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
         let envelope: SearchResponseEnvelope;
         if (input.resultMode === "grouped") {
             const results: SearchGroupResult[] = occurrences.map(hit => {
-                const owner = findPublishedEnclosingSymbol(input.registry, hit);
+                const { owner } = hit;
                 return {
                     target: owner
                         ? { file: hit.file, symbolId: owner.symbolInstanceId, span: owner.span }
@@ -54,7 +34,8 @@ export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
                     preview: hit.preview, evidenceSpan: hit.span,
                     navigation: { graph: "missing_symbol" },
                     literalEvidence: hit.literalEvidence,
-                    __groupId: `${hit.file}:${hit.literalEvidence.startByte}`,
+                    __groupId: input.groupBy === "file" ? hit.file : owner?.symbolInstanceId
+                        ?? `${hit.file}:${hit.literalEvidence.startByte}:${hit.literalEvidence.endByte}`,
                     __candidateIds: [], __exactLexicalMatch: true,
                 };
             });

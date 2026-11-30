@@ -96,6 +96,24 @@ test('PID reuse never makes a foreign process or its children owned', (t) => {
   assert.equal(f.ledger.inventory().length, 1);
 });
 
+test('parent PID reuse during child enumeration cannot admit a replacement tree', (t) => {
+  const f = fixture(t);
+  f.process(100, { start: '1' });
+  f.ledger.addRoot(100, 'engine');
+  const children = f.ledger.children.bind(f.ledger);
+  f.ledger.children = (pid, errors) => {
+    if (pid === 100) {
+      f.process(100, { start: '2', children: [200] });
+      f.process(200, { parent: 100 });
+    }
+    return children(pid, errors);
+  };
+  const sample = f.ledger.capture('active');
+  assert.deepEqual(sample.processes.map(row => row.pid), [100]);
+  assert.equal(sample.complete, false);
+  assert.deepEqual(f.ledger.inventory().map(row => row.pid), [100]);
+});
+
 test('a missing live process PSS record is visible as an incomplete sample', (t) => {
   const f = fixture(t);
   const dir = f.process(100);

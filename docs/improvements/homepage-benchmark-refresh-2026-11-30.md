@@ -77,14 +77,15 @@ node evals/reranker-benchmark/run.mjs \
 | Task | Arm | Strict v4 Pass | Tool Calls (med) | First Target / Source Call | Input Tokens (med) | Reasoning Tokens (med) | Wall Time (med) | Visible Bytes (med) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | `unknown-freshness-reuse` | Native | 1/3 | 26 | — / 15 | 121,979 | 4,408 | 130.8 s | 70,699 B |
-| `unknown-freshness-reuse` | **Satori (offline)** | **3/3** | **6 (-76.9%)** | **1 / 3** *(range 3–4)* | **56,300 (-53.8%)** | **2,030 (-53.9%)** | **75.6 s (-42.2%)** | **38,091 B (-46.1%)** |
+| `unknown-freshness-reuse` | **Satori (offline)** | **3/3** | **6 (-76.9%)** | **1 / 2** *(range 2–4)* | **56,300 (-53.8%)** | **2,030 (-53.9%)** | **75.6 s (-42.2%)** | **38,091 B (-46.1%)** |
 | `known-exact-target` | Native | 1/3 | 19 | — / 6 | 83,324 | 3,586 | 105.6 s | 54,631 B |
 | `known-exact-target` | **Satori (offline)** | **3/3** | **7 (-63.2%)** | **1 / 1** | **55,687 (-33.2%)** | **2,140 (-40.3%)** | **74.9 s (-29.1%)** | **42,459 B (-22.3%)** |
 | `known-exact-small-target` | **Satori (offline)** | **3/3** | **4** *(range 2–5)* | **1 / 1** | **32,751** *(r2: 20,931)* | **913** | **34.6 s** | **18,354 B** |
-| **Combined paired (6/arm)** | **Satori vs Native** | **6/6 vs 2/6** | **6.5 vs 21 (-69.0%)** | **1 / 2** | **55,994 vs 121,717 (-54.0%)** | **2,085 vs 3,997 (-47.8%)** | **75.3 s vs 115.7 s (-34.9%)** | **41,080 vs 54,811 B (-25.1%)** |
+| **Combined paired (6/arm)** | **Satori vs Native** | **6/6 vs 2/6** | **6.5 vs 21 (-69.0%)** | **1 / 1.5** | **55,994 vs 121,717 (-54.0%)** | **2,085 vs 3,997 (-47.8%)** | **75.3 s vs 115.7 s (-34.9%)** | **41,080 vs 54,811 B (-25.1%)** |
 
 ### Explicit Limits
 
 1. **No protocol mixing:** This run uses Pi `1.7.0` and target revision `6acfa636` (where `runExactRegistryFastPath` spans 472 lines `235–706` vs 434 lines `227–660` on Nov 23). Keep Nov 23 (Pi `1.6.0`, `1dca4466`) and Nov 30 (Pi `1.7.0`, `6acfa636`) tables separate.
 2. **Pre-normalization casing retries:** `known-exact-target-r3-satori` incurred 2 `read_file` schema retries (`startLine`/`endLine` instead of `start_line`/`end_line`) and `unknown-freshness-reuse-r1-satori` incurred 1 retry. Those retries are included honestly in the medians above rather than filtered out.
 3. **Sample size:** 3 alternating repetitions per task on one TypeScript repository (`satori`); results reflect this harness and task set.
+4. **Owner-source replay.** In the three Satori unfamiliar-owner traces, the first read containing the pinned declaration body was call 4, 2, and 2 respectively. The exact-target traces supplied a verified partial owner span on call 1. The legacy runner could credit mentions in the wrong source, and the native source milestones above still use its original output. Use the checked-in `ergonomics-scorer.mjs` and the registered evidence requirements for new first-sufficient-evidence comparisons.

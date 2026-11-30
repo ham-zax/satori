@@ -86,6 +86,18 @@ export function assessDeclaredCandidatePlans(trial, declaration) {
   if (!plans || !actual || JSON.stringify(plans) !== JSON.stringify(actual)) {
     return [{ code: 'candidate_initialization_receipt_mismatch' }];
   }
+  const engines = trial.engineHistory ?? [];
+  const enginesByPid = new Map(engines.map(engine => [engine.pid, engine]));
+  if (!engines.length || engines.length !== enginesByPid.size
+      || new Set(engines.map(engine => engine.epoch)).size !== engines.length) {
+    return [{ code: 'invalid_candidate_engine_history' }];
+  }
+  const receiptPids = new Set(rows.map(row => row.enginePid));
+  for (const engine of engines) {
+    if (!receiptPids.has(engine.pid)) {
+      failures.push({ code: 'missing_candidate_engine_initialization_receipt', enginePid: engine.pid, epoch: engine.epoch });
+    }
+  }
   if (modelKeys(trial.inferencePlans).length !== 1) failures.push({ code: 'candidate_model_identity_changed' });
   for (const row of rows) {
     if (!positiveInteger(row.enginePid) || !positiveInteger(row.workerPid) || !positiveInteger(row.sequence)) {
@@ -94,16 +106,13 @@ export function assessDeclaredCandidatePlans(trial, declaration) {
     }
     // The wake query can finish before the sampler learns the new engine's role.
     // Bind those samples to the broker's attested PID, boot ID and start time.
-    const engines = (trial.engineHistory ?? []).filter(engine => engine.pid === row.enginePid);
+    const engine = enginesByPid.get(row.enginePid);
     const observed = (trial.samples ?? []).flatMap(sample => sample.processes ?? [])
-      .filter(process => process.pid === row.enginePid && (
-        process.role === 'engine'
-        || (process.role === 'other' && engines.some(engine =>
-          engine.bootId === process.bootId && engine.processStartTime === process.startTime))
-      ));
-    const births = new Set(observed.map(process => process.bootId + ':' + process.startTime));
+      .filter(process => process.pid === row.enginePid && engine
+        && (process.role === 'engine' || process.role === 'other')
+        && engine.bootId === process.bootId && engine.processStartTime === process.startTime);
     const cpuCounts = new Set(observed.map(process => process.affinityCpuCount));
-    if (!observed.length || births.size !== 1 || cpuCounts.size !== 1
+    if (!observed.length || cpuCounts.size !== 1
         || observed.some(process => typeof process.bootId !== 'string' || !process.bootId
           || typeof process.startTime !== 'string' || !/^\d+$/.test(process.startTime)
           || !positiveInteger(process.affinityCpuCount))) {
@@ -256,12 +265,14 @@ export function assessTrial(trial, registration, { enforceTargets = true } = {})
   };
 }
 
-function concurrencyMetrics(trial, expectedWaves, clients) {
+function concurrencyMetrics(trial, expectedWaves) {
   const waves = trial.concurrentWaves ?? [];
-  if (waves.length !== expectedWaves || !waves.length
-      || new Set(waves.map((wave) => wave.id)).size !== waves.length
-      || waves.some((wave) => !finite(wave.elapsedMs) || wave.requests?.length !== clients
-        || wave.requests.some((request) => !validRequest(request)))) {
+  if (!waves.length || waves.length !== expectedWaves.length
+      || waves.some((wave, index) => {
+        const expected = expectedWaves[index];
+        return wave.id !== expected.id || !finite(wave.elapsedMs) || wave.requests?.length !== expected.cases.length
+          || wave.requests.some((request, client) => request.caseId !== expected.cases[client] || !validRequest(request));
+      })) {
     throw new Error('Concurrent workload or successful response count changed');
   }
   return {
@@ -275,6 +286,10 @@ export function compareConcurrency({ baseline, candidate, registration }) {
   if (baseline.length !== ACCEPTANCE.repeats || candidate.length !== ACCEPTANCE.repeats) {
     return { passed: false, failures: [{ code: 'concurrent_pair_count_changed' }] };
   }
+  const expectedWaves = registration.workload?.concurrency;
+  if (!Array.isArray(expectedWaves) || expectedWaves.length !== registration.concurrentWaves) {
+    return { passed: false, failures: [{ code: 'concurrent_workload_invalid' }] };
+  }
   const pairs = [];
   for (let index = 0; index < ACCEPTANCE.repeats; index++) {
     const control = baseline[index];
@@ -284,6 +299,10 @@ export function compareConcurrency({ baseline, candidate, registration }) {
           || control.workloadDigest !== registration.workloadDigest || treatment.workloadDigest !== registration.workloadDigest
           || control.scenario !== 'three' || treatment.scenario !== 'three') {
         throw new Error('Concurrent pair identity or workload changed');
+      }
+      if (!['platform', 'architecture', 'kernel', 'node', 'cpu', 'availableParallelism']
+        .every(field => control.host?.[field] !== undefined && control.host[field] === treatment.host?.[field])) {
+        throw new Error('Concurrent pair host configuration changed');
       }
       let declaration;
       try { declaration = validateInferencePlanTreatment(registration.inferencePlanTreatment); }
@@ -306,8 +325,8 @@ export function compareConcurrency({ baseline, candidate, registration }) {
         .map(failure => ({ ...failure, pair: index + 1 })));
       pairs.push({
         pair: index + 1, plansMatched,
-        baseline: concurrencyMetrics(control, registration.concurrentWaves, 3),
-        candidate: concurrencyMetrics(treatment, registration.concurrentWaves, 3),
+        baseline: concurrencyMetrics(control, expectedWaves),
+        candidate: concurrencyMetrics(treatment, expectedWaves),
       });
     } catch (error) { failures.push({ code: 'concurrent_workload_invalid', pair: index + 1, reason: error.message }); }
   }

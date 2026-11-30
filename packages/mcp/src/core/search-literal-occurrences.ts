@@ -6,6 +6,8 @@ import {
     sameRootBoundFileIdentity,
     sourceIoOwnerForCurrentOperation,
     type RootBoundFileIdentity,
+    type SymbolRecord,
+    type SymbolRegistry,
 } from "@satori-code/core";
 import { AuthorizedSourceReadError, readAuthorizedPublishedSource } from "./published-source-reader.js";
 import { openAuthorizedPublishedFile } from "./published-file-authorization.js";
@@ -127,6 +129,7 @@ export type LiteralOccurrence = {
     span: SearchSpan;
     preview: string;
     literalEvidence: SearchLiteralEvidence;
+    owner?: SymbolRecord;
 };
 
 export type LiteralScan = {
@@ -167,6 +170,44 @@ function isLineBreak(bytes: Buffer, index: number): boolean {
     return bytes[index] === 10 || (bytes[index] === 13 && bytes[index + 1] !== 10);
 }
 
+function createLiteralOwnerLookup(symbols: readonly SymbolRecord[], file: PublishedFile, bytes: Buffer) {
+    const declarations = symbols.filter(symbol => symbol.kind !== "file" && symbol.fileHash === file.hash);
+    const lineStarts = [0];
+    if (declarations.some(({ span }) => span.startByte === undefined || span.endByte === undefined)) {
+        for (let index = 0; index < bytes.length; index++) {
+            if (isLineBreak(bytes, index)) lineStarts.push(index + 1);
+        }
+    }
+    const ranges = declarations.flatMap(symbol => {
+        const { span } = symbol;
+        // A legacy line-only boundary can prove only full interior lines.
+        const start = span.startByte ?? lineStarts[span.startLine];
+        const end = span.endByte ?? lineStarts[span.endLine - 1];
+        return start !== undefined && end !== undefined && start < end ? [{ start, end, symbol }] : [];
+    }).sort((left, right) => left.start - right.start);
+    const active: typeof ranges = [];
+    let next = 0;
+    const prefer = (left: SymbolRecord, right: SymbolRecord) =>
+        (left.span.endLine - left.span.startLine) - (right.span.endLine - right.span.startLine)
+        || right.parentQualifiedNamePath.length - left.parentQualifiedNamePath.length
+        || compareContractStrings(left.symbolInstanceId, right.symbolInstanceId);
+    return (start: number, end: number): SymbolRecord | undefined => {
+        // The scanner visits byte starts in order, including ties for overlapping phrases.
+        while (next < ranges.length && ranges[next]!.start <= start) active.push(ranges[next++]!);
+        let owner: SymbolRecord | undefined;
+        for (let index = active.length - 1; index >= 0; index--) {
+            const range = active[index]!;
+            if (range.end <= start) {
+                active[index] = active[active.length - 1]!;
+                active.pop();
+            } else if (range.end >= end && (!owner || prefer(range.symbol, owner) < 0)) {
+                owner = range.symbol;
+            }
+        }
+        return owner;
+    };
+}
+
 /**
  * Scan only the admitted Publication's scoped paths. Budget reserved bytes
  * before allocation; no retained buffers across files. Full-phrase byte
@@ -180,7 +221,8 @@ export async function findSearchLiteralOccurrences(input: {
     request: LiteralRequest;
     publicationId: string;
     limit: number;
-    groupByFile: boolean;
+    groupBy?: "file" | "symbol";
+    registry?: SymbolRegistry;
     isPublishedSource: (file: PublishedFile) => boolean;
     accepts: (file: string, content: string, contextTruncated: boolean) => boolean | undefined;
     budget?: { files: number; bytes: number; positions?: number };
@@ -237,6 +279,8 @@ export async function findSearchLiteralOccurrences(input: {
         let line = 1, lineStart = 0, traversed = 0;
         let fileHash: string | undefined;
         let returnedForFile = false;
+        let ownerAt: ReturnType<typeof createLiteralOwnerLookup> | undefined;
+        const returnedSymbols = input.groupBy === "symbol" ? new Set<string>() : undefined;
         let fileComplete = true;
         let filterDecision: { accepted: boolean | undefined } | undefined;
         for (;;) {
@@ -252,9 +296,7 @@ export async function findSearchLiteralOccurrences(input: {
             const startByte = first.start;
             const endByte = startByte + first.bytes.length;
             const matchedText = first.text;
-            for (const cursor of cursors) {
-                if (cursor.start === startByte) cursor.start = bytes.indexOf(cursor.bytes, startByte + 1);
-            }
+            first.start = bytes.indexOf(first.bytes, startByte + 1);
             filterDecision ??= { accepted: input.accepts(file.path, fileText, false) };
             if (filterDecision.accepted === false) break;
             if (filterDecision.accepted === undefined) {
@@ -263,7 +305,16 @@ export async function findSearchLiteralOccurrences(input: {
             }
             matchedOccurrences++;
             matchedByFile.set(file.path, (matchedByFile.get(file.path) ?? 0) + 1);
-            if (occurrences.length >= input.limit || (input.groupByFile && returnedForFile)) continue;
+            if (occurrences.length >= input.limit || (input.groupBy === "file" && returnedForFile)) continue;
+            fileHash ??= createHash("sha256").update(bytes).digest("hex");
+            if (input.groupBy && input.registry && fileHash === file.hash) {
+                ownerAt ??= createLiteralOwnerLookup(input.registry.symbolsByFile.get(file.path) ?? [], file, bytes);
+            }
+            const owner = ownerAt?.(startByte, endByte);
+            if (owner && returnedSymbols) {
+                if (returnedSymbols.has(owner.symbolInstanceId)) continue;
+                returnedSymbols.add(owner.symbolInstanceId);
+            }
             while (traversed < startByte) {
                 if (isLineBreak(bytes, traversed)) { line++; lineStart = traversed + 1; }
                 traversed++;
@@ -277,10 +328,10 @@ export async function findSearchLiteralOccurrences(input: {
                 && bytes[contextEnd] !== 10 && bytes[contextEnd] !== 13) contextEnd++;
             const contextTruncated = contextEnd - lineStart > MAX_CONTEXT_BYTES;
             const preview = contextTruncated ? matchedText : bytes.toString("utf8", lineStart, contextEnd);
-            fileHash ??= createHash("sha256").update(bytes).digest("hex");
             occurrences.push({
                 file: file.path, language: file.language,
                 span: { startLine: line, endLine }, preview,
+                ...(owner ? { owner } : {}),
                 literalEvidence: {
                     matchClass: "full_phrase", matchedText, startByte, endByte,
                     sourceHash: fileHash,

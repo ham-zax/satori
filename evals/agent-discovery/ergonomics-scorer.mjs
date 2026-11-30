@@ -1139,6 +1139,217 @@ function observeOwnerSpan(ctx, spec, repoRoot, endpoints) {
     }
 }
 
+// Passive labels are descriptive evidence, never causal attribution or a promotion gate.
+function isSearchTool(name) {
+    return /(?:^|_)search_codebase$/.test(String(name ?? ""));
+}
+
+function knownVisibility(call) {
+    return call?.visibilityObserved === false ? null : parseTimestampMs(call?.visibleAtMs);
+}
+
+function knownDispatch(call) {
+    return call?.dispatchObserved === false ? null : parseTimestampMs(call?.dispatchedAtMs);
+}
+
+function completeVerifiedHydration(source) {
+    const span = source?.returnedSpan;
+    return source?.sourceAuthority === "publication_hash_matched"
+        && source.completeSymbolReturned === true && source.truncated !== true
+        && typeof source.content === "string" && Number.isSafeInteger(span?.startLine)
+        && span.startLine > 0 && Number.isSafeInteger(span.endLine)
+        && source.content.split(/\r\n|\n|\r/).length === span.endLine - span.startLine + 1;
+}
+
+function requestedReadWithinHydration(call, coverage, source) {
+    const input = call.input ?? {};
+    const ctx = input.open_symbol?.context;
+    if (ctx?.preset === "call_context" || ctx?.include?.callers || ctx?.include?.callees
+        || ctx?.include?.lexicalContext || ctx?.include?.source === false
+        || input.open_symbol?.continuation || input.mode === "annotated") return false;
+    const id = input.open_symbol?.symbolId;
+    if (typeof id === "string" && id.length > 0 && id === source.symbolId) return true;
+    const explicitRange = (Number.isSafeInteger(input.start_line) && Number.isSafeInteger(input.end_line))
+        || (Number.isSafeInteger(input.offset) && Number.isSafeInteger(input.limit))
+        || (Number.isSafeInteger(input.open_symbol?.startLine) && Number.isSafeInteger(input.open_symbol?.endLine));
+    const range = input.open_symbol?.startLine !== undefined
+        ? [input.open_symbol.startLine, input.open_symbol.endLine] : coverage.range;
+    return explicitRange && Array.isArray(range)
+        && Number.isSafeInteger(range[0]) && Number.isSafeInteger(range[1])
+        && source.returnedSpan.startLine <= range[0] && range[0] <= range[1]
+        && range[1] <= source.returnedSpan.endLine;
+}
+
+/** A narrow fixed-string shell subset, not a shell interpreter. */
+function fixedStringSearch(call) {
+    const input = call?.input;
+    if (!isRecord(input)) return null;
+    if (/(?:^|_)(?:search|grep|rg)$/.test(call.tool ?? "") && input.literal === true
+        && typeof input.pattern === "string" && input.pattern.length > 0) {
+        return { literal: input.pattern, scopes: typeof input.path === "string" ? [input.path] : [] };
+    }
+    if (!/(?:^|_)(?:bash|shell|exec)$/.test(call.tool ?? "") || typeof input.command !== "string"
+        || /[\r\n]/.test(input.command)) return null;
+    const token = /(?:'[^']*'|"[^"$\x60\\]*"|[^\s'";|&<>()$\x60\\]+)(?=\s|$)/g;
+    if (input.command.replace(token, "").trim()) return null;
+    const words = input.command.match(token) ?? [];
+    if (words[0] !== "rg" && words[0] !== "grep") return null;
+    let literal, fixed = false, numbered = false, options = true;
+    const scopes = [];
+    for (const word of words.slice(1)) {
+        const unquoted = word.replace(/^(['"])(.*)\1$/s, "$2");
+        if (options && word === "--") { options = false; continue; }
+        if (options && word.startsWith("-")) {
+            if (word === "--fixed-strings") fixed = true;
+            else if (word === "--line-number") numbered = true;
+            else if (/^-[FnHrR]+$/.test(word)) {
+                fixed ||= word.includes("F"); numbered ||= word.includes("n");
+            } else if (!["--no-heading", "--with-filename", "--recursive"].includes(word)) return null;
+            continue;
+        }
+        if (word === unquoted && /[*?\[\]~{}]/.test(word)) return null;
+        if (literal === undefined) literal = unquoted;
+        else if (unquoted !== "-") scopes.push(unquoted);
+        else return null;
+    }
+    return fixed && numbered && typeof literal === "string" && literal.length > 0
+        ? { literal, scopes } : null;
+}
+
+function exactQuotedQuery(query) {
+    if (typeof query !== "string") return null;
+    const match = /^"([^"\r\n]+)"$/.exec(query.trim());
+    return match?.[1] ?? null;
+}
+
+export function classifyTrajectoryTransitions(tools, { repoRoot, sessionCwd = null } = {}) {
+    const root = repoRoot ? canonicalRootPath(repoRoot) : null;
+    const relative = (file, cwd) => resolveInputPath(file, root, cwd)?.relativePath ?? null;
+    const within = (scope, file) => scope === "" || file === scope || file.startsWith(scope + "/");
+    return tools.slice(1).map((current, index) => {
+        const prior = tools[index];
+        const classification = (() => {
+            const visible = knownVisibility(prior), dispatched = knownDispatch(current);
+            if (visible === null || dispatched === null) return "unknown";
+            if (dispatched < visible) return "parallel_in_flight";
+            if (dispatched === visible) return "unknown";
+            const payload = tryParseJson(prior?.output);
+            if (prior?.tool === current?.tool && prior?.tool && (prior.status === "error" || payload?.status === "error")
+                && (/^(?:Error: )?Invalid arguments for ['"]/i.test(prior.output ?? "")
+                    || /^(?:INVALID_(?:ARGUMENTS|REQUEST)|VALIDATION_ERROR|invalid_symbol_context_request)$/i.test(prior.errorCode ?? payload?.code ?? payload?.reason ?? ""))) return "schema_retry";
+            if (!root || !isSearchTool(prior?.tool) || prior.status === "error" || payload?.status !== "ok"
+                || !Array.isArray(payload.results) || prior.hostTruncated === true || prior.truncated === true) return "unknown";
+            const searchCwd = payload.codebaseRoot ?? prior.cwd ?? sessionCwd ?? root;
+            const cwd = current.cwd ?? sessionCwd ?? root;
+            const returnedFiles = new Set(payload.results.map(result => relative(result?.target?.file ?? result?.file, searchCwd)));
+            const coverage = extractReadCoverage(current, root, cwd);
+            if (coverage?.file && returnedFiles.has(coverage.file)) {
+                const source = payload.hydratedExactSource;
+                if (completeVerifiedHydration(source) && relative(source.file, searchCwd) === coverage.file
+                    && requestedReadWithinHydration(current, coverage, source)) return "redundant_read_after_hydration";
+                return "discovery_then_read";
+            }
+            // Only a provably identical explicit literal and a source-bearing
+            // fixed-string result support a visible fallback omission. No token
+            // overlap, implicit search scope, or completion-time inference.
+            const literal = exactQuotedQuery(prior.input?.query ?? payload.query);
+            const grep = fixedStringSearch(current);
+            if (!literal || !grep || grep.literal !== literal || current.status === "error"
+                || returnedFiles.has(null) || payload.continuation || (payload.resultCounts?.remainingGroupCount ?? 0) > 0
+                || (payload.omittedBeyondLimitGroupCount ?? 0) > 0) return "unknown";
+            const searchScope = relative(prior.input?.path ?? payload.path, searchCwd);
+            if (searchScope === null || grep.scopes.some(value => {
+                const scope = relative(value, cwd);
+                return scope === null || !(within(scope, searchScope) || within(searchScope, scope));
+            })) return "unknown";
+            const output = typeof current.output === "string" ? current.output : "";
+            for (const match of output.matchAll(/^([^:\r\n]+):([1-9]\d*):(.*)$/gm)) {
+                const file = relative(match[1], cwd);
+                if (file && within(searchScope, file) && !returnedFiles.has(file) && match[3].includes(literal)) return "literal_fallback_miss";
+            }
+            return "unknown";
+        })();
+        return { fromCall: prior?.index ?? index + 1, toCall: current?.index ?? index + 2, classification };
+    });
+}
+
+const SATORI_RECEIPT_ID = /^[A-Za-z0-9_-]{22}$/;
+const TRANSPORT_RECEIPT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * Search correlation uses only exact Satori carriers or a uniquely observed
+ * wake parent/child. A parent HTTP UUID, host call ID, ordinal, elapsed time
+ * or query length is never a substitute for the invocation ID.
+ */
+export function correlatePassiveTrajectory({ tools, invocationReceipts = [], wakeTelemetry = [], repoRoot, sessionCwd = null } = {}) {
+    const calls = Array.isArray(tools) ? tools : [];
+    const candidates = calls.map((call, index) => {
+        if (!isSearchTool(call?.tool)) return null;
+        const payload = tryParseJson(call.output);
+        const directIds = [call.satoriRequestId, call._meta?.["satori/request_id"],
+            call.result?._meta?.["satori/request_id"], payload?.meta?.request_id].filter(value => value != null);
+        const invalid = directIds.some(value => typeof value !== "string" || !SATORI_RECEIPT_ID.test(value));
+        const ids = new Set(directIds.filter(value => typeof value === "string" && SATORI_RECEIPT_ID.test(value)));
+        const parent = call.transportRequestId;
+        const nested = call.nestedCallId;
+        let wakeAmbiguous = false;
+        if (typeof parent === "string" && TRANSPORT_RECEIPT_ID.test(parent) && /^(0|[1-9]\d*)$/.test(String(nested ?? ""))) {
+            const matches = wakeTelemetry.filter(row => row?.request_id === parent);
+            const children = matches.flatMap(row => (Array.isArray(row.satori_calls) ? row.satori_calls : [])
+                .filter(child => child?.nested_call_id === String(nested)));
+            wakeAmbiguous = matches.length > 1 || children.length > 1
+                || children.some(child => typeof child.request_id !== "string" || !SATORI_RECEIPT_ID.test(child.request_id));
+            if (children.length === 1 && !wakeAmbiguous) ids.add(children[0].request_id);
+        }
+        return { call, index, ids, conflict: invalid || wakeAmbiguous || ids.size > 1, requestId: ids.size === 1 ? [...ids][0] : null };
+    }).filter(Boolean);
+    const claimCounts = new Map();
+    for (const candidate of candidates) {
+        for (const id of candidate.ids) claimCounts.set(id, (claimCounts.get(id) ?? 0) + 1);
+    }
+    const receiptsById = new Map();
+    for (const receipt of invocationReceipts) {
+        const id = receipt?.request_id;
+        if (typeof id !== "string" || !SATORI_RECEIPT_ID.test(id)) continue;
+        const entries = receiptsById.get(id) ?? [];
+        entries.push(receipt);
+        receiptsById.set(id, entries);
+    }
+    const joinSummary = { totalSearchCalls: candidates.length, matchedByRequestId: 0, unmatched: 0, ambiguous: 0 };
+    const joinedCalls = candidates.map(({ call, index, conflict, requestId }) => {
+        const matches = requestId ? receiptsById.get(requestId) ?? [] : [];
+        let status = "unmatched", receipt = null;
+        if (conflict || (requestId && claimCounts.get(requestId) !== 1) || matches.length > 1) status = "ambiguous";
+        else if (matches.length === 1) {
+            const row = matches[0];
+            if (row.tool_name !== "search_codebase"
+                || (call.satoriSessionId != null && row.session_id !== call.satoriSessionId)
+                || (call.transportRequestId != null && row.transport_request_id !== call.transportRequestId)
+                || (call.toolsCatalogSha256 != null && row.tools_catalog_sha256 !== call.toolsCatalogSha256)) status = "ambiguous";
+            else { receipt = row; status = "matched_by_request_id"; }
+        }
+        joinSummary[status === "matched_by_request_id" ? "matchedByRequestId" : status] += 1;
+        const observedTruncated = call.hostTruncated ?? call.truncated;
+        return {
+            callIndex: call.index ?? index + 1,
+            requestId,
+            transportRequestId: call.transportRequestId ?? receipt?.transport_request_id ?? null,
+            nestedCallId: call.nestedCallId ?? null,
+            toolsCatalogSha256: receipt?.tools_catalog_sha256 ?? null,
+            indexSchemaVersion: receipt?.index_schema_version ?? null,
+            dispatchedAtMs: receipt?.dispatched_at_ms ?? null,
+            completedAtMs: receipt?.completed_at_ms ?? null,
+            rawBytes: receipt?.raw_bytes ?? null,
+            visibleAtMs: knownVisibility(call),
+            visibleBytes: call.visibilityObserved === false ? null : call.visibleBytes ?? null,
+            hostTruncated: typeof observedTruncated === "boolean" ? observedTruncated : null,
+            telemetryJoinStatus: status,
+            receipt,
+        };
+    });
+    return { joinedCalls, joinSummary, transitions: classifyTrajectoryTransitions(calls, { repoRoot, sessionCwd }) };
+}
+
 export function scoreEvidenceTrajectory({
     tools,
     task,
@@ -1369,6 +1580,7 @@ export function scoreEvidenceTrajectory({
         postEvidenceDispatchedCalls,
         postEvidenceBreakdown,
         totalToolCalls: normalizedTools.length,
+        transitions: classifyTrajectoryTransitions(normalizedTools, { repoRoot: canonicalRepo, sessionCwd }),
         deliveredRequirements,
         missingRequirements,
         perCallProgress,
@@ -1886,6 +2098,9 @@ export function extractPiToolCalls(piEvents) {
             if (Number.isFinite(event.durationMs)) {
                 record.durationMs = event.durationMs;
             }
+            if (event.result?._meta?.["satori/request_id"] !== undefined) {
+                record.satoriRequestId = event.result._meta["satori/request_id"];
+            }
             if (!record._hasMessageEnd) {
                 const output = extractPiContentText(event.result?.content);
                 const isError = Boolean(event.isError);
@@ -1940,7 +2155,9 @@ export function extractPiToolCalls(piEvents) {
         }
     }
 
-    const tools = records.map(({ _hasExplicitDispatchTs, _hasMessageEnd, ...clean }) => clean);
+    const tools = records.map(({ _hasExplicitDispatchTs, _hasMessageEnd, ...clean }) => ({
+        ...clean, dispatchObserved: _hasExplicitDispatchTs, visibilityObserved: _hasMessageEnd,
+    }));
     const extractedVisibleBytes = tools.reduce((sum, call) => sum + (call.visibleBytes ?? 0), 0);
     return {
         sessionStartMs: sessionStartMs ?? earliestFallbackMs,
@@ -1961,6 +2178,8 @@ export function replayResultRecord({
     expectedFixtureRevision = undefined,
     hostEvents = [],
     piEvents = null,
+    invocationReceipts = null,
+    wakeTelemetry = [],
 }) {
     if (!isRecord(result)) {
         throw new Error("ergonomics_scorer_invalid_result_record");
@@ -2016,6 +2235,17 @@ export function replayResultRecord({
                     visibleBytes: call.visibleResultBytes ?? call.visibleBytes ?? null,
                     dispatchedAtMs: call.dispatchedAtMs ?? call.startedAtMs ?? null,
                     visibleAtMs: call.visibleAtMs ?? call.endedAtMs ?? null,
+                    // Legacy harness completion timestamps are not an actual
+                    // model-insertion witness. Keep historic timing metrics
+                    // but exclude such estimates from passive attribution.
+                    dispatchObserved: call.dispatchObserved === true,
+                    visibilityObserved: call.visibilityObserved === true,
+                    hostTruncated: typeof call.truncated === "boolean" ? call.truncated : null,
+                    satoriRequestId: call.satoriRequestId,
+                    transportRequestId: call.transportRequestId,
+                    nestedCallId: call.nestedCallId,
+                    satoriSessionId: call.satoriSessionId,
+                    toolsCatalogSha256: call.toolsCatalogSha256,
                 }))
                 : [];
 
@@ -2094,6 +2324,12 @@ export function replayResultRecord({
         postEvidenceBreakdown: fidelityFailed ? [] : trajectory.postEvidenceBreakdown,
         fidelity,
         trajectory,
+        ...(Array.isArray(invocationReceipts) ? {
+            passiveTelemetry: correlatePassiveTrajectory({
+                tools, invocationReceipts, wakeTelemetry, repoRoot: resolvedRepoRoot,
+                sessionCwd: piExtracted?.sessionCwd ?? null,
+            }),
+        } : {}),
         outcome,
     };
 }
@@ -2122,7 +2358,7 @@ function main(argv) {
     const resultArg = readCliFlag(argv, "--result");
     if (!resultArg) {
         process.stderr.write(
-            "Usage: node ergonomics-scorer.mjs --result <path-to-result.json> [--pi-events <events.jsonl>] [--repo <repoRoot>] [--fixture-revision <rev>] [--expected-fixture-revision <rev>]\n",
+            "Usage: node ergonomics-scorer.mjs --result <path-to-result.json> [--pi-events <events.jsonl>] [--repo <repoRoot>] [--fixture-revision <rev>] [--expected-fixture-revision <rev>] [--satori-receipts <jsonl>] [--wake-telemetry <jsonl>]\n",
         );
         process.exitCode = 1;
         return;
@@ -2132,6 +2368,8 @@ function main(argv) {
     const piEventsArg = readCliFlag(argv, "--pi-events");
     const fixtureRevision = readCliFlag(argv, "--fixture-revision");
     const expectedFixtureRevision = readCliFlag(argv, "--expected-fixture-revision");
+    const receiptArg = readCliFlag(argv, "--satori-receipts");
+    const wakeArg = readCliFlag(argv, "--wake-telemetry");
 
     const parsed = JSON.parse(fs.readFileSync(resultPath, "utf8"));
     const manifestPath = path.join(path.dirname(resultPath), "run-manifest.json");
@@ -2157,6 +2395,8 @@ function main(argv) {
         expectedFixtureRevision,
         hostEvents,
         piEvents,
+        invocationReceipts: receiptArg ? parseJsonlEvents(fs.readFileSync(path.resolve(receiptArg), "utf8")) : null,
+        wakeTelemetry: wakeArg ? parseJsonlEvents(fs.readFileSync(path.resolve(wakeArg), "utf8")) : [],
     });
     process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
 }

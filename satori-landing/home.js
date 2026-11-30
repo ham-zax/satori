@@ -299,9 +299,4 @@
     tasksInput.addEventListener("input", update);
     update();
   }
-
-  // Forms whose endpoint is still a placeholder stay hidden; the mailto links above still work.
-  document.querySelectorAll("[data-configurable-form]").forEach((form) => {
-    if (form.getAttribute("action").includes("REPLACE_WITH")) form.hidden = true;
-  });
 })();

@@ -322,7 +322,7 @@ export class ProviderRuntime {
      * runtime and session handler shares it so one Publication is parsed and
      * held once, however many sessions or runtimes read it.
      */
-    public readonly navigationStore = new JsonNavigationStore();
+    public readonly navigationStore: JsonNavigationStore;
 
     constructor(args: {
         config: ContextMcpConfig;
@@ -360,6 +360,10 @@ export class ProviderRuntime {
         this.searchContinuationCoordinator = args.searchContinuationCoordinator;
         this.onLifecycleActivityChanged = args.onLifecycleActivityChanged;
         this.now = args.now || (() => Date.now());
+        this.navigationStore = new JsonNavigationStore({
+            persistentSnapshots: true,
+            onSnapshotActivityChanged: () => this.onLifecycleActivityChanged?.(),
+        });
         this.indexMaintenanceCoordinator = new IndexMaintenanceCoordinator({
             enabled: this.config.autoIndexWorkspace !== false
                 && (this.config.executionProfile === "offline" || Boolean(this.config.autoIndexWorkspace)),
@@ -961,10 +965,12 @@ export class ProviderRuntime {
     }
 
     public getActiveLifecycleOperationCount(): number {
-        return this.detachedMutationCompletions.size + this.activeContexts.reduce(
-            (count, toolContext) => count + toolContext.syncManager.getActiveLifecycleOperationCount(),
-            0,
-        );
+        return this.detachedMutationCompletions.size
+            + this.navigationStore.getPendingSnapshotWriteCount()
+            + this.activeContexts.reduce(
+                (count, toolContext) => count + toolContext.syncManager.getActiveLifecycleOperationCount(),
+                0,
+            );
     }
 
     public async reclaimIdleMemoryForMutation(): Promise<void> {
@@ -995,6 +1001,7 @@ export class ProviderRuntime {
         this.vectorRuntimePromise = null;
         this.syncRuntimePromise = null;
         await this.drainDetachedMutationCompletions();
+        await this.navigationStore.drainPendingSnapshotWrites();
         // Synchronization can still use shared providers until every context has drained.
         await Promise.all(this.activeContexts.map(async (toolContext) => {
             toolContext.toolHandlers?.releaseSearchContinuationOwnership();

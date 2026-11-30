@@ -1,0 +1,386 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/contracts';
+import type { RelationshipRecord, SymbolRecord } from '../symbols/contracts';
+import { buildSymbolRegistry } from '../symbols/registry';
+import { writeRelationshipSidecar, writeSymbolRegistrySidecar } from '../symbols/sidecar-writes';
+import {
+    NAVIGATION_SNAPSHOT_FILE_NAME,
+    captureNavigationDirectoryWitness,
+    readNavigationSnapshot,
+    resolveNavigationSnapshotPath,
+    writeNavigationSnapshot,
+} from './snapshot';
+import { JsonNavigationStore } from './store';
+
+function makeSymbol(file: string, name: string, instanceId: string, fileHash: string): SymbolRecord {
+    return {
+        symbolInstanceId: instanceId,
+        symbolKey: `${file}::${name}`,
+        name,
+        qualifiedName: name,
+        label: `function ${name}`,
+        kind: 'function',
+        language: 'typescript',
+        file,
+        span: { startLine: 1, endLine: 3, startColumn: 1, endColumn: 2, startByte: 0, endByte: 40 },
+        parentQualifiedNamePath: [],
+        exported: true,
+        fileHash,
+        extractorVersion: 'extractor-v1',
+    };
+}
+
+function makeEdge(
+    file: string,
+    sourceInstanceId: string,
+    sourceKey: string,
+    targetInstanceId: string,
+    targetKey: string,
+): RelationshipRecord {
+    return {
+        sourceKey,
+        sourceInstanceId,
+        targetKey,
+        targetInstanceId,
+        type: 'CALLS',
+        file,
+        span: { startLine: 2, endLine: 2, startColumn: 5, endColumn: 15, startByte: 15, endByte: 25 },
+        confidence: 'high',
+        resolutionAuthority: 'direct_binding',
+    };
+}
+
+async function createPublicationFixture(rootDir: string, publicationId: string, label = 'alpha') {
+    const repoRoot = path.join(rootDir, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const generationDir = path.join(rootDir, 'state', 'generations', publicationId);
+    const navigationRoot = path.join(generationDir, 'navigation');
+    const symA = makeSymbol('src/a.ts', `${label}A`, `inst-${label}-a`, `ha-${label}`);
+    const symB = makeSymbol('src/b.ts', `${label}B`, `inst-${label}-b`, `hb-${label}`);
+    const registry = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: repoRoot,
+            rootFingerprint: `fp-${label}`,
+            indexPolicyHash: 'a'.repeat(64),
+            languageRouterVersion: 'router-v1',
+            extractorVersion: 'extractor-v1',
+            relationshipVersion: 'rel-v1',
+            builtAt: new Date(0).toISOString(),
+            files: [
+                { path: 'src/a.ts', hash: `ha-${label}`, language: 'typescript', symbolCount: 1, definitionStatus: 'definitions_present' },
+                { path: 'src/b.ts', hash: `hb-${label}`, language: 'typescript', symbolCount: 1, definitionStatus: 'definitions_present' },
+            ],
+        },
+        symbols: [symA, symB],
+    });
+    const symbolResult = await writeSymbolRegistrySidecar({ navigationRoot, registry });
+    const relationshipResult = await writeRelationshipSidecar({
+        normalizedRootPath: repoRoot,
+        navigationRoot,
+        symbolRegistryManifestHash: symbolResult.manifestHash,
+        relationshipVersion: 'rel-v1',
+        builtAt: new Date(0).toISOString(),
+        files: registry.manifest.files,
+        records: [makeEdge('src/a.ts', symA.symbolInstanceId, symA.symbolKey, symB.symbolInstanceId, symB.symbolKey)],
+    });
+    return {
+        repoRoot,
+        generationDir,
+        navigationRoot,
+        publicationId,
+        symbolManifestHash: symbolResult.manifestHash,
+        relationshipManifestHash: relationshipResult.manifestHash,
+        snapshotPath: resolveNavigationSnapshotPath(navigationRoot, publicationId)!,
+        baseInput: {
+            normalizedRootPath: repoRoot,
+            publicationId,
+            navigationRoot,
+        },
+    };
+}
+
+test('persistent navigation snapshot matches slow sidecar path identically and avoids shard reads on wake', async (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-snap-equiv-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(tempRoot, 'pub-001');
+
+    const activityCounts: number[] = [];
+    const writerStore = new JsonNavigationStore({
+        persistentSnapshots: true,
+        onSnapshotActivityChanged: () => activityCounts.push(writerStore.getPendingSnapshotWriteCount()),
+    });
+    const slowStore = new JsonNavigationStore({ persistentSnapshots: false });
+
+    const coldReg = await writerStore.getManifest(fx.baseInput);
+    assert.equal(coldReg.status, 'ok');
+    const coldVer = await writerStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    assert.equal(coldVer.status, 'ok');
+    const coldAdj = await writerStore.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    assert.equal(coldAdj.status, 'ok');
+
+    await writerStore.drainPendingSnapshotWrites();
+    assert.equal(writerStore.getPendingSnapshotWriteCount(), 0);
+    assert.ok(activityCounts.includes(1), 'activity callback must fire while snapshot write is in flight');
+    assert.equal(activityCounts[activityCounts.length - 1], 0);
+    assert.equal(fs.existsSync(fx.snapshotPath), true);
+    assert.equal(path.basename(fx.snapshotPath), NAVIGATION_SNAPSHOT_FILE_NAME);
+    assert.equal(fs.readdirSync(fx.generationDir).filter((name) => name.endsWith('.tmp')).length, 0);
+
+    // Cold wake on a fresh store reads the snapshot without reading any sidecar shard files.
+    const wakeStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const origReadFile = fs.promises.readFile;
+    const sidecarReads: string[] = [];
+    t.mock.method(fs.promises, 'readFile', (...args: Parameters<typeof fs.promises.readFile>) => {
+        const target = String(args[0]);
+        if (target.startsWith(fx.navigationRoot)) sidecarReads.push(target);
+        return origReadFile(...args);
+    });
+
+    const wakeReg = await wakeStore.getManifest(fx.baseInput);
+    let validationRuns = 0;
+    const wakeVer = await wakeStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    }, () => { validationRuns += 1; });
+    const wakeAdj = await wakeStore.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    t.mock.restoreAll();
+
+    assert.equal(sidecarReads.length, 0, 'verified snapshot hit must not read sidecar JSON files');
+    assert.equal(validationRuns, 1);
+    assert.equal(wakeStore.getPendingSnapshotWriteCount(), 0, 'snapshot hit must not rewrite snapshot');
+
+    // Differential equivalence against authoritative slow path.
+    const slowReg = await slowStore.getManifest(fx.baseInput);
+    const slowVer = await slowStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    const slowAdj = await slowStore.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    assert.deepEqual(wakeReg, slowReg);
+    assert.deepEqual(wakeVer, slowVer);
+    assert.deepEqual(wakeAdj, slowAdj);
+    await wakeStore.drainPendingSnapshotWrites();
+});
+
+test('snapshot invalidates on shard tamper, mtime restoration, extra files, deletions, and manifest hash mismatch', async (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-snap-tamper-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(tempRoot, 'pub-tamper');
+
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    await writer.getManifest(fx.baseInput);
+    await writer.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    await writer.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    await writer.drainPendingSnapshotWrites();
+    assert.ok(await readNavigationSnapshot(fx.baseInput));
+
+    // 1. Wrong expectedRelationshipManifestHash never uses snapshot; falls back to detect corruption.
+    const wrongHashStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const wrongHash = await wrongHashStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: '0'.repeat(64),
+    });
+    assert.equal(wrongHash.status, 'incompatible');
+    assert.equal(wrongHash.sourceStatus, 'corrupt');
+
+    // 2. Same-size byte flip in relationship shard with restored mtime still changes ctimeNs -> rejected.
+    const relByFile = path.join(fx.navigationRoot, 'relationships', 'by-file');
+    const shardPath = path.join(relByFile, fs.readdirSync(relByFile)[0]!);
+    const originalBytes = fs.readFileSync(shardPath);
+    const originalStat = fs.statSync(shardPath);
+    const flipped = Buffer.from(originalBytes);
+    flipped[0] = flipped[0]! ^ 0x01;
+    fs.writeFileSync(shardPath, flipped);
+    fs.utimesSync(shardPath, originalStat.atime, originalStat.mtime);
+
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null, 'ctimeNs change must invalidate snapshot even with restored mtime');
+    const tamperStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const tamperVer = await tamperStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    assert.equal(tamperVer.status, 'incompatible');
+    assert.equal(tamperVer.sourceStatus, 'corrupt');
+
+    // Restore original shard and rebuild fresh snapshot for remaining checks.
+    fs.writeFileSync(shardPath, originalBytes);
+    const rebuild = new JsonNavigationStore({ persistentSnapshots: true });
+    await rebuild.getManifest(fx.baseInput);
+    await rebuild.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    await rebuild.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    await rebuild.drainPendingSnapshotWrites();
+    assert.ok(await readNavigationSnapshot(fx.baseInput));
+
+    // 3. Extra file inside navigation/ invalidates witness.
+    const extraPath = path.join(fx.navigationRoot, 'unexpected.json');
+    fs.writeFileSync(extraPath, '{}');
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null);
+    fs.unlinkSync(extraPath);
+    assert.ok(await readNavigationSnapshot(fx.baseInput));
+
+    // 4. Corrupting snapshot bytes falls back cleanly and self-heals on full cold read.
+    const validSnapshotBytes = fs.readFileSync(fx.snapshotPath);
+    const brokenSnapshot = Buffer.from(validSnapshotBytes);
+    brokenSnapshot[brokenSnapshot.length - 1] = brokenSnapshot[brokenSnapshot.length - 1]! ^ 0xff;
+    fs.writeFileSync(fx.snapshotPath, brokenSnapshot);
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null);
+
+    const healStore = new JsonNavigationStore({ persistentSnapshots: true });
+    assert.equal((await healStore.getManifest(fx.baseInput)).status, 'ok');
+    assert.equal((await healStore.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    })).status, 'ok');
+    assert.equal((await healStore.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    })).status, 'ok');
+    await healStore.drainPendingSnapshotWrites();
+    assert.ok(await readNavigationSnapshot(fx.baseInput), 'corrupted snapshot must self-heal after valid cold read');
+
+    // 5. V8 version mismatch in header rejects snapshot cleanly.
+    const healedBytes = fs.readFileSync(fx.snapshotPath);
+    const headerLen = healedBytes.readUInt32LE(8);
+    const header = JSON.parse(healedBytes.subarray(12, 12 + headerLen).toString('utf8')) as Record<string, unknown>;
+    header.v8Version = '0.0.0-mismatch';
+    const nextHeader = Buffer.from(JSON.stringify(header), 'utf8');
+    const nextPrefix = Buffer.alloc(12);
+    healedBytes.copy(nextPrefix, 0, 0, 8);
+    nextPrefix.writeUInt32LE(nextHeader.byteLength, 8);
+    fs.writeFileSync(fx.snapshotPath, Buffer.concat([nextPrefix, nextHeader, healedBytes.subarray(12 + headerLen)]));
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null);
+
+    // 6. Symlink snapshot target is rejected on read and write.
+    const decoy = path.join(tempRoot, 'decoy.bin');
+    fs.writeFileSync(decoy, healedBytes);
+    fs.unlinkSync(fx.snapshotPath);
+    fs.symlinkSync(decoy, fx.snapshotPath);
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null);
+    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
+    assert.ok(witness);
+    const slow = new JsonNavigationStore();
+    const reg = await slow.getManifest(fx.baseInput);
+    const ver = await slow.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    });
+    const adj = await slow.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    });
+    assert.equal(reg.status, 'ok');
+    assert.equal(ver.status, 'ok');
+    assert.equal(adj.status, 'ok');
+    assert.equal(await writeNavigationSnapshot({
+        ...fx.baseInput,
+        initialWitness: witness,
+        registry: reg,
+        verification: ver,
+        adjacency: adj,
+    }), false);
+});
+
+test('snapshot refuses to persist when navigation changes mid-read and isolates across republished generations', async (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-snap-gen-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    const pub1 = await createPublicationFixture(tempRoot, 'pub-gen-1', 'first');
+    const pub2 = await createPublicationFixture(tempRoot, 'pub-gen-2', 'second');
+
+    // Bracketed write refuses to write if navigation mutates after initialWitness.
+    const initialWitness = await captureNavigationDirectoryWitness(pub1.navigationRoot);
+    assert.ok(initialWitness);
+    const slow = new JsonNavigationStore();
+    const reg = await slow.getManifest(pub1.baseInput);
+    const ver = await slow.verifyRelationships({
+        ...pub1.baseInput,
+        expectedSymbolRegistryManifestHash: pub1.symbolManifestHash,
+        expectedRelationshipManifestHash: pub1.relationshipManifestHash,
+    });
+    const adj = await slow.getRelationshipAdjacency({
+        ...pub1.baseInput,
+        expectedSymbolRegistryManifestHash: pub1.symbolManifestHash,
+    });
+    assert.equal(reg.status, 'ok');
+    assert.equal(ver.status, 'ok');
+    assert.equal(adj.status, 'ok');
+
+    const stray = path.join(pub1.navigationRoot, 'mid-read-change.txt');
+    fs.writeFileSync(stray, 'drift');
+    const wrote = await writeNavigationSnapshot({
+        ...pub1.baseInput,
+        initialWitness,
+        registry: reg,
+        verification: ver,
+        adjacency: adj,
+    });
+    assert.equal(wrote, false);
+    assert.equal(fs.existsSync(pub1.snapshotPath), false);
+    fs.unlinkSync(stray);
+
+    // Separate generations get independent snapshots and never cross-serve.
+    const store1 = new JsonNavigationStore({ persistentSnapshots: true });
+    for (const pub of [pub1, pub2]) {
+        assert.equal((await store1.getManifest(pub.baseInput)).status, 'ok');
+        assert.equal((await store1.verifyRelationships({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            expectedRelationshipManifestHash: pub.relationshipManifestHash,
+        })).status, 'ok');
+        assert.equal((await store1.getRelationshipAdjacency({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+        })).status, 'ok');
+    }
+    await store1.drainPendingSnapshotWrites();
+    assert.equal(fs.existsSync(pub1.snapshotPath), true);
+    assert.equal(fs.existsSync(pub2.snapshotPath), true);
+
+    const store2 = new JsonNavigationStore({ persistentSnapshots: true });
+    const reg2 = await store2.getManifest(pub2.baseInput);
+    assert.equal(reg2.status, 'ok');
+    if (reg2.status === 'ok') {
+        assert.equal(reg2.manifestHash, pub2.symbolManifestHash);
+        assert.notEqual(reg2.manifestHash, pub1.symbolManifestHash);
+        assert.equal(reg2.registry.symbolsByInstanceId.has('inst-second-a'), true);
+        assert.equal(reg2.registry.symbolsByInstanceId.has('inst-first-a'), false);
+    }
+    await store2.drainPendingSnapshotWrites();
+});

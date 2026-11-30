@@ -1084,10 +1084,11 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
         </div>
         <div class="callout">
           <p>
-            <strong>Measured:</strong> across five pinned repositories, exact symbol
-            lookup took 14–65 ms p50 on the pre-v0.14 offline Potion + LanceDB + LateOn
-            runtime (8.8 ms p50 on <code>satori</code> in v0.14 with 1-call source
-            hydration; raw results in <code>docs/evidence/benchmarks/</code>).
+            <strong>Measured:</strong> on <code>satori</code> with live watcher enabled
+            (Nov 30, 2026), exact symbol lookup with verified Call-1 inline source
+            hydration measured <strong>11.4 ms p50</strong> (13.2 ms p95, 30/30 hydrated),
+            and fast non-reranked search measured <strong>62.5 ms p50</strong>
+            (102 ms warm p50 across Go, TypeScript, and Python/Rust).
             Owner-oriented retrieval and bounded source reads keep broad files
             out of the model's context.
           </p>
@@ -1109,19 +1110,20 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
               <tr><th>Task</th><th>Method</th><th>Pass Rate</th><th>Tool Calls</th><th>Source Opened</th><th>Input Tokens</th><th>Reasoning Tokens</th><th>Wall Time</th></tr>
             </thead>
             <tbody>
-              <tr><td>Unfamiliar behavior</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>0/3</td><td>25</td><td>Call 24 [16–26]</td><td>201,905</td><td>6,975</td><td>151.4 s</td></tr>
-              <tr><td>Unfamiliar behavior</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>5 (-80.0%)</strong></td><td><strong>Call 2 [2–2]</strong></td><td><strong>37,549 (-81.4%)</strong></td><td><strong>1,571 (-77.5%)</strong></td><td><strong>58.2 s (-61.6%)</strong></td></tr>
-              <tr><td>Known symbol lookup</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>2/3</td><td>13</td><td>Call 3 [3–3]</td><td>77,784</td><td>2,504</td><td>73.5 s</td></tr>
-              <tr><td>Known symbol lookup (baseline)</td><td>Satori (offline)</td><td>3/3</td><td>9 (-30.8%)</td><td>Call 2 [2–2]</td><td>72,022 (-7.4%)</td><td>1,257 (-49.8%)</td><td>52.3 s (-28.8%)</td></tr>
-              <tr><td>Known symbol lookup (1-call source)</td><td><strong>Satori (offline, default)</strong></td><td><strong>3/3</strong></td><td><strong>5 (-61.5%)</strong></td><td><strong>Call 1 [1–1]</strong></td><td><strong>39,045 (-49.8%)</strong></td><td><strong>1,257 (-49.8%)</strong></td><td><strong>57.1 s (-22.3%)</strong></td></tr>
+              <tr><td>Unfamiliar behavior</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>1/3</td><td>26</td><td>Call 15 [14–22]</td><td>121,979</td><td>4,408</td><td>130.8 s</td></tr>
+              <tr><td>Unfamiliar behavior</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>6 (-76.9%)</strong></td><td><strong>Call 3 [3–4]</strong></td><td><strong>56,300 (-53.8%)</strong></td><td><strong>2,030 (-53.9%)</strong></td><td><strong>75.6 s (-42.2%)</strong></td></tr>
+              <tr><td>Known symbol lookup</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>1/3</td><td>19</td><td>Call 6 [5–8]</td><td>83,324</td><td>3,586</td><td>105.6 s</td></tr>
+              <tr><td>Known symbol lookup</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>7 (-63.2%)</strong></td><td><strong>Call 1 [1–1]</strong></td><td><strong>55,687 (-33.2%)</strong></td><td><strong>2,140 (-40.3%)</strong></td><td><strong>74.9 s (-29.1%)</strong></td></tr>
+              <tr><td>Small exact symbol (~55 lines)</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>4 [2–5]</strong></td><td><strong>Call 1 [1–1]</strong></td><td><strong>32,751</strong></td><td><strong>913</strong></td><td><strong>34.6 s</strong></td></tr>
             </tbody>
           </table>
         </div>
         <p>
-          Combined pass rate: <strong>6/6 (100%)</strong> for offline Satori vs <strong>2/6 (33.3%)</strong> for native search
-          (combined medians: <strong>-59.9%</strong> input tokens, <strong>-57.6%</strong> calls, <strong>-46.3%</strong> reasoning tokens, <strong>-35.0%</strong> wall time).
-          Satori recorded <strong>0 wrong code claims</strong> and <strong>0 budget overflows</strong>.
-          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/agent-discovery-benchmark-2026-11-23.md" target="_blank" rel="noopener noreferrer">Full benchmark report and raw 12-run table</a>.
+          Combined paired pass rate (Nov 30, 2026 refresh, Pi 1.7.0): <strong>6/6 (100%)</strong> for offline Satori (<strong>9/9</strong> including small exact targets) vs <strong>2/6 (33.3%)</strong> for native search
+          (combined paired medians: <strong>-69.0%</strong> calls, <strong>-54.0%</strong> input tokens, <strong>-47.8%</strong> reasoning tokens, <strong>-34.9%</strong> wall time). Exact symbol lookups delivered verified source on <strong>Call 1 (6/6 runs)</strong>, and unfamiliar-behavior queries located the target on Call 1 and opened owner source by Call 3 (vs Call 15 native).
+          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/homepage-benchmark-refresh-2026-11-30.md" target="_blank" rel="noopener noreferrer">Nov 30 refresh report</a>
+          &middot;
+          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/agent-discovery-benchmark-2026-11-23.md" target="_blank" rel="noopener noreferrer">Nov 23 baseline (Pi 1.6.0)</a>.
         </p>
 
         <h3>Offline Ranking Accuracy &amp; Speed</h3>
@@ -1143,25 +1145,26 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
 
         <h3 id="reranker-benchmark">LateOn and Voyage on an offline index</h3>
         <p>
-          Satori MCP 0.14.1 ran 30 behavior queries across TypeScript/TSX
-          (<code>tessera</code>) and Python/Rust (<code>claive</code>) on the same
-          offline Potion and LanceDB index. Each reranking option applied to all 30 queries.
+          Satori ran 45 behavioral queries across Go (<code>trufflehog</code>),
+          TypeScript/TSX (<code>tessera</code>), and Python/Rust (<code>claive</code>)
+          on the same offline Potion + LanceDB index with live watcher enabled
+          (<code>production_watcher</code>, 0 failed queries, 0 stale reads, Nov 30, 2026).
         </p>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>Reranker</th><th>Hit@1</th><th>Hit@3</th><th>Hit@10</th><th>MRR@10</th><th>Warm p50</th><th>Voyage tokens used</th></tr>
+              <tr><th>Reranker</th><th>Hit@1 (45q)</th><th>Hit@3 (45q)</th><th>Hit@5 (45q)</th><th>MRR@10</th><th>Novel p50</th><th>Voyage tokens used</th></tr>
             </thead>
             <tbody>
-              <tr><td>None (Potion + BM25 only)</td><td>40.0% (12/30)</td><td>60.0% (18/30)</td><td>83.3% (25/30)</td><td>0.530</td><td>660 ms</td><td>0</td></tr>
-              <tr><td>LateOn (local CPU, default)</td><td>63.3% (19/30)</td><td>86.7% (26/30)</td><td>90.0% (27/30)</td><td>0.757</td><td>2.69 s</td><td>0</td></tr>
-              <tr><td>Voyage <code>rerank-3</code></td><td>83.3% (25/30)</td><td><strong>100.0% (30/30)</strong></td><td><strong>100.0% (30/30)</strong></td><td>0.917</td><td>1.48 s</td><td>1.13M</td></tr>
-              <tr><td><strong>Voyage <code>rerank-3-lite</code> (Satori's Voyage default)</strong></td><td><strong>93.3% (28/30)</strong></td><td><strong>100.0% (30/30)</strong></td><td><strong>100.0% (30/30)</strong></td><td><strong>0.967</strong></td><td><strong>1.23 s</strong></td><td>1.14M</td></tr>
+              <tr><td>None (Potion + BM25 only)</td><td>42.2% (19/45)</td><td>82.2% (37/45)</td><td>84.4% (38/45)</td><td>0.613</td><td>102 ms (clean)</td><td>0</td></tr>
+              <tr><td><strong>LateOn (local CPU, default)</strong></td><td><strong>80.0% (36/45)</strong></td><td>86.7% (39/45)</td><td>91.1% (41/45)</td><td><strong>0.843</strong></td><td><strong>0.69 s</strong></td><td>0</td></tr>
+              <tr><td>Voyage <code>rerank-3</code></td><td>82.2% (37/45)</td><td><strong>95.6% (43/45)</strong></td><td><strong>97.8% (44/45)</strong></td><td>0.891</td><td>1.05 s</td><td>972k</td></tr>
+              <tr><td><strong>Voyage <code>rerank-3-lite</code> (Satori's Voyage default)</strong></td><td><strong>84.4% (38/45)</strong></td><td>93.3% (42/45)</td><td><strong>97.8% (44/45)</strong></td><td><strong>0.893</strong></td><td>1.04 s</td><td>971k</td></tr>
             </tbody>
           </table>
         </div>
         <p>
-          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/reranker-local-repos-benchmark-2026-11-26.md" target="_blank" rel="noopener noreferrer">Full 45-query LateOn vs Voyage benchmark report</a>.
+          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/homepage-benchmark-refresh-2026-11-30.md" target="_blank" rel="noopener noreferrer">Full 45-query LateOn vs Voyage benchmark report (Nov 30, 2026)</a>.
         </p>
 
         <h3>1-Call Source Delivery on Exact Lookups (A/B Confirmation)</h3>
@@ -1194,7 +1197,7 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
             </thead>
             <tbody>
               <tr><td>Cold-start first search</td><td><strong>5,747 ms &rarr; 4,563 ms (-20.6%)</strong> &middot; <strong>-108 MB memory</strong></td><td>First search on <code>trufflehog</code> (3,454 files, identical results)</td></tr>
-              <tr><td>TypeScript &amp; multi-language precision</td><td>Faster batch type resolution and cleaner call-graph edges across 140 syntax-parsed languages</td><td>TypeScript, Python, Go, Java, C#, C/C++, Rust, Kotlin, PHP, Dart, Swift, and more</td></tr>
+              <tr><td>TypeScript &amp; multi-language precision</td><td>Faster batch type resolution and cleaner call-graph edges across 160 searched languages (99 outlined, 11 call-graph)</td><td>TypeScript, Python, Go, Java, C#, C/C++, Rust, Kotlin, PHP, Dart, Swift, and more</td></tr>
             </tbody>
           </table>
         </div>
@@ -1242,7 +1245,7 @@ satori reranker status</code></pre>
           <div class="panel">
             <h3>None</h3>
             <pre><code>satori reranker use none</code></pre>
-            <p>Retrieval order only. The fastest search, about 200 ms on React.</p>
+            <p>Retrieval order only. The fastest search: 62.5 ms p50 on <code>satori</code>, 102 ms warm p50 across Go, TypeScript, and Python/Rust.</p>
           </div>
         </div>
         <p>
@@ -1251,8 +1254,8 @@ satori reranker status</code></pre>
           Without a global install, use <code>npx -y @satori-code/cli@latest</code>
           in place of <code>satori</code>.
         </p>
-        <p>Compare first-ranked answers and warm latency in the
-          <a href="#reranker-benchmark">30-query reranker benchmark</a>.
+        <p>Compare first-ranked answers and latency in the
+          <a href="#reranker-benchmark">45-query reranker benchmark</a>.
           See <a href="https://github.com/ham-zax/satori/blob/master/docs/BENCHMARKS.md#reranking">earlier reranking benchmarks</a>
           for results on other repositories.</p>
         <div class="callout">

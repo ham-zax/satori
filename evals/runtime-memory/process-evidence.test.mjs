@@ -126,6 +126,46 @@ test('a process that exits mid-sample is omitted cleanly without failing the sam
   assert.deepEqual(sample.processes, []);
 });
 
+test('ESRCH during memory read can precede the zombie state; retry confirms retirement', (t) => {
+  const f = fixture(t);
+  const dir = f.process(100);
+  f.ledger.addRoot(100, 'lateon');
+  const read = fs.readFileSync;
+  let attempts = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === path.join(dir, 'smaps_rollup')) {
+      attempts += 1;
+      if (attempts === 2) f.process(100, { state: 'Z' });
+      throw Object.assign(new Error('process mm detached'), { code: 'ESRCH' });
+    }
+    return read(file, ...args);
+  });
+  const sample = f.ledger.capture('qualification');
+  assert.equal(attempts, 2);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(sample.errors, []);
+  assert.deepEqual(sample.processes, []);
+});
+
+test('ESRCH retry never hides a still-live process with unreadable memory', (t) => {
+  const f = fixture(t);
+  const dir = f.process(100);
+  f.ledger.addRoot(100, 'engine');
+  const read = fs.readFileSync;
+  let attempts = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === path.join(dir, 'smaps_rollup')) {
+      attempts += 1;
+      throw Object.assign(new Error('unreadable process memory'), { code: 'ESRCH' });
+    }
+    return read(file, ...args);
+  });
+  const sample = f.ledger.capture('qualification');
+  assert.equal(attempts, 2);
+  assert.equal(sample.complete, false);
+  assert.deepEqual(sample.errors, [{ pid: 100, counter: 'memory', code: 'ESRCH' }]);
+});
+
 test('a declared root must match the expected boot and start identities', (t) => {
   const f = fixture(t);
   f.process(100);

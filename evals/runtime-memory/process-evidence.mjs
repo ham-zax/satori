@@ -150,7 +150,7 @@ export class LinuxProcessLedger {
     return [...result];
   }
 
-  readOwned(entry, errors) {
+  readOwned(entry, errors, retryEsrch = true) {
     const current = this.identity(entry.pid);
     // A recycled PID is not ours. Never follow its children or signal it.
     if (!current || current.state === 'Z' || keyOf(current) !== keyOf(entry)) return null;
@@ -182,6 +182,9 @@ export class LinuxProcessLedger {
         if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
           return null;
         }
+        // Linux can detach mm before stat reports a zombie. Retry the full
+        // identity-bound sample once; persistent unreadable memory fails closed.
+        if (error.code === 'ESRCH' && retryEsrch) return this.readOwned(entry, errors, false);
       }
       // Missing PSS on a live process must not silently become zero and make a memory gate pass.
       errors.push({ pid: entry.pid, counter: 'memory', code: error.code ?? 'INVALID' });

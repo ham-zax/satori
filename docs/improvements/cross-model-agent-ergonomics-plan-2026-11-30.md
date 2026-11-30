@@ -1,6 +1,6 @@
 # Cross-Model Agent-First MCP Ergonomics & Lookup Plan, 30 November 2026
 
-Status: Revised (30 November 2026 — native-runtime measurement complete; performance follow-ups deferred; four-stream ergonomics work remains proposed)
+Status: Stream 1 implemented and verified on an isolated integration branch (30 November 2026); managed-native telemetry custody remains a deployment gate; Streams 2–4 proposed. Native-runtime performance follow-ups remain deferred.
 Prototype baseline: `264f8f09`; integration control must include the qualified navigation-snapshot milestone and final runtime receipts in [native-runtime-memory-2026-11-29.md](native-runtime-memory-2026-11-29.md).
 Synthesis inputs: 48-hour and all-time multi-client WebHarness telemetry (`telemetry.jsonl`), live MCP reproductions on `264f8f09`, prior ergonomics evidence ([agent-first-mcp-ergonomics-plan-2026-11-23.md](agent-first-mcp-ergonomics-plan-2026-11-23.md), [mcp-ergonomics-a5-default-on-2026-11-25.md](mcp-ergonomics-a5-default-on-2026-11-25.md), [satori-codemode-plan-2026-11-27.md](satori-codemode-plan-2026-11-27.md), [native-runtime-memory-2026-11-29.md](native-runtime-memory-2026-11-29.md)), read-only `gpt-6-astra` reviews (`ac5f1dafa896`, `4adb6a0a776b`), and Satori-specialist architecture review of prototype worktree `88bac4d34f93`.
 
@@ -152,7 +152,22 @@ Prototype worktree `/home/hamza/.local/state/claive/88bac4d34f93/worktree` (`HEA
 
 ---
 
-## 9. Limits & Operational Guardrails
+## 9. Stream 1 Implementation Receipt (30 November 2026)
+
+* Branch `ergonomics/stream1-20261130`, worktree `/tmp/satori-stream1-20261130`, integration baseline `8ce4b4f3`. Commit `8ef22c41` records [Codex transcript friction](codex-transcript-friction-2026-11-30.md); commit `3cfddc0c` implements the first stream. The combined prototype and independently modified main checkout were left untouched.
+* Advertised and runtime schemas are separated: closed typed `open_symbol`, portable integer bounds and singleton enums, and demoted operator knobs without removing legacy runtime acceptance. All twelve tools remain available. `continue_search` accepts a single cursor while preserving legacy handles/offsets, conflict rejection, existing page budgets and dormant-owner restoration. The graph description advertises direct file/symbol-label entry.
+* The MCP invocation boundary generates a unique request ID, adds `_meta["satori/request_id"]`, records the actual advertised catalog hash separately from the index schema version, and emits one terminal invocation receipt including failures. Search and continuation JSON envelopes carry a text-compatibility ID without modifying raw file or script output. The existing search diagnostic event is integrated into that receipt. Model-visible timestamps and host truncation are not inferred from server completion.
+* WebHarness commit `c39bef5` correlates individual responses, including partial batches, excludes duplicate child IDs, and matches the originating JSON-RPC ID in SSE streams. Full WebHarness task 128 passed: 186 fast tests, 392 extended tests, 33 harness checks and 41 lifecycle checks. Publication checks passed in the preceding agent's checkpoint; the telemetry-specific suite was independently rerun (8/8).
+* Satori core/MCP build task 138 passed, focused suite 129/129 passed, full MCP task 141 passed (1,592 passed, 3 skipped, 167 files). Repository check task 143 passed, including lint, typecheck, versions, package scope and verification of x64/ARM64 native artifacts. Initial test-fixture and lint failures were corrected.
+* Actual offline loopback witness task 140 passed six ranked calls across single fallback dispatch, batch fallback dispatch, single local tool call and batch local tool call. Public TruffleHog fixture at `bcfcf73aaf4759d4dadc2783177c245a02792318`; expected rank-one file on every call; exact per-call correlation across response metadata, text, Satori stderr and WebHarness telemetry, with matching catalog and transport IDs and raw-byte counts. Actual advertised catalog: 12 tools, 23,447 UTF-8 bytes (budget 24,576), hash `182144c67676`; no advertised `const` or `exclusiveMinimum: 0`. Receipts: `/tmp/satori-stream1-live-join-x6ZYA9/join-receipt.json`, `satori-tools.json`, `telemetry.jsonl` and `local-inner.log`; executable witness: `/tmp/satori-parallel-coord/probe-stream1-live-join.mjs`. These are local evidence paths, not checked-in fixtures. The witness uses actual standalone Satori stdio, 1MCP and the WebHarness broker, not mock retrieval, production OAuth or the managed native relay.
+
+**Remaining deployment gate:** the native runtime broker starts with stderr connected to null (`packages/mcp/native/runtime-transport/src/runtime.rs`, `spawn_broker`), while its engine inherits stderr (`process.rs`, `EngineProcess::spawn`). The current invocation receipt is emitted on stderr. The standalone join therefore does not establish receipt observability through the managed native launcher. Establish a bounded, private, runtime-owned receipt sink or explicit native transport receipt path; preserve shared-session isolation, hibernation/restore semantics and existing runtime performance. Prove the actual managed-native single/batch join and verify the hosted catalog before coordinated deployment. Do not route arbitrary engine stderr into client responses or bypass authorization. No ranking improvement, production deployment, public release, or cross-model promotion is claimed by this receipt.
+
+Streams 2–3 should use the prepared fourteen-task pilot, compare current hybrid with treatment hybrid first, then native-only against hybrid as a separate overall-value comparison. Revalidate tasks against the evaluated revisions. Leave the native-runtime absolute performance gates unchanged and defer broad multi-model trials until the evidence and literal retrieval streams are ready.
+
+---
+
+## 10. Limits & Operational Guardrails
 
 * Live multi-model unscripted trials have not been run yet; cross-model effects above are testable hypotheses gated by Streams 1–4.
 * Run one heavy benchmark/qualification job at a time on the workstation to avoid CPU/memory interference.

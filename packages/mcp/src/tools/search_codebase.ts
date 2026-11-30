@@ -467,7 +467,7 @@ export const searchCodebaseTool: McpTool = {
             response = await executionContext.toolHandlers.handleSearchCode({
                 ...input,
                 limit
-            }, ctx.requestSignal);
+            }, ctx.requestSignal, workspacePolicy);
         } catch (error) {
             const diagnostic = classifyVectorBackendError(error);
             if (!diagnostic) {

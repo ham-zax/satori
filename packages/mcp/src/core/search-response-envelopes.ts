@@ -191,6 +191,7 @@ export function projectGroupedResultV2(result: SearchGroupResult): SearchGrouped
             ? { evidenceChunks: result.evidenceChunks }
             : {}),
         preview: result.preview,
+        ...(result.literalEvidence ? { literalEvidence: result.literalEvidence } : {}),
         ...(result.evidenceSpan ? {
             evidenceSpan: {
                 startLine: result.evidenceSpan.startLine,

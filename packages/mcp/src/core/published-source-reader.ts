@@ -92,7 +92,7 @@ export async function readAuthorizedPublishedSource(input: {
     publishedRelativePaths: ReadonlySet<string>;
     maxBytes?: number;
     signal?: AbortSignal;
-    onAuthorized?: () => Promise<void> | void;
+    onAuthorized?: (observedStat: fs.Stats) => Promise<void> | void;
     sourceMeasurement?: {
         owner: SourceIoOwner;
         filePath: string;
@@ -120,7 +120,7 @@ export async function readAuthorizedPublishedSource(input: {
             );
         }
 
-        await input.onAuthorized?.();
+        await input.onAuthorized?.(observedStat);
         input.signal?.throwIfAborted();
 
         const measurementObservation = input.sourceMeasurement

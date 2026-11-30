@@ -4,22 +4,27 @@ import type { ParsedSearchOperators } from "./search-query-planning.js";
 import { classifyPathCategory, shouldIncludeCategoryInScope } from "./search-ranking-policy.js";
 import { candidateWithinRequestedSubdirectory, type RequestedSearchSubdirectory } from "./search-requested-scope.js";
 
-/** Restrict every retrieval arm using file identities from the pinned Publication. */
-export function buildSearchRetrievalScope(input: {
-    files: readonly { path: string; language: string }[];
+/** Shared scope selection for backend filters and explicit source scans. */
+export function selectSearchPublicationFiles<T extends { path: string; language: string }>(input: {
+    files: readonly T[];
     scope: SearchScope;
     parsedOperators: ParsedSearchOperators;
     requestedSubdirectory?: RequestedSearchSubdirectory | null;
     matchesPath: (relativePath: string, patterns: string[]) => boolean;
-}): SemanticSearchRequest["filter"] {
+}): T[] {
     const { parsedOperators: operators } = input;
-    const eligible = input.files.filter((file) => (
+    return input.files.filter((file) => (
         shouldIncludeCategoryInScope(input.scope, classifyPathCategory(file.path))
         && candidateWithinRequestedSubdirectory(file.path, input.requestedSubdirectory ?? null)
         && (operators.lang.length === 0 || operators.lang.includes(file.language.toLowerCase()))
         && (operators.path.length === 0 || input.matchesPath(file.path, operators.path))
         && (operators.excludePath.length === 0 || !input.matchesPath(file.path, operators.excludePath))
     ));
+}
+
+/** Restrict every retrieval arm using file identities from the pinned Publication. */
+export function buildSearchRetrievalScope(input: Parameters<typeof selectSearchPublicationFiles>[0]): SemanticSearchRequest["filter"] {
+    const eligible = selectSearchPublicationFiles(input);
     if (eligible.length === input.files.length && eligible.length > 0) return undefined;
     const paths = [...new Set(eligible.map((file) => file.path))].sort();
     // Published relative paths are non-empty. Equality to the empty path is a

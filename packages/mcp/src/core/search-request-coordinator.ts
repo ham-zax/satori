@@ -76,7 +76,7 @@ import {
 } from "./search-response-helpers.js";
 import { runSearchFrontDoor, type SearchFrontDoorReady } from "./search-frontdoor.js";
 import { resolveRequestedSearchSubdirectory } from "./search-requested-scope.js";
-import { buildSearchRetrievalScope } from "./search-retrieval-scope.js";
+import { buildSearchRetrievalScope, selectSearchPublicationFiles } from "./search-retrieval-scope.js";
 import {
     isWriterActionTerm as isWriterActionTermHelper,
 } from "./search-ranking-policy.js";
@@ -115,6 +115,10 @@ import {
 import { runExactRegistryFastPath } from "./search-exact-fast-path.js";
 import { attachHydratedExactSource } from "./search-exact-registry-hit.js";
 import { attachSearchEvidence, prepareSearchSourceExcerpt } from "./search-evidence-composer.js";
+import { findSearchLiteralOccurrences, resolveLiteralRequest, unavailableLiteralCoverage } from "./search-literal-occurrences.js";
+import { buildLiteralSearchResponse } from "./search-literal-response.js";
+import { buildFreshnessWarningCodes } from "./warnings.js";
+import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import {
     finalizeSearchResults,
     type FinalizedSearchResultSet,
@@ -527,6 +531,7 @@ export interface SearchHintPayloadCollaborator {
 
 export interface SearchPreparedReadCollaborator {
     isPublishedSource(publication: PublicationRef, file: string, hash: string): boolean;
+    getPublicationSourceHashes?(publication: PublicationRef): ReadonlyMap<string, string> | null;
 
     loadPreparedNavigationManifest(
         preparedRead: Extract<TrackedRootReadinessState, { state: 'ready' }>,
@@ -873,6 +878,7 @@ export class SearchRequestCoordinator {
         args: ToolArgs,
         sourceDriftRetryCount: 0 | 1 = 0,
         signal?: AbortSignal,
+        workspacePolicy?: SessionWorkspacePolicy,
     ): Promise<SearchToolTextResponse> {
         this.activeSearchAttempts += 1;
         this.cancelCacheIdleEviction();
@@ -883,7 +889,7 @@ export class SearchRequestCoordinator {
                 if ('content' in request) return request;
                 for (const retryCount of [0, 1] as const) {
                     if (retryCount < sourceDriftRetryCount) continue;
-                    const response = await this.executeSearchAttempt(request, retryCount, signal);
+                    const response = await this.executeSearchAttempt(request, retryCount, signal, workspacePolicy);
                     signal?.throwIfAborted();
                     if (response) return typeof response === "function" ? response() : response;
                 }
@@ -1010,6 +1016,7 @@ export class SearchRequestCoordinator {
         request: ValidatedSearchRequest,
         sourceDriftRetryCount: 0 | 1,
         signal?: AbortSignal,
+        workspacePolicy?: SessionWorkspacePolicy,
     ): Promise<PreparedSearchResponse | undefined> {
         const { input, parsedOperators } = request;
         const { debugMode } = input;
@@ -1066,12 +1073,16 @@ export class SearchRequestCoordinator {
             collection_probe: 'collectionProbe',
         } as const;
 
+        const resolvedFlags = resolveSearchFlags(input.flags);
+        const literalRequest = resolvedFlags.literal_occurrences
+            ? resolveLiteralRequest(input.query, parsedOperators.prefixBlockChars) : undefined;
         const earlyQueryPlan = this.searchQuerySupport.buildSearchQueryPlan(
             parsedOperators.semanticQuery,
             parsedOperators,
         );
         if (
-            (earlyQueryPlan.route.kind === "conceptual"
+            !literalRequest
+            && (earlyQueryPlan.route.kind === "conceptual"
                 || earlyQueryPlan.route.kind === "mixed")
             && this.readiness.getTrackedRootReadiness?.()?.resolveTrackedRoot?.(
                 input.path,
@@ -1454,7 +1465,7 @@ export class SearchRequestCoordinator {
                     },
                     navigationStatus,
                 };
-                const sourceExcerpts = resolveSearchFlags(input.flags).source_excerpts === true;
+                const sourceExcerpts = resolvedFlags.source_excerpts === true;
                 const responseByteLimit = (debugMode === "full"
                     ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
                     : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom();
@@ -1597,6 +1608,67 @@ export class SearchRequestCoordinator {
                         ? warnedEnvelope
                         : boundEnvelope;
                 };
+                // Only explicit literal treatment enters this branch. Ordinary
+                // conceptual/identifier searches keep the original warm-up,
+                // retrieval, scoring and continuation paths unchanged.
+                if (literalRequest) {
+                    const literalOperators = this.searchQuerySupport.parseSearchOperators(literalRequest.operatorQuery ?? "");
+                    const registryState = navigationAuthority === "valid"
+                        ? await this.preparedRead.loadPreparedNavigationManifest(preparedReadState, readinessDebug.operations)
+                        : undefined;
+                    const registry = registryState?.status === "ok" ? registryState.registry : undefined;
+                    const ignores = registry ? this.searchQuerySupport.buildActiveIgnoreMatcher(effectiveRoot) : undefined;
+                    const files = registry && selectSearchPublicationFiles({
+                        files: registry.manifest.files,
+                        scope: input.scope, parsedOperators: literalOperators, requestedSubdirectory,
+                        matchesPath: (file, patterns) => this.searchQuerySupport.pathMatchesAnyPattern(file, patterns),
+                    }).filter(file => !ignores?.(file.path));
+                    const publishedHashes = files ? this.preparedRead.getPublicationSourceHashes?.(lease) : null;
+                    const scan = workspacePolicy && files && publishedHashes !== null
+                        ? await perfSpan("search.literal_occurrences", () => findSearchLiteralOccurrences({
+                            root: effectiveRoot, workspacePolicy, files, request: literalRequest,
+                            publicationId: lease.id,
+                            limit: input.resultMode === "grouped"
+                                ? Math.min(retrievalPolicy.disclosureResultLimit, retrievalPolicy.retrievalResultLimit)
+                                : retrievalPolicy.retrievalResultLimit,
+                            groupByFile: input.resultMode === "grouped" && input.groupBy === "file",
+                            isPublishedSource: file => publishedHashes
+                                ? publishedHashes.get(file.path) === file.hash
+                                : this.preparedRead.isPublishedSource?.(lease, file.path, file.hash) === true,
+                            accepts: (file, content, contextTruncated) => {
+                                if (contextTruncated && (literalOperators.must.length > 0 || literalOperators.exclude.length > 0)) return undefined;
+                                return literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
+                                    && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]));
+                            },
+                            signal,
+                        }))
+                        : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,
+                            workspacePolicy ? "publication_manifest_unavailable" : "workspace_authority_unavailable") };
+                    if (staleWhileSync || partialIndexSearchWarnings.length > 0) {
+                        scan.coverage = { ...scan.coverage, status: "partial", inspectionStatus: "partial" };
+                    }
+                    const envelope = buildLiteralSearchResponse({
+                        codebaseRoot: effectiveRoot, absolutePath, query: input.query,
+                        scope: input.scope, groupBy: input.groupBy, limit: input.limit, resultMode: input.resultMode,
+                        debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,
+                        warnings: [...partialIndexSearchWarnings, ...buildFreshnessWarningCodes(freshnessDecision),
+                            ...(initialDirtyFilesNotFreshened ? [WARNING_CODES.SEARCH_DIRTY_WORKTREE_NOT_SYNCED] : [])],
+                        scan, includeResultIndex: input.includeResultIndex === true,
+                        maxResponseBytes: input.resultMode === "raw" && debugMode !== "full"
+                            ? 32768 - invocationJsonHeadroom() : responseByteLimit,
+                    });
+                    searchDiagnostics.routeKind = "literal";
+                    searchDiagnostics.retrievalMode = "lexical";
+                    searchDiagnostics.resultsBeforeFilter = scan.coverage.matchedOccurrences;
+                    searchDiagnostics.resultsAfterFilter = envelope.results.length;
+                    searchDiagnostics.candidatesWithCurrentSourceEvidence = envelope.results.length;
+                    signal?.throwIfAborted();
+                    return {
+                        content: [{ type: "text", text: this.hints.stringifyToolJson(envelope) }],
+                        ...(envelope.status === "not_ready" ? { isError: true } : {}),
+                        meta: { searchDiagnostics },
+                    };
+                }
                 const exactFastPath = await runExactRegistryFastPath({
                     absolutePath,
                     effectiveRoot,

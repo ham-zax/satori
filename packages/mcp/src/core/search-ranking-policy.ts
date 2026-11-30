@@ -120,21 +120,33 @@ function isScriptRuntimePath(normalizedPath: string): boolean {
     return normalizedPath === "scripts" || normalizedPath.startsWith("scripts/");
 }
 
+const PATH_CATEGORY_CACHE_MAX_ENTRIES = 16_384;
+const pathCategoryCache = new Map<string, PathCategory>();
+
 export function classifyPathCategory(relativePath: string): PathCategory {
+    const cached = pathCategoryCache.get(relativePath);
+    if (cached !== undefined) return cached;
     const normalized = normalizeSearchPath(relativePath);
-    if (isGeneratedPath(normalized)) return "generated";
-    if (isFixturePath(normalized)) return "fixture";
-    if (isLandingPath(normalized)) return "landing";
-    if (isArtifactPath(normalized)) return "artifact";
-    if (isTestPath(normalized)) return "tests";
-    if (isDocPath(normalized)) return "docs";
-    if (isExamplePath(normalized)) return "example";
-    if (isScriptRuntimePath(normalized)) return "scriptRuntime";
-    if (isAdapterPath(normalized)) return "adapter";
-    if (isEntrypointPath(normalized)) return "entrypoint";
-    if (normalized.includes("/src/core/") || normalized.includes("/core/")) return "core";
-    if (normalized.includes("/src/")) return "srcRuntime";
-    return "neutral";
+    let category: PathCategory;
+    if (isGeneratedPath(normalized)) category = "generated";
+    else if (isFixturePath(normalized)) category = "fixture";
+    else if (isLandingPath(normalized)) category = "landing";
+    else if (isArtifactPath(normalized)) category = "artifact";
+    else if (isTestPath(normalized)) category = "tests";
+    else if (isDocPath(normalized)) category = "docs";
+    else if (isExamplePath(normalized)) category = "example";
+    else if (isScriptRuntimePath(normalized)) category = "scriptRuntime";
+    else if (isAdapterPath(normalized)) category = "adapter";
+    else if (isEntrypointPath(normalized)) category = "entrypoint";
+    else if (normalized.includes("/src/core/") || normalized.includes("/core/")) category = "core";
+    else if (normalized.includes("/src/")) category = "srcRuntime";
+    else category = "neutral";
+    if (pathCategoryCache.size >= PATH_CATEGORY_CACHE_MAX_ENTRIES) {
+        const oldest = pathCategoryCache.keys().next().value as string | undefined;
+        if (oldest !== undefined) pathCategoryCache.delete(oldest);
+    }
+    pathCategoryCache.set(relativePath, category);
+    return category;
 }
 
 export function shouldIncludeCategoryInScope(scope: SearchScope, category: PathCategory): boolean {

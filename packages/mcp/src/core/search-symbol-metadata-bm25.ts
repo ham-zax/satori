@@ -44,27 +44,108 @@ export function splitIdentifierComponents(token: string): string[] {
  * lowercased. Query and document sides share this tokenizer so split-name
  * queries meet split-name metadata without any source-body vocabulary.
  */
-export function tokenizeMetadataField(value: string): string[] {
-    const terms: string[] = [];
-    for (const token of value.match(IDENTIFIER_TOKEN_PATTERN) ?? []) {
-        const original = token.toLowerCase();
-        terms.push(original);
-        for (const part of splitIdentifierComponents(token)) {
-            const term = part.toLowerCase();
-            if (term.length > 0 && term !== original) {
-                terms.push(term);
+/**
+ * Fast ASCII-path equivalent of `tokenizeMetadataField` that avoids Unicode
+ * regex overhead and per-token intermediate string/array allocations while
+ * falling back to the exact Unicode regex for any non-ASCII input.
+ */
+function tokenizeMetadataFieldInto(value: string, out: string[]): void {
+    const len = value.length;
+    if (len === 0) return;
+    for (let i = 0; i < len; i += 1) {
+        if (value.charCodeAt(i) >= 128) {
+            for (const token of value.match(IDENTIFIER_TOKEN_PATTERN) ?? []) {
+                const original = token.toLowerCase();
+                out.push(original);
+                for (const part of splitIdentifierComponents(token)) {
+                    const term = part.toLowerCase();
+                    if (term.length > 0 && term !== original) {
+                        out.push(term);
+                    }
+                }
             }
+            return;
         }
     }
-    return terms;
+    let i = 0;
+    while (i < len) {
+        // Advance to start of [A-Za-z0-9_$]
+        while (i < len) {
+            const c = value.charCodeAt(i);
+            if (
+                (c >= 97 && c <= 122) // a-z
+                || (c >= 65 && c <= 90) // A-Z
+                || (c >= 48 && c <= 57) // 0-9
+                || c === 95 // _
+                || c === 36 // $
+            ) {
+                break;
+            }
+            i += 1;
+        }
+        if (i >= len) break;
+        const start = i;
+        let hasSplitBoundary = false;
+        let prevKind = 0; // 1=lower/digit, 2=upper, 3=sep(_/$)
+        while (i < len) {
+            const c = value.charCodeAt(i);
+            let kind: number;
+            if ((c >= 97 && c <= 122) || (c >= 48 && c <= 57)) kind = 1;
+            else if (c >= 65 && c <= 90) kind = 2;
+            else if (c === 95 || c === 36) kind = 3;
+            else break;
+            if (kind === 3) {
+                hasSplitBoundary = true;
+            } else if (prevKind === 1 && kind === 2) {
+                hasSplitBoundary = true;
+            } else if (prevKind === 2 && kind === 2 && i + 1 < len) {
+                const next = value.charCodeAt(i + 1);
+                if (next >= 97 && next <= 122) hasSplitBoundary = true;
+            }
+            prevKind = kind;
+            i += 1;
+        }
+        const token = value.slice(start, i);
+        const original = token.toLowerCase();
+        out.push(original);
+        if (!hasSplitBoundary) continue;
+        // Split on _/$, lower/digit->upper, and upper->upper+lower
+        let partStart = 0;
+        const tLen = token.length;
+        for (let j = 0; j < tLen; j += 1) {
+            const c = token.charCodeAt(j);
+            if (c === 95 || c === 36) {
+                if (j > partStart) {
+                    const part = original.slice(partStart, j);
+                    if (part !== original) out.push(part);
+                }
+                partStart = j + 1;
+                continue;
+            }
+            if (j > partStart) {
+                const prev = token.charCodeAt(j - 1);
+                const prevLowerOrDigit = (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57);
+                const curUpper = c >= 65 && c <= 90;
+                const prevUpper = prev >= 65 && prev <= 90;
+                const nextLower = j + 1 < tLen && token.charCodeAt(j + 1) >= 97 && token.charCodeAt(j + 1) <= 122;
+                if ((prevLowerOrDigit && curUpper) || (prevUpper && curUpper && nextLower)) {
+                    const part = original.slice(partStart, j);
+                    if (part !== original) out.push(part);
+                    partStart = j;
+                }
+            }
+        }
+        if (tLen > partStart) {
+            const part = original.slice(partStart, tLen);
+            if (part !== original) out.push(part);
+        }
+    }
 }
 
-function metadataTermsForSymbol(symbol: SymbolRecord): string[] {
-    return [
-        ...tokenizeMetadataField(symbol.name ?? ""),
-        ...tokenizeMetadataField(symbol.qualifiedName ?? ""),
-        ...tokenizeMetadataField(symbol.file ?? ""),
-    ];
+export function tokenizeMetadataField(value: string): string[] {
+    const terms: string[] = [];
+    tokenizeMetadataFieldInto(value, terms);
+    return terms;
 }
 
 type MetadataPosting = {
@@ -90,17 +171,44 @@ function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash: strin
         .filter((symbol) => symbol.kind !== "file"
             && typeof symbol.name === "string"
             && symbol.name.length > 0);
-    const docLengths: number[] = [];
+    const docLengths = new Array<number>(docs.length);
     const postings = new Map<string, MetadataPosting[]>();
+    const fileTermsCache = new Map<string, string[]>();
+    const scratchTerms: string[] = [];
+    const counts = new Map<string, number>();
     let totalLength = 0;
-    docs.forEach((symbol, doc) => {
-        const counts = new Map<string, number>();
-        for (const term of metadataTermsForSymbol(symbol)) {
+    for (let doc = 0; doc < docs.length; doc += 1) {
+        const symbol = docs[doc]!;
+        counts.clear();
+        scratchTerms.length = 0;
+        tokenizeMetadataFieldInto(symbol.name ?? "", scratchTerms);
+        const qualifiedName = symbol.qualifiedName ?? "";
+        if (qualifiedName === (symbol.name ?? "")) {
+            const nameLen = scratchTerms.length;
+            for (let k = 0; k < nameLen; k += 1) {
+                scratchTerms.push(scratchTerms[k]!);
+            }
+        } else {
+            tokenizeMetadataFieldInto(qualifiedName, scratchTerms);
+        }
+        const file = symbol.file ?? "";
+        let fileTerms = fileTermsCache.get(file);
+        if (!fileTerms) {
+            fileTerms = [];
+            tokenizeMetadataFieldInto(file, fileTerms);
+            fileTermsCache.set(file, fileTerms);
+        }
+        const length = scratchTerms.length + fileTerms.length;
+        docLengths[doc] = length;
+        totalLength += length;
+        for (let k = 0; k < scratchTerms.length; k += 1) {
+            const term = scratchTerms[k]!;
             counts.set(term, (counts.get(term) ?? 0) + 1);
         }
-        const length = [...counts.values()].reduce((sum, count) => sum + count, 0);
-        docLengths.push(length);
-        totalLength += length;
+        for (let k = 0; k < fileTerms.length; k += 1) {
+            const term = fileTerms[k]!;
+            counts.set(term, (counts.get(term) ?? 0) + 1);
+        }
         for (const [term, tf] of counts) {
             const posting = postings.get(term);
             if (posting) {
@@ -109,7 +217,7 @@ function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash: strin
                 postings.set(term, [{ doc, tf }]);
             }
         }
-    });
+    }
     const idf = new Map<string, number>();
     for (const [term, posting] of postings) {
         const df = posting.length;
@@ -267,22 +375,24 @@ export async function retrieveSymbolMetadataBm25Candidates(input: {
     // The coordinator passes the canonical effective root; evidence from any
     // other root is rejected even when its file hash matches.
     const expectedCanonicalRoot = path.resolve(input.codebaseRoot);
-    const admitted = new Map<string, SearchResultLike>();
-    for (const file of filesInRankOrder) {
-        throwIfAborted(input.signal);
+    // Bounded to at most SYMBOL_METADATA_BM25_LIMIT (12) distinct files; read
+    // concurrently and then process in exact rank order for identical output.
+    const loadedByFile = await Promise.all(filesInRankOrder.map(async (file) => {
         const manifestHash = corpus.manifestHashesByPath.get(file);
         if (!manifestHash || !SHA256_HEX.test(manifestHash)) {
-            continue;
+            return { file, manifestHash: undefined, evidence: undefined };
         }
-        let evidence;
         try {
-            evidence = await read(input.codebaseRoot, file);
+            const evidence = await read(input.codebaseRoot, file);
+            return { file, manifestHash, evidence };
         } catch {
-            throwIfAborted(input.signal);
-            continue;
+            return { file, manifestHash, evidence: undefined };
         }
-        throwIfAborted(input.signal);
-        if (!evidence || evidence.relativeFile !== file || evidence.observedHash !== manifestHash) {
+    }));
+    throwIfAborted(input.signal);
+    const admitted = new Map<string, SearchResultLike>();
+    for (const { file, manifestHash, evidence } of loadedByFile) {
+        if (!manifestHash || !evidence || evidence.relativeFile !== file || evidence.observedHash !== manifestHash) {
             continue;
         }
         if (path.resolve(evidence.canonicalRoot) !== expectedCanonicalRoot) {

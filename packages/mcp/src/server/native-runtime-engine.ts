@@ -14,6 +14,7 @@ import { parseNativeSessionState } from "./native-session-state.js";
 import { restoreNativeEngineChildEnvironment } from "./native-engine-memory.js";
 import { planNativeLateOnExecution } from "./lateon-execution-plan.js";
 import type { NativeEnvelope, NativeFrame } from "./native-runtime-protocol.js";
+import { createNativeInvocationReceiptSink } from "../telemetry/native-receipts.js";
 
 type Session = { session: McpSession; transport: NativeSessionTransport; ready: boolean };
 type Prepared = { quiesceId: string; checkpointId: string; requestId: string | null };
@@ -370,6 +371,11 @@ export async function startNativeRuntimeEngineFromEnv(): Promise<NativeRuntimeEn
     const { config, runtimeFingerprint } = await resolveMcpRuntimeBootstrap(createMcpConfig());
     const host = new SharedRuntimeHost(config, runtimeFingerprint, "host", {
         sourceObservation: watcher,
+        invocationReceiptSink: createNativeInvocationReceiptSink({
+            metadataDirectory: path.join(identity.stateRoot, "runtime-host", identity.hash),
+            runtimeIdentityHash: identity.hash,
+            engineEpoch: epoch,
+        }),
         lateOnExecutionPlan: planNativeLateOnExecution(os.availableParallelism()),
         onExecutionPlanSelected: plan => {
             void channel.send("engine.plan", { plans: [plan] }).catch(error => socket.destroy(error));

@@ -7,6 +7,8 @@ import type { SearchTelemetryEvent } from "./search.js";
 export const INVOCATION_JSON_HEADROOM_BYTES = 96;
 const TRANSPORT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+export type InvocationReceiptSink = (receipt: Readonly<Record<string, unknown>>) => void;
+
 type InvocationState = {
     tool: string;
     requestId: string;
@@ -69,6 +71,7 @@ export async function withInvocationTelemetry(input: {
     indexSchemaVersion?: string;
     transportRequestId?: unknown;
     sessionId?: string;
+    receiptSink?: InvocationReceiptSink;
 }, execute: () => Promise<ToolResponse>): Promise<ToolResponse> {
     const dispatchedAt = Date.now();
     const requestId = randomBytes(16).toString("base64url");
@@ -94,7 +97,7 @@ export async function withInvocationTelemetry(input: {
             const { event, tool_name, error, ...diagnostics } = detail
                 ?? { event: "tool_completed", tool_name: input.tool };
             try {
-                process.stderr.write(`[TELEMETRY] ${JSON.stringify({
+                const receipt = {
                     event, tool_name,
                     request_id: state.requestId,
                     ...(typeof transportId === "string" && TRANSPORT_ID.test(transportId)
@@ -109,7 +112,9 @@ export async function withInvocationTelemetry(input: {
                     ...diagnostics,
                     ...(detail ? { response_bytes: rawBytes } : {}),
                     ...(error ? { error: /^[A-Z0-9_]{1,80}$/.test(error) ? error : "TOOL_ERROR" } : {}),
-                })}\n`);
+                };
+                if (input.receiptSink) input.receiptSink(receipt);
+                else process.stderr.write(`[TELEMETRY] ${JSON.stringify(receipt)}\n`);
             } catch { /* Telemetry is observational. */ }
         }
     });

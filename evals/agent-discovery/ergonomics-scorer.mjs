@@ -457,6 +457,25 @@ function normalizeAttributedHeaderFile(file, ctx) {
     return file;
 }
 
+// New nested source evidence must agree with its owning result and reported
+// inclusive line coordinates. Do not treat arbitrary preview/debug text as
+// a verified body or award missing declaration endpoints to partial excerpts.
+function verifiedResultExcerpt(result) {
+    const source = result?.sourceExcerpt;
+    const target = result?.target;
+    if (!source || !target?.symbolId || source.file !== target.file
+        || source.symbolId !== target.symbolId || source.sourceAuthority !== "publication_hash_matched"
+        || typeof source.content !== "string" || !source.content.length) return null;
+    const span = source.span;
+    const returned = source.returnedSpan;
+    if (![span?.startLine, span?.endLine, returned?.startLine, returned?.endLine].every(Number.isSafeInteger)
+        || span.startLine < 1 || span.startLine > returned.startLine
+        || returned.startLine > returned.endLine || returned.endLine > span.endLine
+        || source.content.split(/\r\n|\n|\r/).length !== returned.endLine - returned.startLine + 1) return null;
+    const complete = span.startLine === returned.startLine && span.endLine === returned.endLine;
+    return source.completeSymbolReturned === complete && source.truncated === !complete ? source : null;
+}
+
 function extractFileAttributedText(ctx, relativeFile, repoRoot) {
     const { parsedJson, rawOutput, scope } = ctx;
     const matchesFile = (file) => resolveInputPath(file, repoRoot, ctx.effectiveCwd)?.relativePath === relativeFile;
@@ -465,7 +484,11 @@ function extractFileAttributedText(ctx, relativeFile, repoRoot) {
         const sections = [];
         for (const result of Array.isArray(parsedJson.results) ? parsedJson.results : []) {
             const file = result?.target?.file ?? result?.file ?? result?.relativePath;
-            if (matchesFile(file)) sections.push(result.preview ?? result.content);
+            if (matchesFile(file)) {
+                sections.push(result.preview ?? result.content);
+                const source = verifiedResultExcerpt(result);
+                if (source) sections.push(source.content);
+            }
         }
         const hydrated = parsedJson.hydratedExactSource;
         if (matchesFile(hydrated?.file) && hydrated.sourceAuthority === "publication_hash_matched") {
@@ -745,6 +768,10 @@ function extractFileAttributedNumberedLines(ctx, relativeFile, repoRoot) {
 
     if (parsedJson !== null) {
         if (!isRecord(parsedJson) || !ctx.rooted) return pairs;
+        for (const result of Array.isArray(parsedJson.results) ? parsedJson.results : []) {
+            const source = verifiedResultExcerpt(result);
+            if (source && matchesFile(source.file)) pushBlock(source.content, source.returnedSpan.startLine);
+        }
         const responseFile = parsedJson.symbol?.file ?? parsedJson.file ?? parsedJson.path ?? scope.explicitSingleFile;
         if (matchesFile(responseFile)) {
             const jsonStart = Number.isSafeInteger(parsedJson.startLine)
@@ -1122,6 +1149,13 @@ function observeOwnerSpan(ctx, spec, repoRoot, endpoints) {
     const candidates = [
         ...(Array.isArray(payload?.outline?.symbols) ? payload.outline.symbols : []),
         payload?.symbol,
+        ...(Array.isArray(payload?.results) ? payload.results.flatMap(result => {
+            const source = verifiedResultExcerpt(result);
+            return source?.completeSymbolReturned ? [{
+                ...result.target, symbolLabel: result.displayLabel ?? result.target.symbolLabel,
+                file: source.file, span: source.returnedSpan,
+            }] : [];
+        }) : []),
         ...(hydrated?.completeSymbolReturned && hydrated.sourceAuthority === "publication_hash_matched"
             ? (Array.isArray(payload.results) ? payload.results : []).flatMap((result) => result?.target?.symbolId === hydrated.symbolId
                 ? [{ ...result.target, symbolLabel: result.target.symbolLabel ?? result.displayLabel ?? result.symbolLabel ?? result.name, file: hydrated.file, span: hydrated.returnedSpan }] : []) : []),
@@ -1244,7 +1278,8 @@ export function classifyTrajectoryTransitions(tools, { repoRoot, sessionCwd = nu
             const returnedFiles = new Set(payload.results.map(result => relative(result?.target?.file ?? result?.file, searchCwd)));
             const coverage = extractReadCoverage(current, root, cwd);
             if (coverage?.file && returnedFiles.has(coverage.file)) {
-                const source = payload.hydratedExactSource;
+                const source = payload.hydratedExactSource ?? payload.results.map(verifiedResultExcerpt)
+                    .find(excerpt => excerpt && relative(excerpt.file, searchCwd) === coverage.file);
                 if (completeVerifiedHydration(source) && relative(source.file, searchCwd) === coverage.file
                     && requestedReadWithinHydration(current, coverage, source)) return "redundant_read_after_hydration";
                 return "discovery_then_read";

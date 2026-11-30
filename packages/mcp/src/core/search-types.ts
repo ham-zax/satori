@@ -215,6 +215,8 @@ export interface SearchGroupedResultV2 {
     evidenceChunks?: number;
     preview: string;
     evidenceSpan?: SearchSpan;
+    /** Optional, independently verified source on the first disclosed result. */
+    sourceExcerpt?: SearchSourceExcerpt;
     navigation: SearchGraphNavigationV2;
     debug?: SearchGroupedDebugV2;
 }
@@ -883,6 +885,9 @@ export interface SearchHydratedExactSource {
     content: string;
     sourceAuthority: "publication_hash_matched";
 }
+
+/** Same source/coordinate authority contract as A5, nested in a ranked result. */
+export type SearchSourceExcerpt = SearchHydratedExactSource;
 
 export interface SearchGroupedResponseEnvelope extends SearchBaseResponseEnvelope {
     resultMode: "grouped";

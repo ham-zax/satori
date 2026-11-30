@@ -1662,6 +1662,33 @@ test("explicit owner spans require both endpoints and comments do not prove call
     assert.equal(score([partial, ending, call]).firstSufficientEvidenceCall, 3);
 });
 
+test("nested source excerpts deliver verified source without fabricating missing declaration spans", () => {
+    const file = "src/owner.ts";
+    const target = { file, symbolId: "owner", span: {startLine: 4, endLine: 7} };
+    const evidenceSpec = {
+        ownerFile: file, ownerSymbol: "target", ownerSpan: target.span,
+        requiredStatements: [{id: "body", patterns: ["return actualValue;"]}],
+        requiredRelations: [],
+    };
+    const source = {file, symbolId: "owner", span: target.span, returnedSpan: target.span,
+        sourceAuthority: "publication_hash_matched", completeSymbolReturned: true, truncated: false,
+        content: "function target() {\n    const actualValue = 1;\n    return actualValue;\n}"};
+    const search = excerpt => ({
+        tool: "satori_search_codebase", input: {path: "/repo"}, status: "completed",
+        output: JSON.stringify({status: "ok", codebaseRoot: "/repo", results: [{
+            target, displayLabel: "function target()", preview: "function target()", sourceExcerpt: excerpt,
+        }]})
+    });
+    const score = excerpt => scoreEvidenceTrajectory({repoRoot: "/repo", evidenceSpec, tools: [search(excerpt)]});
+    assert.equal(score(source).firstSufficientEvidenceCall, 1);
+    assert.equal(score({...source, symbolId: "other"}).sufficient, false);
+    assert.equal(score({...source, sourceAuthority: "current_source_text"}).sufficient, false);
+    assert.equal(score({...source, content: "return actualValue;"}).sufficient, false);
+    const partial = {...source, returnedSpan: {startLine: 6, endLine: 6}, content: "    return actualValue;",
+        completeSymbolReturned: false, truncated: true};
+    assert.equal(score(partial).sufficient, false);
+});
+
 test("Pi replay treats missing recorded totals as unverified", () => {
     const replay = replayResultRecord({
         result: { taskId: KNOWN_TASK.id, passed: true },

@@ -48,6 +48,7 @@ import { SyncManager, type SyncSourceObservationCheckpoint } from "../core/sync.
 import type { SourceObservationDriver } from "../core/source-observation-driver.js";
 import type { LateOnExecutionPlanObservation } from "./lateon-reranker.js";
 import { getMcpToolList, isDirectMcpToolEnabled, resolveMcpTool, toolRegistry } from "../tools/registry.js";
+import { normalizeToolArgumentsForTool } from "../tools/input-normalization.js";
 import { parseContinueSearchRequest } from "../tools/continue_search.js";
 import { CODEMODE_AGENT_GUIDANCE } from "../codemode/tool-guide.js";
 import type {
@@ -831,8 +832,16 @@ export class McpSession {
     }
 
     private async invokeTool(tool: McpTool, args: unknown, signal: AbortSignal): Promise<ToolResponse> {
+        const normalized = normalizeToolArgumentsForTool(tool, args, this.resources.toolContext);
+        if (!normalized.ok) {
+            return {
+                content: [{ type: "text", text: normalized.error }],
+                isError: true,
+            };
+        }
+        const effectiveArgs = normalized.value;
         if (tool.name === "continue_search") {
-            const continuation = parseContinueSearchRequest(args, this.resources.toolContext);
+            const continuation = parseContinueSearchRequest(effectiveArgs, this.resources.toolContext);
             if (continuation.success) {
                 await this.resources.providerRuntime.restoreOwnerForHandle(continuation.data.handle, signal);
             }
@@ -855,7 +864,7 @@ export class McpSession {
         };
         return withSourceMeasurementOperation(
             { operation: tool.name },
-            () => tool.execute(args || {}, requestToolContext),
+            () => tool.execute(effectiveArgs || {}, requestToolContext),
         );
     }
 

@@ -498,7 +498,34 @@ test('default adjacency residency holds 3 roots without thrashing and snapshot h
     assert.equal(concurrentSidecarReads.length, 0, 'concurrent cold wake must serve all 3 parts from one snapshot');
     assert.equal((concurrentStore as unknown as { loadedSnapshots: Map<string, unknown> }).loadedSnapshots.size, 0);
 
+    // Non-blocking prefetch shares one decode with subsequent cold reads and drains cleanly.
+    const prefetchStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const prefetchSidecarReads: string[] = [];
+    t.mock.method(fs.promises, 'readFile', (...args: Parameters<typeof fs.promises.readFile>) => {
+        const target = String(args[0]);
+        if (target.startsWith(pubs[0]!.navigationRoot)) prefetchSidecarReads.push(target);
+        return origReadFile(...args);
+    });
+    prefetchStore.prefetchSnapshot(pubs[0]!.baseInput);
+    const pReg = await prefetchStore.getManifest(pubs[0]!.baseInput);
+    const pVer = await prefetchStore.verifyRelationships({
+        ...pubs[0]!.baseInput,
+        expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+        expectedRelationshipManifestHash: pubs[0]!.relationshipManifestHash,
+    });
+    const pAdj = await prefetchStore.getRelationshipAdjacency({
+        ...pubs[0]!.baseInput,
+        expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+    });
+    t.mock.restoreAll();
+    assert.equal(pReg.status, 'ok');
+    assert.equal(pVer.status, 'ok');
+    assert.equal(pAdj.status, 'ok');
+    assert.equal(prefetchSidecarReads.length, 0, 'prefetched snapshot must avoid sidecar reads');
+    assert.equal((prefetchStore as unknown as { loadedSnapshots: Map<string, unknown> }).loadedSnapshots.size, 0);
+
     await defaultStore.drainPendingSnapshotWrites();
     await tightAdjStore.drainPendingSnapshotWrites();
     await concurrentStore.drainPendingSnapshotWrites();
+    await prefetchStore.drainPendingSnapshotWrites();
 });

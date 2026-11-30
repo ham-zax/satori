@@ -537,6 +537,29 @@ export class SharedRuntimeHost {
         await this.localSyncManager.restoreSourceObservations(state.local);
     }
 
+    /** Best-effort wake prefetch of publication-bound navigation snapshots for restored roots. */
+    prefetchNavigationSnapshots(roots: readonly string[]): void {
+        const seen = new Set<string>();
+        for (const root of roots) {
+            if (seen.size >= 4) break;
+            if (typeof root !== "string" || !path.isAbsolute(root) || seen.has(root)) continue;
+            seen.add(root);
+            try {
+                const publication = this.localContext.getCurrentPublication(root);
+                if (!publication) continue;
+                const navigation = this.localContext.getPublicationNavigationAddress(publication);
+                if (!navigation) continue;
+                this.providerRuntime.navigationStore.prefetchSnapshot({
+                    normalizedRootPath: publication.publication.canonicalRoot,
+                    publicationId: navigation.publicationId,
+                    navigationRoot: navigation.navigationRoot,
+                });
+            } catch {
+                // Best-effort prefetch; authoritative read paths still validate or fall back.
+            }
+        }
+    }
+
     restoreNativeCheckpoint(body: Buffer, liveStates: readonly NativeSessionState[]): void {
         const scopes = new Map<string, Set<string>>();
         for (const value of liveStates) {

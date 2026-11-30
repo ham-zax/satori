@@ -652,9 +652,24 @@ export class JsonNavigationStore {
         for (const key of [...this.coldSnapshotBuilds.keys()]) {
             this.clearColdSnapshotBuild(key);
         }
-        while (this.pendingSnapshotWrites.size > 0) {
-            await Promise.allSettled([...this.pendingSnapshotWrites]);
+        while (this.snapshotReadFlights.size > 0 || this.pendingSnapshotWrites.size > 0) {
+            await Promise.allSettled([
+                ...this.snapshotReadFlights.values(),
+                ...this.pendingSnapshotWrites,
+            ]);
         }
+    }
+
+    /**
+     * Non-blocking wakeup optimization: begins reading and verifying a
+     * publication-bound snapshot before the first search arrives so wake
+     * overlaps disk/witness work with session restore and provider boot.
+     */
+    public prefetchSnapshot(input: NavigationStoreInput): void {
+        if (!this.persistentSnapshots) return;
+        const key = registryIdentity(input);
+        if (this.registries.hasRetained(input.normalizedRootPath, key)) return;
+        void this.loadSnapshotForPublication(input);
     }
 
     /**

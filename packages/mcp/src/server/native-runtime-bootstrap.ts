@@ -120,6 +120,9 @@ export function execNativeRuntimeRelay(options: {
     const serialized = JSON.stringify(bootstrap);
     if (Buffer.byteLength(serialized) > 64 * 1024) throw new Error("Native launcher bootstrap exceeds its byte limit.");
     const env = Object.fromEntries(Object.entries(options.env).filter((entry): entry is [string, string] => typeof entry[1] === "string"));
+    if (env.NODE_COMPILE_CACHE === undefined && env.NODE_DISABLE_COMPILE_CACHE === undefined) {
+        env.NODE_COMPILE_CACHE = path.join(bootstrap.paths.metadataDirectory, "compile-cache");
+    }
     env.SATORI_NATIVE_BOOTSTRAP = serialized;
     env.SATORI_SHARED_RUNTIME_ENTRY = path.resolve(options.runtimeEntry);
     env.SATORI_SHARED_RUNTIME_EXPECTED_HASH = identity.hash;

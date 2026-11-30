@@ -189,10 +189,14 @@ export class NativeRuntimeEngine {
         }
         const restoring = envelope.type === "session.restore";
         const state = restoring ? parseNativeSessionState(payload.state) : undefined;
+        const resolvedRoots = state?.workspaceRoots ?? policy.workspaceRoots as string[];
+        if (restoring) {
+            this.host.prefetchNavigationSnapshots?.(resolvedRoots);
+        }
         let session: McpSession;
         try {
             session = this.host.createSession(createSessionWorkspacePolicy({
-                roots: state?.workspaceRoots ?? policy.workspaceRoots as string[],
+                roots: resolvedRoots,
                 homeDirectory: os.homedir(), stateRoot: this.host.config.stateRoot,
                 allowBroadRoots: policy.allowBroadRoots as boolean,
                 allowImplicitBroadContainerRoot: policy.allowImplicitBroadContainerRoot as boolean,

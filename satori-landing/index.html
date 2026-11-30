@@ -221,7 +221,7 @@
                 <strong class="ask-symbol">runSearchFrontDoor</strong>
                 <code class="ask-span">search-frontdoor.ts:207-345</code>
                 <div class="ask-next">
-                  <span>caller: executeSearchAttempt</span><span>source @ call 3</span><span>outline</span>
+                  <span>caller: executeSearchAttempt</span><span>source @ call 2</span><span>outline</span>
                 </div>
               </div>
             </div>
@@ -297,7 +297,7 @@
             <dt>Tool calls</dt>
             <dd>
               <span class="plain-metric-figure">-76.9%</span>
-              <span class="plain-metric-detail">6 vs 26 calls &middot; code opened on call 3 vs 15</span>
+              <span class="plain-metric-detail">6 vs 26 calls &middot; code opened on call 2 vs 15</span>
             </dd>
           </div>
           <div class="plain-metric">
@@ -334,7 +334,7 @@
               <code>6 of 6 passed</code>
             </div>
             <ul class="receipt-list">
-              <li><b>Code delivered upfront:</b> exact lookups return the function body on the very first call (6/6 runs, 4 calls / 34.6 s on small targets); unfamiliar questions find the right function on call 1 and open its code by call 3 (vs call 15 with grep).</li>
+              <li><b>Code delivered upfront:</b> exact lookups return the function body on the very first call (6/6 runs, 4 calls / 34.6 s on small targets); unfamiliar questions find the right function on call 1 and open its code by call 2 (vs call 15 with grep).</li>
               <li><b>Callers without guesswork:</b> returns verified callers and callees directly instead of burning 15&ndash;26 search round-trips.</li>
               <li><b>100% pass rate, zero overflows:</b> 3/3 on unfamiliar behavior, 3/3 on known symbols, and 3/3 on small exact targets with exact line numbers.</li>
             </ul>

@@ -11,12 +11,12 @@ Paired run using Pi `1.7.0` with DeepSeek V4.1 Flash (`max` thinking) comparing 
 | Task | Arm | Strict v4 Pass | Total input tokens | Reasoning tokens | Tool calls | Source call | Wall time |
 |---|---|---:|---:|---:|---:|---:|---:|
 | `unknown-freshness-reuse` | Native | 1/3 | 121,979 | 4,408 | 26 | 15 [14–22] | 130.8 s |
-| | **Satori (offline)** | **3/3** | **56,300 (-53.8%)** | **2,030 (-53.9%)** | **6 (-76.9%)** | **3 [3–4]** | **75.6 s (-42.2%)** |
+| | **Satori (offline)** | **3/3** | **56,300 (-53.8%)** | **2,030 (-53.9%)** | **6 (-76.9%)** | **2 [2–4]** | **75.6 s (-42.2%)** |
 | `known-exact-target` | Native | 1/3 | 83,324 | 3,586 | 19 | 6 [5–8] | 105.6 s |
 | | **Satori (offline)** | **3/3** | **55,687 (-33.2%)** | **2,140 (-40.3%)** | **7 (-63.2%)** | **1 [1–1]** | **74.9 s (-29.1%)** |
 | `known-exact-small-target` | **Satori (offline)** | **3/3** | **32,751** | **913** | **4 [2–5]** | **1 [1–1]** | **34.6 s** |
 
-Across the paired tasks, Satori passed **6 of 6** strict v4 runs (`9/9` including the small target) vs **2 of 6** for native search. Exact symbol lookups delivered verified owner source on **Call 1 (6/6 runs)**, while `unknown-freshness-reuse` surfaced `runSearchFrontDoor` in Call 1's top 5 results and opened its source on **Call 3 [3–4]** (vs Call 15 [14–22] native). Combined paired medians: **6.5 vs 21 calls (-69.0%)**, **56.0k vs 121.7k input tokens (-54.0%)**, **2,085 vs 3,997 reasoning (-47.8%)**, and **75.3 s vs 115.7 s wall time (-34.9%)**. See the [November 30 refresh report](improvements/homepage-benchmark-refresh-2026-11-30.md).
+Across the paired tasks, Satori passed **6 of 6** strict v4 runs (`9/9` including the small target) vs **2 of 6** for native search. Exact symbol lookups delivered verified owner source on **Call 1 (6/6 runs)**, while `unknown-freshness-reuse` surfaced `runSearchFrontDoor` in Call 1's top 5 results and opened its source on **Call 2 [2–4]** (vs Call 15 [14–22] native). Across both paired tasks, Satori reached the target on **Call 1** and owner source at a median of **Call 1.5**. Combined paired medians: **6.5 vs 21 calls (-69.0%)**, **56.0k vs 121.7k input tokens (-54.0%)**, **2,085 vs 3,997 reasoning (-47.8%)**, and **75.3 s vs 115.7 s wall time (-34.9%)**. See the [November 30 refresh report](improvements/homepage-benchmark-refresh-2026-11-30.md).
 
 ### November 23, 2026 baseline (`1dca4466`, Pi `1.6.0`)
 

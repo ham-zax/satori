@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import type { SymbolRegistry } from "@satori-code/core";
+import { MAX_INDEXED_SOURCE_FILE_BYTES, type SymbolRegistry } from "@satori-code/core";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { parseSearchOperators } from "./search-query-planning.js";
 import { resolveLiteralRequest, findSearchLiteralOccurrences, type LiteralRequest } from "./search-literal-occurrences.js";
@@ -35,11 +35,33 @@ function fixture(t: { after(fn: () => void): void }) {
         findSearchLiteralOccurrences({
             root, workspacePolicy, files, request: quoted(diagnostic),
             publicationId: "pinned-publication", limit: 20,
-            isPublishedSource: () => true, accepts: () => true,
+            publishedSource: new Map(files.map(file => [file.path, file.hash])),
+            accepts: () => true,
             ...overrides,
         });
     return {temp, root, files, publish, scan};
 }
+
+test("bounded parallel reads preserve ordered results and scan budgets", async t => {
+    const f = fixture(t);
+    f.publish("z.ts", diagnostic);
+    f.publish("b.ts", "unmatched");
+    f.publish("a.ts", diagnostic + "\n" + diagnostic);
+    f.publish("broken.ts", Buffer.from([255]));
+    f.publish("denied.ts", diagnostic);
+    f.publish("src.test.ts", diagnostic);
+    const hashes = new Map(f.files.filter(file => file.path !== "denied.ts").map(file => [file.path, file.hash]));
+    for (const budget of [
+        { files: 10, bytes: 48 * 1024 * 1024 },
+        { files: 10, bytes: 48 * 1024 * 1024, positions: 2 },
+        { files: 3, bytes: 48 * 1024 * 1024 },
+        { files: 10, bytes: MAX_INDEXED_SOURCE_FILE_BYTES },
+    ]) {
+        const serial = await f.scan({ budget, publishedSource: file => hashes.get(file.path) === file.hash });
+        const parallel = await f.scan({ budget, publishedSource: hashes });
+        assert.deepEqual(parallel, serial);
+    }
+});
 
 test("explicit quoted and high-signal diagnostic requests preserve the original bytes", () => {
     assert.deepEqual(request(diagnostic), {kind: "diagnostic", phrases: [diagnostic], phrasesTruncated: false, operatorQuery: ""});
@@ -145,7 +167,7 @@ test("file/byte/position caps, denied and missing paths, and invalid UTF-8 repor
     fs.symlinkSync(path.join(f.temp,"outside.ts"),path.join(f.root,"b.ts"));
     f.publish("bad.ts",Buffer.concat([Buffer.from(diagnostic),Buffer.from([255])]));
     f.files.push({path:"missing.ts",language:"typescript",hash:hash(diagnostic)});
-    const unavailable = await f.scan({isPublishedSource: file => file.path!=="z.ts"});
+    const unavailable = await f.scan({publishedSource: file => file.path!=="z.ts"});
     assert.deepEqual(unavailable.occurrences.map(hit=>hit.file),["a.ts"]);
     assert.equal(unavailable.coverage.inspectedFiles,1);
     assert.equal(unavailable.coverage.status,"partial");
@@ -156,7 +178,7 @@ test("a returned file changed during later scan is removed, with honest coverage
     const f = fixture(t);
     f.publish("a.ts",diagnostic);
     f.publish("b.ts",diagnostic);
-    const result = await f.scan({isPublishedSource: file => {
+    const result = await f.scan({publishedSource: file => {
         if (file.path==="b.ts") fs.writeFileSync(path.join(f.root,"a.ts"),"changed");
         return true;
     }});
@@ -168,6 +190,21 @@ test("a returned file changed during later scan is removed, with honest coverage
     assert.equal(result.coverage.inspectionStatus, "partial");
     assert.equal(result.coverage.invalidatedFiles,1);
     assert.equal(result.coverage.status,"partial");
+});
+
+test("a match read in a batch is rebound even after a different file is processed", async t => {
+    const f = fixture(t);
+    f.publish("a.ts", diagnostic);
+    f.publish("b.ts", diagnostic);
+    const result = await f.scan({
+        accepts: file => {
+            if (file === "b.ts") fs.writeFileSync(path.join(f.root, "a.ts"), "changed");
+            return true;
+        },
+    });
+    assert.deepEqual(result.occurrences.map(hit => hit.file), ["b.ts"]);
+    assert.equal(result.coverage.invalidatedFiles, 1);
+    assert.equal(result.coverage.inspectionStatus, "partial");
 });
 
 test("file grouping and response trimming preserve exact occurrence evidence and honest omissions", async t => {

@@ -266,8 +266,10 @@ export class NativeRuntimeEngine {
         this.restore = state;
         this.watcher.restoreState(payload.watchState.driver, payload.watches);
         await this.host.restoreNativeSourceObservations(payload.watchState.semantic as Parameters<SharedRuntimeHost["restoreNativeSourceObservations"]>[0]);
-        state.sourceReady = true;
         await this.activateDirtyWatchOwner();
+        // Session replay can finish independently. Restore ACK needs both replay
+        // and the observation provider ready, in either completion order.
+        state.sourceReady = true;
         await this.finishRestore();
     }
 

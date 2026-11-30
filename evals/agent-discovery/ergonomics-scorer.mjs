@@ -449,10 +449,19 @@ function extractSymbolIdentifierFromLabel(value) {
     return canonicalReportedSymbol(stripped);
 }
 
-function normalizeAttributedHeaderFile(file, ctx) {
+function normalizeAttributedHeaderFile(file, ctx, repoRoot) {
     const singleFile = ctx.scope.explicitSingleFile;
     if (singleFile && file === `${singleFile}/${path.posix.basename(singleFile)}`) {
         return singleFile;
+    }
+    // Pi renders directory-scoped results relative to the tool's search path.
+    // OpenCode also emits repo-relative paths, which the runner already recognizes.
+    if (!singleFile && /^(?:grep|find|glob)$/.test(ctx.tool)
+        && !path.posix.isAbsolute(file) && !file.startsWith("packages/") && !file.split("/").includes("..")) {
+        const base = resolveInputPath(ctx.input?.path, repoRoot, ctx.effectiveCwd);
+        if (base?.inside && !base.isRoot) {
+            return path.posix.join(repoRoot, base.relativePath, file);
+        }
     }
     return file;
 }
@@ -515,7 +524,7 @@ function extractFileAttributedText(ctx, relativeFile, repoRoot) {
         const fileHeader = /^(?:===\s+|---\s+|\*\*\*\s+)?([^\s:]+\.[\w]+)(?::(?:(\d+):(.*))?|-(\d+)-(.*))$/.exec(line);
         if (pathTag || satoriHeader || fileHeader) {
             const rawFile = (pathTag ?? satoriHeader ?? fileHeader)[1];
-            const file = normalizeAttributedHeaderFile(rawFile, ctx);
+            const file = normalizeAttributedHeaderFile(rawFile, ctx, repoRoot);
             active = (ctx.rooted || path.posix.isAbsolute(file)) && matchesFile(file);
             numbered = Boolean(satoriHeader);
             const headerCode = fileHeader?.[3] ?? fileHeader?.[5];
@@ -806,7 +815,7 @@ function extractFileAttributedNumberedLines(ctx, relativeFile, repoRoot) {
         const fileHeader = /^(?:===\s+|---\s+|\*\*\*\s+)?([^\s:]+\.[\w]+)(?::(?:(\d+):(.*))?|-(\d+)-(.*))$/.exec(line);
         if (pathTag || satoriHeader || fileHeader) {
             const rawFile = (pathTag ?? satoriHeader ?? fileHeader)[1];
-            const file = normalizeAttributedHeaderFile(rawFile, ctx);
+            const file = normalizeAttributedHeaderFile(rawFile, ctx, repoRoot);
             active = (ctx.rooted || path.posix.isAbsolute(file)) && matchesFile(file);
             numberedOnly = Boolean(satoriHeader);
             implicitNextLine = satoriHeader ? Number.parseInt(satoriHeader[2], 10) : null;

@@ -4,6 +4,11 @@ import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 
 const GONE = new Set(['ENOENT', 'ESRCH']);
+const GONE_RETRY_DELAYS_MS = Object.freeze([2, 5, 10, 20]);
+const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
+const defaultSleepMs = (ms) => {
+  if (ms > 0) Atomics.wait(SLEEP_CELL, 0, 0, ms);
+};
 const numericPid = (pid) => Number.isSafeInteger(pid) && pid > 0;
 const keyOf = ({ pid, startTime, bootId }) => `${bootId}:${pid}:${startTime}`;
 
@@ -65,10 +70,18 @@ export function classifyProcessCommand(bytes) {
 }
 
 export class LinuxProcessLedger {
-  constructor({ procRoot = '/proc', now = () => performance.now(), load = () => os.loadavg() } = {}) {
+  constructor({
+    procRoot = '/proc',
+    now = () => performance.now(),
+    load = () => os.loadavg(),
+    sleepMs = defaultSleepMs,
+    esrchRetryDelaysMs = GONE_RETRY_DELAYS_MS,
+  } = {}) {
     this.procRoot = procRoot;
     this.now = now;
     this.load = load;
+    this.sleepMs = sleepMs;
+    this.esrchRetryDelaysMs = esrchRetryDelaysMs;
     this.bootId = fs.readFileSync(path.join(procRoot, 'sys/kernel/random/boot_id'), 'utf8').trim();
     if (!this.bootId) throw new Error('Linux boot identity is unavailable');
     this.known = new Map();
@@ -150,10 +163,19 @@ export class LinuxProcessLedger {
     return [...result];
   }
 
-  readOwned(entry, errors, retryEsrch = true) {
+  readOwned(entry, errors, retired = null, retryIndex = 0, lastGoneCode = 'ESRCH') {
     const current = this.identity(entry.pid);
     // A recycled PID is not ours. Never follow its children or signal it.
-    if (!current || current.state === 'Z' || keyOf(current) !== keyOf(entry)) return null;
+    if (!current || current.state === 'Z' || keyOf(current) !== keyOf(entry)) {
+      if (retryIndex > 0 && retired) {
+        const reason = !current ? 'gone' : keyOf(current) !== keyOf(entry) ? 'pid-reused' : 'zombie';
+        retired.push({
+          pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
+          role: entry.role, reason, attempts: retryIndex + 1, code: lastGoneCode,
+        });
+      }
+      return null;
+    }
     const directory = path.join(this.procRoot, String(entry.pid));
     try {
       const status = fs.readFileSync(path.join(directory, 'status'), 'utf8');
@@ -173,6 +195,13 @@ export class LinuxProcessLedger {
       if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
         // The owned process exited (or its PID was recycled) during the read;
         // omit the torn snapshot rather than treating normal worker exit as an error.
+        if (retired) {
+          const reason = !after ? 'gone' : keyOf(after) !== keyOf(entry) ? 'pid-reused' : 'zombie';
+          retired.push({
+            pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
+            role: entry.role, reason, attempts: retryIndex + 1, code: 'EXITED_DURING_SAMPLE',
+          });
+        }
         return null;
       }
       return row;
@@ -180,11 +209,22 @@ export class LinuxProcessLedger {
       if (GONE.has(error.code)) {
         const after = this.identity(entry.pid);
         if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
+          if (retired) {
+            const reason = !after ? 'gone' : keyOf(after) !== keyOf(entry) ? 'pid-reused' : 'zombie';
+            retired.push({
+              pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
+              role: entry.role, reason, attempts: retryIndex + 1, code: error.code,
+            });
+          }
           return null;
         }
-        // Linux can detach mm before stat reports a zombie. Retry the full
-        // identity-bound sample once; persistent unreadable memory fails closed.
-        if (error.code === 'ESRCH' && retryEsrch) return this.readOwned(entry, errors, false);
+        // Linux can detach mm (exit_mm -> ESRCH on smaps_rollup or ENOENT on exe)
+        // before do_exit() updates stat to EXIT_ZOMBIE. Bounded backoff retries
+        // confirm retirement while still failing closed if a live process stays unreadable.
+        if (retryIndex < this.esrchRetryDelaysMs.length) {
+          this.sleepMs(this.esrchRetryDelaysMs[retryIndex]);
+          return this.readOwned(entry, errors, retired, retryIndex + 1, error.code);
+        }
       }
       // Missing PSS on a live process must not silently become zero and make a memory gate pass.
       errors.push({ pid: entry.pid, counter: 'memory', code: error.code ?? 'INVALID' });
@@ -195,6 +235,7 @@ export class LinuxProcessLedger {
   capture(phase) {
     const startedMs = this.now();
     const errors = [];
+    const retiredDuringSample = [];
     const pending = [...this.known.values()];
     const seen = new Set();
     const processes = [];
@@ -203,7 +244,7 @@ export class LinuxProcessLedger {
       const key = keyOf(entry);
       if (seen.has(key)) continue;
       seen.add(key);
-      const row = this.readOwned(entry, errors);
+      const row = this.readOwned(entry, errors, retiredDuringSample);
       if (!row) continue;
       processes.push(row);
       for (const pid of this.children(entry.pid, errors)) {
@@ -241,6 +282,7 @@ export class LinuxProcessLedger {
     return {
       phase, at: new Date().toISOString(), elapsedMs: startedMs,
       sampleDurationMs: this.now() - startedMs, processes, complete: errors.length === 0, errors,
+      ...(retiredDuringSample.length ? { retiredDuringSample } : {}),
       pssMiB: processes.reduce((sum, row) => sum + row.pssKiB, 0) / 1024,
       rssMiB: processes.reduce((sum, row) => sum + row.rssKiB, 0) / 1024,
       swapMiB: processes.reduce((sum, row) => sum + row.swapKiB, 0) / 1024,

@@ -4,7 +4,23 @@ These runs measure different tasks and use specific repository snapshots, runtim
 
 ## Agent discovery
 
-The November 23, 2026 paired run used Claive and Pi with DeepSeek V4.1 Flash at `xhigh`. It compared offline Satori with guarded native search on two frozen tasks, three alternating runs per arm per task. The Satori arm started with a warm local index and a harness-supplied first query. Times and token counts are all-run medians within each task.
+### November 30, 2026 (Streams 1–3 default-on, `6acfa636`, Pi `1.7.0`)
+
+Paired run using Pi `1.7.0` with DeepSeek V4.1 Flash (`max` thinking) comparing 100% local offline Satori (`Potion-code-16M-v2` + `LanceDB` + `LateOn-Code-edge` on CPU, `MCP_ENABLE_WATCHER=true`) against guarded native `grep`/`find`/`read` across 3 alternating runs per arm per task (`runExactRegistryFastPath` span `235–706`, `runSearchFrontDoor` span `207–345`), plus 3 Satori runs on `known-exact-small-target` (`projectCallGraphEvidence` `288–342`). Times and token counts are all-run medians within each task.
+
+| Task | Arm | Strict v4 Pass | Total input tokens | Reasoning tokens | Tool calls | Source call | Wall time |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `unknown-freshness-reuse` | Native | 1/3 | 121,979 | 4,408 | 26 | 15 [14–22] | 130.8 s |
+| | **Satori (offline)** | **3/3** | **56,300 (-53.8%)** | **2,030 (-53.9%)** | **6 (-76.9%)** | **3 [3–4]** | **75.6 s (-42.2%)** |
+| `known-exact-target` | Native | 1/3 | 83,324 | 3,586 | 19 | 6 [5–8] | 105.6 s |
+| | **Satori (offline)** | **3/3** | **55,687 (-33.2%)** | **2,140 (-40.3%)** | **7 (-63.2%)** | **1 [1–1]** | **74.9 s (-29.1%)** |
+| `known-exact-small-target` | **Satori (offline)** | **3/3** | **32,751** | **913** | **4 [2–5]** | **1 [1–1]** | **34.6 s** |
+
+Across the paired tasks, Satori passed **6 of 6** strict v4 runs (`9/9` including the small target) vs **2 of 6** for native search. Exact symbol lookups delivered verified owner source on **Call 1 (6/6 runs)**, while `unknown-freshness-reuse` surfaced `runSearchFrontDoor` in Call 1's top 5 results and opened its source on **Call 3 [3–4]** (vs Call 15 [14–22] native). Combined paired medians: **6.5 vs 21 calls (-69.0%)**, **56.0k vs 121.7k input tokens (-54.0%)**, **2,085 vs 3,997 reasoning (-47.8%)**, and **75.3 s vs 115.7 s wall time (-34.9%)**. See the [November 30 refresh report](improvements/homepage-benchmark-refresh-2026-11-30.md).
+
+### November 23, 2026 baseline (`1dca4466`, Pi `1.6.0`)
+
+The November 23, 2026 paired run used Claive and Pi `1.6.0` with DeepSeek V4.1 Flash at `xhigh`. It compared offline Satori with guarded native search on the same two frozen tasks, three alternating runs per arm per task. The Satori arm started with a warm local index and a harness-supplied first query. Times and token counts are all-run medians within each task.
 
 | Task | Arm | Strict v4 Pass | Total input tokens | Reasoning tokens | Tool calls | Source call | Wall time |
 |---|---|---:|---:|---:|---:|---:|---:|
@@ -17,7 +33,20 @@ Across both tasks, Satori passed 6 of 6 strict v4 runs and the native arm passed
 
 ## Reranking
 
-The November 26 comparison measured 30 behavior questions across Tessera and Claive on the same offline Potion and LanceDB index. First-ranked answers went from 12/30 without reranking to 19/30 with LateOn, 25/30 with Voyage `rerank-3`, and 28/30 with Voyage `rerank-3-lite`. The report describes the background sync that affected the separate TruffleHog results. [November 26 reranker benchmark](improvements/reranker-local-repos-benchmark-2026-11-26.md)
+### November 30, 2026 (45 queries across 3 repos, `production_watcher`, `6acfa636`)
+
+Measured on `6acfa636` under the default `production_watcher` mode (`MCP_ENABLE_WATCHER=true`) with isolated per-repo state roots across **45 behavioral queries** (15 each on Go `trufflehog`, TS/TSX `tessera`, and Python/Rust `claive`), zero failed queries, zero stale reads, and 3 clean-timing repeats per arm.
+
+| Reranker | Hit@1 (45q) | Top-3 (45q) | Hit@5 (45q) | MRR@10 | Novel-query p50 | Clean warm p50 | Voyage tokens |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| None (Potion + BM25 only) | 42.2% (19/45) | 82.2% (37/45) | 84.4% (38/45) | 0.613 | 206 ms | **102 ms** | 0 |
+| **LateOn (local CPU, default)** | **80.0% (36/45)** | 86.7% (39/45) | 91.1% (41/45) | **0.843** | **693 ms** | 162 ms | 0 |
+| Voyage `rerank-3` | 82.2% (37/45) | **95.6% (43/45)** | **97.8% (44/45)** | 0.891 | 1,047 ms | 896 ms | 971,580 |
+| **Voyage `rerank-3-lite` (Voyage default)** | **84.4% (38/45)** | 93.3% (42/45) | **97.8% (44/45)** | **0.893** | 1,036 ms | 888 ms | 970,937 |
+
+In a companion 30-sample warm latency probe on `satori` (`production_watcher`, `offline-none`), exact symbol lookup with verified Call-1 source hydration (`30/30`) measured **`11.4 ms` p50** (`13.2 ms` p95) and fast non-reranked search measured **`62.5 ms` p50** (`109.4 ms` p95). See the [November 30 refresh report](improvements/homepage-benchmark-refresh-2026-11-30.md).
+
+The earlier November 26 comparison (`@satori-code/mcp@0.14.1`, watcher disabled) measured 30 behavior questions across Tessera and Claive (`12/30` none → `19/30` LateOn @ `2.69 s` → `25/30` Voyage `rerank-3` → `28/30` Voyage `rerank-3-lite`). [November 26 reranker benchmark](improvements/reranker-local-repos-benchmark-2026-11-26.md)
 
 An earlier tuning run used 36 owner-finding tasks across six repositories and measured the effect of adding LateOn at a candidate depth of 32. The [evidence and limits](evidence/lateon-quality-20260804/) describe the tuning set and the projection used in that run.
 

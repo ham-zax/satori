@@ -8,17 +8,17 @@
   <link rel="apple-touch-icon" href="apple-touch-icon.png?v=2026-09-29d" />
   <title>Satori | Semantic Code Search for Coding Agents</title>
   <meta name="description"
-    content="Talk to your codebase offline in milliseconds. Natural-language code search, complete functions, call graphs, architecture maps, and Git diff impact via MCP—with 6/6 vs 2/6 pass rate, -80.0% calls, and -81.4% tokens." />
+    content="Talk to your codebase offline in milliseconds. Natural-language code search, complete functions, call graphs, architecture maps, and Git diff impact via MCP—with 6/6 vs 2/6 pass rate, -76.9% calls, -53.8% tokens, and -42.2% time." />
   <meta name="keywords" content="Satori, MCP server, AI coding agents, repository intelligence, semantic code search, call graph, code navigation, Codex, Claude Code, OpenCode" />
   <meta name="robots" content="index,follow" />
   <meta name="theme-color" content="#0b0b0c" />
   <link rel="canonical" href="https://satori.hamza.my.id/" />
   <meta property="og:title" content="Satori | Talk to Your Codebase Offline in Milliseconds" />
-  <meta property="og:description" content="100% local offline code search, complete functions, call graphs, architecture maps, and Git diff impact. Benchmarked on a Flash model: 6/6 vs 2/6 pass rate, -80.0% calls, -81.4% tokens." />
+  <meta property="og:description" content="100% local offline code search, complete functions, call graphs, architecture maps, and Git diff impact. Benchmarked on a Flash model: 6/6 vs 2/6 pass rate, -76.9% calls, -53.8% tokens, -42.2% time." />
   <meta property="og:type" content="website" />
   <meta property="og:url" content="https://satori.hamza.my.id/" />
   <meta property="og:site_name" content="Satori" />
-  <meta property="og:image" content="https://satori.hamza.my.id/og-image.png?v=2026-11-23b" />
+  <meta property="og:image" content="https://satori.hamza.my.id/og-image.png?v=2026-11-30a" />
   <meta property="og:image:type" content="image/png" />
   <meta property="og:image:width" content="1200" />
   <meta property="og:image:height" content="630" />
@@ -26,8 +26,8 @@
   <meta property="og:locale" content="en_US" />
   <meta name="twitter:card" content="summary_large_image" />
   <meta name="twitter:title" content="Satori | Talk to Your Codebase Offline in Milliseconds" />
-  <meta name="twitter:description" content="100% local offline code search, complete functions, call graphs, architecture maps, and Git diff impact. Benchmarked on a Flash model: 6/6 vs 2/6 pass rate, -80.0% calls, -81.4% tokens." />
-  <meta name="twitter:image" content="https://satori.hamza.my.id/og-image.png?v=2026-11-23b" />
+  <meta name="twitter:description" content="100% local offline code search, complete functions, call graphs, architecture maps, and Git diff impact. Benchmarked on a Flash model: 6/6 vs 2/6 pass rate, -76.9% calls, -53.8% tokens, -42.2% time." />
+  <meta name="twitter:image" content="https://satori.hamza.my.id/og-image.png?v=2026-11-30a" />
   <meta name="twitter:image:alt" content="Satori: 100% offline semantic code search, call graphs, and architecture maps for coding agents." />
   <script type="application/ld+json">
     {
@@ -102,7 +102,7 @@
       "name": "What does install download?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "The runtime and ~105 MB of local embedding/reranker models (plus ~128 MB for the 101 extended language extractors), once, into ~/.satori/. Your agent does not download anything again on startup."
+        "text": "The runtime and ~101 MB of local embedding/reranker models (plus ~123 MB for the 101 extended language extractors), once, into ~/.satori/. Your agent does not download anything again on startup."
       }
     },
     {
@@ -169,7 +169,7 @@
             <span class="line"><span class="word">Follow</span> <span class="word">the</span> <span class="word">evidence<span class="seal-dot" aria-hidden="true"></span></span></span>
           </h1>
           <p class="hero-lede" data-reveal style="--i:6">
-            Talk to your codebase offline in milliseconds. Ask in plain English and get the exact function, call graph, architecture map, and change impact&mdash;while cutting token waste by 3.7&times;&ndash;5.4&times;.
+            Talk to your codebase offline in milliseconds. Ask in plain English, by function name, or by error message and get the exact function, call graph, architecture map, and change impact&mdash;cutting search calls by 63%&ndash;77% and token waste by 1.8&times;&ndash;2.2&times;.
           </p>
           <div class="hero-actions" data-reveal style="--i:7">
             <a class="btn primary" href="#quickstart">Try it on a repo <span class="btn-arrow" aria-hidden="true">&rarr;</span></a>
@@ -180,7 +180,7 @@
             </div>
           </div>
           <a class="text-link hero-watch" href="#demo" data-play-demo data-reveal style="--i:8">Watch offline Satori vs native grep (30 s) <span aria-hidden="true">&rarr;</span></a>
-          <p class="hero-proof" data-reveal style="--i:9">Benchmarked 100% offline on a Flash model (DeepSeek V4.1 Flash): <strong>6/6 vs 2/6 pass rate</strong>, <strong>-80.0% tool calls</strong>, <strong>-81.4% tokens</strong>, <strong>-77.5% reasoning</strong>, <strong>-61.6% time</strong>. <a href="#calculator">Calculate your savings &rarr;</a></p>
+          <p class="hero-proof" data-reveal style="--i:9">Benchmarked 100% offline on a Flash model (DeepSeek V4.1 Flash): <strong>6/6 vs 2/6 pass rate</strong>, <strong>-76.9% tool calls</strong>, <strong>-53.8% tokens</strong>, <strong>-53.9% reasoning</strong>, <strong>-42.2% time</strong>. <a href="#calculator">Calculate your savings &rarr;</a></p>
         </div>
 
         <figure class="ask" id="ask" data-mode="satori" aria-label="Interactive comparison: Satori offline vs native grep on a real repository question" data-reveal style="--i:3">
@@ -189,7 +189,7 @@
               <button type="button" class="ask-tab" role="tab" data-ask-mode="satori" aria-selected="true">With Satori</button>
               <button type="button" class="ask-tab" role="tab" data-ask-mode="native" aria-selected="false" tabindex="-1">Native grep</button>
             </div>
-            <span class="ask-stat-pill" data-ask-stat>5 calls &middot; 37.5k tokens</span>
+            <span class="ask-stat-pill" data-ask-stat>6 calls &middot; 56.3k tokens</span>
           </div>
 
           <div class="ask-bar">
@@ -207,7 +207,7 @@
 
             <div class="ask-body">
               <ul class="ask-candidates" aria-label="Ranked candidates">
-                <li class="is-owner"><code>search-frontdoor.ts</code><span class="hit">ranked #1 &middot; call 1</span></li>
+                <li class="is-owner"><code>search-frontdoor.ts</code><span class="hit">found &middot; call 1</span></li>
                 <li><code>tracked-root-readiness.ts</code><span class="hit">semantic match</span></li>
                 <li><code>handlers.ts</code><span class="hit">semantic match</span></li>
                 <li><code>search-request-coordinator.ts</code><span class="hit">verified caller</span></li>
@@ -221,7 +221,7 @@
                 <strong class="ask-symbol">runSearchFrontDoor</strong>
                 <code class="ask-span">search-frontdoor.ts:207-345</code>
                 <div class="ask-next">
-                  <span>caller: executeSearchAttempt</span><span>call 2 source</span><span>outline</span>
+                  <span>caller: executeSearchAttempt</span><span>source @ call 3</span><span>outline</span>
                 </div>
               </div>
             </div>
@@ -229,37 +229,37 @@
 
           <div class="ask-panel ask-panel-native" data-ask-panel="native" hidden>
             <ol class="ask-stages ask-stages-native" aria-label="Native grep stages">
-              <li data-nstage="0">Grep &times;20</li>
-              <li data-nstage="1">Find &times;2</li>
-              <li data-nstage="2">Read @24</li>
-              <li data-nstage="3">25 calls</li>
+              <li data-nstage="0">Grep &times;18</li>
+              <li data-nstage="1">Find &times;3</li>
+              <li data-nstage="2">Read @15</li>
+              <li data-nstage="3">26 calls</li>
             </ol>
 
             <ul class="ask-native-log" aria-label="Native grep trace">
               <li><span class="n-cmd">$ grep &quot;readiness&quot;</span><span class="n-out">0 useful hits</span></li>
               <li><span class="n-cmd">$ grep &quot;previous snapshot&quot;</span><span class="n-out">44 hits</span></li>
               <li><span class="n-cmd">$ grep &quot;freshness&quot; src/</span><span class="n-out">140+ hits</span></li>
-              <li class="is-warn"><span class="n-cmd">[call 24] 24-call budget hit&hellip;</span><span class="n-out">target unread</span></li>
-              <li class="is-err"><span class="n-cmd">&times; 0 of 3 native runs passed this task</span><span class="n-out">201.9k tokens</span></li>
+              <li class="is-warn"><span class="n-cmd">[call 25] 24-call budget hit&hellip;</span><span class="n-out">budget exceeded</span></li>
+              <li class="is-err"><span class="n-cmd">&times; only 1 of 3 native runs passed</span><span class="n-out">122.0k tokens</span></li>
             </ul>
           </div>
 
           <div class="ask-contrast" aria-label="Measured benchmark comparison">
             <div class="ask-meter-row is-satori">
               <span class="ask-meter-name">Satori</span>
-              <span class="ask-meter-track"><span class="ask-meter-fill" style="--w:20%"></span></span>
-              <span class="ask-meter-val">5 calls &middot; 37.5k tok</span>
+              <span class="ask-meter-track"><span class="ask-meter-fill" style="--w:23%"></span></span>
+              <span class="ask-meter-val">6 calls &middot; 56.3k tok</span>
             </div>
             <div class="ask-meter-row is-native">
               <span class="ask-meter-name">Grep</span>
               <span class="ask-meter-track"><span class="ask-meter-fill" style="--w:100%"></span></span>
-              <span class="ask-meter-val">25 calls &middot; 201.9k tok</span>
+              <span class="ask-meter-val">26 calls &middot; 122.0k tok</span>
             </div>
           </div>
 
           <figcaption class="ask-foot">
             <span><i class="fresh-dot" aria-hidden="true"></i>100% local offline</span>
-            <span>Real trace &middot; -80.0% calls</span>
+            <span>Real trace &middot; -76.9% calls</span>
             <button class="ask-replay" type="button" aria-label="Replay the trace">Replay</button>
           </figcaption>
         </figure>
@@ -290,28 +290,28 @@
             <dt>Verified pass rate</dt>
             <dd>
               <span class="plain-metric-figure">6/6 vs 2/6</span>
-              <span class="plain-metric-detail">100% vs 33% accuracy &middot; 0 wrong claims</span>
+              <span class="plain-metric-detail">100% vs 33% paired &middot; 9/9 Satori overall</span>
             </dd>
           </div>
           <div class="plain-metric">
             <dt>Tool calls</dt>
             <dd>
-              <span class="plain-metric-figure">-80.0%</span>
-              <span class="plain-metric-detail">5 vs 25 calls &middot; source on call 2 vs 24</span>
+              <span class="plain-metric-figure">-76.9%</span>
+              <span class="plain-metric-detail">6 vs 26 calls &middot; code opened on call 3 vs 15</span>
             </dd>
           </div>
           <div class="plain-metric">
             <dt>Input tokens</dt>
             <dd>
-              <span class="plain-metric-figure">-81.4%</span>
-              <span class="plain-metric-detail">37.5k vs 201.9k &middot; -77.5% reasoning</span>
+              <span class="plain-metric-figure">-53.8%</span>
+              <span class="plain-metric-detail">56.3k vs 122.0k &middot; -53.9% reasoning</span>
             </dd>
           </div>
           <div class="plain-metric">
             <dt>Wall time</dt>
             <dd>
-              <span class="plain-metric-figure">-61.6%</span>
-              <span class="plain-metric-detail">58.2 s vs 151.4 s &middot; $0 local offline</span>
+              <span class="plain-metric-figure">-42.2%</span>
+              <span class="plain-metric-detail">75.6 s vs 130.8 s &middot; $0 local offline</span>
             </dd>
           </div>
         </dl>
@@ -323,9 +323,9 @@
               <code>4 of 6 failed</code>
             </div>
             <ul class="receipt-list">
-              <li><b>Off-by-one line number:</b> reported line 661 instead of 660 after 6 partial file reads.</li>
-              <li><b>Call budget blowout:</b> burned 26 tool calls and 197k tokens guessing patterns, then stopped without finding the function.</li>
-              <li><b>Reasoning spiral:</b> hit the 24-call limit before reaching the target file, spent 17k reasoning tokens (288 s) guessing, and cut off.</li>
+              <li><b>Blind path guessing:</b> attempted to read files before discovering them on 2 of 3 known-symbol runs (19 calls, 83k&ndash;125k tokens).</li>
+              <li><b>Call budget blowout:</b> hit 27 tool calls (past the 24-call limit) hunting across broad grep output on unfamiliar behavior.</li>
+              <li><b>8-minute timeout stall:</b> burned 26 calls, 193k tokens, and 10k reasoning tokens (480 s) before timing out without an answer.</li>
             </ul>
           </article>
           <article class="receipt-card is-satori">
@@ -334,15 +334,15 @@
               <code>6 of 6 passed</code>
             </div>
             <ul class="receipt-list">
-              <li><b>Code delivered upfront:</b> exact symbol lookups return the function body on call 1 (-22.5% fewer tokens, 9/9 passed); unfamiliar questions find the target on call 1 and read source on call 2.</li>
-              <li><b>Callers without guesswork:</b> returns verified callers and callees directly instead of burning 20+ search round-trips.</li>
-              <li><b>100% pass rate, zero overflows:</b> 3/3 passed on unfamiliar questions and 3/3 passed on known symbols with exact line numbers.</li>
+              <li><b>Code delivered upfront:</b> exact lookups return the function body on the very first call (6/6 runs, 4 calls / 34.6 s on small targets); unfamiliar questions find the right function on call 1 and open its code by call 3 (vs call 15 with grep).</li>
+              <li><b>Callers without guesswork:</b> returns verified callers and callees directly instead of burning 15&ndash;26 search round-trips.</li>
+              <li><b>100% pass rate, zero overflows:</b> 3/3 on unfamiliar behavior, 3/3 on known symbols, and 3/3 on small exact targets with exact line numbers.</li>
             </ul>
           </article>
         </div>
 
         <p class="plain-metrics-note" data-reveal>
-          How the benchmark works: 12 alternating head-to-head runs on a ~1,350-file TypeScript repo using DeepSeek V4.1 Flash under identical 24-call limits&mdash;comparing 100% local offline Satori against native search, plus an 18-run confirmation pass for 1-call source delivery.
+          How the benchmark works: 12 alternating head-to-head runs (plus 3 small-target runs) on a ~1,350-file TypeScript repo using DeepSeek V4.1 Flash under identical 24-call limits&mdash;comparing 100% local offline Satori against native search (Nov 30, 2026 refresh).
           <a href="docs/index.html#benchmarks">Read the benchmark method &amp; tables &rarr;</a>
         </p>
       </section>
@@ -350,7 +350,7 @@
       <section class="section journey-section" id="demo" data-chapter="Demo">
         <h2>From 25 grep calls to verified source in 5.</h2>
         <p class="section-intro">
-          Real benchmark trace: watch 201.9k native search tokens collapse to 37.5k across four local Satori steps.
+          Recorded benchmark trace (Nov 23): watch 201.9k native search tokens collapse to 37.5k across four local Satori steps.
         </p>
 
         <figure class="demo-video">
@@ -361,7 +361,7 @@
             <source src="media/satori-demo.mp4?v=2026-11-25a" type="video/mp4" />
           </video>
           <figcaption id="demo-video-summary">
-            30-second real trace (unfamiliar behavior): target found on call 1, source opened on call 2, caller verified in 5 calls (-80.0% calls, -81.4% tokens, -61.6% time).
+            30-second recorded trace (Nov 23, unfamiliar behavior): target found on call 1, source opened on call 2, caller verified in 5 calls (-80.0% calls, -81.4% tokens, -61.6% time).
           </figcaption>
         </figure>
 
@@ -372,7 +372,7 @@
         <div class="calc-head">
           <h2>See what grep loops are costing your quota.</h2>
           <p class="section-intro">
-            Every unguided discovery task burns 3.7&times;&ndash;5.4&times; the tokens and up to 4.4&times; the reasoning&mdash;hitting Pro/Max limits faster and inflating API bills.
+            Every unguided discovery task burns 1.8&times;&ndash;2.2&times; the tokens and up to 4.3&times; the tool calls&mdash;hitting Pro/Max limits faster and inflating API bills.
           </p>
         </div>
 
@@ -391,8 +391,8 @@
             <div class="calc-group">
               <span class="calc-label" id="calc-mix-label">Task mix</span>
               <div class="calc-pills" role="group" aria-labelledby="calc-mix-label" data-calc-mix>
-                <button type="button" class="calc-pill" data-mix="blended" aria-pressed="true">50/50 blended <small>-72.6% tokens</small></button>
-                <button type="button" class="calc-pill" data-mix="unknown" aria-pressed="false">Unknown behavior <small>-81.4% tokens</small></button>
+                <button type="button" class="calc-pill" data-mix="blended" aria-pressed="true">50/50 blended <small>-45.5% tokens</small></button>
+                <button type="button" class="calc-pill" data-mix="unknown" aria-pressed="false">Unknown behavior <small>-53.8% tokens</small></button>
               </div>
             </div>
 
@@ -419,22 +419,22 @@
             <div class="calc-card is-primary">
               <dt data-calc-primary-label>Monthly API spend wasted on grep loops</dt>
               <dd>
-                <span class="calc-figure" data-calc-primary>$223 / mo</span>
-                <span class="calc-detail" data-calc-primary-sub>$2,679 / yr recovered &middot; 3.7&times; quota headroom</span>
+                <span class="calc-figure" data-calc-primary>$116 / mo</span>
+                <span class="calc-detail" data-calc-primary-sub>$1,394 / yr recovered &middot; 1.8&times; quota headroom</span>
               </dd>
             </div>
             <div class="calc-card">
               <dt>Tokens kept out of context / mo</dt>
               <dd>
-                <span class="calc-figure" data-calc-tokens>174.2M</span>
-                <span class="calc-detail" data-calc-tokens-sub>167.6M input &middot; 6.7M output (5.5M reasoning)</span>
+                <span class="calc-figure" data-calc-tokens>82.0M</span>
+                <span class="calc-detail" data-calc-tokens-sub>77.0M input &middot; 5.0M output (3.2M reasoning)</span>
               </dd>
             </div>
             <div class="calc-card">
               <dt>Wait time &amp; tool calls cut / mo</dt>
               <dd>
-                <span class="calc-figure" data-calc-time>25.1 hrs</span>
-                <span class="calc-detail" data-calc-time-sub>23,100 redundant grep/read calls eliminated</span>
+                <span class="calc-figure" data-calc-time>19.7 hrs</span>
+                <span class="calc-detail" data-calc-time-sub>26,400 redundant grep/read calls eliminated</span>
               </dd>
             </div>
           </dl>
@@ -463,8 +463,8 @@
             Satori gives your coding agent a complete local map of your repository&mdash;semantic search, exact functions, call graphs, architecture hotspots, and Git diff impact from one live snapshot on disk.
           </p>
           <dl class="strata-facts">
-            <div><dt>Speed</dt><dd>8.8 ms exact lookup &middot; ~178 ms fast search</dd></div>
-            <div><dt>Offline stack</dt><dd>Local embeddings &middot; keyword &middot; CPU reranker</dd></div>
+            <div><dt>Speed</dt><dd>11.4 ms exact lookup (with source) &middot; 62.5 ms fast search</dd></div>
+            <div><dt>Offline stack</dt><dd>Local embeddings &middot; keyword &middot; 0.69 s CPU reranker</dd></div>
             <div><dt>Coverage</dt><dd>11 call-graph &middot; 99 outlined &middot; 160 searched</dd></div>
           </dl>
           <a class="text-link" href="architecture.html">Inspect the architecture <span aria-hidden="true">&rarr;</span></a>
@@ -474,8 +474,8 @@
           <article class="stratum" role="listitem" data-reveal>
             <span class="stratum-key">Search</span>
             <div>
-              <h3>Plain-English &amp; exact lookup in milliseconds</h3>
-              <p>Ask by behavior or exact symbol name. Hybrid semantic and keyword ranking returns the owning code directly on clean exact hits, with follow-up paging when you need more.</p>
+              <h3>Plain-English, exact symbols &amp; error messages</h3>
+              <p>Ask by behavior, function name, or pasted error message. Semantic and keyword search finds the right function on the first call and returns its source directly on exact hits.</p>
             </div>
             <code>talk to your code without grep loops</code>
           </article>
@@ -483,7 +483,7 @@
             <span class="stratum-key">Symbols</span>
             <div>
               <h3>Whole functions, outlines &amp; exact lines</h3>
-              <p>Syntax parsers across 140+ languages return complete functions, classes, and file outlines with exact line boundaries instead of cut-off text chunks.</p>
+              <p>Syntax parsers across 160 searched languages (99 outlined) return complete functions, classes, and file outlines with exact line boundaries instead of cut-off text chunks.</p>
             </div>
             <code>find the owning symbol</code>
           </article>
@@ -543,7 +543,7 @@
           </article>
           <article data-reveal style="--i:3">
             <p class="rank-figure">6/6 vs 2/6</p>
-            <p>End-to-end pass rate offline on DeepSeek V4.1 Flash (-80.0% calls, -81.4% tokens).</p>
+            <p>End-to-end pass rate offline on DeepSeek V4.1 Flash (-76.9% calls, -53.8% tokens, -42.2% time).</p>
           </article>
         </div>
 
@@ -551,24 +551,24 @@
         <div class="rank-choices">
           <article class="rank-choice" data-reveal style="--i:0">
             <h3>LateOn <small>default, offline</small></h3>
-            <p>Runs locally on CPU with zero API calls. Raises Hit@1 from 40.0% to 63.3% (MRR 0.757, 2.69 s p50) across 30 TypeScript, Python, and Rust queries, and hits 30/58 #1 across 5 OSS repos.</p>
+            <p>Runs locally on CPU with zero API calls. Raises first-result accuracy from 42.2% to 80.0% (36/45, 0.69 s median) across 45 Go, TypeScript, Python, and Rust queries, and hits 30/58 #1 across 5 open-source repos.</p>
             <pre><code>satori reranker use lateon</code></pre>
           </article>
           <article class="rank-choice is-featured" data-reveal style="--i:1">
             <h3 class="voyage-title"><svg viewBox="0 0 155 39" fill="none" role="img" aria-label="Voyage AI" class="voyage-logo" focusable="false"><path d="M35.0157 32.0543H34.0915L33.874 31.8368L26.6161 14.9561C26.453 14.6027 26.1812 14.3309 25.7191 14.3309H25.0938L24.8764 14.1134V13.2436L25.0938 13.0261H30.7751L30.9926 13.2436V14.1134L30.7751 14.3309H30.1499C29.6606 14.3309 29.4703 14.5755 29.4703 14.8745C29.4703 15.0648 29.5247 15.2551 29.6062 15.4726L35.2332 28.6292L40.9144 15.4726C40.996 15.2551 41.0503 15.0648 41.0503 14.8745C41.0503 14.5755 40.8873 14.3309 40.398 14.3309H39.7727L39.5553 14.1134V13.2436L39.7727 13.0261H44.0405L44.258 13.2436V14.1134L44.0405 14.3309H43.4968C43.0619 14.3309 42.6813 14.5483 42.4367 15.092L35.2332 31.8368L35.0157 32.0543ZM50.0592 32.4348C46.1449 32.4348 43.0188 29.635 43.0188 25.34C43.0188 21.0451 46.1449 18.2452 50.0592 18.2452C53.9736 18.2452 57.0997 21.0451 57.0997 25.34C57.0997 29.635 53.9736 32.4348 50.0592 32.4348ZM50.0592 31.0757C52.9135 31.0757 54.7619 28.8739 54.7619 25.34C54.7619 21.8062 52.9135 19.6044 50.0592 19.6044C47.205 19.6044 45.3565 21.8062 45.3565 25.34C45.3565 28.8739 47.205 31.0757 50.0592 31.0757ZM62.6321 38.1977H61.7078L61.2457 37.953L60.9739 37.1919V36.8657L64.4805 31.4291L59.2885 20.4743C59.1526 20.2024 58.8808 19.9306 58.473 19.9306H57.9566L57.7391 19.7131V18.8433L57.9566 18.6258H62.9039L63.1214 18.8433V19.7131L62.9039 19.9306H62.469C62.034 19.9306 61.8438 20.1481 61.8438 20.4743C61.8438 20.6374 61.8981 20.8548 62.0069 21.0723L65.7853 29.0098L69.455 21.0723C69.5638 20.8548 69.6453 20.6102 69.6453 20.4471C69.6453 20.1209 69.4007 19.9306 68.9929 19.9306H68.4493L68.2318 19.7131V18.8433L68.4493 18.6258H72.4995L72.717 18.8433V19.7131L72.4995 19.9306H72.0374C71.5209 19.9306 71.2491 20.2024 71.0588 20.6374L62.9583 37.8715L62.6321 38.1977ZM87.7162 30.7495H88.2055L88.4229 30.967V31.8368L88.2055 32.0543H84.8347L84.6173 31.8368V29.6078C83.2581 31.8368 81.3825 32.4348 79.6156 32.4348C76.408 32.4348 73.2547 30.3146 73.2547 25.34C73.2547 20.882 76.408 18.2452 79.7515 18.2452C82.2252 18.2452 83.7202 19.4685 84.5357 20.6374H84.6716L85.7862 18.6258H86.5745L86.7919 18.8433V29.8253C86.7919 30.3689 87.1725 30.7495 87.7162 30.7495ZM79.9961 31.1572C82.9319 31.1572 84.4542 28.3574 84.4542 25.34C84.4542 22.2955 82.9319 19.5229 79.9961 19.5229C76.9788 19.5229 75.5381 22.2955 75.5381 25.34C75.5381 28.3574 76.9788 31.1572 79.9961 31.1572ZM98.5085 18.6258H103.102L103.347 18.8705V19.9306L103.102 20.1753L100.574 19.985C101.471 20.882 101.988 21.9965 101.988 23.3285C101.988 26.1284 99.5143 28.4389 96.0892 28.4389C95.2465 28.4389 94.4038 28.2215 93.6427 27.8681C93.099 28.1127 92.501 28.4661 92.501 28.9282C92.501 29.635 93.4524 29.8253 94.7572 29.8253H98.2367C101.091 29.8253 102.967 31.2116 102.967 33.6037C102.967 36.8113 99.5686 38.5782 95.9533 38.5782C92.3651 38.5782 90.3264 36.9201 90.3264 34.7182C90.3264 33.4678 91.0875 32.1902 92.3651 31.4834C90.9516 31.2932 90.272 30.6951 90.272 29.6894C90.272 28.5205 91.1962 27.705 92.4738 27.1341C91.305 26.2099 90.4895 24.8508 90.4895 23.3557C90.4895 20.5286 92.9903 18.2452 96.2523 18.2452C97.0406 18.2452 97.8017 18.3812 98.5085 18.6258ZM96.2523 27.107C97.9105 27.107 99.7046 25.9381 99.7046 23.3285C99.7046 20.7189 97.9105 19.55 96.2523 19.55C94.5669 19.55 92.8 20.7189 92.8 23.3285C92.8 25.9381 94.5669 27.107 96.2523 27.107ZM97.7745 31.5106H94.2407C93.1806 32.0271 92.4195 33.0601 92.4195 34.3377C92.4195 36.3764 94.1048 37.3278 96.3067 37.3278C98.9706 37.3278 100.683 35.9687 100.683 33.9299C100.683 32.6795 100.031 31.5106 97.7745 31.5106ZM111.882 32.4348C107.288 32.4348 104.977 29.0098 104.977 25.4488C104.977 21.5344 107.723 18.2452 111.746 18.2452C115.986 18.2452 118.161 21.616 118.161 25.2585L117.944 25.476H107.179C107.179 28.2486 109.327 30.6136 112.235 30.6136C114.79 30.6136 116.34 29.2272 117.346 27.406L117.617 27.2972L117.916 27.406L118.052 27.6778C117.264 30.3961 114.899 32.4348 111.882 32.4348ZM107.179 23.9537L107.397 24.1712H114.953C115.551 24.1712 115.715 23.8993 115.715 23.41C115.715 21.5344 114.355 19.4957 111.719 19.4957C108.837 19.4957 107.315 21.9422 107.179 23.9537ZM143.506 30.7495H144.131L144.348 30.967V31.8368L144.131 32.0543H138.314L138.096 31.8368V30.967L138.314 30.7495H139.156C139.646 30.7495 139.836 30.5048 139.836 30.2058C139.836 30.0155 139.782 29.8253 139.7 29.6078L138.721 27.1613H130.512L129.506 29.6078C129.425 29.8253 129.37 30.0155 129.37 30.2058C129.37 30.5048 129.534 30.7495 130.023 30.7495H131.056L131.273 30.967V31.8368L131.056 32.0543H126.136L125.918 31.8368V30.967L126.136 30.7495H126.679C127.114 30.7495 127.495 30.5592 127.74 29.9884L134.671 13.2436L134.889 13.0261H135.541L135.759 13.2436L142.609 30.1243C142.745 30.4777 143.044 30.7495 143.506 30.7495ZM134.671 17.1036L131.056 25.8565H138.205L134.671 17.1036ZM152.783 32.0543H146.422L146.204 31.8368V30.967L146.422 30.7495H147.292C147.835 30.7495 148.379 30.2058 148.379 29.6622V15.4182C148.379 14.8745 147.835 14.3309 147.292 14.3309H146.476L146.204 14.059V13.2979L146.476 13.0261H152.728L153 13.2979V14.059L152.728 14.3309H151.913C151.369 14.3309 150.826 14.8745 150.826 15.4182V29.6622C150.826 30.2058 151.369 30.7495 151.913 30.7495H152.783L153 30.967V31.8368L152.783 32.0543Z" fill="currentColor"></path><path d="M11.5031 4.00254C9.99594 2.21432 8.6981 0.398158 8.43296 0.020956C8.40505 -0.00698532 8.36317 -0.00698532 8.33526 0.020956C8.07012 0.398158 6.77224 2.21432 5.26509 4.00254C-7.67155 20.5017 7.30256 31.6361 7.30256 31.6361L7.42814 31.72C7.53979 33.4383 7.8189 35.9111 7.8189 35.9111H8.37713H8.93533C8.93533 35.9111 9.21447 33.4523 9.32609 31.72L9.4517 31.6222C9.46562 31.6222 24.4398 20.5017 11.5031 4.00254ZM8.37713 31.3847C8.37713 31.3847 7.70728 30.8119 7.52584 30.5185V30.4906L8.33526 12.5245C8.33526 12.4686 8.419 12.4686 8.419 12.5245L9.22839 30.4906V30.5185C9.04699 30.8119 8.37713 31.3847 8.37713 31.3847Z" fill="currentColor"></path></svg> <small>opt-in, online</small></h3>
             <p class="voyage-by">Voyage AI by MongoDB</p>
-            <p>Ranked the expected result first in 28/30 searches with <code>rerank-3-lite</code> and 25/30 with <code>rerank-3</code>. Both models found it in the top three for all 30 searches. Sends queries and code excerpts to Voyage. <a href="https://docs.voyageai.com/docs/pricing#rerankers">Voyage pricing</a></p>
+            <p>Ranked the expected result first in 38/45 (84.4%) searches with <code>rerank-3-lite</code> (42/45 top-3, 1.04 s median) and 37/45 (82.2%) with <code>rerank-3</code> (43/45 top-3). Sends queries and code excerpts to Voyage. <a href="https://docs.voyageai.com/docs/pricing#rerankers">Voyage pricing</a></p>
             <pre><code>satori reranker use voyage
 satori reranker use voyage --model rerank-3</code></pre>
           </article>
           <article class="rank-choice" data-reveal style="--i:2">
             <h3>None <small>fastest</small></h3>
-            <p>Embedding and keyword order only (40.0% Hit@1, MRR 0.530 on the 30-query suite; ~160&ndash;710 ms warm p50).</p>
+            <p>Embedding and keyword order only (42.2% first-result accuracy, 82.2% top-3 across 45 queries; 62.5 ms median on <code>satori</code>, 102 ms median across 3 repos).</p>
             <pre><code>satori reranker use none</code></pre>
           </article>
         </div>
         <p class="rank-note">
-          LateOn vs Voyage v0.14.1 comparison covers 30 behavioral queries across TypeScript/TSX (<code>tessera</code>) and Python/Rust (<code>claive</code>) on the same offline Potion + LanceDB index. Multi-repo offline LateOn also covers 58 live queries across React, Polars, FlatBuffers, Gin, and Flask (30/58 #1, 51/58 top 10).
+          LateOn vs Voyage comparison covers 45 behavioral queries across Go (<code>trufflehog</code>), TypeScript/TSX (<code>tessera</code>), and Python/Rust (<code>claive</code>) on the same offline Potion + LanceDB index with live watcher enabled. Multi-repo offline LateOn also covers 58 live queries across React, Polars, FlatBuffers, Gin, and Flask (30/58 #1, 51/58 top 10).
         </p>
         <div class="link-row">
           <a class="text-link" href="docs/index.html#benchmarks">Read the benchmark details <span aria-hidden="true">&rarr;</span></a>
@@ -631,7 +631,7 @@ satori reranker use voyage --model rerank-3</code></pre>
           </div>
           <div class="faq-item" data-reveal style="--i:0">
             <dt>What does install download?</dt>
-            <dd>The runtime and ~105 MB of local embedding/reranker models (plus ~128 MB for the 101 extended language extractors), once, into <code>~/.satori/</code>. Nothing downloads again on startup.</dd>
+            <dd>The runtime and ~101 MB of local embedding/reranker models (plus ~123 MB for the 101 extended language extractors), once, into <code>~/.satori/</code>. Nothing downloads again on startup.</dd>
           </div>
           <div class="faq-item" data-reveal style="--i:1">
             <dt>Which languages?</dt>

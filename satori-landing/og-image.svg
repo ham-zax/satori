@@ -22,18 +22,18 @@
   <g transform="translate(84 466)">
     <rect x="0" y="0" width="236" height="84" rx="12" fill="#17171c" stroke="#e5553b" stroke-opacity="0.55" stroke-width="1.5"/>
     <text x="20" y="34" fill="#8fd1a6" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">6/6 vs 2/6</text>
-    <text x="20" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">verified v4 pass (100%)</text>
+    <text x="20" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">verified pass rate (100%)</text>
 
     <rect x="256" y="0" width="236" height="84" rx="12" fill="#17171c" stroke="#edeae3" stroke-opacity="0.16" stroke-width="1.5"/>
-    <text x="276" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-80.0%</text>
-    <text x="276" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">tool calls (5 vs 25)</text>
+    <text x="276" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-76.9%</text>
+    <text x="276" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">tool calls (6 vs 26)</text>
 
     <rect x="512" y="0" width="246" height="84" rx="12" fill="#17171c" stroke="#edeae3" stroke-opacity="0.16" stroke-width="1.5"/>
-    <text x="532" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-81.4%</text>
-    <text x="532" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">tokens (-77.5% reasoning)</text>
+    <text x="532" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-53.8%</text>
+    <text x="532" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">tokens (-53.9% reasoning)</text>
 
     <rect x="778" y="0" width="254" height="84" rx="12" fill="#17171c" stroke="#edeae3" stroke-opacity="0.16" stroke-width="1.5"/>
-    <text x="798" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-61.6%</text>
+    <text x="798" y="34" fill="#f26c52" font-family="IBM Plex Mono, ui-monospace, monospace" font-size="28" font-weight="600">-42.2%</text>
     <text x="798" y="64" fill="#b8b4ad" font-family="IBM Plex Sans, ui-sans-serif, system-ui, sans-serif" font-size="16">wall time · $0 local CPU</text>
   </g>
 </svg>

@@ -1,0 +1,191 @@
+import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
+import { prepareInspectableSource } from "./inspectable-source.js";
+import { CURRENT_SOURCE_MAX_BYTES } from "./current-source-symbols.js";
+import type { SearchGroupedResponseEnvelope, SearchGroupedResultV2, SearchSourceExcerpt, SearchSpan } from "./search-types.js";
+
+export const SEARCH_EXCERPT_MAX_SOURCE_BYTES = CURRENT_SOURCE_MAX_BYTES;
+export const SEARCH_EXCERPT_MAX_LINES = 60;
+export const SEARCH_EXCERPT_MAX_BYTES = 4096;
+
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function validSpan(span: SearchSpan): boolean {
+    return Number.isSafeInteger(span.startLine) && Number.isSafeInteger(span.endLine)
+        && span.startLine >= 1 && span.endLine >= span.startLine;
+}
+
+export function hasFaithfulUtf8(bytes: Uint8Array): boolean {
+    try {
+        strictUtf8.decode(bytes);
+        return true;
+    } catch {
+        return false;
+    }
+}
+
+/** Compose display-only source lines, with original indentation and LF line
+ * separators. The caller must already have proven the full-file hash against
+ * the pinned Publication and the symbol's persisted declaration span. Never
+ * feed this selector an unverified preview or a dirty-coordinate span. */
+export function selectVerifiedSymbolExcerpt(input: {
+    symbol: SymbolRecord;
+    sourceContent: string;
+    terms: readonly string[];
+    evidenceSpan?: SearchSpan;
+}): SearchSourceExcerpt | undefined {
+    const span = { startLine: input.symbol.span.startLine, endLine: input.symbol.span.endLine };
+    if (input.symbol.kind === "file" || !validSpan(span)) return undefined;
+    const lines = input.sourceContent.split(/\r\n|\r|\n/);
+    if (lines.length !== span.endLine - span.startLine + 1 || !input.sourceContent.trim()) return undefined;
+
+    const excerpt = (first: number, last: number, content: string): SearchSourceExcerpt => {
+        const complete = first === 0 && last === lines.length - 1;
+        return {
+            file: input.symbol.file,
+            symbolId: input.symbol.symbolInstanceId,
+            span,
+            returnedSpan: { startLine: span.startLine + first, endLine: span.startLine + last },
+            completeSymbolReturned: complete,
+            truncated: !complete,
+            content,
+            sourceAuthority: "publication_hash_matched",
+        };
+    };
+    const normalized = lines.join("\n");
+    if (lines.length <= SEARCH_EXCERPT_MAX_LINES && Buffer.byteLength(normalized) <= SEARCH_EXCERPT_MAX_BYTES) {
+        return excerpt(0, lines.length - 1, normalized);
+    }
+
+    // For a large declaration choose a bounded body window. Prefer concrete
+    // query-matching lines in the indexed evidence span, not signature-only
+    // previews. These scores select display lines, never retrieval/rank.
+    const terms = [...new Set(input.terms.map(term => term.trim().toLowerCase())
+        .filter(term => term.length >= 2))].slice(0, 32);
+    let bodyStart = 0;
+    // A recognizable multiline function header may end in a brace/colon.
+    // If no such boundary is found, keep the whole declaration eligible.
+    if (/\b(?:function|func|def|fn)\b|\w+\s*\(/.test(lines[0] ?? "")) {
+        for (let i = 0; i < Math.min(lines.length - 1, 30); i++) {
+            if (/(?:\)\s*(?:[^;{}]*\{|:)|^\s*[)}>]+\s*\{)\s*$/.test(lines[i]!)) {
+                bodyStart = i + 1;
+                break;
+            }
+        }
+    }
+    let anchor = -1;
+    let best = -1;
+    for (let i = bodyStart; i < lines.length; i++) {
+        const text = lines[i]!;
+        if (!/[^\s{}()[\];]/.test(text) || Buffer.byteLength(text) > SEARCH_EXCERPT_MAX_BYTES) continue;
+        const lower = text.toLowerCase();
+        const termScore = terms.reduce((score, term) => score + Number(lower.includes(term)), 0);
+        const lineNumber = span.startLine + i;
+        const inEvidence = input.evidenceSpan && lineNumber >= input.evidenceSpan.startLine
+            && lineNumber <= input.evidenceSpan.endLine;
+        const score = termScore * 2 + Number(Boolean(inEvidence));
+        if (score > best) { anchor = i; best = score; }
+    }
+    if (anchor < 0) return undefined;
+    let first = anchor;
+    let last = anchor;
+    let bytes = Buffer.byteLength(lines[anchor]!);
+    while (first > bodyStart && first > anchor - 3) {
+        const extra = 1 + Buffer.byteLength(lines[first - 1]!);
+        if (bytes + extra > SEARCH_EXCERPT_MAX_BYTES) break;
+        bytes += extra;
+        first--;
+    }
+    while (last + 1 < lines.length && last - first + 1 < SEARCH_EXCERPT_MAX_LINES) {
+        const extra = 1 + Buffer.byteLength(lines[last + 1]!);
+        if (bytes + extra > SEARCH_EXCERPT_MAX_BYTES) break;
+        bytes += extra;
+        last++;
+    }
+    return excerpt(first, last, lines.slice(first, last + 1).join("\n"));
+}
+
+/** Ordinary grouped search: one extra root-bound file observation at most.
+ * The search already admitted the workspace/root and holds the Publication
+ * lease. Match the registry owner AND the Publication checkpoint before
+ * reading. The finalizer rebinds the descriptor/path after composing the
+ * excerpt, while the lease remains held. */
+export async function prepareSearchSourceExcerpt(input: {
+    root: string;
+    result: SearchGroupedResultV2 | undefined;
+    registry: SymbolRegistry | undefined;
+    terms: readonly string[];
+    isPublishedSource: (symbol: SymbolRecord) => boolean;
+    validatePreparedAuthority: () => Promise<boolean>;
+    signal?: AbortSignal;
+}): Promise<SearchSourceExcerpt | undefined> {
+    input.signal?.throwIfAborted();
+    const target = input.result?.target;
+    const symbol = target?.symbolId && input.registry?.symbolsByInstanceId.get(target.symbolId);
+    if (!symbol || symbol.kind === "file" || symbol.file !== target?.file
+        || !/^[a-f0-9]{64}$/.test(symbol.fileHash) || !validSpan(symbol.span)
+        || !input.isPublishedSource(symbol)) return undefined;
+    const prepared = await prepareInspectableSource({
+        codebaseRoot: input.root,
+        relativeFile: symbol.file,
+        maxInspectableBytes: SEARCH_EXCERPT_MAX_SOURCE_BYTES,
+        signal: input.signal,
+    });
+    if (prepared.status !== "available") return undefined;
+    try {
+        const evidence = prepared.evidence;
+        if (evidence.canonicalRoot !== input.root || evidence.relativeFile !== symbol.file
+            || evidence.observedHash !== symbol.fileHash || !hasFaithfulUtf8(evidence.sourceBytes)) return undefined;
+        const lines = evidence.source.split(/\r\n|\r|\n/);
+        if (symbol.span.endLine > lines.length) return undefined;
+        const sourceExcerpt = selectVerifiedSymbolExcerpt({
+            symbol,
+            sourceContent: lines.slice(symbol.span.startLine - 1, symbol.span.endLine).join("\n"),
+            terms: input.terms,
+            evidenceSpan: input.result?.evidenceSpan,
+        });
+        if (!sourceExcerpt) return undefined;
+        let admitted = false;
+        const finalized = await prepared.finalizer.finalize({
+            validatePreparedAuthority: async () => { admitted = await input.validatePreparedAuthority(); },
+        });
+        return admitted && finalized.status === "available" ? sourceExcerpt : undefined;
+    } finally {
+        await prepared.finalizer.release();
+    }
+}
+
+/**
+ * Apply after the ranked set/index and continuation are frozen. An excerpt
+ * never displaces a locator or becomes part of the continuation checkpoint.
+ * A5 hydration retains its established envelope and budget. Only suppress a
+ * read of this same top symbol when its full verified body is present and
+ * the query does not request relationship context.
+ */
+export function attachSearchEvidence(input: {
+    envelope: SearchGroupedResponseEnvelope;
+    sourceExcerpt?: SearchSourceExcerpt;
+    referenceSeeking: boolean;
+    maxResponseBytes: number;
+}): SearchGroupedResponseEnvelope {
+    const envelope = input.envelope;
+    if (envelope.status !== "ok" || !envelope.results[0]) return envelope;
+    const top = envelope.results[0];
+    const hydrated = envelope.hydratedExactSource;
+    const excerpt = hydrated ? undefined : input.sourceExcerpt;
+    if (!hydrated && !excerpt) return envelope;
+    const source = hydrated ?? excerpt!;
+    if (!top.target.symbolId || source.file !== top.target.file
+        || source.symbolId !== top.target.symbolId) return envelope;
+    const candidate: SearchGroupedResponseEnvelope = excerpt
+        ? { ...envelope, results: [{ ...top, sourceExcerpt: excerpt }, ...envelope.results.slice(1)] }
+        : { ...envelope };
+    const action = candidate.recommendedNextAction;
+    if (!input.referenceSeeking && source.completeSymbolReturned && !source.truncated
+        && action?.tool === "read_file" && action.resultIndex === 0) {
+        delete candidate.recommendedNextAction;
+    }
+    // Keep relationships and any secondary-owner action intact. If the full
+    // body is too expensive, retain the original response, including its action.
+    return Buffer.byteLength(JSON.stringify(candidate), "utf8") <= input.maxResponseBytes
+        ? candidate : envelope;
+}

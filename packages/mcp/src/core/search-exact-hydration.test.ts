@@ -265,7 +265,7 @@ test("default hydrateExact omitted hydrates clean unique exact hits while explic
             host,
         );
         const explicitFalse = await runExactRegistryFastPath(
-            makeInput(root, "computeInvoiceTotal", { hydrateExact: false }),
+            makeInput(root, "computeInvoiceTotal", { hydrateExact: false, sourceExcerpts: true }),
             host,
         );
 
@@ -285,6 +285,7 @@ test("default hydrateExact omitted hydrates clean unique exact hits while explic
         assert.deepEqual(omitted.hydratedExactSource, explicitTrue.hydratedExactSource);
         assert.equal(omitted.hydratedExactSource?.completeSymbolReturned, true);
         assert.equal(explicitFalse.hydratedExactSource, undefined);
+        assert.equal(explicitFalse.sourceExcerpt, undefined);
     });
 });
 
@@ -570,7 +571,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
 
         // 1. Ambiguous exact hit (>= 2 declarations)
         const ambiguousOutcome = await runExactRegistryFastPath(
-            makeInput(root, "duplicateHandler", { hydrateExact: true }),
+            makeInput(root, "duplicateHandler", { hydrateExact: true, sourceExcerpts: true }),
             host,
         );
         assert.equal(ambiguousOutcome.kind, "handled");
@@ -579,6 +580,9 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
             if (ambiguousOutcome.finalized.envelope.resultMode === "grouped") {
                 assert.equal(ambiguousOutcome.finalized.envelope.results.length, 2);
                 assert.equal(ambiguousOutcome.hydratedExactSource, undefined);
+                assert.equal(ambiguousOutcome.sourceExcerpt?.symbolId, ambiguousOutcome.finalized.envelope.results[0]?.target.symbolId);
+                assert.equal(ambiguousOutcome.sourceExcerpt?.completeSymbolReturned, true);
+                assert.match(ambiguousOutcome.sourceExcerpt?.content ?? "", / {4}return [12];/);
             }
         }
 
@@ -605,6 +609,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
         const staleOutcome = await runExactRegistryFastPath(
             makeInput(root, "cleanSingleTarget", {
                 hydrateExact: true,
+                sourceExcerpts: true,
                 freshnessDecision: {
                     mode: "served_previous_generation",
                     checkedAt: "2026-11-24T00:00:00.000Z",
@@ -619,6 +624,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
             if (staleOutcome.finalized.envelope.resultMode === "grouped") {
                 assert.equal(staleOutcome.finalized.envelope.results.length, 1);
                 assert.equal(staleOutcome.hydratedExactSource, undefined);
+                assert.equal(staleOutcome.sourceExcerpt, undefined);
             }
         }
 
@@ -639,7 +645,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
         // 5. Disk file edited after Publication without git dirty flag (hash mismatch)
         fs.writeFileSync(path.join(root, fileClean), "export function cleanSingleTarget(): number {\n    return 999;\n}\n", "utf8");
         const hashMismatchOutcome = await runExactRegistryFastPath(
-            makeInput(root, "cleanSingleTarget", { hydrateExact: true }),
+            makeInput(root, "cleanSingleTarget", { hydrateExact: true, sourceExcerpts: true }),
             host,
         );
         assert.equal(hashMismatchOutcome.kind, "handled");
@@ -648,6 +654,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
             if (hashMismatchOutcome.finalized.envelope.resultMode === "grouped") {
                 assert.equal(hashMismatchOutcome.finalized.envelope.results.length, 1);
                 assert.equal(hashMismatchOutcome.hydratedExactSource, undefined);
+                assert.equal(hashMismatchOutcome.sourceExcerpt, undefined);
             }
         }
     });

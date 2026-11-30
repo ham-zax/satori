@@ -1,3 +1,5 @@
+import { captureInvocationSearchTelemetry } from "./invocation.js";
+
 export interface SearchTelemetryEvent {
     event: 'search_executed';
     tool_name: 'search_codebase';
@@ -34,5 +36,6 @@ export interface SearchTelemetryEvent {
 }
 
 export function emitSearchTelemetry(event: SearchTelemetryEvent): void {
+    if (captureInvocationSearchTelemetry(event)) return;
     process.stderr.write(`[TELEMETRY] ${JSON.stringify(event)}\n`);
 }

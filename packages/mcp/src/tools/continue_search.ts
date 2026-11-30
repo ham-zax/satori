@@ -1,5 +1,9 @@
 import { z } from "zod";
-import { SEARCH_DEFAULT_DISCLOSURE_LIMIT } from "../core/search-constants.js";
+import {
+    decodeSearchContinuationCursor,
+    SEARCH_CONTINUATION_CURSOR_PATTERN,
+    SEARCH_CONTINUATION_HANDLE_PATTERN,
+} from "../core/search-continuation-cursor.js";
 import {
     McpTool,
     ToolContext,
@@ -7,31 +11,48 @@ import {
 } from "./types.js";
 
 const buildContinueSearchSchema = (ctx: ToolContext) => z.object({
-    handle: z.string()
-        .trim()
-        .regex(/^[a-f0-9]{48}$/, "must be a 48-character lowercase hexadecimal continuation handle")
-        .describe("Opaque handle returned by search_codebase for a frozen ranked result set."),
-    expectedOffset: z.number()
-        .int()
-        .nonnegative()
+    cursor: z.string().trim().regex(SEARCH_CONTINUATION_CURSOR_PATTERN)
+        .optional().describe("Opaque cursor from the latest search page."),
+    handle: z.string().trim()
+        .regex(SEARCH_CONTINUATION_HANDLE_PATTERN, "must be a 48-character lowercase hexadecimal continuation handle")
+        .optional().describe("Legacy continuation handle, used with expectedOffset."),
+    expectedOffset: z.number().int().nonnegative()
         .max(ctx.capabilities.getMaxFrozenSearchResults())
-        .describe("Exact nextOffset from the search or continuation response. Retrying the same handle, expectedOffset, and limit replays the same page."),
-    limit: z.number()
-        .int()
-        .positive()
-        .max(ctx.capabilities.getMaxSearchPageSize())
-        .optional()
-        .describe(`Optional maximum number of additional groups, up to ${ctx.capabilities.getMaxSearchPageSize()}. Defaults to the initial disclosure size (normally ${SEARCH_DEFAULT_DISCLOSURE_LIMIT}). Each call can request a different size, subject to remaining results and response byte limits.`),
-}).strict();
+        .optional().describe("Exact nextOffset when using a legacy handle."),
+    limit: z.number().int().positive().max(ctx.capabilities.getMaxSearchPageSize())
+        .optional().describe("Page size. Defaults to the initial disclosure size."),
+}).strict().transform((value, context) => {
+    const decoded = value.cursor === undefined ? undefined : decodeSearchContinuationCursor(value.cursor);
+    const reject = (path: "cursor" | "handle" | "expectedOffset", message: string) => {
+        context.addIssue({ code: "custom", path: [path], message });
+        return z.NEVER;
+    };
+    if (value.cursor !== undefined) {
+        if (!decoded || decoded.expectedOffset > ctx.capabilities.getMaxFrozenSearchResults()) {
+            return reject("cursor", "Invalid continuation cursor offset.");
+        }
+        if ((value.handle !== undefined && value.handle !== decoded.handle)
+            || (value.expectedOffset !== undefined && value.expectedOffset !== decoded.expectedOffset)) {
+            return reject("cursor", "Cursor conflicts with handle or expectedOffset.");
+        }
+        return { ...decoded, ...(value.limit !== undefined ? { limit: value.limit } : {}) };
+    }
+    if (!value.handle) return reject("handle", "Provide cursor or both handle and expectedOffset.");
+    if (value.expectedOffset === undefined) return reject("expectedOffset", "Required with handle.");
+    return { handle: value.handle, expectedOffset: value.expectedOffset, ...(value.limit !== undefined ? { limit: value.limit } : {}) };
+});
+
+export function parseContinueSearchRequest(args: unknown, ctx: ToolContext) {
+    return buildContinueSearchSchema(ctx).safeParse(args ?? {});
+}
 
 export const continueSearchTool: McpTool = {
     name: "continue_search",
     description: () =>
-        "Reveal additional groups from the same frozen search_codebase ranking. Pass the response's exact handle and nextOffset; no new retrieval or reranking occurs. Handles belong to this MCP session and expire, so start a new search_codebase request when a handle is stale or unavailable.",
+        "Page the frozen search ranking with cursor, or handle and expectedOffset. Retrying the same position and limit replays the page. Cursors belong to this session and expire.",
     inputSchemaZod: (ctx: ToolContext) => buildContinueSearchSchema(ctx),
     execute: async (args: unknown, ctx: ToolContext) => {
-        const schema = buildContinueSearchSchema(ctx);
-        const parsed = schema.safeParse(args ?? {});
+        const parsed = parseContinueSearchRequest(args, ctx);
         if (!parsed.success) {
             return {
                 content: [{

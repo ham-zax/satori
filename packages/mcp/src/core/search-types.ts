@@ -894,6 +894,7 @@ export interface SearchGroupedResponseEnvelope extends SearchBaseResponseEnvelop
     disclosure?: SearchDisclosureSummary;
     continuation?: {
         handle: string;
+        cursor: string;
         nextOffset: number;
         remainingGroupCount: number;
     };

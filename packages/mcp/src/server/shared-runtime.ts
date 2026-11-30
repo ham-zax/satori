@@ -2,6 +2,8 @@ import type { Server, CallToolResult, Transport } from "@modelcontextprotocol/se
 import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { Readable, Writable } from "node:stream";
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { withInvocationTelemetry } from "../telemetry/invocation.js";
 import os from "node:os";
 import path from "node:path";
 import { withSourceMeasurementOperation } from "@satori-code/core";
@@ -46,6 +48,7 @@ import { SyncManager, type SyncSourceObservationCheckpoint } from "../core/sync.
 import type { SourceObservationDriver } from "../core/source-observation-driver.js";
 import type { LateOnExecutionPlanObservation } from "./lateon-reranker.js";
 import { getMcpToolList, isDirectMcpToolEnabled, resolveMcpTool, toolRegistry } from "../tools/registry.js";
+import { parseContinueSearchRequest } from "../tools/continue_search.js";
 import { CODEMODE_AGENT_GUIDANCE } from "../codemode/tool-guide.js";
 import type {
     McpTool,
@@ -802,9 +805,11 @@ export class McpSession {
     }
 
     private async invokeTool(tool: McpTool, args: unknown, signal: AbortSignal): Promise<ToolResponse> {
-        if (tool.name === "continue_search" && args && typeof args === "object" && "handle" in args
-            && typeof args.handle === "string" && /^[a-f0-9]{48}$/.test(args.handle.trim())) {
-            await this.resources.providerRuntime.restoreOwnerForHandle(args.handle.trim(), signal);
+        if (tool.name === "continue_search") {
+            const continuation = parseContinueSearchRequest(args, this.resources.toolContext);
+            if (continuation.success) {
+                await this.resources.providerRuntime.restoreOwnerForHandle(continuation.data.handle, signal);
+            }
         }
         // Mixed-action tools retain the launcher policy and opt in after validating their read operation.
         const publishedReadPolicy = PUBLISHED_READ_TOOLS.has(tool.name)
@@ -829,34 +834,47 @@ export class McpSession {
     }
 
     private setupTools(): void {
-        this.server.setRequestHandler('tools/list', async () => ({
-            tools: getMcpToolList(this.resources.toolContext),
-        }));
+        const catalogHash = (tools: ReturnType<typeof getMcpToolList>) =>
+            createHash("sha256").update(JSON.stringify(tools), "utf8").digest("hex").slice(0, 12);
+        let advertisedCatalogHash: string | undefined;
+        this.server.setRequestHandler('tools/list', async () => {
+            const tools = getMcpToolList(this.resources.toolContext);
+            advertisedCatalogHash = catalogHash(tools);
+            return { tools };
+        });
 
         this.server.setRequestHandler('tools/call', async (request, ctx): Promise<CallToolResult> => {
             const { name, arguments: args } = request.params;
             const { toolContext } = this.resources;
-            const tool = isDirectMcpToolEnabled(name, toolContext) ? resolveMcpTool(name, toolContext) : undefined;
-            if (!tool) return this.unknownTool(name);
-            if (this.activeToolCalls >= SHARED_RUNTIME_MAX_PENDING_REQUESTS) {
-                return {
-                    content: [{
-                        type: "text",
-                        text: `This Satori session already has ${SHARED_RUNTIME_MAX_PENDING_REQUESTS} active tool calls. Wait for one to finish, then retry.`,
-                    }],
-                    isError: true,
-                };
-            }
+            return await withInvocationTelemetry({
+                tool: name,
+                toolsCatalogSha256: advertisedCatalogHash ??= catalogHash(getMcpToolList(toolContext)),
+                indexSchemaVersion: toolContext.runtimeFingerprint?.schemaVersion,
+                transportRequestId: request.params._meta?.["webharness/call-id"],
+                sessionId: this.server.transport?.sessionId,
+            }, async () => {
+                const tool = isDirectMcpToolEnabled(name, toolContext) ? resolveMcpTool(name, toolContext) : undefined;
+                if (!tool) return this.unknownTool(name);
+                if (this.activeToolCalls >= SHARED_RUNTIME_MAX_PENDING_REQUESTS) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: `This Satori session already has ${SHARED_RUNTIME_MAX_PENDING_REQUESTS} active tool calls. Wait for one to finish, then retry.`,
+                        }],
+                        isError: true,
+                    };
+                }
 
-            this.activeToolCalls += 1;
-            this.host.beginOperation();
-            try {
-                return await this.invokeTool(tool, args, ctx.mcpReq.signal) as CallToolResult;
-            } finally {
-                this.activeToolCalls -= 1;
-                this.host.endOperation();
-                this.releaseResourcesIfIdle();
-            }
+                this.activeToolCalls += 1;
+                this.host.beginOperation();
+                try {
+                    return await this.invokeTool(tool, args, ctx.mcpReq.signal);
+                } finally {
+                    this.activeToolCalls -= 1;
+                    this.host.endOperation();
+                    this.releaseResourcesIfIdle();
+                }
+            }) as CallToolResult;
         });
     }
 

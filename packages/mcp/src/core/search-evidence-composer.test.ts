@@ -1,0 +1,175 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
+import {
+    attachSearchEvidence, hasFaithfulUtf8, prepareSearchSourceExcerpt,
+    selectVerifiedSymbolExcerpt, SEARCH_EXCERPT_MAX_BYTES,
+    SEARCH_EXCERPT_MAX_LINES, SEARCH_EXCERPT_MAX_SOURCE_BYTES,
+} from "./search-evidence-composer.js";
+import type { SearchGroupedResponseEnvelope, SearchGroupedResultV2 } from "./search-types.js";
+import { resolveSearchFlags } from "./search-flags.js";
+
+function record(content: string | Buffer, span = { startLine: 2, endLine: 4 }): SymbolRecord {
+    return {
+        symbolInstanceId: "symbol-1", symbolKey: "key", language: "typescript",
+        kind: "function", name: "calculate", qualifiedName: "calculate",
+        label: "function calculate()", file: "owner.ts", parentQualifiedNamePath: [],
+        span, fileHash: crypto.createHash("sha256").update(content).digest("hex"),
+        extractorVersion: "1",
+    };
+}
+function result(symbol: SymbolRecord): SearchGroupedResultV2 {
+    return {
+        target: { file: symbol.file, symbolId: symbol.symbolInstanceId, span: symbol.span },
+        displayLabel: symbol.label, language: symbol.language, symbolKind: symbol.kind,
+        quality: { owner: "high", semantic: "high" }, preview: "signature",
+        navigation: { graph: "ready", inbound: "verify" },
+    } as SearchGroupedResultV2;
+}
+function fixture(t: { after(fn: () => void): void }, content: string | Buffer) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-evidence-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = path.join(root, "owner.ts");
+    fs.writeFileSync(file, content);
+    const symbol = record(content);
+    const top = result(symbol);
+    const registry = { symbolsByInstanceId: new Map([[symbol.symbolInstanceId, symbol]]) } as SymbolRegistry;
+    return {
+        root, file, symbol, top,
+        input: { root, result: top, registry, terms: ["calculate"],
+            isPublishedSource: () => true, validatePreparedAuthority: async () => true },
+    };
+}
+const source = "// prelude\r\nfunction calculate() {\r\n    return 'café';\r\n}\r\n";
+
+test("verified source preserves indentation, Unicode and exact declaration lines", async t => {
+    const f = fixture(t, source);
+    const excerpt = await prepareSearchSourceExcerpt(f.input);
+    assert.deepEqual(excerpt, {
+        file: "owner.ts", symbolId: "symbol-1",
+        span: { startLine: 2, endLine: 4 }, returnedSpan: { startLine: 2, endLine: 4 },
+        content: "function calculate() {\n    return 'café';\n}",
+        completeSymbolReturned: true, truncated: false, sourceAuthority: "publication_hash_matched",
+    });
+});
+
+test("dirty shifted lines, checkpoint denial and final authority loss omit source", async t => {
+    const f = fixture(t, source);
+    assert.equal(await prepareSearchSourceExcerpt({ ...f.input, isPublishedSource: () => false }), undefined);
+    assert.equal(await prepareSearchSourceExcerpt({ ...f.input, validatePreparedAuthority: async () => false }), undefined);
+    // Edit between composition and the final descriptor/path observation.
+    assert.equal(await prepareSearchSourceExcerpt({
+        ...f.input, validatePreparedAuthority: async () => {
+            fs.writeFileSync(f.file, "// shift\n" + source);
+            return true;
+        },
+    }), undefined);
+    assert.equal(await prepareSearchSourceExcerpt(f.input), undefined);
+});
+
+test("final symlinks and paths outside the admitted root never produce excerpts", async t => {
+    const f = fixture(t, source);
+    fs.renameSync(f.file, path.join(f.root, "other.ts"));
+    fs.symlinkSync("other.ts", f.file);
+    assert.equal(await prepareSearchSourceExcerpt(f.input), undefined);
+    const other = { ...f.symbol, file: "../outside.ts" };
+    assert.equal(await prepareSearchSourceExcerpt({
+        ...f.input, result: result(other), registry: { symbolsByInstanceId: new Map([[other.symbolInstanceId, other]]) } as SymbolRegistry,
+    }), undefined);
+});
+
+test("unavailable owners, invalid UTF-8 and oversized files abstain", async t => {
+    const f = fixture(t, Buffer.concat([Buffer.from(source), Buffer.from([0xff])]));
+    assert.equal(hasFaithfulUtf8(Buffer.from([0xff])), false);
+    assert.equal(await prepareSearchSourceExcerpt(f.input), undefined);
+    const big = Buffer.alloc(SEARCH_EXCERPT_MAX_SOURCE_BYTES + 1, 32);
+    const large = fixture(t, big);
+    assert.equal(await prepareSearchSourceExcerpt(large.input), undefined);
+    const control = fixture(t, source);
+    assert.equal(await prepareSearchSourceExcerpt({ ...control.input, registry: undefined }), undefined);
+    const wrongFile = { ...control.top, target: { ...control.top.target, file: "other.ts" } };
+    assert.equal(await prepareSearchSourceExcerpt({ ...control.input, result: wrongFile }), undefined);
+    assert.equal(await prepareSearchSourceExcerpt({ ...control.input, result: { ...control.top, target: { file: "owner.ts", span: control.symbol.span } } }), undefined);
+});
+
+test("cancellation is not converted into optional missing source", async t => {
+    const f = fixture(t, source);
+    const ctrl = new AbortController();
+    ctrl.abort();
+    await assert.rejects(prepareSearchSourceExcerpt({ ...f.input, signal: ctrl.signal }), { name: "AbortError" });
+});
+
+test("large declarations select query-relevant whole lines within fixed budgets", () => {
+    const lines = ["function calculate(", ...Array.from({ length: 12 }, (_, i) => "    arg" + i + ": string,"), ") {"];
+    for (let i = 0; i < 100; i++) lines.push("    compute();");
+    const anchor = lines.length;
+    lines.push("    return exactDiagnostic('café');");
+    for (let i = 0; i < 90; i++) lines.push("    cleanup();");
+    lines.push("}");
+    const body = lines.join("\n");
+    const symbol = record(body, { startLine: 11, endLine: 10 + lines.length });
+    const excerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: body, terms: ["exactDiagnostic"] });
+    assert.ok(excerpt);
+    assert.equal(excerpt.completeSymbolReturned, false);
+    assert.equal(excerpt.truncated, true);
+    assert.ok(excerpt.returnedSpan.startLine <= 11 + anchor && excerpt.returnedSpan.endLine >= 11 + anchor);
+    assert.ok(excerpt.content.includes("    return exactDiagnostic('café');"));
+    assert.equal(excerpt.content, lines.slice(excerpt.returnedSpan.startLine - 11, excerpt.returnedSpan.endLine - 10).join("\n"));
+    assert.ok(excerpt.content.split("\n").length <= SEARCH_EXCERPT_MAX_LINES);
+    assert.ok(Buffer.byteLength(excerpt.content) <= SEARCH_EXCERPT_MAX_BYTES);
+    assert.equal(selectVerifiedSymbolExcerpt({ symbol, sourceContent: "too short", terms: [] }), undefined);
+});
+
+test("attachment is display-only, preserves continuation and abstains on insufficient byte budget", () => {
+    const symbol = record(source);
+    const top = result(symbol);
+    const excerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: "function calculate() {\n    return 'café';\n}", terms: [] })!;
+    const envelope = {
+        status: "ok", resultMode: "grouped", results: [top, { ...top, displayLabel: "second" }],
+        continuation: { handle: "handle", cursor: "cursor", nextOffset: 2, remainingGroupCount: 5 },
+        rankedSetDigest: "digest", recommendedNextAction: { tool: "read_file", resultIndex: 0,
+            args: { path: "/repo/owner.ts" }, reason: "Read" },
+        warnings: [{ code: "SOURCE_CHANGES_PENDING" }],
+    } as unknown as SearchGroupedResponseEnvelope;
+    const frozen = JSON.stringify(envelope);
+    const attach = (extra: Partial<Parameters<typeof attachSearchEvidence>[0]> = {}) =>
+        attachSearchEvidence({ envelope, sourceExcerpt: excerpt, referenceSeeking: false, maxResponseBytes: 48 * 1024, ...extra });
+    const delivered = attach();
+    assert.equal(delivered.results[0]?.sourceExcerpt, excerpt);
+    assert.equal(delivered.recommendedNextAction, undefined);
+    assert.deepEqual(delivered.results[1], envelope.results[1]);
+    assert.equal(delivered.rankedSetDigest, envelope.rankedSetDigest);
+    assert.deepEqual(delivered.continuation, envelope.continuation);
+    assert.deepEqual(delivered.warnings, envelope.warnings);
+    assert.equal(JSON.stringify(envelope), frozen);
+    assert.equal(attach({ maxResponseBytes: Buffer.byteLength(frozen) }), envelope);
+    assert.equal(attach({ referenceSeeking: true }).recommendedNextAction, envelope.recommendedNextAction);
+    assert.equal(attach({ sourceExcerpt: { ...excerpt, symbolId: "different" } }), envelope);
+    const partial = attach({ sourceExcerpt: { ...excerpt, completeSymbolReturned: false, truncated: true } });
+    assert.equal(partial.recommendedNextAction, envelope.recommendedNextAction);
+    const secondAction = { ...envelope, recommendedNextAction: { ...envelope.recommendedNextAction!, resultIndex: 1 } };
+    assert.equal(attach({ envelope: secondAction }).recommendedNextAction, secondAction.recommendedNextAction);
+    const hydrated = attach({ envelope: { ...envelope, hydratedExactSource: excerpt } });
+    assert.equal(hydrated.results[0]?.sourceExcerpt, undefined);
+    assert.equal(hydrated.hydratedExactSource, excerpt);
+    assert.equal(hydrated.recommendedNextAction, undefined);
+});
+
+test("source excerpts are off by default and opt in through experimental flags", () => {
+    const prev = process.env.SATORI_SEARCH_FLAGS;
+    try {
+        delete process.env.SATORI_SEARCH_FLAGS;
+        assert.equal(resolveSearchFlags().source_excerpts, false);
+        assert.equal(resolveSearchFlags({ source_excerpts: true }).source_excerpts, true);
+        process.env.SATORI_SEARCH_FLAGS = "source_excerpts";
+        assert.equal(resolveSearchFlags().source_excerpts, true);
+        assert.equal(resolveSearchFlags({ source_excerpts: false }).source_excerpts, false);
+    } finally {
+        if (prev === undefined) delete process.env.SATORI_SEARCH_FLAGS;
+        else process.env.SATORI_SEARCH_FLAGS = prev;
+    }
+});

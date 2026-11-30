@@ -6,6 +6,8 @@ import { fileURLToPath } from "node:url";
 import {
     buildBuiltinEvidenceProfiles,
     classifyAnswerOutcome,
+    classifyTrajectoryTransitions,
+    correlatePassiveTrajectory,
     evaluateErgonomicsGate,
     extractPiToolCalls,
     replayResultRecord,
@@ -1082,6 +1084,7 @@ test("Pi events.jsonl extraction and replay joins tool_execution_start + message
     assert.equal(extracted.tools[1].visibleBytes, Buffer.byteLength(truncatedVisibleText, "utf8"));
     assert.equal(extracted.tools[1].turnIndex, 2);
     assert.equal(extracted.tools[3].output, fallbackEndText);
+    assert.equal(extracted.tools[3].visibilityObserved, false);
 
     const expectedBytes = Buffer.byteLength(errorText, "utf8")
         + Buffer.byteLength(truncatedVisibleText, "utf8")
@@ -1762,4 +1765,95 @@ test("symbol_context JSON and format='text' with named relationship metadata wit
     });
     assert.equal(jsonTrajectory.sufficient, true);
     assert.equal(jsonTrajectory.firstSufficientEvidenceCall, 1);
+});
+
+test("passive classifier distinguishes needed reads, proven hydration, and parallel or unknown transitions", () => {
+    const root = "/repo";
+    const source = {
+        file: "src/target.ts", symbolId: "s", sourceAuthority: "publication_hash_matched",
+        completeSymbolReturned: true, truncated: false, returnedSpan: { startLine: 4, endLine: 6 },
+        content: "function f(){\n return 1;\n}",
+    };
+    const search = (payload = {}, extra = {}) => ({
+        tool: "satori_search_codebase", status: "completed", visibleAtMs: 10,
+        input: { path: root, query: '"exact diagnostic"' },
+        output: JSON.stringify({status:"ok",codebaseRoot:root,results:[{target:{file:"src/target.ts"}}],...payload}),
+        ...extra,
+    });
+    const read = {
+        tool: "read_file", status: "completed", dispatchedAtMs: 11,
+        input: { path: "/repo/src/target.ts", start_line: 4, end_line: 5 },
+    };
+    const grep = {
+        tool: "bash", status: "completed", dispatchedAtMs: 11,
+        input: { command: "rg -Fn 'exact diagnostic' src" }, output: "src/emitter.ts:17:throw Error('exact diagnostic');",
+    };
+    const retry = { ...read, status: "error", visibleAtMs: 8, output: "Error: Invalid arguments for 'read_file'." };
+    const cases = [
+        [search(),read,"discovery_then_read"],
+        [search({hydratedExactSource:source}),read,"redundant_read_after_hydration"],
+        [search({hydratedExactSource:{...source,sourceAuthority:"current_source_text"}}),read,"discovery_then_read"],
+        [search({hydratedExactSource:{...source,content:"signature"}}),read,"discovery_then_read"],
+        [search({hydratedExactSource:source}),{...read,input:{path:read.input.path}},"discovery_then_read"],
+        [search({hydratedExactSource:source}),{...read,input:{path:read.input.path,open_symbol:{symbolId:"s",context:{preset:"call_context"}}}},"discovery_then_read"],
+        [search({hydratedExactSource:source}),{...read,input:{path:read.input.path,open_symbol:{symbolId:"s",context:{preset:"definition"}}}},"redundant_read_after_hydration"],
+        [search(),grep,"literal_fallback_miss"],
+        [search({continuation:{cursor:"more"}}),grep,"unknown"],
+        [search({resultCounts:{remainingGroupCount:1}}),grep,"unknown"],
+        [search({}, {input:{path:root,query:"find exact diagnostic"}}),grep,"unknown"],
+        [search(),{...grep,input:{command:"rg -n 'exact diagnostic' src"}},"unknown"],
+        [search(),{...grep,input:{command:"rg -Fn 'exact diagnostic' src | head"}},"unknown"],
+        [search(),{...grep,output:"src/emitter.ts:17:unrelated"},"unknown"],
+        [search(),{...grep,output:"/outside/emitter.ts:17:exact diagnostic"},"unknown"],
+        [search({}, {truncated:true}),grep,"unknown"],
+        [search(),{...read,dispatchedAtMs:9},"parallel_in_flight"],
+        [search(),{...read,dispatchedAtMs:10},"unknown"],
+        [search({}, {visibilityObserved:false}),read,"unknown"],
+        [search(),{...read,dispatchObserved:false},"unknown"],
+        [retry,read,"schema_retry"],
+        [{...retry,output:"Network error"},read,"unknown"],
+    ];
+    for (const [prior,current,label] of cases) {
+        assert.equal(classifyTrajectoryTransitions([prior,current],{repoRoot:root})[0].classification,label,JSON.stringify([prior,current]));
+    }
+});
+
+test("passive join requires unique exact IDs, never timing or a batch ordinal", () => {
+    const id1="A".repeat(22), id2="B".repeat(22), id3="C".repeat(22), id4="D".repeat(22);
+    const parent="12345678-1234-4234-9234-123456789abc";
+    const row=(id,extra={})=>({request_id:id,tool_name:"search_codebase",transport_request_id:parent,
+        tools_catalog_sha256:"0123456789ab",index_schema_version:"hybrid_v3",raw_bytes:25,
+        dispatched_at_ms:100,completed_at_ms:110,...extra});
+    const call=(extra={})=>({tool:"search_codebase",input:{query:"owner"},dispatchedAtMs:100,...extra});
+    const report=correlatePassiveTrajectory({
+        tools:[
+            call({output:JSON.stringify({meta:{request_id:id1},status:"ok"}),visibleAtMs:120,visibleBytes:25}),
+            call({transportRequestId:parent,nestedCallId:"1",visibilityObserved:false,visibleAtMs:120,truncated:false}),
+            call({satoriRequestId:id3,output:JSON.stringify({meta:{request_id:id4}})}),
+            call({requestId:parent,nestedCallId:id1}),
+            call({satoriRequestId:id4}),
+        ],
+        invocationReceipts:[row(id1),row(id2),row(id3),row(id4)],
+        wakeTelemetry:[{request_id:parent,satori_calls:[{request_id:id2,nested_call_id:"1"}]}],
+        repoRoot:"/repo",
+    });
+    assert.deepEqual(report.joinSummary,{totalSearchCalls:5,matchedByRequestId:2,unmatched:1,ambiguous:2});
+    assert.equal(report.joinedCalls[0].toolsCatalogSha256,"0123456789ab");
+    assert.equal(report.joinedCalls[0].indexSchemaVersion,"hybrid_v3");
+    assert.equal(report.joinedCalls[0].visibleAtMs,120);
+    assert.equal(report.joinedCalls[0].hostTruncated,null);
+    assert.equal(report.joinedCalls[1].requestId,id2);
+    assert.equal(report.joinedCalls[1].visibleAtMs,null);
+    assert.equal(report.joinedCalls[1].hostTruncated,false);
+    assert.equal(report.joinedCalls[3].telemetryJoinStatus,"unmatched");
+    for(const fixture of [
+        {tools:[call({satoriRequestId:id1}),call({satoriRequestId:id1})],invocationReceipts:[row(id1)]},
+        {tools:[call({satoriRequestId:id1})],invocationReceipts:[row(id1),row(id1)]},
+        {tools:[call({satoriRequestId:id1,transportRequestId:parent,nestedCallId:"1"})],invocationReceipts:[row(id1)],wakeTelemetry:[{request_id:parent,satori_calls:[{request_id:id2,nested_call_id:"1"}]}]},
+        {tools:[call({satoriRequestId:id1,satoriSessionId:"wrong"})],invocationReceipts:[row(id1,{session_id:"other"})]},
+    ]) {
+        const result=correlatePassiveTrajectory({...fixture,repoRoot:"/repo"});
+        assert.equal(result.joinSummary.matchedByRequestId,0);
+        assert.equal(result.joinSummary.ambiguous,fixture.tools.length);
+    }
 });

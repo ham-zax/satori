@@ -1,3 +1,4 @@
+import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import type { SearchActionIntent } from "./search-response-helpers.js";
 import type { SymbolRecord } from "@satori-code/core";
 import {
@@ -364,11 +365,9 @@ export function buildExactRegistryHitEnvelope(
             ? {
                 ...envelope,
                 rankedSetDigest: SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-                continuation: {
-                    handle: SEARCH_RESULT_SET_HANDLE_PLACEHOLDER,
-                    nextOffset: results.length,
-                    remainingGroupCount: resultCounts.remainingGroupCount,
-                },
+                continuation: buildSearchContinuation(
+                    SEARCH_RESULT_SET_HANDLE_PLACEHOLDER, results.length, resultCounts.remainingGroupCount,
+                ),
             }
             : envelope;
     };

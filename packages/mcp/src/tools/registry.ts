@@ -78,6 +78,25 @@ export function resolveMcpTool(name: string, ctx: ToolContext): McpTool | undefi
         : undefined;
 }
 
+/** Use equivalent integer bounds and singleton enums for hosts with narrower schema dialects. */
+function normalizeAdvertisedSchema(value: unknown): void {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) {
+        for (const child of value) normalizeAdvertisedSchema(child);
+        return;
+    }
+    const schema = value as Record<string, unknown>;
+    if (schema.type === "integer" && schema.exclusiveMinimum === 0) {
+        schema.minimum = Math.max(1, typeof schema.minimum === "number" ? schema.minimum : 1);
+        delete schema.exclusiveMinimum;
+    }
+    if (Object.hasOwn(schema, "const") && !Object.hasOwn(schema, "enum")) {
+        schema.enum = [schema.const];
+        delete schema.const;
+    }
+    for (const child of Object.values(schema)) normalizeAdvertisedSchema(child);
+}
+
 function toJsonSchema(schema: z.ZodType): ToolInputSchema {
     const jsonSchema = z.toJSONSchema(schema, {
         target: 'draft-2020-12',
@@ -87,6 +106,7 @@ function toJsonSchema(schema: z.ZodType): ToolInputSchema {
 
     // MCP 2025-11-25 defaults to JSON Schema 2020-12, so omit redundant $schema metadata.
     delete jsonSchema.$schema;
+    normalizeAdvertisedSchema(jsonSchema);
     if (jsonSchema.type !== 'object') {
         throw new Error(`MCP tool inputSchema root must have type "object", got ${String(jsonSchema.type)}`);
     }
@@ -97,7 +117,7 @@ function buildAllMcpTools(ctx: ToolContext): McpToolAdvertisement[] {
     return toolList.map((tool) => ({
         name: tool.name,
         description: tool.description(ctx),
-        inputSchema: toJsonSchema(tool.inputSchemaZod(ctx)),
+        inputSchema: toJsonSchema((tool.advertisedInputSchemaZod ?? tool.inputSchemaZod)(ctx)),
     }));
 }
 

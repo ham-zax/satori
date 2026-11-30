@@ -1,3 +1,5 @@
+import { invocationJsonHeadroom } from "../telemetry/invocation.js";
+import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import { computeSymbolQualitySummaryFromRegistry } from "@satori-code/core";
 import type { SymbolRegistry } from "@satori-code/core";
 import {
@@ -536,9 +538,9 @@ export async function finalizeSearchResults(
         // Raw mode has no continuation, so it shares the grouped response byte
         // budget by dropping the lowest-ranked chunks and saying so. The top
         // chunk is always kept.
-        const maxResponseBytes = input.debugMode === "full"
+        const maxResponseBytes = (input.debugMode === "full"
             ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES;
+            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom();
         const fits = (envelope: unknown) => Buffer.byteLength(JSON.stringify(envelope), "utf8") <= maxResponseBytes;
         let envelope = buildRawEnvelope(rankedRawResults, finalizedSearchWarnings);
         if (rankedRawResults.length > 1 && !fits(envelope)) {
@@ -709,9 +711,9 @@ export async function finalizeSearchResults(
         orderedResults: completeDisclosureOrder,
         callerLimit: frozenCounts.effectiveFrozenTotal,
         disclosureLimit: input.disclosureLimit,
-        maxResponseBytes: input.debugMode === "full"
+        maxResponseBytes: (input.debugMode === "full"
             ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES,
+            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom(),
         includeSummary: input.disclosureLimit < frozenCounts.effectiveFrozenTotal
             || completeDisclosureOrder.length > frozenCounts.effectiveFrozenTotal,
         buildEnvelope: (results, disclosure) => {
@@ -769,11 +771,9 @@ export async function finalizeSearchResults(
                 ? {
                     ...envelope,
                     rankedSetDigest: SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-                    continuation: {
-                        handle: SEARCH_RESULT_SET_HANDLE_PLACEHOLDER,
-                        nextOffset: results.length,
-                        remainingGroupCount: resultCounts.remainingGroupCount,
-                    },
+                    continuation: buildSearchContinuation(
+                        SEARCH_RESULT_SET_HANDLE_PLACEHOLDER, results.length, resultCounts.remainingGroupCount,
+                    ),
                 }
                 : {
                     ...envelope,

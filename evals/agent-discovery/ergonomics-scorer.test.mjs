@@ -1815,6 +1815,10 @@ test("passive classifier distinguishes needed reads, proven hydration, and paral
         tool: "bash", status: "completed", dispatchedAtMs: 11,
         input: { command: "rg -Fn 'exact diagnostic' src" }, output: "src/emitter.ts:17:throw Error('exact diagnostic');",
     };
+    const literalCoverage = {
+        scope: "published_paths", status: "complete", inspectionStatus: "complete",
+        eligibleFiles: 1, inspectedFiles: 1, omittedOccurrences: 0,
+    };
     const retry = { ...read, status: "error", visibleAtMs: 8, output: "Error: Invalid arguments for 'read_file'." };
     const cases = [
         [search(),read,"discovery_then_read"],
@@ -1825,6 +1829,9 @@ test("passive classifier distinguishes needed reads, proven hydration, and paral
         [search({hydratedExactSource:source}),{...read,input:{path:read.input.path,open_symbol:{symbolId:"s",context:{preset:"call_context"}}}},"discovery_then_read"],
         [search({hydratedExactSource:source}),{...read,input:{path:read.input.path,open_symbol:{symbolId:"s",context:{preset:"definition"}}}},"redundant_read_after_hydration"],
         [search(),grep,"literal_fallback_miss"],
+        [search({hints:{literalCoverage}}),grep,"unknown"],
+        [search({hints:{literalCoverage:{...literalCoverage,status:"partial",omittedOccurrences:1}}}),grep,"unknown"],
+        [search({hints:{literalCoverage:{...literalCoverage,status:"partial",inspectionStatus:"partial",cappedByFiles:true}}}),grep,"unknown"],
         [search({continuation:{cursor:"more"}}),grep,"unknown"],
         [search({resultCounts:{remainingGroupCount:1}}),grep,"unknown"],
         [search({}, {input:{path:root,query:"find exact diagnostic"}}),grep,"unknown"],

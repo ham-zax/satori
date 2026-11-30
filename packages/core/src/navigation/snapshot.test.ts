@@ -529,3 +529,46 @@ test('default adjacency residency holds 3 roots without thrashing and snapshot h
     await concurrentStore.drainPendingSnapshotWrites();
     await prefetchStore.drainPendingSnapshotWrites();
 });
+
+test('prefetch bounds speculative reads across publications and drains completed handoffs', async (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-prefetch-bound-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    const publications = [];
+    for (let index = 0; index < 5; index++) {
+        const pub = await createPublicationFixture(path.join(tempRoot, String(index)), 'pub-' + index);
+        await writer.getManifest(pub.baseInput);
+        await writer.verifyRelationships({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            expectedRelationshipManifestHash: pub.relationshipManifestHash,
+        });
+        await writer.getRelationshipAdjacency({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+        });
+        publications.push(pub);
+    }
+    await writer.drainPendingSnapshotWrites();
+
+    let releaseReadGate!: () => void;
+    const readGate = new Promise<void>(resolve => { releaseReadGate = resolve; });
+    const open = fs.promises.open;
+    let snapshotReads = 0;
+    t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
+        if (path.basename(String(args[0])) === NAVIGATION_SNAPSHOT_FILE_NAME) {
+            snapshotReads++;
+            await readGate;
+        }
+        return open(...args);
+    });
+    const store = new JsonNavigationStore({ persistentSnapshots: true });
+    for (const pub of publications) store.prefetchSnapshot(pub.baseInput);
+    const draining = store.drainPendingSnapshotWrites();
+    releaseReadGate();
+    await draining;
+    const { loadedSnapshots } = store as unknown as { loadedSnapshots: Map<string, unknown> };
+    assert.deepEqual({ snapshotReads, retained: loadedSnapshots.size }, { snapshotReads: 4, retained: 0 });
+    assert.equal((await store.getManifest(publications[4]!.baseInput)).status, 'ok');
+    await store.drainPendingSnapshotWrites();
+});

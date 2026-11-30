@@ -231,7 +231,8 @@ impl Broker {
         self.stopping=true;self.stop_started=Some(Instant::now());
         let keys:Vec<_>=self.fronts.keys().copied().collect();
         for key in keys{self.close_front(key,"broker shutdown")?;}
-        if self.preparing.is_none(){self.phase=Phase::Stopping;}Ok(())
+        // An outstanding restore can still acknowledge before the engine drains.
+        if self.preparing.is_none() && self.phase!=Phase::Restoring{self.phase=Phase::Stopping;}Ok(())
     }
     fn status(&self)->Value{
         let sessions:Vec<_>=self.fronts.values().filter_map(|front|front.session_id.as_ref().map(|id|json!({
@@ -386,6 +387,7 @@ impl Broker {
             if let Some(id)=front.session_id.as_ref(){self.engine_sessions.remove(id);}
         }
         self.last_activity=Instant::now();
+        self.maybe_active();
         Ok(())
     }
     fn reject_policy(&mut self,key:u64,reason:&str)->Result<(),String>{

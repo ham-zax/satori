@@ -1631,7 +1631,8 @@ export class SearchRequestCoordinator {
                             limit: input.resultMode === "grouped"
                                 ? Math.min(retrievalPolicy.disclosureResultLimit, retrievalPolicy.retrievalResultLimit)
                                 : retrievalPolicy.retrievalResultLimit,
-                            groupByFile: input.resultMode === "grouped" && input.groupBy === "file",
+                            groupBy: input.resultMode === "grouped" ? input.groupBy : undefined,
+                            registry,
                             isPublishedSource: file => publishedHashes
                                 ? publishedHashes.get(file.path) === file.hash
                                 : this.preparedRead.isPublishedSource?.(lease, file.path, file.hash) === true,
@@ -1665,7 +1666,7 @@ export class SearchRequestCoordinator {
                             debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,
                             warnings: [...partialIndexSearchWarnings, ...buildFreshnessWarningCodes(freshnessDecision),
                                 ...(initialDirtyFilesNotFreshened ? [WARNING_CODES.SEARCH_DIRTY_WORKTREE_NOT_SYNCED] : [])],
-                            scan, registry, includeResultIndex: input.includeResultIndex === true,
+                            scan, includeResultIndex: input.includeResultIndex === true,
                             maxResponseBytes: input.resultMode === "raw" && debugMode !== "full"
                                 ? 32768 - invocationJsonHeadroom() : responseByteLimit,
                         });

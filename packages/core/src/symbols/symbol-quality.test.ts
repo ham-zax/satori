@@ -226,7 +226,7 @@ test('missing and unverified publication evidence keeps unknown coverage', () =>
     }
 });
 
-test('computeSymbolQualitySummaryFromRegistry memoizes immutable registries while isolating caller mutations', () => {
+test('computeSymbolQualitySummaryFromRegistry observes registry edits and isolates returned summaries', () => {
     const registry = {
         manifest: {
             files: [
@@ -246,6 +246,9 @@ test('computeSymbolQualitySummaryFromRegistry memoizes immutable registries whil
     first.structuralAnalysis.completeFiles = 999;
     const second = computeSymbolQualitySummaryFromRegistry(registry);
     assert.equal(second.structuralAnalysis.completeFiles, 2);
+    registry.manifest.files[0]!.structuralStatus = 'recovered';
+    registry.manifest.files[0]!.structuralReason = 'syntax_error';
+    assert.equal(computeSymbolQualitySummaryFromRegistry(registry).structuralAnalysis.recoveredFiles, 1);
     // Extending symbols invalidates the cached summary.
     (registry.symbols as Array<{ file: string; kind: string }>).push({ file: 'b.ts', kind: 'function' });
     const third = computeSymbolQualitySummaryFromRegistry(registry);

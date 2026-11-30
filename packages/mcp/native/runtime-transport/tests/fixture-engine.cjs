@@ -12,6 +12,7 @@ const sessions = new Map();
 const pending = new Map();
 const settlementRequests = new Map();
 let input = Buffer.alloc(0), raw = null, prepared = null;
+let restoreAcknowledgement;
 let watchWorker;
 const abortedErrors = new Set();
 function identity(pid) {
@@ -39,6 +40,7 @@ function receive(envelope, body) {
         case "session.open":
         case "session.restore":
             sessions.set(payload.sessionId, payload.state || { scopeId: payload.sessionId });
+            if (mode === "hold-new-session-on-wake" && epoch > 1 && envelope.type === "session.open") return;
             send("session.ready", { sessionId: payload.sessionId, restored: envelope.type === "session.restore" }, envelope.requestId);
             return;
         case "session.close":
@@ -50,6 +52,10 @@ function receive(envelope, body) {
             return;
         case "restore_checkpoint":
             if (!body || body.length !== payload.byteLength) throw Error("fixture checkpoint framing mismatch");
+            if (mode === "restore-ack-on-shutdown") {
+                restoreAcknowledgement = { checkpointId: payload.checkpointId, requestId: envelope.requestId };
+                return;
+            }
             send("restored", { checkpointId: payload.checkpointId }, envelope.requestId);
             return;
         case "session.message": {
@@ -138,6 +144,12 @@ function receive(envelope, body) {
         }
         case "engine.shutdown":
             if (sessions.size !== 0) throw Error("fixture still owns sessions at terminal shutdown");
+            if (restoreAcknowledgement) {
+                const { checkpointId, requestId } = restoreAcknowledgement;
+                send("restored", { checkpointId }, requestId);
+                socket.end(() => process.exit(0));
+                return;
+            }
             if (watchWorker && watchWorker.exitCode === null && watchWorker.signalCode === null) {
                 watchWorker.once("exit", () => process.exit(0));
                 watchWorker.kill("SIGTERM");

@@ -5,6 +5,7 @@ import { ACCEPTANCE, NATIVE_ENGINE_SINGLE_SESSION_TREATMENT, assessTrial, compar
 const registration = {
   workloadDigest: 'fixture', cleanCaseIds: { single: ['a', 'b', 'c'], three: ['a', 'b', 'c'] },
   wakesPerTrial: 1, wakeModes: { single: ['single'], three: ['simultaneous'] }, concurrentWaves: 2,
+  workload: { concurrency: [0, 1].map(id => ({ id, cases: ['a', 'b', 'c'] })) },
 };
 const request = (elapsedMs = 400) => ({ ok: true, ranked: true, elapsedMs });
 const process = (pid, role, mib) => ({ pid, startTime: '123', bootId: 'boot', role, pssKiB: mib * 1024, executable: '/native/runtime' });
@@ -92,9 +93,10 @@ test('connected idle requires 120s, native-only residency and completed drain/id
 function concurrent(pair, latency) {
   return {
     pair, scenario: 'three', workloadDigest: 'fixture',
+    host: { platform: 'linux', architecture: 'x64', kernel: 'kernel', node: 'version', cpu: 'cpu', availableParallelism: 4 },
     inferencePlans: [{ encoderSessions: 4, intraOpThreads: 2, profileId: 'fixture', profileDigest: 'a'.repeat(64), modelRevision: 'fixture' }],
     concurrentWaves: [0, 1].map((id) => ({
-      id, elapsedMs: latency, requests: [request(latency), request(latency), request(latency)],
+      id, elapsedMs: latency, requests: ['a', 'b', 'c'].map(caseId => ({ caseId, ...request(latency) })),
     })),
   };
 }
@@ -120,17 +122,36 @@ test('an unmatched adaptive plan stays unqualified when a treatment is only an u
   }).passed, false);
 });
 
+test('concurrency rejects mismatched host identity, wave identity, and ordered cases', () => {
+  const baseline = [1, 2, 3].map(pair => concurrent(pair, 1000));
+  const candidate = [1, 2, 3].map(pair => concurrent(pair, 900));
+  assert.equal(compareConcurrency({ baseline, candidate, registration }).passed, true);
+  candidate[0].host.architecture = 'arm64';
+  candidate[1].concurrentWaves[0].id = 'unexpected-wave';
+  candidate[2].concurrentWaves[0].requests.reverse();
+  const result = compareConcurrency({ baseline, candidate, registration });
+  assert.equal(result.passed, false);
+  assert.deepEqual(result.failures.map(failure => failure.pair), [1, 2, 3]);
+});
+
 test('single-root trial acceptance also enforces the declared actual plan and engine affinity', () => {
   const input = trial('single');
   const plan = { encoderSessions: 1, intraOpThreads: 2, profileId: 'fixture',
     profileDigest: 'a'.repeat(64), modelRevision: 'fixture' };
   input.inferencePlans = [plan];
-  input.planReceipt = { rows: [{ ...plan, enginePid: 100, workerPid: 200, sequence: 1 }] };
+  input.engineHistory = [100, 101].map((pid, index) => ({
+    pid, epoch: index + 1, bootId: 'boot', processStartTime: '123',
+  }));
+  input.samples[2].processes = [process(101, 'engine', 600)];
+  input.planReceipt = { rows: [100, 101].map(enginePid => ({ ...plan, enginePid, workerPid: enginePid + 100, sequence: 1 })) };
   for (const sample of input.samples) for (const row of sample.processes) row.affinityCpuCount = 2;
   const declared = { ...registration, inferencePlanTreatment: NATIVE_ENGINE_SINGLE_SESSION_TREATMENT };
   assert.equal(assessTrial(input, declared).passed, true);
+  const wakeReceipt = input.planReceipt.rows.pop();
+  assert.ok(assessTrial(input, declared).failures.some(row => row.code === 'missing_candidate_engine_initialization_receipt'));
+  input.planReceipt.rows.push(wakeReceipt);
   input.inferencePlans[0].intraOpThreads = 4;
-  input.planReceipt.rows[0].intraOpThreads = 4;
+  for (const row of input.planReceipt.rows) row.intraOpThreads = 4;
   assert.ok(assessTrial(input, declared).failures.some(row => row.code === 'candidate_execution_plan_not_declared'));
 });
 

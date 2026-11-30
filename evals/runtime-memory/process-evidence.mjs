@@ -247,25 +247,36 @@ export class LinuxProcessLedger {
       const row = this.readOwned(entry, errors, retiredDuringSample);
       if (!row) continue;
       processes.push(row);
+      const discovered = [];
       for (const pid of this.children(entry.pid, errors)) {
         const child = this.identity(pid);
         if (!child || child.state === 'Z') continue;
         const childKey = keyOf(child);
-        let owned = this.known.get(childKey);
-        if (!owned) {
-          if (child.parentPid !== entry.pid) {
-            errors.push({ pid, counter: 'ownership', code: 'PARENT_CHANGED' });
-            continue;
-          }
-          let role = 'other';
-          try {
-            role = classifyProcessCommand(fs.readFileSync(path.join(this.procRoot, String(pid), 'cmdline')));
-          } catch (error) {
-            if (!GONE.has(error.code)) errors.push({ pid, counter: 'role', code: error.code ?? 'INVALID' });
-          }
-          owned = { ...child, role, ownership: 'descendant' };
-          this.known.set(childKey, owned);
+        const owned = this.known.get(childKey);
+        if (owned) {
+          pending.push(owned);
+        } else if (child.parentPid === entry.pid) {
+          discovered.push(child);
+        } else {
+          errors.push({ pid, counter: 'ownership', code: 'PARENT_CHANGED' });
         }
+      }
+      if (!discovered.length) continue;
+      // A numeric PPID can refer to a replacement process by the time child identities are read.
+      const parent = this.identity(entry.pid);
+      if (!parent || parent.state === 'Z' || keyOf(parent) !== key) {
+        errors.push({ pid: entry.pid, counter: 'ownership', code: 'PARENT_CHANGED' });
+        continue;
+      }
+      for (const child of discovered) {
+        let role = 'other';
+        try {
+          role = classifyProcessCommand(fs.readFileSync(path.join(this.procRoot, String(child.pid), 'cmdline')));
+        } catch (error) {
+          if (!GONE.has(error.code)) errors.push({ pid: child.pid, counter: 'role', code: error.code ?? 'INVALID' });
+        }
+        const owned = { ...child, role, ownership: 'descendant' };
+        this.known.set(keyOf(child), owned);
         pending.push(owned);
       }
     }

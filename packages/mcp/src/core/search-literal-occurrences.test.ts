@@ -34,7 +34,7 @@ function fixture(t: { after(fn: () => void): void }) {
     const scan = (overrides: Partial<Parameters<typeof findSearchLiteralOccurrences>[0]> = {}) =>
         findSearchLiteralOccurrences({
             root, workspacePolicy, files, request: quoted(diagnostic),
-            publicationId: "pinned-publication", limit: 20, groupByFile: false,
+            publicationId: "pinned-publication", limit: 20,
             isPublishedSource: () => true, accepts: () => true,
             ...overrides,
         });
@@ -99,6 +99,19 @@ test("dirty shifted matches carry current hash and current line coordinates, not
     assert.equal(result.coverage.status,"complete");
 });
 
+test("distinct phrases sharing a byte offset count as separate raw matches", async t => {
+    const f = fixture(t);
+    f.publish("error.ts", "invalid input");
+    const query = request('"invalid" "invalid input"')!;
+    const full = await f.scan({ request: query });
+    assert.deepEqual(full.occurrences.map(hit => hit.literalEvidence.matchedText), ["invalid input", "invalid"]);
+    assert.equal(full.coverage.status, "complete");
+    const limited = await f.scan({ request: query, limit: 1 });
+    assert.equal(limited.coverage.matchedOccurrences, 2);
+    assert.equal(limited.coverage.omittedOccurrences, 1);
+    assert.equal(limited.coverage.status, "partial");
+});
+
 test("line mapping and content preserve Unicode, CRLF, lone CR and exact inner whitespace", async t => {
     const f = fixture(t);
     const content = "漢\r\n  a\t  b\r\nc  \rnext\n";
@@ -161,7 +174,7 @@ test("file grouping and response trimming preserve exact occurrence evidence and
     const f = fixture(t);
     f.publish("a.ts",diagnostic+"\n"+diagnostic);
     f.publish("b.ts",diagnostic);
-    const scan = await f.scan({groupByFile:true});
+    const scan = await f.scan({groupBy:"file"});
     assert.equal(scan.occurrences.length,2);
     assert.equal(scan.coverage.matchedOccurrences,3);
     assert.equal(scan.coverage.omittedOccurrences,1);
@@ -245,12 +258,16 @@ test("content filters run once per matching file and inspect lines beyond the pr
     assert.equal(result.coverage.status, "complete");
 });
 
-test("grouped literal responses attach enclosing published symbol only for hash-matched files", async t => {
+test("grouped literal responses require a verified enclosing published span", async t => {
     const f = fixture(t);
     const cleanBody = "export function emitClean() {\n    throw new Error(\"" + diagnostic + "\");\n}\n";
     const dirtyBody = "export function emitDirty() {\n    throw new Error(\"" + diagnostic + "\");\n}\n";
     const cleanRec = f.publish("clean.ts", cleanBody);
     const dirtyRec = f.publish("dirty.ts", dirtyBody);
+    const firstDeclaration = "function first() { return 1; }";
+    const secondDeclaration = 'function second() { log("' + diagnostic + '"); throw Error("' + diagnostic + '"); }';
+    const declarations = firstDeclaration + " " + secondDeclaration;
+    const sameLineRec = f.publish("same-line.ts", declarations + " // " + diagnostic + "\n");
     fs.writeFileSync(path.join(f.root, "dirty.ts"), "// shifted\n" + dirtyBody);
     const registry = {
         symbolsByFile: new Map([
@@ -266,11 +283,27 @@ test("grouped literal responses attach enclosing published symbol only for hash-
                 label: "function emitDirty()", file: "dirty.ts", parentQualifiedNamePath: [],
                 span: { startLine: 1, endLine: 3 }, fileHash: dirtyRec.hash, extractorVersion: "1",
             }]],
+            ["same-line.ts", [
+                {
+                    symbolInstanceId: "a-first", symbolKey: "first", language: "typescript",
+                    kind: "function", name: "first", qualifiedName: "first",
+                    label: "function first()", file: "same-line.ts", parentQualifiedNamePath: [],
+                    span: { startLine: 1, endLine: 1, startByte: 0, endByte: Buffer.byteLength(firstDeclaration) },
+                    fileHash: sameLineRec.hash, extractorVersion: "1",
+                },
+                {
+                    symbolInstanceId: "z-second", symbolKey: "second", language: "typescript",
+                    kind: "function", name: "second", qualifiedName: "second",
+                    label: "function second()", file: "same-line.ts", parentQualifiedNamePath: [],
+                    span: { startLine: 1, endLine: 1, startByte: Buffer.byteLength(firstDeclaration + " "), endByte: Buffer.byteLength(declarations) },
+                    fileHash: sameLineRec.hash, extractorVersion: "1",
+                },
+            ]],
         ]),
     } as unknown as SymbolRegistry;
-    const scan = await f.scan();
+    const scan = await f.scan({ registry, groupBy: "symbol" });
     const response = buildLiteralSearchResponse({
-        scan, registry, codebaseRoot: f.root, absolutePath: f.root, query: '"' + diagnostic + '"',
+        scan, codebaseRoot: f.root, absolutePath: f.root, query: '"' + diagnostic + '"',
         scope: "runtime", groupBy: "symbol", limit: 10, resultMode: "grouped", debugMode: "none",
         freshnessDecision: { mode: "skipped_recent", checkedAt: "2026-11-30", thresholdMs: 100 },
         freshnessSummary: { syncMode: "skipped_recent", lastSyncAt: null, changedFileCount: 0,
@@ -288,4 +321,14 @@ test("grouped literal responses attach enclosing published symbol only for hash-
     assert.equal(dirtyHit.target.symbolId, undefined);
     assert.deepEqual(dirtyHit.target.span, { startLine: 3, endLine: 3 });
     assert.equal(dirtyHit.displayLabel, "dirty.ts:3 (literal occurrence)");
+    const sameLineHits = response.results.filter(r => r.target.file === "same-line.ts");
+    assert.deepEqual(sameLineHits.map(hit => hit.target.symbolId), ["z-second", undefined]);
+    assert.deepEqual(sameLineHits[1]?.target.span, { startLine: 1, endLine: 1 });
+    const limited = await f.scan({ files: [sameLineRec], registry, groupBy: "symbol", limit: 2 });
+    assert.deepEqual(limited.occurrences.map(hit => hit.literalEvidence.startByte), [
+        Buffer.byteLength(firstDeclaration + ' function second() { log("'),
+        Buffer.byteLength(declarations + " // "),
+    ]);
+    assert.equal(limited.coverage.matchedOccurrences, 3);
+    assert.equal(limited.coverage.omittedOccurrences, 1);
 });

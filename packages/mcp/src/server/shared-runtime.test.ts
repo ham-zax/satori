@@ -1098,3 +1098,50 @@ test("MCP boundary receipts correlate errors and successful calls to the exact a
     }
     assert.equal(receipts.filter(row => row.transport_request_id === transportId).length, 2);
 });
+
+test("SharedRuntimeSession normalizes casing aliases and stringified ints while failing closed on conflicting keys", async (t) => {
+    const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-norm-"));
+    const cfg = { ...config(), stateRoot, autoIndexWorkspace: false };
+    const host = new SharedRuntimeHost(cfg, buildRuntimeIndexFingerprint(cfg, 1024), "cli");
+    const { client, session } = await connectClient(host, "input-normalization", stateRoot);
+    t.after(async () => {
+        await client.close();
+        await session.shutdown();
+        await host.shutdown();
+        fs.rmSync(stateRoot, { recursive: true, force: true });
+    });
+
+    // Aliased camelCase + stringified int keys pass Zod schema validation and reach downstream authorization/file checks.
+    const aliased = await client.callTool({
+        name: "read_file",
+        arguments: {
+            path: path.join(stateRoot, "workspace", "missing.ts"),
+            startLine: "1",
+            endLine: "5",
+        },
+    });
+    assert.equal(aliased.isError, true);
+    const aliasedText = aliased.content[0]!;
+    assert.equal(aliasedText.type, "text");
+    if (aliasedText.type === "text") {
+        assert.doesNotMatch(aliasedText.text, /Invalid arguments for 'read_file'/);
+        assert.doesNotMatch(aliasedText.text, /startLine|endLine/);
+    }
+
+    // Conflicting dual-case keys fail closed immediately before execution.
+    const conflict = await client.callTool({
+        name: "read_file",
+        arguments: {
+            path: path.join(stateRoot, "workspace", "missing.ts"),
+            start_line: 1,
+            startLine: 2,
+        },
+    });
+    assert.equal(conflict.isError, true);
+    const conflictText = conflict.content[0]!;
+    assert.equal(conflictText.type, "text");
+    if (conflictText.type === "text") {
+        assert.match(conflictText.text, /Invalid arguments for 'read_file'/);
+        assert.match(conflictText.text, /conflicting values/i);
+    }
+});

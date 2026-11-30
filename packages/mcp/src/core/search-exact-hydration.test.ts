@@ -269,6 +269,24 @@ test("default hydrateExact omitted hydrates clean unique exact hits while explic
             host,
         );
 
+        const sourceInput = makeInput(root, "computeInvoiceTotal", { sourceExcerpts: true });
+        // Force sourceExcerpt even for a clean, unique exact match.
+        const previousHydrateExact = process.env.SATORI_HYDRATE_EXACT;
+        process.env.SATORI_HYDRATE_EXACT = "0";
+        try {
+            const admitted = await runExactRegistryFastPath(sourceInput, host);
+            assert.ok(admitted.kind === "handled" && admitted.sourceExcerpt);
+            const denied = await runExactRegistryFastPath(sourceInput, {
+                ...host, validatePreparedAuthority: async () => false,
+            });
+            assert.equal(denied.kind, "handled");
+            assert.equal(denied.sourceExcerpt, undefined);
+            assert.equal(denied.hydratedExactSource, undefined);
+        } finally {
+            if (previousHydrateExact === undefined) delete process.env.SATORI_HYDRATE_EXACT;
+            else process.env.SATORI_HYDRATE_EXACT = previousHydrateExact;
+        }
+
         assert.equal(omitted.kind, "handled");
         assert.equal(explicitTrue.kind, "handled");
         assert.equal(explicitFalse.kind, "handled");

@@ -8,6 +8,8 @@ import {
     NATIVE_RECEIPT_PREVIOUS_FILE, NATIVE_RECEIPT_MAX_ROW_BYTES,
 } from "./native-receipts.js";
 import { withInvocationTelemetry } from "./invocation.js";
+import { buildSharedRuntimeIdentity } from "../server/shared-runtime-identity.js";
+import { fileURLToPath } from "node:url";
 
 const hash = "a".repeat(64);
 const linux = { skip: process.platform !== "linux" };
@@ -105,4 +107,21 @@ test("invocation receipt reaches native sink; sink failure cannot fail response"
         receiptSink: () => { throw new Error("disk failure"); },
     }, async () => ({ content: [{ type: "text", text: "ok" }] }));
     assert.equal(failed.content[0]!.text, "ok");
+});
+
+test("a symlinked state root resolves to a canonical private receipt directory", linux, t => {
+    const f = fixture(t);
+    const stateAlias = path.join(f.root, "state-link");
+    fs.symlinkSync(f.directory, stateAlias);
+    const identity = buildSharedRuntimeIdentity(fileURLToPath(import.meta.url), { SATORI_STATE_ROOT: stateAlias });
+    const metadataDirectory = path.join(identity.stateRoot, "runtime-host", identity.hash);
+    fs.mkdirSync(metadataDirectory, { recursive: true, mode: 0o700 });
+    assert.equal(metadataDirectory, fs.realpathSync(path.join(stateAlias, "runtime-host", identity.hash)));
+    const sink = createNativeInvocationReceiptSink({ metadataDirectory, runtimeIdentityHash: identity.hash, engineEpoch: 1 });
+    sink({ request_id: "admitted" });
+    const movedDirectory = metadataDirectory + "-moved";
+    fs.renameSync(metadataDirectory, movedDirectory);
+    fs.symlinkSync(movedDirectory, metadataDirectory);
+    sink({ request_id: "denied" });
+    assert.deepEqual(rows(path.join(movedDirectory, NATIVE_RECEIPT_FILE)).map(row => row.request_id), ["admitted"]);
 });

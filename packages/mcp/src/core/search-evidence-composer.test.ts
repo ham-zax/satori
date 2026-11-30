@@ -11,6 +11,8 @@ import {
     SEARCH_EXCERPT_MAX_LINES, SEARCH_EXCERPT_MAX_SOURCE_BYTES,
 } from "./search-evidence-composer.js";
 import type { SearchGroupedResponseEnvelope, SearchGroupedResultV2 } from "./search-types.js";
+import { readCurrentSourceEvidence } from "./current-source-symbols.js";
+import { callGraphInputSchema } from "../tools/call_graph.js";
 import { resolveSearchFlags } from "./search-flags.js";
 
 function record(content: string | Buffer, span = { startLine: 2, endLine: 4 }): SymbolRecord {
@@ -59,6 +61,10 @@ test("verified source preserves indentation, Unicode and exact declaration lines
 
 test("dirty shifted lines, checkpoint denial and final authority loss omit source", async t => {
     const f = fixture(t, source);
+    assert.ok(await readCurrentSourceEvidence(f.root, f.symbol.file));
+    assert.equal(await readCurrentSourceEvidence(f.root, f.symbol.file, {
+        validatePreparedAuthority: async () => false,
+    }), undefined);
     assert.equal(await prepareSearchSourceExcerpt({ ...f.input, isPublishedSource: () => false }), undefined);
     assert.equal(await prepareSearchSourceExcerpt({ ...f.input, validatePreparedAuthority: async () => false }), undefined);
     // Edit between composition and the final descriptor/path observation.
@@ -129,7 +135,7 @@ test("attachment is display-only, preserves continuation and abstains on insuffi
     const top = result(symbol);
     const excerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: "function calculate() {\n    return 'café';\n}", terms: [] })!;
     const envelope = {
-        status: "ok", resultMode: "grouped", results: [top, { ...top, displayLabel: "second" }],
+        status: "ok", resultMode: "grouped", path: "/repo/subdir", codebaseRoot: "/repo", results: [top, { ...top, displayLabel: "second" }],
         continuation: { handle: "handle", cursor: "cursor", nextOffset: 2, remainingGroupCount: 5 },
         rankedSetDigest: "digest", recommendedNextAction: { tool: "read_file", resultIndex: 0,
             args: { path: "/repo/owner.ts" }, reason: "Read" },
@@ -147,9 +153,16 @@ test("attachment is display-only, preserves continuation and abstains on insuffi
     assert.deepEqual(delivered.warnings, envelope.warnings);
     assert.equal(JSON.stringify(envelope), frozen);
     assert.equal(attach({ maxResponseBytes: Buffer.byteLength(frozen) }), envelope);
-    assert.equal(attach({ referenceSeeking: true }).recommendedNextAction, envelope.recommendedNextAction);
+    const graphAction = attach({ referenceSeeking: true, referenceDirection: "callers" }).recommendedNextAction;
+    assert.equal(graphAction?.tool, "call_graph");
+    assert.equal(graphAction?.resultIndex, 0);
+    assert.deepEqual(callGraphInputSchema.parse(graphAction?.args), {
+        path: "/repo", symbolRef: top.target, direction: "callers",
+    });
+    const graphUnavailable = { ...envelope, results: [{ ...top, navigation: { graph: "missing_symbol" as const } }] };
+    assert.equal(attach({ envelope: graphUnavailable, referenceSeeking: true }).recommendedNextAction, envelope.recommendedNextAction);
     assert.equal(attach({ sourceExcerpt: { ...excerpt, symbolId: "different" } }), envelope);
-    const partial = attach({ sourceExcerpt: { ...excerpt, completeSymbolReturned: false, truncated: true } });
+    const partial = attach({ referenceSeeking: true, sourceExcerpt: { ...excerpt, completeSymbolReturned: false, truncated: true } });
     assert.equal(partial.recommendedNextAction, envelope.recommendedNextAction);
     const secondAction = { ...envelope, recommendedNextAction: { ...envelope.recommendedNextAction!, resultIndex: 1 } };
     assert.equal(attach({ envelope: secondAction }).recommendedNextAction, secondAction.recommendedNextAction);
@@ -159,17 +172,40 @@ test("attachment is display-only, preserves continuation and abstains on insuffi
     assert.equal(hydrated.recommendedNextAction, undefined);
 });
 
-test("source excerpts are off by default and opt in through experimental flags", () => {
+test("source excerpts and literal occurrences default on and support env/flag overrides", () => {
     const prev = process.env.SATORI_SEARCH_FLAGS;
     try {
         delete process.env.SATORI_SEARCH_FLAGS;
-        assert.equal(resolveSearchFlags().source_excerpts, false);
-        assert.equal(resolveSearchFlags({ source_excerpts: true }).source_excerpts, true);
-        process.env.SATORI_SEARCH_FLAGS = "source_excerpts";
         assert.equal(resolveSearchFlags().source_excerpts, true);
+        assert.equal(resolveSearchFlags().literal_occurrences, true);
         assert.equal(resolveSearchFlags({ source_excerpts: false }).source_excerpts, false);
+        assert.equal(resolveSearchFlags({ literal_occurrences: false }).literal_occurrences, false);
+        process.env.SATORI_SEARCH_FLAGS = "no-source_excerpts,no-literal_occurrences";
+        assert.equal(resolveSearchFlags().source_excerpts, false);
+        assert.equal(resolveSearchFlags().literal_occurrences, false);
+        assert.equal(resolveSearchFlags({ source_excerpts: true }).source_excerpts, true);
+        assert.equal(resolveSearchFlags({ literal_occurrences: true }).literal_occurrences, true);
     } finally {
         if (prev === undefined) delete process.env.SATORI_SEARCH_FLAGS;
         else process.env.SATORI_SEARCH_FLAGS = prev;
     }
+});
+
+test("a bottom-anchored excerpt fills the line budget backwards", () => {
+    const lines = ["function calculate() {", ...Array<string>(97).fill("    compute();"), "    return target();", "}"];
+    const content = lines.join("\n");
+    const symbol = record(content, { startLine: 1, endLine: lines.length });
+    const excerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: content, terms: ["target"] });
+    assert.equal(excerpt?.content.split("\n").length, SEARCH_EXCERPT_MAX_LINES);
+    assert.deepEqual(excerpt?.returnedSpan, { startLine: lines.length - SEARCH_EXCERPT_MAX_LINES + 1, endLine: lines.length });
+});
+
+test("the body window skips multiline signatures with inline object types", () => {
+    const header = ["function calculate(", "    opts: { a: number },", "    needle: boolean): { result: number } {"];
+    const lines = [...header, "    compute();", ...Array<string>(70).fill("    cleanup();"), "}"];
+    const content = lines.join("\n");
+    const symbol = record(content, { startLine: 1, endLine: lines.length });
+    const excerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: content, terms: ["needle"] });
+    assert.equal(excerpt?.returnedSpan.startLine, header.length + 1);
+    assert.ok(excerpt?.content.startsWith("    compute();\n"));
 });

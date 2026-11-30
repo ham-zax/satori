@@ -12,14 +12,56 @@ export type InvocationReceiptSink = (receipt: Readonly<Record<string, unknown>>)
 type InvocationState = {
     tool: string;
     requestId: string;
+    toolsCatalogSha256: string;
+    indexSchemaVersion?: string;
+    transportRequestId?: unknown;
+    sessionId?: string;
+    receiptSink?: InvocationReceiptSink;
     search?: SearchTelemetryEvent;
 };
 const invocation = new AsyncLocalStorage<InvocationState>();
 
-export function captureInvocationSearchTelemetry(event: SearchTelemetryEvent): boolean {
+function receiptContext(state: InvocationState): Readonly<Record<string, string>> {
+    const transportId = state.transportRequestId;
+    return {
+        ...(typeof transportId === "string" && TRANSPORT_ID.test(transportId)
+            ? { transport_request_id: transportId } : {}),
+        ...(state.sessionId ? { session_id: state.sessionId } : {}),
+        tools_catalog_sha256: state.toolsCatalogSha256,
+        ...(state.indexSchemaVersion ? { index_schema_version: state.indexSchemaVersion } : {}),
+    };
+}
+
+function receiptError(error: string | undefined): { error?: string } {
+    return error ? { error: /^[A-Z0-9_]{1,80}$/.test(error) ? error : "TOOL_ERROR" } : {};
+}
+
+function writeReceipt(state: InvocationState, receipt: Readonly<Record<string, unknown>>): void {
+    if (state.receiptSink) state.receiptSink(receipt);
+    else process.stderr.write(`[TELEMETRY] ${JSON.stringify(receipt)}\n`);
+}
+
+export function captureInvocationSearchTelemetry(detail: SearchTelemetryEvent): boolean {
     const state = invocation.getStore();
-    if (!state || state.tool !== "search_codebase") return false;
-    state.search = event;
+    if (!state) return false;
+    if (state.tool === "search_codebase") {
+        state.search = detail;
+        return true;
+    }
+    if (state.tool !== "run_script") return false;
+    try {
+        const { event, tool_name, error, ...diagnostics } = detail;
+        writeReceipt(state, {
+            event, tool_name,
+            request_id: randomBytes(16).toString("base64url"),
+            parent_request_id: state.requestId,
+            nested_in_tool: state.tool,
+            ...receiptContext(state),
+            completed_at_ms: Date.now(),
+            ...diagnostics,
+            ...receiptError(error),
+        });
+    } catch { /* Telemetry is observational. */ }
     return true;
 }
 
@@ -75,7 +117,7 @@ export async function withInvocationTelemetry(input: {
 }, execute: () => Promise<ToolResponse>): Promise<ToolResponse> {
     const dispatchedAt = Date.now();
     const requestId = randomBytes(16).toString("base64url");
-    const state: InvocationState = { tool: input.tool, requestId };
+    const state: InvocationState = { ...input, requestId };
     return invocation.run(state, async () => {
         let rawBytes = 0;
         let outcome: "completed" | "tool_error" | "threw" = "threw";
@@ -89,7 +131,6 @@ export async function withInvocationTelemetry(input: {
             // For validation/authorization failures no raw query, path or error text
             // is added; a terminal invocation receipt still exists.
             const completedAt = Date.now();
-            const transportId = input.transportRequestId;
             const detail = state.search;
             // Put the join fields before variable diagnostic detail: the broker
             // may bound its stderr log line. Never add raw error text at this
@@ -100,21 +141,16 @@ export async function withInvocationTelemetry(input: {
                 const receipt = {
                     event, tool_name,
                     request_id: state.requestId,
-                    ...(typeof transportId === "string" && TRANSPORT_ID.test(transportId)
-                        ? { transport_request_id: transportId } : {}),
-                    ...(input.sessionId ? { session_id: input.sessionId } : {}),
-                    tools_catalog_sha256: input.toolsCatalogSha256,
-                    ...(input.indexSchemaVersion ? { index_schema_version: input.indexSchemaVersion } : {}),
+                    ...receiptContext(state),
                     dispatched_at_ms: dispatchedAt,
                     completed_at_ms: completedAt,
                     raw_bytes: rawBytes,
                     outcome,
                     ...diagnostics,
                     ...(detail ? { response_bytes: rawBytes } : {}),
-                    ...(error ? { error: /^[A-Z0-9_]{1,80}$/.test(error) ? error : "TOOL_ERROR" } : {}),
+                    ...receiptError(error),
                 };
-                if (input.receiptSink) input.receiptSink(receipt);
-                else process.stderr.write(`[TELEMETRY] ${JSON.stringify(receipt)}\n`);
+                writeReceipt(state, receipt);
             } catch { /* Telemetry is observational. */ }
         }
     });

@@ -384,3 +384,121 @@ test('snapshot refuses to persist when navigation changes mid-read and isolates 
     }
     await store2.drainPendingSnapshotWrites();
 });
+
+test('default adjacency residency holds 3 roots without thrashing and snapshot handoff drops consumed or resident parts', async (t) => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-snap-3root-'));
+    t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+    const pubs = [
+        await createPublicationFixture(path.join(tempRoot, 'r1'), 'pub-r1', 'r1'),
+        await createPublicationFixture(path.join(tempRoot, 'r2'), 'pub-r2', 'r2'),
+        await createPublicationFixture(path.join(tempRoot, 'r3'), 'pub-r3', 'r3'),
+    ];
+
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    for (const pub of pubs) {
+        assert.equal((await writer.getManifest(pub.baseInput)).status, 'ok');
+        assert.equal((await writer.verifyRelationships({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            expectedRelationshipManifestHash: pub.relationshipManifestHash,
+        })).status, 'ok');
+        assert.equal((await writer.getRelationshipAdjacency({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+        })).status, 'ok');
+    }
+    await writer.drainPendingSnapshotWrites();
+
+    // Default 3-root store keeps all 3 compact adjacencies resident and drains handoff completely.
+    const defaultStore = new JsonNavigationStore({ persistentSnapshots: true });
+    for (const pub of pubs) {
+        assert.equal((await defaultStore.getManifest(pub.baseInput)).status, 'ok');
+        assert.equal((await defaultStore.verifyRelationships({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            expectedRelationshipManifestHash: pub.relationshipManifestHash,
+        })).status, 'ok');
+        assert.equal((await defaultStore.getRelationshipAdjacency({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+        })).status, 'ok');
+    }
+    for (const pub of pubs) {
+        assert.equal(
+            defaultStore.hasResidentRelationshipAdjacency({
+                ...pub.baseInput,
+                expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            }),
+            true,
+        );
+    }
+    assert.equal((defaultStore as unknown as { loadedSnapshots: Map<string, unknown> }).loadedSnapshots.size, 0);
+
+    // Even when adjacency is evicted while registry/verification stay resident, reloading
+    // adjacency via snapshot never retains a duplicate registry in loadedSnapshots.
+    const tightAdjStore = new JsonNavigationStore({
+        persistentSnapshots: true,
+        maxRegistryRoots: 4,
+        maxRelationshipAdjacencyRoots: 1,
+    });
+    for (const pub of pubs.slice(0, 2)) {
+        assert.equal((await tightAdjStore.getManifest(pub.baseInput)).status, 'ok');
+        assert.equal((await tightAdjStore.verifyRelationships({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+            expectedRelationshipManifestHash: pub.relationshipManifestHash,
+        })).status, 'ok');
+        assert.equal((await tightAdjStore.getRelationshipAdjacency({
+            ...pub.baseInput,
+            expectedSymbolRegistryManifestHash: pub.symbolManifestHash,
+        })).status, 'ok');
+    }
+    assert.equal(
+        tightAdjStore.hasResidentRelationshipAdjacency({
+            ...pubs[0]!.baseInput,
+            expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+        }),
+        false,
+    );
+    assert.equal((await tightAdjStore.getRelationshipAdjacency({
+        ...pubs[0]!.baseInput,
+        expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+    })).status, 'ok');
+    assert.equal(
+        (tightAdjStore as unknown as { loadedSnapshots: Map<string, unknown> }).loadedSnapshots.size,
+        0,
+        'reloading evicted adjacency must not pin duplicate registry/verification in loadedSnapshots',
+    );
+
+    // Concurrent cold reads share one snapshot decode without dropping any in-flight consumer's field.
+    const concurrentStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const origReadFile = fs.promises.readFile;
+    const concurrentSidecarReads: string[] = [];
+    t.mock.method(fs.promises, 'readFile', (...args: Parameters<typeof fs.promises.readFile>) => {
+        const target = String(args[0]);
+        if (target.startsWith(pubs[0]!.navigationRoot)) concurrentSidecarReads.push(target);
+        return origReadFile(...args);
+    });
+    const [cReg, cVer, cAdj] = await Promise.all([
+        concurrentStore.getManifest(pubs[0]!.baseInput),
+        concurrentStore.verifyRelationships({
+            ...pubs[0]!.baseInput,
+            expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+            expectedRelationshipManifestHash: pubs[0]!.relationshipManifestHash,
+        }),
+        concurrentStore.getRelationshipAdjacency({
+            ...pubs[0]!.baseInput,
+            expectedSymbolRegistryManifestHash: pubs[0]!.symbolManifestHash,
+        }),
+    ]);
+    t.mock.restoreAll();
+    assert.equal(cReg.status, 'ok');
+    assert.equal(cVer.status, 'ok');
+    assert.equal(cAdj.status, 'ok');
+    assert.equal(concurrentSidecarReads.length, 0, 'concurrent cold wake must serve all 3 parts from one snapshot');
+    assert.equal((concurrentStore as unknown as { loadedSnapshots: Map<string, unknown> }).loadedSnapshots.size, 0);
+
+    await defaultStore.drainPendingSnapshotWrites();
+    await tightAdjStore.drainPendingSnapshotWrites();
+    await concurrentStore.drainPendingSnapshotWrites();
+});

@@ -89,6 +89,12 @@ export class PublicationStateCache<T> {
         return this.entries.get(root)?.identity === identity;
     }
 
+    /** True only when a settled, retainable value is already resident (excludes in-flight loads). */
+    public hasRetained(root: string, identity: string): boolean {
+        const entry = this.entries.get(root);
+        return entry?.identity === identity && entry.retained !== undefined;
+    }
+
     public get size(): number {
         return this.entries.size;
     }

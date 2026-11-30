@@ -174,6 +174,10 @@ export type {
 export {
     JsonNavigationStore,
 } from './navigation/store';
+export {
+    NAVIGATION_SNAPSHOT_FILE_NAME,
+    resolveNavigationSnapshotPath,
+} from './navigation/snapshot';
 export type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './navigation/relationship-adjacency';
 export type {
     NavigationRelationshipAdjacencyState,

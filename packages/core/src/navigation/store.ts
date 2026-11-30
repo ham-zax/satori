@@ -14,6 +14,13 @@ import {
     projectRelationshipAdjacencyShard,
 } from './relationship-adjacency';
 import type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './relationship-adjacency';
+import {
+    captureNavigationDirectoryWitness,
+    readNavigationSnapshot,
+    writeNavigationSnapshot,
+    type NavigationDirectoryWitness,
+    type VerifiedNavigationSnapshot,
+} from './snapshot';
 import type { RelationshipAnalysisEvidence } from '../relationships';
 import type { ResolutionClaim } from '../relationships/resolution';
 import type {
@@ -509,6 +516,14 @@ export interface JsonNavigationStoreOptions {
     lowMemoryThresholdBytes?: number;
     /** Injectable available-memory probe for deterministic tests. */
     availableMemoryBytes?: () => number;
+    /**
+     * Enable publication-bound binary snapshots verified by directory stat
+     * witnesses and payload SHA-256. Owners that enable this must call
+     * `drainPendingSnapshotWrites()` on shutdown.
+     */
+    persistentSnapshots?: boolean;
+    /** Notified when in-flight snapshot persistence starts or settles. */
+    onSnapshotActivityChanged?: () => void;
 }
 
 const DEFAULT_MAX_REGISTRY_ROOTS = 4;
@@ -516,8 +531,29 @@ const DEFAULT_MAX_RELATIONSHIP_ROOTS = 2;
 const DEFAULT_NAVIGATION_IDLE_MS = 5 * 60_000;
 const DEFAULT_SHARD_REUSE_RETENTION_MS = 60_000;
 const DEFAULT_NAVIGATION_LOW_MEMORY_BYTES = 2 * 1024 * 1024 * 1024;
+const DEFAULT_SNAPSHOT_HANDOFF_TTL_MS = 30_000;
+const MAX_SNAPSHOT_HANDOFF_ENTRIES = 4;
 // Bounds the transient evidence held while streaming every claim.
 const RESOLUTION_CLAIM_SCAN_FILES_PER_READ = 64;
+
+type SnapshotHandoffEntry = {
+    snapshot: VerifiedNavigationSnapshot;
+    verificationConsumed: boolean;
+    adjacencyConsumed: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+};
+
+type ColdSnapshotBuildState = {
+    normalizedRootPath: string;
+    publicationId: string;
+    navigationRoot: string;
+    initialWitnessPromise: Promise<NavigationDirectoryWitness | null>;
+    registry?: NavigationStoreRegistryOk;
+    verification?: Extract<NavigationRelationshipVerificationState, { status: 'ok' }>;
+    adjacency?: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>;
+    persisted: boolean;
+    timer?: ReturnType<typeof setTimeout>;
+};
 
 /**
  * Sole owner of parsed navigation state in a process. Publication navigation
@@ -532,11 +568,19 @@ export class JsonNavigationStore {
     private readonly relationships: PublicationStateCache<LoadedRelationshipState>;
     private readonly relationshipAdjacencies: PublicationStateCache<NavigationRelationshipAdjacencyState>;
     private readonly shardReuseRetentionMs: number;
+    private readonly persistentSnapshots: boolean;
+    private readonly onSnapshotActivityChanged?: () => void;
+    private readonly snapshotReadFlights = new Map<string, Promise<VerifiedNavigationSnapshot | null>>();
+    private readonly loadedSnapshots = new Map<string, SnapshotHandoffEntry>();
+    private readonly coldSnapshotBuilds = new Map<string, ColdSnapshotBuildState>();
+    private readonly pendingSnapshotWrites = new Set<Promise<void>>();
 
     public constructor(options: JsonNavigationStoreOptions = {}) {
         const idleMs = options.idleMs ?? DEFAULT_NAVIGATION_IDLE_MS;
         const lowMemoryThresholdBytes = options.lowMemoryThresholdBytes ?? DEFAULT_NAVIGATION_LOW_MEMORY_BYTES;
         this.shardReuseRetentionMs = Math.max(0, options.shardReuseRetentionMs ?? DEFAULT_SHARD_REUSE_RETENTION_MS);
+        this.persistentSnapshots = options.persistentSnapshots === true;
+        this.onSnapshotActivityChanged = options.onSnapshotActivityChanged;
         this.registries = new PublicationStateCache({
             maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
             idleMs,
@@ -590,6 +634,22 @@ export class JsonNavigationStore {
         return this.relationshipAdjacencies.has(input.normalizedRootPath, relationshipIdentity(input));
     }
 
+    public getPendingSnapshotWriteCount(): number {
+        return this.pendingSnapshotWrites.size;
+    }
+
+    public async drainPendingSnapshotWrites(): Promise<void> {
+        for (const key of [...this.loadedSnapshots.keys()]) {
+            this.clearLoadedSnapshot(key);
+        }
+        for (const key of [...this.coldSnapshotBuilds.keys()]) {
+            this.clearColdSnapshotBuild(key);
+        }
+        while (this.pendingSnapshotWrites.size > 0) {
+            await Promise.allSettled([...this.pendingSnapshotWrites]);
+        }
+    }
+
     /**
      * Shared exact-endpoint query indexes for one immutable Publication.
      * Loading these indexes never hydrates the independently lazy full graph
@@ -613,7 +673,20 @@ export class JsonNavigationStore {
         return this.relationshipAdjacencies.get(
             input.normalizedRootPath,
             relationshipIdentity(relationshipInput),
-            () => readRelationshipAdjacencyState(relationshipInput),
+            async () => {
+                if (this.persistentSnapshots) {
+                    const fromSnapshot = await this.consumeLoadedSnapshotAdjacency(relationshipInput);
+                    if (fromSnapshot) return fromSnapshot;
+                    const cold = await this.ensureColdSnapshotBuild(relationshipInput);
+                    const state = await readRelationshipAdjacencyState(relationshipInput);
+                    if (state.status === 'ok') {
+                        cold.adjacency = state;
+                        this.maybeScheduleSnapshotWrite(registryIdentity(relationshipInput), cold);
+                    }
+                    return state;
+                }
+                return readRelationshipAdjacencyState(relationshipInput);
+            },
             (state) => state.status === 'ok',
         );
     }
@@ -817,6 +890,16 @@ export class JsonNavigationStore {
             relationshipVerificationIdentity({ ...input, expectedRelationshipManifestHash }),
             async () => {
                 onValidation?.();
+                if (this.persistentSnapshots) {
+                    const fromSnapshot = await this.consumeLoadedSnapshotVerification(
+                        input,
+                        expectedRelationshipManifestHash,
+                    );
+                    if (fromSnapshot) return fromSnapshot;
+                }
+                const cold = this.persistentSnapshots
+                    ? await this.ensureColdSnapshotBuild(input)
+                    : undefined;
                 const verified = await verifyRelationshipSidecarChecksums({
                     normalizedRootPath: input.normalizedRootPath,
                     expectedSymbolRegistryManifestHash: input.expectedSymbolRegistryManifestHash,
@@ -825,12 +908,17 @@ export class JsonNavigationStore {
                     navigationRoot: input.navigationRoot,
                 });
                 if (verified.status === 'ok') {
-                    return {
+                    const result: Extract<NavigationRelationshipVerificationState, { status: 'ok' }> = {
                         status: 'ok',
                         rootPath: verified.rootPath,
                         manifestHash: verified.manifestHash,
                         manifest: verified.manifest,
                     };
+                    if (cold) {
+                        cold.verification = result;
+                        this.maybeScheduleSnapshotWrite(registryIdentity(input), cold);
+                    }
+                    return result;
                 }
                 if (verified.status === 'fallback_required') {
                     const full = await this.getRelationships(input);
@@ -1009,9 +1097,198 @@ export class JsonNavigationStore {
         return this.registries.get(
             input.normalizedRootPath,
             registryIdentity(input),
-            () => readRegistryState(storeInput),
+            async () => {
+                if (this.persistentSnapshots) {
+                    const snapshot = await this.loadSnapshotForPublication(storeInput);
+                    if (snapshot) return snapshot.registry;
+                    const cold = await this.ensureColdSnapshotBuild(storeInput);
+                    const state = await readRegistryState(storeInput);
+                    if (state.status === 'ok') {
+                        cold.registry = state;
+                        this.maybeScheduleSnapshotWrite(registryIdentity(storeInput), cold);
+                    }
+                    return state;
+                }
+                return readRegistryState(storeInput);
+            },
             (state) => state.status === 'ok',
         );
+    }
+
+    private clearLoadedSnapshot(key: string): void {
+        const entry = this.loadedSnapshots.get(key);
+        if (!entry) return;
+        if (entry.timer) clearTimeout(entry.timer);
+        this.loadedSnapshots.delete(key);
+    }
+
+    private storeLoadedSnapshot(key: string, snapshot: VerifiedNavigationSnapshot): SnapshotHandoffEntry {
+        this.clearLoadedSnapshot(key);
+        const entry: SnapshotHandoffEntry = {
+            snapshot,
+            verificationConsumed: false,
+            adjacencyConsumed: false,
+        };
+        entry.timer = setTimeout(() => {
+            if (this.loadedSnapshots.get(key) === entry) {
+                this.loadedSnapshots.delete(key);
+            }
+        }, DEFAULT_SNAPSHOT_HANDOFF_TTL_MS);
+        entry.timer.unref?.();
+        this.loadedSnapshots.set(key, entry);
+        while (this.loadedSnapshots.size > MAX_SNAPSHOT_HANDOFF_ENTRIES) {
+            const oldestKey = this.loadedSnapshots.keys().next().value as string | undefined;
+            if (!oldestKey) break;
+            this.clearLoadedSnapshot(oldestKey);
+        }
+        return entry;
+    }
+
+    private loadSnapshotForPublication(input: NavigationStoreInput): Promise<VerifiedNavigationSnapshot | null> {
+        const key = registryIdentity(input);
+        const cached = this.loadedSnapshots.get(key);
+        if (cached) return Promise.resolve(cached.snapshot);
+        const existingFlight = this.snapshotReadFlights.get(key);
+        if (existingFlight) return existingFlight;
+
+        const flight = readNavigationSnapshot(input)
+            .then((snapshot) => {
+                if (snapshot) {
+                    this.storeLoadedSnapshot(key, snapshot);
+                }
+                return snapshot;
+            })
+            .catch(() => null)
+            .finally(() => {
+                if (this.snapshotReadFlights.get(key) === flight) {
+                    this.snapshotReadFlights.delete(key);
+                }
+            });
+        this.snapshotReadFlights.set(key, flight);
+        return flight;
+    }
+
+    private async consumeLoadedSnapshotVerification(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+        expectedRelationshipManifestHash: string,
+    ): Promise<Extract<NavigationRelationshipVerificationState, { status: 'ok' }> | null> {
+        const key = registryIdentity(input);
+        let entry = this.loadedSnapshots.get(key);
+        if (!entry) {
+            const loaded = await this.loadSnapshotForPublication(input);
+            if (!loaded) return null;
+            entry = this.loadedSnapshots.get(key);
+            if (!entry) return null;
+        }
+        if (
+            entry.snapshot.header.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash
+            || entry.snapshot.header.relationshipManifestHash !== expectedRelationshipManifestHash
+        ) {
+            return null;
+        }
+        entry.verificationConsumed = true;
+        const result = entry.snapshot.verification;
+        if (entry.verificationConsumed && entry.adjacencyConsumed) {
+            this.clearLoadedSnapshot(key);
+        }
+        return result;
+    }
+
+    private async consumeLoadedSnapshotAdjacency(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+    ): Promise<Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }> | null> {
+        const key = registryIdentity(input);
+        let entry = this.loadedSnapshots.get(key);
+        if (!entry) {
+            const loaded = await this.loadSnapshotForPublication(input);
+            if (!loaded) return null;
+            entry = this.loadedSnapshots.get(key);
+            if (!entry) return null;
+        }
+        if (entry.snapshot.header.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash) {
+            return null;
+        }
+        entry.adjacencyConsumed = true;
+        const result = entry.snapshot.adjacency;
+        if (entry.verificationConsumed && entry.adjacencyConsumed) {
+            this.clearLoadedSnapshot(key);
+        }
+        return result;
+    }
+
+    private clearColdSnapshotBuild(key: string): void {
+        const entry = this.coldSnapshotBuilds.get(key);
+        if (!entry) return;
+        if (entry.timer) clearTimeout(entry.timer);
+        this.coldSnapshotBuilds.delete(key);
+    }
+
+    private async ensureColdSnapshotBuild(input: NavigationStoreInput): Promise<ColdSnapshotBuildState> {
+        const key = registryIdentity(input);
+        let state = this.coldSnapshotBuilds.get(key);
+        if (!state) {
+            const created: ColdSnapshotBuildState = {
+                normalizedRootPath: input.normalizedRootPath,
+                publicationId: input.publicationId,
+                navigationRoot: input.navigationRoot,
+                initialWitnessPromise: captureNavigationDirectoryWitness(input.navigationRoot).catch(() => null),
+                persisted: false,
+            };
+            // Release partial cold build references if a root is never queried for
+            // all three states, so this map cannot pin registries past cache eviction.
+            created.timer = setTimeout(() => {
+                if (this.coldSnapshotBuilds.get(key) === created) {
+                    this.coldSnapshotBuilds.delete(key);
+                }
+            }, DEFAULT_SNAPSHOT_HANDOFF_TTL_MS);
+            created.timer.unref?.();
+            state = created;
+            this.coldSnapshotBuilds.set(key, state);
+            while (this.coldSnapshotBuilds.size > MAX_SNAPSHOT_HANDOFF_ENTRIES) {
+                const oldestKey = this.coldSnapshotBuilds.keys().next().value as string | undefined;
+                if (!oldestKey) break;
+                this.clearColdSnapshotBuild(oldestKey);
+            }
+        }
+        // Bracket cold reads: ensure the initial directory witness settles before sidecar reads run.
+        await state.initialWitnessPromise;
+        return state;
+    }
+
+    private maybeScheduleSnapshotWrite(key: string, state: ColdSnapshotBuildState): void {
+        if (state.persisted || !state.registry || !state.verification || !state.adjacency) return;
+        const { registry, verification, adjacency } = state;
+        if (
+            verification.manifestHash !== adjacency.manifestHash
+            || verification.manifest.symbolRegistryManifestHash !== registry.manifestHash
+            || adjacency.manifest.symbolRegistryManifestHash !== registry.manifestHash
+        ) {
+            return;
+        }
+        state.persisted = true;
+        this.clearColdSnapshotBuild(key);
+
+        let task: Promise<void>;
+        task = state.initialWitnessPromise
+            .then(async (initialWitness) => {
+                if (!initialWitness) return;
+                await writeNavigationSnapshot({
+                    normalizedRootPath: state.normalizedRootPath,
+                    publicationId: state.publicationId,
+                    navigationRoot: state.navigationRoot,
+                    initialWitness,
+                    registry,
+                    verification,
+                    adjacency,
+                });
+            })
+            .catch(() => undefined)
+            .finally(() => {
+                this.pendingSnapshotWrites.delete(task);
+                this.onSnapshotActivityChanged?.();
+            });
+        this.pendingSnapshotWrites.add(task);
+        this.onSnapshotActivityChanged?.();
     }
 
     private async readRelationships(

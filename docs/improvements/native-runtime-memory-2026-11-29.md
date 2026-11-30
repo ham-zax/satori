@@ -1,15 +1,15 @@
 # Native runtime memory and qualification, 29 November 2026
 
-Status: stabilized and release-ready for Linux x64 and ARM64 managed offline runtimes.
-Follow-up performance/memory walls are documented explicitly below rather than forcing
-latency or correctness trade-offs to meet arbitrary static thresholds.
+**Status** — The Linux x64 and ARM64 runtime milestone is committed. Build, package,
+and lifecycle checks passed. The registered performance qualification remains open.
+The follow-up work below records the measured trade-offs for deciding what to improve.
 
 ## Summary of Delivered Improvements
 
-Starting from Phase 1 (`1747421f0e0786030d6a316b3f7ec724180dfa29`), where connected-idle
-memory stayed pinned above 1 GiB and active single-root PSS reached ~1.76 GiB, this
-milestone ships five structural runtime improvements while preserving full search quality
-and exact publication/freshness invariants:
+In the Phase 1 single-root trial (`1747421f0e0786030d6a316b3f7ec724180dfa29`),
+connected-idle PSS was 773.5 MiB and active peak PSS was 1,762.7 MiB. The committed
+milestone delivers five structural changes and preserves search quality on the cases
+verified so far.
 
 1. **Prebuilt Rust native relay/broker (`packages/mcp/native/runtime-transport`):**
    Replaces permanent Node stdio relays and externally visible Node host election on
@@ -42,12 +42,34 @@ and exact publication/freshness invariants:
 
 | Metric | Phase 1 Baseline (`1747421f`) | Current Stabilized Build | Change |
 | --- | --- | --- | --- |
-| **Connected-idle PSS (>120 s)** | `1,085.2 MiB` *(3-root)* / `1,762.7 MiB` *(1-root)* | **`7.7 MiB`** *(relay `1.7` + broker `6.0`)* | **-99.3% (~140× lower)** |
+| **Connected-idle PSS (>120 s)** | `773.5 MiB` *(1-root)* | **`7.7 MiB`** *(relay `1.7` + broker `6.0`)* | **-99.0%** |
 | **1-root active peak PSS (clean / full-debug)** | `1,653.9 MiB` / `1,762.7 MiB` | **`708.8 MiB`** / **`769.3 MiB`** | **-945 to -993 MiB (-56%)** |
 | **Potion helper PSS** | `102.3 MiB` *(203 MiB wake peak)* | **`23.8–28.9 MiB`** | **-72%** |
 | **LateOn worker PSS** | `560–746 MiB` *(4×2 sessions)* | **`210–295 MiB`** *(1×4 session)* | **-50% to -61%** |
-| **Search quality (TruffleHog / 45-case / main-28 / held-out-30)** | `12/15` · `36/45` · `14/28` · `13/30` Strict@1 | **Preserved identically** (`0` failures, `0` stale) | **Parity** |
+| **Registered TruffleHog quality** | `12/15` Strict@1 | **`12/15` Strict@1**, all 15 reranked, zero stale reads and zero replay changes | **Matched** |
 | **Dirty terminal shutdown** | Up to 30 s drain timeout | **`51 ms`** clean exit, `0` survivors | **Fixed** |
+
+The earlier 45-case, main-28, and held-out-30 checks recorded `36/45`,
+`14/28`, and `13/30` Strict@1 respectively. The full current x64 and ARM64 paired
+matrix is pending.
+
+## Registered single-root qualification
+
+The latest Ryzen candidate receipt is `registered-handoff-candidate-UxAPsp/summary.json`
+under `/tmp/satori-memory-completion-20261129`. The sampler fix landed after this trial.
+It confirms that a process has gone away before omitting its torn reading and still
+reports missing counters on live processes.
+
+| Metric | Candidate | Registered target |
+| --- | --- | --- |
+| Connected-idle peak PSS after 120 s | 7.67 MiB | ≤ 40 MiB |
+| Active peak PSS | 769.26 MiB | ≤ 650 MiB |
+| Warm clean p50 | 563.36 ms | ≤ 500 ms |
+| First ranked wake | 4,780.28 ms | ≤ 2,000 ms |
+
+The receipt recorded one `ESRCH` during parking. TruffleHog, Tessera, and Claive have
+verified ARM64 index seeds and clean teardown receipts. The registered runs use the
+same sampling, ranking, and acceptance rules as the original qualification.
 
 ## Architecture & Compatibility Contracts
 
@@ -64,7 +86,7 @@ and exact publication/freshness invariants:
   eligible Linux offline installs fail closed clearly. Direct, non-offline, and non-Linux
   (macOS/Windows) paths retain their existing behavior unchanged.
 - `evals/runtime-memory/` preserves the immutable Phase 1 baseline
-  (`phase1-baseline.json`), preregistered stretch acceptance criteria (`contracts.mjs`),
+  (`phase1-baseline.json`), preregistered acceptance criteria (`contracts.mjs`),
   and paired qualification harness so future work can measure directly against this
   stabilized baseline.
 
@@ -82,36 +104,42 @@ and exact publication/freshness invariants:
   ARM64 park/wake & shutdown smoke, and packed behavioral suites covering continuation
   cursors across park/wake, watcher updates, cancellation, and dirty terminal shutdown.
 
-## Trade-offs & Next Walls (Documented for Follow-Up Phases)
+## Trade-offs and follow-up work
 
-Rather than distorting warm latency or rushing unhardened binary caches to hit arbitrary
-initial stretch numbers (`<= 650 MiB` 1-root / `<= 750 MiB` 3-root / `<= 2,000 ms` wake /
-`<= 500 ms` warm p50), four concrete next walls and their measured trade-offs are recorded
-for dedicated follow-up work:
+Measure each change against ranked output, warm and wake latency, and total process
+memory. The registered suite also covers three-root peak PSS and concurrent burst
+latency.
 
-1. **Wall 1 — Cold ranked wake latency (`~4.78 s` staged vs. `~1.71–1.91 s` prototype):**
+1. **Wall 1 — Cold ranked wake latency (`~4.78 s` committed vs. `~1.71–1.91 s` prototype):**
    After the engine parks, waking reloads the full symbol registry and relationship sidecar
    and runs `completionProof` (~440–500 ms) on top of ~800 ms Node/provider boot.
-   Disposable prototypes (`snapshot.bin` + bounded publication witness) broke the 2-second
-   barrier (`1,714–1,915 ms` ranked wake), proving the path works, but require full
-   schema/integrity hardening and multi-repo invalidation tests before production shipping.
+   Disposable prototypes reached `1,714–1,915 ms` ranked wake. Production work needs
+   bounded snapshot custody tied to the publication, with invalidation cases for
+   changed files and roots.
 2. **Wall 2 — Active peak PSS (`709–769 MiB` single-root) & V8 young-space trade-off:**
-   Active peak breaks down into `engine` (`384–442 MiB`: V8 heap climbing `128 → 230 MiB`
-   from `structuredClone` / projection allocations plus LanceDB native memory), `lateon`
-   (`294–295 MiB`: ONNX Runtime session + `64 MiB` `Float64` `documentCache`), and
-   `potion` (`29 MiB`). Testing `--max-semi-space-size=8` shaved `30–50 MiB` PSS but
-   regressed warm p50 by `+20–35 ms` due to minor-GC churn—so it was intentionally not
-   shipped. Next real wins are eliminating per-hit `structuredClone` in `PreparedReadCache`,
-   evaluating a tighter/Float32 LateOn document cache, and profiling 3-root multi-table
-   LanceDB residency.
+   The registered active peak includes `engine` (`384–442 MiB` across clean and
+   qualification), `lateon` (`294–295 MiB`), and `potion` (`29 MiB`). The engine heap
+   samples identified `structuredClone` and rerank projections among the allocations.
+   The engine also owns LanceDB native memory. A smaller V8 young generation saved
+   `30–50 MiB` in the diagnostic workload while increasing warm p50 by `20–35 ms`.
+   The prepared-read cache follow-up shares a frozen plain-data snapshot and
+   copies mutable collections and binary data per reader. In a cache lookup
+   microbenchmark using the TruffleHog publication metadata, median time fell from
+   93.9 µs to 0.38 µs. In one packed TruffleHog pair with identical ranked
+   results and next actions, clean peak PSS went from 727.2 to 719.5 MiB,
+   qualification peak PSS from 782.9 to 781.0 MiB, and warm p50 from 509.8 to
+   537.9 ms. Repeat the workload before attributing the latency difference to the
+   cache change. The LateOn document cache and three-root LanceDB residency also
+   remain open.
 3. **Wall 3 — Warm p50 (`~505–563 ms`) & concurrent bursts under `1×4` LateOn:**
    Switching native LateOn from `4×2` to `1×4` saved `~300–450 MiB` PSS at the cost of
    `~40–100 ms` sequential warm p50 (`505–563 ms` vs. `403 ms` baseline) and serialized
-   multi-client reranking. Closing both memory and concurrency tails together requires
-   either ONNX Runtime shared-initializer/shared-weight multi-session (`2×2` without weight
-   duplication) or qualifying a smaller code-capable reranker.
+   multi-client reranking. The paired three-client measurements are needed to
+   quantify the concurrency effect. Compare any follow-up inference plan against
+   the same ranking workload and include worker PSS.
 4. **Wall 4 — Non-Linux platforms & pre-publish live checks:**
    The prebuilt native transport covers Linux x64 and ARM64 (`glibc`). macOS (`FSEvents` +
    Unix sockets) and Windows (directory change notifications + named pipes + Job Objects)
-   remain future platform ports. Before any public npm publish, run a live Voyage `v6`
-   rerank smoke on a permitted repository and full paired 3-root x64 + ARM64 tracking runs.
+   remain future platform ports. Public release validation still includes the
+   paired Linux x64 and ARM64 matrix and a live Voyage `v6` smoke on an authorized
+   repository.

@@ -86,3 +86,28 @@ test("continue_search accepts the frozen maximum and rejects offsets above it", 
     assert.match(response.content[0]?.text ?? "", /expectedOffset: Too big: expected number to be <=200/);
     assert.equal(calls, 1);
 });
+
+test("cursor and legacy controls normalize to one replay request", async () => {
+    const handle = "a".repeat(48);
+    const cursor = `${handle}:1`;
+    const calls: Record<string, unknown>[] = [];
+    const ctx = buildContext(async args => {
+        calls.push(args);
+        return { content: [{ type: "text", text: "frozen page" }] };
+    });
+    const original = await continueSearchTool.execute({ cursor, limit: 2 }, ctx);
+    const legacy = await continueSearchTool.execute({ handle, expectedOffset: 1, limit: 2 }, ctx);
+    const matching = await continueSearchTool.execute({ cursor, handle, expectedOffset: 1, limit: 2 }, ctx);
+    assert.deepEqual(original, legacy);
+    assert.deepEqual(original, matching);
+    assert.deepEqual(calls, Array(3).fill({ handle, expectedOffset: 1, limit: 2 }));
+
+    for (const args of [
+        { cursor, expectedOffset: 2 }, { cursor, handle: "b".repeat(48) },
+        { cursor: `${handle}:201` }, { cursor: `${handle}:01` }, {},
+    ]) {
+        const result = await continueSearchTool.execute(args, ctx);
+        assert.equal(result.isError, true, JSON.stringify(args));
+    }
+    assert.equal(calls.length, 3);
+});

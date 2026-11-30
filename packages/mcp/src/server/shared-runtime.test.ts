@@ -1038,3 +1038,63 @@ test("aborting CodeMode stops queued calls and keeps the session operation until
     const reused = await client.callTool({ name: "run_script", arguments: { code: "return 42;" } });
     assert.deepEqual(reused.content, [{ type: "text", text: "42" }]);
 });
+
+test("MCP boundary receipts correlate errors and successful calls to the exact advertised catalog", async (t) => {
+    const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-invocation-receipt-"));
+    const cfg = { ...config(), stateRoot, autoIndexWorkspace: false };
+    const host = new SharedRuntimeHost(cfg, buildRuntimeIndexFingerprint(cfg, 1024), "cli");
+    const { client, session } = await connectClient(host, "invocation-receipt", stateRoot);
+    t.after(async () => {
+        await client.close();
+        await session.shutdown();
+        await host.shutdown();
+        fs.rmSync(stateRoot, { recursive: true, force: true });
+    });
+    const catalog = await client.listTools();
+    const expectedHash = crypto.createHash("sha256").update(JSON.stringify(catalog.tools)).digest("hex").slice(0, 12);
+    const receipts: Record<string, unknown>[] = [];
+    const write = process.stderr.write.bind(process.stderr);
+    t.mock.method(process.stderr, "write", (chunk: string | Uint8Array, ...rest: unknown[]) => {
+        const text = String(chunk);
+        if (text.startsWith("[TELEMETRY] ")) {
+            receipts.push(JSON.parse(text.slice("[TELEMETRY] ".length)));
+            return true;
+        }
+        return Reflect.apply(write, process.stderr, [chunk, ...rest]) as boolean;
+    });
+    const transportId = "12345678-1234-4234-9234-123456789abc";
+    const responses = await Promise.all([
+        client.callTool({ name: "search_codebase", arguments: { path: path.join(stateRoot, "workspace") }, _meta: { "webharness/call-id": transportId } }),
+        client.callTool({ name: "search_codebase", arguments: { path: path.join(stateRoot, "forbidden"), query: "private query" }, _meta: { "webharness/call-id": transportId } }),
+        client.callTool({ name: "list_codebases", arguments: {} }),
+    ]);
+    const ids = new Set<string>();
+    for (const response of responses) {
+        const id = response._meta?.["satori/request_id"];
+        assert.equal(typeof id, "string");
+        assert.match(String(id), /^[A-Za-z0-9_-]{22}$/);
+        ids.add(String(id));
+        const matches = receipts.filter(row => row.request_id === id);
+        assert.equal(matches.length, 1);
+        const row = matches[0]!;
+        assert.equal(row.tools_catalog_sha256, expectedHash);
+        assert.equal(row.index_schema_version, buildRuntimeIndexFingerprint(cfg, 1024).schemaVersion);
+        assert.ok(Number(row.completed_at_ms) >= Number(row.dispatched_at_ms));
+        assert.equal(row.raw_bytes, response.content.reduce((n, c) => n + (c.type === "text" ? Buffer.byteLength(c.text, "utf8") : 0), 0));
+        assert.equal(row.visible_at_ms, undefined);
+        assert.equal(row.visible_bytes, undefined);
+        assert.equal(row.host_truncated, undefined);
+        assert.ok(!JSON.stringify(row).includes("private query"));
+    }
+    assert.equal(ids.size, 3);
+    assert.equal(responses[0]!.isError, true);
+    assert.equal(responses[1]!.isError, true);
+    const deniedText = responses[1]!.content[0]!;
+    assert.equal(deniedText.type, "text");
+    if (deniedText.type === "text") {
+        const denied = JSON.parse(deniedText.text);
+        assert.equal(denied.meta.request_id, responses[1]!._meta?.["satori/request_id"]);
+        assert.equal(denied.code, "ROOT_NOT_AUTHORIZED");
+    }
+    assert.equal(receipts.filter(row => row.transport_request_id === transportId).length, 2);
+});

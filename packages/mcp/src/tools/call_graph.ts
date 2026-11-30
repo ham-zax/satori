@@ -126,7 +126,7 @@ function formatWorkspaceAuthorizationError(
 
 export const callGraphTool: McpTool = {
     name: 'call_graph',
-    description: () => 'Traverse callers/callees in the current Publication when canonical language capability supports call-graph navigation. For a grouped search hit with navigation.graph="ready", pass its target as symbolRef and codebaseRoot as path (subdirectories confine traversal). Summary-first; pass evidence={kind,limit,cursor?} for details. CALLS is conservative/heuristic (name-based or qualified direct-call without receiver/type-aware dispatch), bounded, and advisory—not a compiler-grade call graph or authoritative blast-radius proof. Verify impact with find_references, read_file, or tests.',
+    description: () => 'Use { file, symbolLabel } directly as symbolRef, or pass a grouped result target with navigation.graph="ready". Set path to the codebase root or a confining subdirectory. Traverse callers/callees in the current Publication where canonical language capability supports it. Pass evidence={kind,limit,cursor?} for details. CALLS is conservative/heuristic (name-based or qualified direct-call without receiver/type-aware dispatch), bounded, and advisory. It is not a compiler-grade call graph or authoritative blast-radius proof. Verify impact with find_references, read_file, or tests.',
     inputSchemaZod: () => callGraphInputSchema,
     execute: async (args: unknown, ctx: ToolContext) => {
         const normalizedArgs = (args && typeof args === 'object')

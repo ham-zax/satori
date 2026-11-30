@@ -1,3 +1,4 @@
+import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import type { SearchActionIntent } from "./search-response-helpers.js";
 import type { SearchGroupBy, SearchScope } from "./search-constants.js";
 import type { FreshnessDecision } from "./sync.js";
@@ -289,7 +290,7 @@ const RAW_SEARCH_RESPONSE_MAX_UTF8_BYTES = 32768;
 
 /** Final delivery owns the byte bound, including the serializer's whitespace. */
 export function boundSerializedRawSearchResponse(text: string): { text: string; isError?: true } {
-    const fits = (value: string) => Buffer.byteLength(value, "utf8") <= RAW_SEARCH_RESPONSE_MAX_UTF8_BYTES;
+    const fits = (value: string) => Buffer.byteLength(value, "utf8") <= RAW_SEARCH_RESPONSE_MAX_UTF8_BYTES - invocationJsonHeadroom();
     if (fits(text)) return { text };
 
     const envelope = JSON.parse(text) as SearchRawResponseEnvelope;

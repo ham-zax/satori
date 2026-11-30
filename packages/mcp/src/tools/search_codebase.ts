@@ -321,8 +321,10 @@ const buildSearchSchema = (ctx: ToolContext) => z.object({
 export const searchCodebaseTool: McpTool = {
     name: "search_codebase",
     description: () =>
-        `Hybrid repository search combining lexical and semantic evidence with a runtime-first scope="runtime" default. For plain-English queries, pass up to ${SEARCH_ALT_TERMS_MAX} grounded code terms in alt_terms to boost recall. Supports lang:, path:, -path:, must:, and exclude: prefixes. Recall is bounded, not exhaustive. Grouped results return canonical targets, previews, graph state, recommendedNextAction, and hints; use .satoriignore + manage_index sync to remove noise, debugMode=summary|ranking|freshness|full for diagnostics, and continue_search only with a returned handle.`,
+        `Hybrid repository search combining lexical and semantic evidence with a runtime-first scope="runtime" default. For plain-English queries, pass up to ${SEARCH_ALT_TERMS_MAX} grounded code terms in alt_terms to boost recall. Supports lang:, path:, -path:, must:, and exclude: prefixes. Recall is bounded, not exhaustive. Grouped results return canonical targets, previews, graph state, recommendedNextAction, and hints; use .satoriignore + manage_index sync to remove noise, debugMode=summary|ranking|freshness|full for diagnostics, and continue_search only with a returned cursor (legacy handle and offset also supported).`,
     inputSchemaZod: (ctx: ToolContext) => buildSearchSchema(ctx),
+    advertisedInputSchemaZod: (ctx) => z.strictObject(buildSearchSchema(ctx).shape)
+        .omit({ reservation_policy: true, flags: true, debugCandidateLimit: true }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const schema = buildSearchSchema(ctx);
         const parsed = schema.safeParse(args || {});

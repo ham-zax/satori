@@ -1,3 +1,5 @@
+import { invocationJsonHeadroom } from "../telemetry/invocation.js";
+import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import crypto from "node:crypto";
 import { readCurrentSourceEvidence } from "./current-source-symbols.js";
 import { supplementSearchFileSymbols } from "./search-file-symbol-supplement.js";
@@ -1451,9 +1453,9 @@ export class SearchRequestCoordinator {
                     },
                     navigationStatus,
                 };
-                const responseByteLimit = debugMode === "full"
+                const responseByteLimit = (debugMode === "full"
                     ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-                    : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES;
+                    : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom();
                 const attachSearchResultSet = (
                     envelope: SearchGroupedResponseEnvelope,
                     resultSet: FinalizedSearchResultSet | undefined,
@@ -1559,10 +1561,9 @@ export class SearchRequestCoordinator {
                                 returnedGroupCount: resultSet.initialReturnedCount,
                                 continuation: "attached" as const,
                             },
-                            continuation: {
-                                ...envelope.continuation,
-                                handle: stored.handle,
-                            },
+                            continuation: buildSearchContinuation(
+                                stored.handle, envelope.continuation.nextOffset, envelope.continuation.remainingGroupCount,
+                            ),
                         };
                     } else {
                         boundEnvelope = {
@@ -2502,12 +2503,10 @@ export class SearchRequestCoordinator {
                 return (resultCounts?.remainingGroupCount ?? (remainingResults.length - results.length)) > 0
                     ? {
                         ...envelope,
-                        continuation: {
-                            handle,
-                            nextOffset: lookup.nextOffset + results.length,
-                            remainingGroupCount: resultCounts?.remainingGroupCount
-                                ?? (remainingResults.length - results.length),
-                        },
+                        continuation: buildSearchContinuation(
+                            handle, lookup.nextOffset + results.length,
+                            resultCounts?.remainingGroupCount ?? (remainingResults.length - results.length),
+                        ),
                     }
                     : envelope;
             },

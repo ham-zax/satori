@@ -64,6 +64,7 @@ export interface McpTool<TSchema extends z.ZodType = z.ZodType> {
     name: string;
     description: (ctx: ToolContext) => string;
     inputSchemaZod: (ctx: ToolContext) => TSchema;
+    advertisedInputSchemaZod?: (ctx: ToolContext) => z.ZodType;
     execute: (args: unknown, ctx: ToolContext) => Promise<ToolResponse>;
 }
 

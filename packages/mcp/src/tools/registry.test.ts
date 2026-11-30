@@ -6,6 +6,7 @@ import { CapabilityResolver } from '../core/capabilities.js';
 import { createSessionWorkspacePolicy } from '../core/session-workspace-policy.js';
 import { ContextMcpConfig } from '../config.js';
 import { buildMcpToolList, getMcpToolList, toolRegistry } from './registry.js';
+import { normalizeToolArgumentsForTool } from './input-normalization.js';
 import { ToolContext } from './types.js';
 
 type SchemaProperty = Record<string, unknown> & {
@@ -53,6 +54,23 @@ test('generated ListTools payload returns the twelve tools', () => {
     const names = list.map((tool) => tool.name);
 
     assert.deepEqual(names, ['manage_index', 'search_codebase', 'architecture_overview', 'continue_search', 'call_graph', 'trace_path', 'find_references', 'detect_changes', 'file_outline', 'read_file', 'list_codebases', 'run_script']);
+});
+
+test('advertised schemas let aliases reach the strict server-side validators', () => {
+    const ctx = buildContext();
+    for (const tool of getMcpToolList(ctx)) {
+        assert.doesNotMatch(JSON.stringify(tool.inputSchema), /"additionalProperties":false/, tool.name);
+    }
+
+    const readFile = toolRegistry.read_file!;
+    const input = { path: '/repo/example.ts', startLine: 1, endLine: 2 };
+    const normalized = normalizeToolArgumentsForTool(readFile, input, ctx);
+    assert.ok(normalized.ok);
+    const schema = readFile.inputSchemaZod(ctx);
+    assert.ok(schema.safeParse(normalized.value).success);
+    const withTypo = normalizeToolArgumentsForTool(readFile, { ...input, strayField: 1 }, ctx);
+    assert.ok(withTypo.ok);
+    assert.equal(schema.safeParse(withTypo.value).success, false);
 });
 
 test('the tool catalog advertises read-only hints only for audited lookups', () => {

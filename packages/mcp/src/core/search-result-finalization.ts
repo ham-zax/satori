@@ -1,6 +1,6 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { buildSearchContinuation } from "./search-continuation-cursor.js";
-import { computeSymbolQualitySummaryFromRegistry } from "@satori-code/core";
+import { summarizePublishedStructuralAnalysis } from "@satori-code/core";
 import type { SymbolRegistry } from "@satori-code/core";
 import {
     SEARCH_CHANGED_FIRST_MAX_CHANGED_FILES,
@@ -503,7 +503,7 @@ export async function finalizeSearchResults(
         const mustConstraintHint = buildMustConstraintHint();
         const buildRawEnvelope = (rawResults: typeof rankedRawResults, warnings: string[]) => buildRawSearchEnvelopeHelper({
             ...(input.navigationAuthority === "valid" && input.searchSymbolRegistry ? {
-                structuralAnalysis: computeSymbolQualitySummaryFromRegistry(input.searchSymbolRegistry).structuralAnalysis,
+                structuralAnalysis: summarizePublishedStructuralAnalysis(input.searchSymbolRegistry.manifest.files),
             } : {}),
             codebaseRoot: input.effectiveRoot,
             absolutePath: input.absolutePath,
@@ -739,7 +739,7 @@ export async function finalizeSearchResults(
             const envelope = buildGroupedSearchEnvelopeHelper({
                 actionIntent,
                 ...(searchSymbolRegistry ? {
-                    structuralAnalysis: computeSymbolQualitySummaryFromRegistry(searchSymbolRegistry).structuralAnalysis,
+                    structuralAnalysis: summarizePublishedStructuralAnalysis(searchSymbolRegistry.manifest.files),
                 } : {}),
                 codebaseRoot: input.effectiveRoot,
                 absolutePath: input.absolutePath,

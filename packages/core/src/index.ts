@@ -268,6 +268,7 @@ export type {
 export {
     computeSymbolQualitySummaryFromSidecarRead,
     computeSymbolQualitySummaryFromRegistry,
+    summarizePublishedStructuralAnalysis,
     formatSymbolQualityMarker,
     unknownSymbolQualitySummary,
 } from './symbols/symbol-quality';

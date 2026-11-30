@@ -21,6 +21,7 @@ export const LITERAL_SCAN_MAX_POSITIONS = 100_000;
 const MAX_PHRASES = 4;
 const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
+const LITERAL_READ_BATCH_SIZE = 4;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export type LiteralRequest = {
@@ -223,7 +224,7 @@ export async function findSearchLiteralOccurrences(input: {
     limit: number;
     groupBy?: "file" | "symbol";
     registry?: SymbolRegistry;
-    isPublishedSource: (file: PublishedFile) => boolean;
+    publishedSource: ReadonlyMap<string, string> | ((file: PublishedFile) => boolean);
     accepts: (file: string, content: string, contextTruncated: boolean) => boolean | undefined;
     budget?: { files: number; bytes: number; positions?: number };
     signal?: AbortSignal;
@@ -245,35 +246,63 @@ export async function findSearchLiteralOccurrences(input: {
     const matchedByFile = new Map<string, number>();
     let inspectedFiles = 0, bytesBudgeted = 0, matchedOccurrences = 0, positions = 0, unverifiedFilterOccurrences = 0;
     let cappedByFiles = false, cappedByBytes = false, cappedByOccurrences = false;
-    for (let i = 0; i < files.length; i++) {
-        input.signal?.throwIfAborted();
-        if (i >= maxFiles) { cappedByFiles = true; break; }
-        if (bytesBudgeted >= maxBytes) { cappedByBytes = true; break; }
-        if (positions >= maxPositions) { cappedByOccurrences = true; break; }
-        const file = files[i]!;
-        if (!input.isPublishedSource(file)) continue;
-        let source: Awaited<ReturnType<typeof readAuthorizedPublishedSource>>;
-        let fileText: string;
+    const readFile = async (file: PublishedFile, maxBytes: number) => {
+        let chargedBytes = 0;
         try {
             const requestedPath = path.resolve(input.root, file.path);
-            if (input.workspacePolicy.authorizePath(requestedPath).canonicalPath !== requestedPath) continue;
-            source = await readAuthorizedPublishedSource({
+            if (input.workspacePolicy.authorizePath(requestedPath).canonicalPath !== requestedPath) return null;
+            const source = await readAuthorizedPublishedSource({
                 workspacePolicy: input.workspacePolicy, codebaseRoot: input.root, requestedPath,
-                publishedRelativePaths, signal: input.signal,
-                maxBytes: Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, maxBytes - bytesBudgeted),
-                onAuthorized: stat => { bytesBudgeted += stat.size; },
+                publishedRelativePaths, signal: input.signal, maxBytes,
+                onAuthorized: stat => { chargedBytes = stat.size; },
                 sourceMeasurement: {
                     owner: sourceIoOwnerForCurrentOperation("search_evidence"),
                     filePath: requestedPath, scanKind: "complete",
                 },
             });
-            if (source.relativePath !== file.path) continue;
-            fileText = decoder.decode(source.bytes);
+            return { source, chargedBytes, tooLarge: false };
         } catch (error) {
-            input.signal?.throwIfAborted();
-            if (error instanceof AuthorizedSourceReadError && error.code === "FILE_TOO_LARGE") cappedByBytes = true;
-            continue;
+            return { source: null, chargedBytes, tooLarge:
+                error instanceof AuthorizedSourceReadError && error.code === "FILE_TOO_LARGE" };
         }
+    };
+    let batch: Awaited<ReturnType<typeof readFile>>[] = [];
+    let batchStart = 0;
+    const { publishedSource } = input;
+    for (let i = 0; i < files.length; i++) {
+        input.signal?.throwIfAborted();
+        if (i >= maxFiles) { cappedByFiles = true; break; }
+        if (bytesBudgeted >= maxBytes) { cappedByBytes = true; break; }
+        if (positions >= maxPositions) { cappedByOccurrences = true; break; }
+        if (i >= batchStart + batch.length) {
+            const remainingBytes = maxBytes - bytesBudgeted;
+            // Reserve one full file allowance per concurrent read. Near the
+            // byte limit only the next file may use the exact remaining budget.
+            // Only a Publication's fixed hash map can authorize ahead of the
+            // scan. A per-file authority must be consulted in inspection order.
+            const width = typeof publishedSource === "function" ? 1
+                : Math.max(1, Math.min(LITERAL_READ_BATCH_SIZE,
+                    Math.floor(remainingBytes / MAX_INDEXED_SOURCE_FILE_BYTES)));
+            const entries = files.slice(i, Math.min(i + width, maxFiles));
+            const eligible = entries.map(file => typeof publishedSource === "function"
+                ? publishedSource(file)
+                : publishedSource.get(file.path) === file.hash);
+            batchStart = i;
+            batch = await Promise.all(entries.map((file, index) => eligible[index]
+                ? readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
+                : null));
+            input.signal?.throwIfAborted();
+        }
+        const file = files[i]!;
+        const read = batch[i - batchStart];
+        if (!read) continue;
+        bytesBudgeted += read.chargedBytes;
+        cappedByBytes ||= read.tooLarge;
+        const source = read.source;
+        if (!source || source.relativePath !== file.path) continue;
+        let fileText: string;
+        try { fileText = decoder.decode(source.bytes); }
+        catch { continue; }
         const bytes = source.bytes;
         const cursors = phrases.map(phrase => ({ ...phrase, start: bytes.indexOf(phrase.bytes) }));
         let line = 1, lineStart = 0, traversed = 0;

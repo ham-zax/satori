@@ -1633,9 +1633,8 @@ export class SearchRequestCoordinator {
                                 : retrievalPolicy.retrievalResultLimit,
                             groupBy: input.resultMode === "grouped" ? input.groupBy : undefined,
                             registry,
-                            isPublishedSource: file => publishedHashes
-                                ? publishedHashes.get(file.path) === file.hash
-                                : this.preparedRead.isPublishedSource?.(lease, file.path, file.hash) === true,
+                            publishedSource: publishedHashes ?? (file =>
+                                this.preparedRead.isPublishedSource?.(lease, file.path, file.hash) === true),
                             accepts: (file, content) =>
                                 literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
                                 && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content])),

@@ -87,6 +87,89 @@ test("terminal shutdown exits unsuccessfully after an owner fails to drain", asy
     assert.equal(f.counters().snapshots, 0);
 });
 
+for (const completesFirst of ["session", "provider"]) {
+    test(`dirty restore waits for session and provider when ${completesFirst} completes first`, async () => {
+        const channel = new Channel();
+        let releaseProvider!: () => void;
+        let notifyActivation!: () => void;
+        let releaseSession!: () => void;
+        const provider = new Promise<void>(resolve => { releaseProvider = resolve; });
+        const activation = new Promise<void>(resolve => { notifyActivation = resolve; });
+        const session = new Promise<void>(resolve => { releaseSession = resolve; });
+        const workspaceRoots = [process.cwd()];
+        const scopeId = "a".repeat(48);
+        const state = { scopeId, workspaceRoots, owners: { local: { scopeId, ownerId: "b".repeat(48) } } };
+        const response = {
+            jsonrpc: "2.0" as const, id: 41,
+            result: { protocolVersion: "2025-11-25", capabilities: {}, serverInfo: { name: "fixture", version: "1" } },
+        };
+        let imported = 0;
+        const host = {
+            config: { stateRoot: "/tmp/native-engine-dirty-restore-state" },
+            subscribeActivity: () => () => {},
+            restoreNativeSourceObservations: async () => {},
+            restoreNativeCheckpoint: () => { imported += 1; },
+            getProviderRuntime: () => ({
+                requireToolContext: async () => { notifyActivation(); await provider; return {}; },
+            }),
+            createSession: () => ({
+                connect: async (transport: NativeSessionTransport) => {
+                    transport.onmessage = () => { void transport.send(response); };
+                    await session;
+                    await transport.start();
+                },
+                exportNativeState: () => state,
+                shutdown: async () => {},
+            }),
+            shutdown: async () => {},
+        };
+        const watcher = { restoreState: () => {}, hasUnacknowledgedRoots: () => true, close: () => {} };
+        const engine = new NativeRuntimeEngine(host as never, channel as never, watcher as never,
+            code => assert.fail(`unexpected exit ${code}`));
+        const checkpoint = engine.receiveFrame({
+            ...frame("restore_checkpoint", {
+                checkpointId: "dirty-checkpoint", sessionIds: ["dirty-session"], custodyUntilMs: 0,
+                watchState: { driver: {}, semantic: {} },
+            }),
+            body: Buffer.from("checkpoint"),
+        });
+        await activation;
+        const restoredSession = engine.receiveFrame(frame("session.restore", {
+            sessionId: "dirty-session",
+            policy: { workspaceRoots, allowBroadRoots: false, allowImplicitBroadContainerRoot: false,
+                autoIndexOnStart: false, compactToolProfile: false },
+            state,
+            initialization: {
+                request: { jsonrpc: "2.0", id: 41, method: "initialize", params: {
+                    protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "fixture", version: "1" },
+                } },
+                response, initialized: null,
+            },
+        }));
+        try {
+            if (completesFirst === "session") {
+                releaseSession();
+                await restoredSession;
+            } else {
+                releaseProvider();
+                await checkpoint;
+            }
+            assert.equal(imported, 0);
+            assert.equal(channel.frames.some(value => value.type === "restored"), false);
+            releaseSession();
+            releaseProvider();
+            await Promise.all([checkpoint, restoredSession]);
+            assert.equal(imported, 1);
+            assert.deepEqual(channel.frames.map(value => value.type), ["session.ready", "restored"]);
+        } finally {
+            releaseSession();
+            releaseProvider();
+            await Promise.allSettled([checkpoint, restoredSession]);
+            await engine.shutdown();
+        }
+    });
+}
+
 test("SDK transport closure releases the session owner before allowing hibernation", async () => {
     const channel = new Channel();
     let connected = 0, released = 0;

@@ -80,7 +80,7 @@ export function resolveMcpTool(name: string, ctx: ToolContext): McpTool | undefi
         : undefined;
 }
 
-/** Use equivalent integer bounds and singleton enums for hosts with narrower schema dialects. */
+/** Project the server schema into the dialect validated by MCP clients. */
 function normalizeAdvertisedSchema(value: unknown): void {
     if (value === null || typeof value !== "object") return;
     if (Array.isArray(value)) {
@@ -88,6 +88,8 @@ function normalizeAdvertisedSchema(value: unknown): void {
         return;
     }
     const schema = value as Record<string, unknown>;
+    // Let spelling aliases reach server-side normalization before strict validation.
+    if (schema.additionalProperties === false) delete schema.additionalProperties;
     if (schema.type === "integer" && schema.exclusiveMinimum === 0) {
         schema.minimum = Math.max(1, typeof schema.minimum === "number" ? schema.minimum : 1);
         delete schema.exclusiveMinimum;

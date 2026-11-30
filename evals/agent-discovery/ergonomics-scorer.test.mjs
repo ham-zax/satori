@@ -1379,6 +1379,36 @@ test("firstSufficientEvidenceMs gate passes, fails on regression, and fails clos
     assert.deepEqual(unobservedGate.failureReasons, ["sufficient_evidence_time_unobserved"]);
 });
 
+test("Pi directory-scoped grep attributes callee definitions to the searched directory", () => {
+    const tools = [
+        {
+            index: 1, tool: "read",
+            input: { path: "packages/mcp/src/core/search-exact-fast-path.ts", offset: 227 },
+            output: KNOWN_FULL_OWNER_BODY,
+        },
+        {
+            index: 2, tool: "read",
+            input: { path: "packages/mcp/src/core/search-request-coordinator.ts", offset: 940 },
+            output: "async function executeSearchAttempt(ctx) {\nreturn runExactRegistryFastPath(ctx);\n}",
+        },
+        {
+            index: 3, tool: "grep",
+            input: { path: "/repo/packages/mcp/src", pattern: "findExactRegistryMatch" },
+            output: "core/search/exact-registry.ts:88: export function findExactRegistryMatch() {",
+        },
+    ];
+    const score = (tools) => scoreEvidenceTrajectory({ tools, task: KNOWN_TASK, repoRoot: "/repo", sessionCwd: "/repo" });
+    assert.equal(score(tools).firstSufficientEvidenceCall, 3);
+    const grep = tools[2];
+    for (const path of ["/other/packages/mcp/src", "/repo/packages/core/src"]) {
+        assert.equal(score([...tools.slice(0, 2), { ...grep, input: { ...grep.input, path } }]).sufficient, false);
+    }
+    const inRepo = "packages/mcp/src/core/search/exact-registry.ts";
+    assert.equal(score([...tools.slice(0, 2), {
+        ...grep, output: `${inRepo}:88: export function findExactRegistryMatch() {`,
+    }]).firstSufficientEvidenceCall, 3);
+});
+
 test("Pi native read and grep attribution supports repo-relative paths and context lines while enforcing span-tied caller attribution", () => {
     // 1. Repo-relative Pi read + contiguous/span-tied TS class method caller + Pi grep context lines
     const validPiTrajectory = scoreEvidenceTrajectory({

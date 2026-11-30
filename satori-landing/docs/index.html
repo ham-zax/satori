@@ -1111,7 +1111,7 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
             </thead>
             <tbody>
               <tr><td>Unfamiliar behavior</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>1/3</td><td>26</td><td>Call 15 [14–22]</td><td>121,979</td><td>4,408</td><td>130.8 s</td></tr>
-              <tr><td>Unfamiliar behavior</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>6 (-76.9%)</strong></td><td><strong>Call 3 [3–4]</strong></td><td><strong>56,300 (-53.8%)</strong></td><td><strong>2,030 (-53.9%)</strong></td><td><strong>75.6 s (-42.2%)</strong></td></tr>
+              <tr><td>Unfamiliar behavior</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>6 (-76.9%)</strong></td><td><strong>Call 2 [2–4]</strong></td><td><strong>56,300 (-53.8%)</strong></td><td><strong>2,030 (-53.9%)</strong></td><td><strong>75.6 s (-42.2%)</strong></td></tr>
               <tr><td>Known symbol lookup</td><td>Native search (<code>grep</code> / <code>read</code>)</td><td>1/3</td><td>19</td><td>Call 6 [5–8]</td><td>83,324</td><td>3,586</td><td>105.6 s</td></tr>
               <tr><td>Known symbol lookup</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>7 (-63.2%)</strong></td><td><strong>Call 1 [1–1]</strong></td><td><strong>55,687 (-33.2%)</strong></td><td><strong>2,140 (-40.3%)</strong></td><td><strong>74.9 s (-29.1%)</strong></td></tr>
               <tr><td>Small exact symbol (~55 lines)</td><td><strong>Satori (offline)</strong></td><td><strong>3/3</strong></td><td><strong>4 [2–5]</strong></td><td><strong>Call 1 [1–1]</strong></td><td><strong>32,751</strong></td><td><strong>913</strong></td><td><strong>34.6 s</strong></td></tr>
@@ -1120,7 +1120,7 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
         </div>
         <p>
           Combined paired pass rate (Nov 30, 2026 refresh, Pi 1.7.0): <strong>6/6 (100%)</strong> for offline Satori (<strong>9/9</strong> including small exact targets) vs <strong>2/6 (33.3%)</strong> for native search
-          (combined paired medians: <strong>-69.0%</strong> calls, <strong>-54.0%</strong> input tokens, <strong>-47.8%</strong> reasoning tokens, <strong>-34.9%</strong> wall time). Exact symbol lookups delivered verified source on <strong>Call 1 (6/6 runs)</strong>, and unfamiliar-behavior queries located the target on Call 1 and opened owner source by Call 3 (vs Call 15 native).
+          (combined paired medians: <strong>-69.0%</strong> calls, <strong>-54.0%</strong> input tokens, <strong>-47.8%</strong> reasoning tokens, <strong>-34.9%</strong> wall time). Exact symbol lookups delivered verified source on <strong>Call 1 (6/6 runs)</strong>, and unfamiliar-behavior queries located the target on Call 1 and opened owner source at a median of Call 2 [2–4] (vs Call 15 native). Across both paired tasks, Satori reached the target on Call 1 and owner source at a median of Call 1.5.
           <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/homepage-benchmark-refresh-2026-11-30.md" target="_blank" rel="noopener noreferrer">Nov 30 refresh report</a>
           &middot;
           <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/agent-discovery-benchmark-2026-11-23.md" target="_blank" rel="noopener noreferrer">Nov 23 baseline (Pi 1.6.0)</a>.

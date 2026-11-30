@@ -40,9 +40,12 @@ test("prepared read cache selects the deepest matching tracked root", () => {
     ), { root: "/repo/packages/child" });
 });
 
-test("prepared read cache exposes a cloned vector candidate without evicting on navigation observation drift", () => {
+test("prepared read cache exposes a deeply frozen vector candidate without evicting on navigation observation drift", () => {
     const cache = new PreparedReadCache<{ receipt: { collectionName: string } }>();
-    cache.seed("/repo", { receipt: { collectionName: "generation-a" } }, "navigation-1", 0);
+    const input = { receipt: { collectionName: "generation-a" } };
+    cache.seed("/repo", input, "navigation-1", 0);
+    // Caller mutations after seeding cannot affect the cached snapshot.
+    input.receipt.collectionName = "mutated-input";
 
     const candidate = cache.getCandidate(
         "/repo/src/index.ts",
@@ -55,7 +58,9 @@ test("prepared read cache exposes a cloned vector candidate without evicting on 
         observation: "navigation-1",
     });
     assert.ok(candidate);
-    candidate.state.receipt.collectionName = "forged";
+    assert.throws(() => {
+        candidate.state.receipt.collectionName = "forged";
+    }, TypeError);
 
     assert.deepEqual(cache.getCandidate(
         "/repo/src/index.ts",
@@ -117,25 +122,57 @@ test("prepared read cache does not fall back to a parent when the deepest proof 
     assert.equal(cache.size, 1);
 });
 
-test("prepared read cache retains one bounded clone per root under repeated access", () => {
+test("prepared read cache reuses one frozen snapshot per root without re-cloning on hits or warm reseeds", () => {
     const cache = new PreparedReadCache<{ sequence: number }>();
     cache.seed("/repo", { sequence: 0 }, "authority", 0);
+    const first = cache.getCandidate("/repo/src/index.ts", 1, (targetPath, root) => targetPath.startsWith(root));
+    assert.ok(first);
 
-    for (let sequence = 1; sequence <= 100; sequence += 1) {
+    for (let sequence = 2; sequence <= 100; sequence += 1) {
         const candidate = cache.getCandidate(
             "/repo/src/index.ts",
             sequence,
             (targetPath, root) => targetPath.startsWith(root),
         );
         assert.ok(candidate);
-        candidate.state.sequence = sequence;
+        assert.equal(candidate.state, first.state);
+        assert.throws(() => {
+            candidate.state.sequence = sequence;
+        }, TypeError);
     }
 
+    // Re-seeding with the cached frozen snapshot preserves the exact object without re-cloning.
+    cache.seed("/repo", first.state, "authority", 100, true);
+    const afterReseed = cache.getCandidate("/repo", 101, (targetPath, root) => targetPath.startsWith(root));
+    assert.equal(afterReseed?.state, first.state);
     assert.equal(cache.size, 1);
-    assert.deepEqual(
-        cache.getCandidate("/repo", 101, (targetPath, root) => targetPath.startsWith(root))?.state,
-        { sequence: 0 },
-    );
+    assert.deepEqual(afterReseed?.state, { sequence: 0 });
+});
+
+test("prepared read cache isolates collections and binary data between readers", () => {
+    const cache = new PreparedReadCache<{
+        lookup: Map<string, number>;
+        tags: Set<string>;
+        bytes?: Uint8Array;
+    }>();
+    const within = (target: string, root: string) => target === root;
+    const original = { lookup: new Map([["item", 1]]), tags: new Set(["original"]) };
+    cache.seed("/repo", original, "authority", 0);
+    original.lookup.set("item", 9);
+    const first = cache.getCandidate("/repo", 1, within);
+    assert.ok(first);
+    assert.equal(first.state.lookup.get("item"), 1);
+    first.state.lookup.set("item", 2);
+    first.state.tags.add("other");
+    const next = cache.getCandidate("/repo", 2, within);
+    assert.equal(next?.state.lookup.get("item"), 1);
+    assert.deepEqual(next?.state.tags, new Set(["original"]));
+
+    cache.seed("/repo", { ...original, bytes: new Uint8Array([3]) }, "authority", 3);
+    const binary = cache.getCandidate("/repo", 4, within);
+    assert.ok(binary?.state.bytes);
+    binary.state.bytes[0] = 8;
+    assert.equal(cache.getCandidate("/repo", 5, within)?.state.bytes?.[0], 3);
 });
 
 test("prepared read cache remains root-bounded across repeated multi-root access", () => {

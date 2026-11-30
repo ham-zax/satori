@@ -617,6 +617,42 @@ test("reranker status reports the provider and model for every provider", async 
     });
 });
 
+test("reranker status inspects a development launcher without granting managed mutations", async () => {
+    await withTempHome(async (homeDir) => {
+        const packageRoot = path.join(homeDir, "checkout", "packages", "mcp");
+        const entry = path.join(packageRoot, "dist", "index.js");
+        fs.mkdirSync(path.dirname(entry), { recursive: true });
+        fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({
+            name: "@satori-code/mcp",
+            version: VERSION,
+        }));
+        fs.writeFileSync(entry, "");
+        const launcher = launcherPath(homeDir);
+        fs.mkdirSync(path.dirname(launcher), { recursive: true });
+        const original = buildLauncherScript({
+            command: process.execPath,
+            args: [entry],
+            managedLauncherPath: launcher,
+            managedEnv: { ...baseManagedEnvironment(homeDir), SATORI_RERANKER_PROVIDER: "voyage",
+                VOYAGEAI_RERANKER_MODEL: "rerank-3-lite" },
+        });
+        fs.writeFileSync(launcher, original);
+        const options = { homeDir, env: {} };
+
+        const status = await executeManagedRerankerCommand({ operation: "status", purge: false }, options);
+        assert.equal(status.runtime, "offline");
+        assert.equal(status.reranker, "voyage");
+        assert.equal(status.model, "rerank-3-lite");
+        assert.equal(status.restartRequired, false);
+        await assert.rejects(
+            executeManagedRerankerCommand({ operation: "disable", purge: false }, options),
+            /Managed Satori runtime package identity is incomplete/,
+        );
+        assert.equal(fs.readFileSync(launcher, "utf8"), original);
+        assert.equal(fs.existsSync(path.join(homeDir, ".satori", "mcp-runtime")), false);
+    });
+});
+
 test("reranker status does not infer LateOn from a model path when the provider is absent", async () => {
     await withTempHome(async (homeDir) => {
         const environment = baseManagedEnvironment(homeDir);

@@ -1,5 +1,6 @@
 type PreparedReadCacheEntry<T> = {
     state: T;
+    shareable: boolean;
     observation: string;
     seededAtMs: number;
     lastUsedAtMs: number;
@@ -21,6 +22,18 @@ export type PreparedReadCacheLookup<T> =
 
 const DEFAULT_PREPARED_READ_IDLE_MS = 15 * 60_000;
 const DEFAULT_PREPARED_PROOF_MAX_AGE_MS = 30 * 60_000;
+
+// Cloned plain data can be shared once frozen. Other structured-clone values
+// have internal state that Object.freeze does not protect.
+function freezeShareableSnapshot(value: unknown, seen = new WeakSet<object>()): boolean {
+    if (value === null || typeof value !== "object" || seen.has(value)) return true;
+    const prototype = Object.getPrototypeOf(value);
+    if (!Array.isArray(value) && prototype !== Object.prototype && prototype !== null) return false;
+    seen.add(value);
+    if (!Object.values(value).every(child => freezeShareableSnapshot(child, seen))) return false;
+    Object.freeze(value);
+    return true;
+}
 
 export class PreparedReadCache<T> {
     private readonly entries = new Map<string, PreparedReadCacheEntry<T>>();
@@ -104,7 +117,7 @@ export class PreparedReadCache<T> {
         return {
             status: "hit",
             root,
-            state: structuredClone(entry.state),
+            state: entry.shareable ? entry.state : structuredClone(entry.state),
             observation: entry.observation,
         };
     }
@@ -132,9 +145,13 @@ export class PreparedReadCache<T> {
                 this.entries.delete(entryRoot);
             }
         }
+        const sameSnapshot = existing && Object.is(existing.state, state);
+        const snapshot = sameSnapshot ? existing.state : structuredClone(state);
+        const shareable = sameSnapshot ? existing.shareable : freezeShareableSnapshot(snapshot);
         this.entries.delete(root);
         this.entries.set(root, {
-            state: structuredClone(state),
+            state: snapshot,
+            shareable,
             observation,
             seededAtMs,
             lastUsedAtMs: nowMs,

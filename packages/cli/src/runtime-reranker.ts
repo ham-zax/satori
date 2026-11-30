@@ -16,6 +16,7 @@ import {
     activateManagedRuntimeSelection,
     managedRuntimeClosureFor,
     readInstalledManagedRuntime,
+    readInstalledMcpLauncher,
     upgradeRuntimeSelection,
     type InstalledManagedRuntime,
 } from "./runtime-upgrade.js";
@@ -25,7 +26,9 @@ function managedLateOnModelsRoot(homeDir: string): string {
     return path.dirname(resolveDefaultLateOnModelDirectory(homeDir));
 }
 
-function launcherReranker(installed: InstalledManagedRuntime): InstallReranker | null {
+type RerankerLauncher = Pick<InstalledManagedRuntime, "managedEnv" | "mcpPackageRoot">;
+
+function launcherReranker(installed: RerankerLauncher): InstallReranker | null {
     const configured = installed.managedEnv.SATORI_RERANKER_PROVIDER;
     if (configured && Object.prototype.hasOwnProperty.call(RERANKER_PROVIDERS, configured)) {
         return configured as InstallReranker;
@@ -34,7 +37,7 @@ function launcherReranker(installed: InstalledManagedRuntime): InstallReranker |
     return installed.managedEnv.SATORI_RERANKER_PROVIDER === "lateon" ? "lateon" : "none";
 }
 
-function launcherModel(installed: InstalledManagedRuntime): string | null {
+function launcherModel(installed: RerankerLauncher): string | null {
     if (launcherReranker(installed) !== "voyage") return null;
     return installed.managedEnv.VOYAGEAI_RERANKER_MODEL?.trim()
         || RERANKER_PROVIDERS.voyage.defaultModel;
@@ -42,7 +45,7 @@ function launcherModel(installed: InstalledManagedRuntime): string | null {
 
 function describe(
     homeDir: string,
-    installed: InstalledManagedRuntime,
+    installed: RerankerLauncher,
 ): Omit<ManagedRerankerResult, "operation" | "status" | "purgedModelPath" | "restartRequired"> {
     const reranker = launcherReranker(installed);
     const profile = reranker === "lateon"
@@ -76,12 +79,9 @@ export async function executeManagedRerankerCommand(
     options: InstallCommandOptions & VoyageKeyInteraction = {},
 ): Promise<ManagedRerankerResult> {
     const homeDir = options.homeDir ?? os.homedir();
-    let env = options.env ?? process.env;
-    const installed = readInstalledManagedRuntime(
-        homeDir,
-        `Satori has no managed runtime. Run \`${satoriCliCommand("install --client all")}\` first.`,
-    );
+    const missingRuntime = `Satori has no managed runtime. Run \`${satoriCliCommand("install --client all")}\` first.`;
     if (command.operation === "status") {
+        const installed = readInstalledMcpLauncher(homeDir, missingRuntime);
         return {
             ...describe(homeDir, installed),
             operation: "status",
@@ -91,6 +91,8 @@ export async function executeManagedRerankerCommand(
         };
     }
 
+    let env = options.env ?? process.env;
+    const installed = readInstalledManagedRuntime(homeDir, missingRuntime);
     const desired: InstallReranker = command.operation === "enable"
         ? "lateon"
         : command.operation === "disable"

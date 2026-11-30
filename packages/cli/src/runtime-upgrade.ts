@@ -155,18 +155,22 @@ export function upgradeRuntimeSelection(
     };
 }
 
-export interface InstalledManagedRuntime {
+export interface InstalledMcpLauncher {
     launcherPath: string;
     launcherContent: string;
     managedEnv: Readonly<Record<string, string>>;
-    runtimeRoot: string;
+    runtimeEntry: string;
     mcpPackageRoot: string;
     mcpVersion: string;
+}
+
+export interface InstalledManagedRuntime extends Omit<InstalledMcpLauncher, "runtimeEntry"> {
+    runtimeRoot: string;
     coreVersion: string;
 }
 
-/** Reads and validates the managed launcher and the runtime package closure it targets. */
-export function readInstalledManagedRuntime(homeDir: string, missingMessage: string): InstalledManagedRuntime {
+/** Reads the launcher target and its MCP package for status, including development installs. */
+export function readInstalledMcpLauncher(homeDir: string, missingMessage: string): InstalledMcpLauncher {
     const launcherPath = resolveLauncherPath(homeDir);
     const launcherContent = readTextIfExists(launcherPath);
     if (launcherContent === null) {
@@ -211,35 +215,40 @@ export function readInstalledManagedRuntime(homeDir: string, missingMessage: str
     }
 
     const mcpIdentity = readContainingPackageIdentity(runtimeEntry, "@satori-code/mcp");
-    const runtimeRoot = mcpIdentity
-        ? resolveContainingManagedRuntimeRoot(homeDir, mcpIdentity.packageRoot)
-        : null;
-    const coreIdentity = runtimeRoot
-        ? readRuntimeDependency(runtimeEntry, CORE_PACKAGE_NAME, runtimeRoot)
-        : null;
-    if (
-        !mcpIdentity
-        || !runtimeRoot
-        || !isPathWithin(mcpIdentity.packageRoot, runtimeEntry)
-        || !coreIdentity
-    ) {
+    if (!mcpIdentity || !isPathWithin(mcpIdentity.packageRoot, runtimeEntry)) {
         throw new CliError(
             "E_USAGE",
             `Managed Satori runtime package identity is incomplete. Rerun \`${satoriCliCommand("install")}\` to repair it.`,
             2,
         );
     }
-    parseStableVersion(mcpIdentity.version, "Installed MCP version");
-    parseStableVersion(coreIdentity.version, "Installed Core version");
     return {
         launcherPath,
         launcherContent,
         managedEnv: descriptor.managedEnv,
-        runtimeRoot,
+        runtimeEntry,
         mcpPackageRoot: mcpIdentity.packageRoot,
         mcpVersion: mcpIdentity.version,
-        coreVersion: coreIdentity.version,
     };
+}
+
+/** Validates the package closure required for managed upgrades and reranker changes. */
+export function readInstalledManagedRuntime(homeDir: string, missingMessage: string): InstalledManagedRuntime {
+    const { runtimeEntry, ...launcher } = readInstalledMcpLauncher(homeDir, missingMessage);
+    const runtimeRoot = resolveContainingManagedRuntimeRoot(homeDir, launcher.mcpPackageRoot);
+    const coreIdentity = runtimeRoot
+        ? readRuntimeDependency(runtimeEntry, CORE_PACKAGE_NAME, runtimeRoot)
+        : null;
+    if (!runtimeRoot || !coreIdentity) {
+        throw new CliError(
+            "E_USAGE",
+            `Managed Satori runtime package identity is incomplete. Rerun \`${satoriCliCommand("install")}\` to repair it.`,
+            2,
+        );
+    }
+    parseStableVersion(launcher.mcpVersion, "Installed MCP version");
+    parseStableVersion(coreIdentity.version, "Installed Core version");
+    return { ...launcher, runtimeRoot, coreVersion: coreIdentity.version };
 }
 
 export type ManagedRuntimeSelection = ReturnType<typeof upgradeRuntimeSelection>;

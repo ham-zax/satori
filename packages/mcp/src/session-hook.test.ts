@@ -49,6 +49,9 @@ test("indexed subdirectory points the agent at the indexed root", (t) => {
     const output = buildSessionStartHookOutput({ cwd: path.join(repo, "src") }, { stateRoot });
     assert.equal(output?.hookSpecificOutput.hookEventName, "SessionStart");
     assert.match(output!.hookSpecificOutput.additionalContext, new RegExp(`search_codebase with path="${repo}"`));
+    assert.match(output!.hookSpecificOutput.additionalContext, /quoted exact literals\/diagnostics/);
+    assert.match(output!.hookSpecificOutput.additionalContext, /verified top-owner excerpts/);
+    assert.doesNotMatch(output!.hookSpecificOutput.additionalContext, /use native tools for known paths and literals/);
     assert.match(output!.hookSpecificOutput.additionalContext, /If run_script is available, use it to chain related tool calls/);
     assert.match(output!.hookSpecificOutput.additionalContext, /description gives the tools\.<name>\(args\) signatures for compact mode/);
     assert.equal(output!.systemMessage, undefined);

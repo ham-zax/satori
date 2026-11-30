@@ -16,11 +16,13 @@ import { listCodebasesTool } from "./list_codebases.js";
 import { runScriptTool } from "./run_script.js";
 import { McpTool, ToolContext } from "./types.js";
 
-type ToolInputSchema = ListToolsResult["tools"][number]["inputSchema"];
+type ToolDescriptor = ListToolsResult["tools"][number];
+type ToolInputSchema = ToolDescriptor["inputSchema"];
 export type McpToolAdvertisement = Readonly<{
     name: string;
     description: string;
     inputSchema: ToolInputSchema;
+    annotations?: ToolDescriptor["annotations"];
 }>;
 
 const fullToolListByMatrix = new WeakMap<Readonly<CapabilityMatrix>, readonly McpToolAdvertisement[]>();
@@ -113,11 +115,16 @@ function toJsonSchema(schema: z.ZodType): ToolInputSchema {
     return jsonSchema as ToolInputSchema;
 }
 
+// Published outline and inventory reads do not schedule indexing or touch watchers.
+const readOnlyTools = new Set([fileOutlineTool.name, listCodebasesTool.name]);
+const readOnlyAnnotations = Object.freeze({ readOnlyHint: true });
+
 function buildAllMcpTools(ctx: ToolContext): McpToolAdvertisement[] {
     return toolList.map((tool) => ({
         name: tool.name,
         description: tool.description(ctx),
         inputSchema: toJsonSchema((tool.advertisedInputSchemaZod ?? tool.inputSchemaZod)(ctx)),
+        ...(readOnlyTools.has(tool.name) ? { annotations: readOnlyAnnotations } : {}),
     }));
 }
 
@@ -125,7 +132,7 @@ export function buildMcpToolList(ctx: ToolContext): McpToolAdvertisement[] {
     return buildAllMcpTools(ctx).filter((tool) => isDirectMcpToolEnabled(tool.name, ctx));
 }
 
-export function getMcpToolList(ctx: ToolContext): Array<{ name: string; description: string; inputSchema: ToolInputSchema }> {
+export function getMcpToolList(ctx: ToolContext): McpToolAdvertisement[] {
     const witness = resolveCapabilityCacheWitness(ctx);
     if (!witness) {
         return buildMcpToolList(ctx);

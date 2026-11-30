@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +12,8 @@ import { ToolResponseBuilders } from './tool-response-builders.js';
 import { buildGroupedSearchEnvelope } from './search-response-envelopes.js';
 import type { SearchResponseCommonInput } from './search-response-envelopes.js';
 import { SEARCH_RESPONSE_FORMAT_VERSION } from './search-types.js';
-import type { PublicationLease, PublicationRef } from '@satori-code/core';
+import { buildSymbolRegistry, SYMBOL_REGISTRY_SCHEMA_VERSION, type PublicationLease, type PublicationRef, type SymbolRegistry } from '@satori-code/core';
+import { createSessionWorkspacePolicy } from './session-workspace-policy.js';
 
 function publicationRef(
     root: string,
@@ -402,7 +404,7 @@ test('SearchRequestCoordinator preserves pinned reader A on Gen N across Gen N+1
     }
 });
 
-test('coordinator characterization: five parallel stale reads stay pinned across simulated activation', async () => {
+test('coordinator characterization: five parallel stale reads stay pinned across simulated activation', async t => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-product-char-'));
     let coordinator: SearchRequestCoordinator | undefined;
     try {
@@ -420,6 +422,12 @@ test('coordinator characterization: five parallel stale reads stay pinned across
         let stores = 0;
         let rejectFinalAdmission = false;
         let admissionChecks = 0;
+        let registry: SymbolRegistry | undefined;
+        let publishedHashes: Map<string, string> | undefined;
+        let changedFiles = new Set<string>();
+        const lifecycle: string[] = [];
+        const sourceFile = 'src/billing0.ts';
+        const sourceText = 'export function calculateBilling() {\n    return "Literal receipt marker";\n}\n// required elsewhere\n';
         const continuations = new SearchContinuationCoordinator();
         const store = continuations.store.bind(continuations);
         continuations.store = (...args) => { stores += 1; return store(...args); };
@@ -444,7 +452,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             isTestPath: () => false,
             isFixturePath: () => false,
             isDocPath: () => false,
-            getContextActiveIgnorePatterns: () => [],
+            getContextActiveIgnorePatterns: () => ['ignored.ts'],
             getContextTrackedRelativePaths: () => [],
             classifyPathCategory: () => "core",
             shouldIncludeCategoryInScope: () => true,
@@ -470,7 +478,10 @@ test('coordinator characterization: five parallel stale reads stay pinned across
 
         coordinator = new SearchRequestCoordinator({
             readiness: {
-                touchWatchedCodebaseBestEffort: async () => { abortOnTouch?.abort(); },
+                touchWatchedCodebaseBestEffort: async root => {
+                    lifecycle.push(`touch:${root}`);
+                    abortOnTouch?.abort();
+                },
                 assessReadFreshness: async () => ({
                     mode: 'read_only',
                     checkedAt: new Date().toISOString(),
@@ -499,7 +510,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                 },
                 loadRegistryValidatedRelationshipNavigation: async () => ({ relationshipReady: false }),
                 getWatcherObservation: () => ({ coverage: 'ready', available: true, snapshot: 'watch' } as any),
-                getChangedFilesForCodebase: () => ({ available: true, files: new Set() }),
+                getChangedFilesForCodebase: () => ({ available: true, files: changedFiles }),
                 getTrackedRootReadiness: () => ({} as any),
                 isPartialIndexNavigationUnavailable: () => false,
                 getIndexingOperationForReadiness: () => undefined,
@@ -526,13 +537,19 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             },
             preparedRead: {
                 isPublishedSource: () => true,
-                loadPreparedNavigationManifest: async (): Promise<any> => ({ status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }),
+                getPublicationSourceHashes: () => publishedHashes ?? null,
+                loadPreparedNavigationManifest: async () => registry
+                    ? {
+                        status: 'ok', registry, rootPath: tempRoot, manifestHash: 'fixture-manifest',
+                        registryManifestHash: 'fixture-manifest', warnings: [],
+                    }
+                    : { status: 'missing', reason: 'unsupported', rootPath: tempRoot },
                 getPreparedAuthorityObservation: () => currentAuthorityObservation,
                 getPublicationNavigationAddress: (publication) => ({
                     publicationId: publication.id,
                     navigationRoot: path.join(tempRoot, '.navigation', publication.id),
                 }),
-                seedPreparedRead: () => {},
+                seedPreparedRead: () => { lifecycle.push('seed'); },
                 evictPreparedRead: () => {},
                 loadPreparedNavigationAdjacency: async (): Promise<any> => ({ status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }),
                 getCachedPreparedRead: async (): Promise<any> => ({ status: 'miss', reason: 'cold_initial' }),
@@ -568,6 +585,11 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                 },
                 semanticSearchInPublication: async (publication) => {
                     servedCollections.push(publication.publication.vector.collectionName);
+                    if (registry) return [{
+                        relativePath: sourceFile, startLine: 1, endLine: 3, language: 'typescript',
+                        content: sourceText, score: 1, symbolLabel: 'function calculateBilling()', symbolKind: 'function',
+                        ownerSymbolKey: 'billing-key', ownerSymbolInstanceId: 'billing-symbol',
+                    }];
                     return paginated ? [0, 1, 2].map((index) => ({
                         relativePath: `src/billing${index}.ts`, startLine: 1, endLine: 1,
                         language: 'typescript', content: `export function billing${index}() {}`,
@@ -657,6 +679,97 @@ test('coordinator characterization: five parallel stale reads stay pinned across
         })).content[0]!.text);
         assert.equal(retried.pagination.continuation, 'attached');
         assert.equal(stores, 2, 'only the admitted retry may store a continuation');
+
+        rejectFinalAdmission = false;
+        const sourcePath = path.join(tempRoot, sourceFile);
+        fs.mkdirSync(path.dirname(sourcePath));
+        fs.writeFileSync(sourcePath, sourceText);
+        const hash = createHash('sha256').update(sourceText).digest('hex');
+        publishedHashes = new Map([[sourceFile, hash]]);
+        registry = buildSymbolRegistry({
+            manifest: {
+                schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION, normalizedRootPath: tempRoot,
+                rootFingerprint: 'fixture', indexPolicyHash: 'pol-n1', languageRouterVersion: 'fixture',
+                extractorVersion: 'fixture', relationshipVersion: 'relationship-v1',
+                builtAt: '2026-08-15T00:00:00Z',
+                files: [{ path: sourceFile, hash, language: 'typescript', symbolCount: 1, definitionStatus: 'definitions_present' }],
+            },
+            symbols: [{
+                file: sourceFile, name: 'calculateBilling', qualifiedName: 'calculateBilling', parentQualifiedNamePath: [],
+                label: 'function calculateBilling()', kind: 'function', language: 'typescript',
+                span: { startLine: 1, endLine: 3 }, fileHash: hash, extractorVersion: 'fixture',
+                symbolKey: 'billing-key', symbolInstanceId: 'billing-symbol',
+            }],
+        });
+        const workspacePolicy = createSessionWorkspacePolicy({
+            roots: [tempRoot], homeDirectory: os.homedir(), stateRoot: path.join(tempRoot, '.satori'),
+        });
+        const search = async (query: string, args: Record<string, unknown> = {}) => {
+            const response = await coordinator!.attempt({ path: tempRoot, query, ...args }, 0, undefined, workspacePolicy);
+            assert.equal(response.isError, undefined);
+            const diagnostics = response.meta?.searchDiagnostics as { routeKind?: string } | undefined;
+            return { envelope: JSON.parse(response.content[0]!.text), route: diagnostics?.routeKind };
+        };
+        const literalFlags = { flags: { literal_occurrences: true } };
+
+        await t.test('literal coverage tracks only in-scope unpublished changes and records successful reads', async () => {
+            const query = 'must:required "Literal receipt marker"';
+            changedFiles = new Set([sourceFile, 'ignored.ts', 'docs/unindexed.md']);
+            fs.writeFileSync(sourcePath, '// modified after publication\n' + sourceText);
+            lifecycle.length = 0;
+            const current = await search(query, literalFlags);
+            assert.deepEqual(lifecycle, [`touch:${tempRoot}`, 'seed']);
+            assert.equal(current.route, 'literal');
+            assert.equal(current.envelope.hints.literalCoverage.status, 'complete');
+            assert.equal(current.envelope.results[0].literalEvidence.sourceAuthority, 'current_source_text');
+
+            const unindexed = 'src/unindexed.ts';
+            fs.writeFileSync(path.join(tempRoot, unindexed), sourceText);
+            changedFiles.add('src\\unindexed.ts');
+            const partial = (await search(query, literalFlags)).envelope;
+            assert.equal(partial.hints.literalCoverage.status, 'partial');
+            assert.equal(partial.hints.literalCoverage.inspectionStatus, 'partial');
+            assert.equal(partial.results.length, 1);
+            const restricted = (await search(`path:${sourceFile} ${query}`, literalFlags)).envelope;
+            assert.equal(restricted.hints.literalCoverage.status, 'complete');
+
+            fs.writeFileSync(sourcePath, sourceText);
+            changedFiles = new Set();
+        });
+
+        await t.test('a complete diagnostic miss falls through while a quoted miss stays literal', async () => {
+            const query = 'Authentication token is invalid';
+            const callsBefore = servedCollections.length;
+            const diagnostic = await search(query, literalFlags);
+            assert.notEqual(diagnostic.route, 'literal');
+            assert.ok(servedCollections.length > callsBefore);
+            assert.equal(diagnostic.envelope.results[0]?.target.file, sourceFile);
+            const callsAfter = servedCollections.length;
+
+            const explicit = await search(`"${query}"`, literalFlags);
+            assert.equal(explicit.route, 'literal');
+            assert.equal(explicit.envelope.hints.literalCoverage.status, 'complete');
+            assert.deepEqual(explicit.envelope.results, []);
+            assert.equal(servedCollections.length, callsAfter);
+        });
+
+        await t.test('hydrateExact false disables inline source on ordinary and exact registry routes', async () => {
+            const flags = { source_excerpts: true };
+            const ordinary = 'how is billing calculated for invoices';
+            const control = await search(ordinary, { flags });
+            assert.ok(control.envelope.results[0]?.sourceExcerpt, JSON.stringify(control));
+            const callsBefore = servedCollections.length;
+            const disabled = await search(ordinary, { flags, hydrateExact: false });
+            assert.ok(servedCollections.length > callsBefore);
+            assert.equal(disabled.envelope.results[0]?.target.symbolId, 'billing-symbol');
+            assert.equal(disabled.envelope.results[0]?.sourceExcerpt, undefined);
+            const callsAfter = servedCollections.length;
+            const exact = await search('calculateBilling', { flags, hydrateExact: false });
+            assert.equal(servedCollections.length, callsAfter);
+            assert.equal(exact.envelope.results[0]?.target.symbolId, 'billing-symbol');
+            assert.equal(exact.envelope.results[0]?.sourceExcerpt, undefined);
+            assert.equal(exact.envelope.hydratedExactSource, undefined);
+        });
     } finally {
         coordinator?.releaseContinuationOwnership();
         fs.rmSync(tempRoot, { recursive: true, force: true });

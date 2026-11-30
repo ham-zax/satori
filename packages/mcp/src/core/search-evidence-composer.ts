@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
 import { prepareInspectableSource } from "./inspectable-source.js";
 import { CURRENT_SOURCE_MAX_BYTES } from "./current-source-symbols.js";
@@ -65,8 +66,19 @@ export function selectVerifiedSymbolExcerpt(input: {
     // A recognizable multiline function header may end in a brace/colon.
     // If no such boundary is found, keep the whole declaration eligible.
     if (/\b(?:function|func|def|fn)\b|\w+\s*\(/.test(lines[0] ?? "")) {
+        let parenDepth = 0;
+        let seenOpenParen = false;
         for (let i = 0; i < Math.min(lines.length - 1, 30); i++) {
-            if (/(?:\)\s*(?:[^;{}]*\{|:)|^\s*[)}>]+\s*\{)\s*$/.test(lines[i]!)) {
+            const line = lines[i]!;
+            for (const char of line) {
+                if (char === "(") {
+                    seenOpenParen = true;
+                    parenDepth++;
+                } else if (char === ")" && parenDepth > 0) {
+                    parenDepth--;
+                }
+            }
+            if (seenOpenParen && parenDepth === 0 && /[{:]\s*$/.test(line)) {
                 bodyStart = i + 1;
                 break;
             }
@@ -100,6 +112,12 @@ export function selectVerifiedSymbolExcerpt(input: {
         if (bytes + extra > SEARCH_EXCERPT_MAX_BYTES) break;
         bytes += extra;
         last++;
+    }
+    while (first > bodyStart && last - first + 1 < SEARCH_EXCERPT_MAX_LINES) {
+        const extra = 1 + Buffer.byteLength(lines[first - 1]!);
+        if (bytes + extra > SEARCH_EXCERPT_MAX_BYTES) break;
+        bytes += extra;
+        first--;
     }
     return excerpt(first, last, lines.slice(first, last + 1).join("\n"));
 }
@@ -157,14 +175,14 @@ export async function prepareSearchSourceExcerpt(input: {
 /**
  * Apply after the ranked set/index and continuation are frozen. An excerpt
  * never displaces a locator or becomes part of the continuation checkpoint.
- * A5 hydration retains its established envelope and budget. Only suppress a
- * read of this same top symbol when its full verified body is present and
- * the query does not request relationship context.
+ * A5 hydration retains its established envelope and budget. A full top
+ * symbol can replace its follow-up read with graph navigation when ready.
  */
 export function attachSearchEvidence(input: {
     envelope: SearchGroupedResponseEnvelope;
     sourceExcerpt?: SearchSourceExcerpt;
     referenceSeeking: boolean;
+    referenceDirection?: "callers" | "callees" | "both";
     maxResponseBytes: number;
 }): SearchGroupedResponseEnvelope {
     const envelope = input.envelope;
@@ -180,12 +198,27 @@ export function attachSearchEvidence(input: {
         ? { ...envelope, results: [{ ...top, sourceExcerpt: excerpt }, ...envelope.results.slice(1)] }
         : { ...envelope };
     const action = candidate.recommendedNextAction;
-    if (!input.referenceSeeking && source.completeSymbolReturned && !source.truncated
-        && action?.tool === "read_file" && action.resultIndex === 0) {
-        delete candidate.recommendedNextAction;
+    if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
+        if (!input.referenceSeeking) {
+            delete candidate.recommendedNextAction;
+        } else if (top.navigation?.graph === "ready") {
+            candidate.recommendedNextAction = {
+                resultIndex: 0,
+                tool: "call_graph",
+                args: {
+                    path: path.resolve(envelope.codebaseRoot ?? envelope.path),
+                    symbolRef: {
+                        file: top.target.file,
+                        symbolId: top.target.symbolId,
+                        ...(top.target.span ? { span: top.target.span } : {}),
+                    },
+                    direction: input.referenceDirection ?? "both",
+                },
+                reason: "Top symbol source is already inline. Inspect its call graph for relationship evidence.",
+            };
+        }
     }
-    // Keep relationships and any secondary-owner action intact. If the full
-    // body is too expensive, retain the original response, including its action.
+    // Keep the original action and response when the excerpt exceeds the budget.
     return Buffer.byteLength(JSON.stringify(candidate), "utf8") <= input.maxResponseBytes
         ? candidate : envelope;
 }

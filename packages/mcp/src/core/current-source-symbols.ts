@@ -81,6 +81,7 @@ export interface ReadCurrentSourceEvidenceOptions {
     maxBytes?: number;
     signal?: AbortSignal;
     onBytesRead?: (bytes: number) => void;
+    validatePreparedAuthority?: () => Promise<boolean>;
 }
 
 export async function readCurrentSourceEvidence(
@@ -100,10 +101,14 @@ export async function readCurrentSourceEvidence(
     if (prepared.status !== "available") {
         return undefined;
     }
-    options?.onBytesRead?.(prepared.evidence.sourceByteLength);
     try {
-        const finalized = await prepared.finalizer.finalize();
-        if (finalized.status !== "available") return undefined;
+        options?.onBytesRead?.(prepared.evidence.sourceByteLength);
+        const validateAuthority = options?.validatePreparedAuthority;
+        let admitted = !validateAuthority;
+        const finalized = await prepared.finalizer.finalize(validateAuthority ? {
+            validatePreparedAuthority: async () => { admitted = await validateAuthority(); },
+        } : undefined);
+        if (!admitted || finalized.status !== "available") return undefined;
         return {
             canonicalRoot: prepared.evidence.canonicalRoot,
             relativeFile: prepared.evidence.relativeFile,
@@ -266,6 +271,7 @@ export async function validateCurrentSourceSymbolSpansWithEvidence(input: {
     codebaseRoot: string;
     symbols: SymbolRecord[];
     languageAnalyzer?: LanguageAnalysisPort;
+    validatePreparedAuthority?: () => Promise<boolean>;
 }): Promise<{ validations: CurrentSourceSymbolValidation[]; evidence?: CurrentSourceEvidence }> {
     if (input.symbols.length === 0) {
         return { validations: [] };
@@ -285,7 +291,9 @@ export async function validateCurrentSourceSymbolSpansWithEvidence(input: {
         return { validations: input.symbols.map((symbol) => unchangedValidation(symbol, "unavailable")) };
     }
 
-    const evidence = await readCurrentSourceEvidence(input.codebaseRoot, relativeFile);
+    const evidence = await readCurrentSourceEvidence(input.codebaseRoot, relativeFile, {
+        validatePreparedAuthority: input.validatePreparedAuthority,
+    });
     if (!evidence) {
         return { validations: input.symbols.map((symbol) => unchangedValidation(symbol, "unavailable")) };
     }

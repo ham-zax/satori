@@ -149,6 +149,7 @@ export type SearchExactFastPathHost = {
     ) => Promise<T>;
     loadRegistryManifest: (normalizedRootPath: string) => Promise<RegistryManifestState>;
     isPublishedSource: (symbol: SymbolRecord) => boolean;
+    validatePreparedAuthority?: () => Promise<boolean>;
     loadRegistryValidatedRelationshipNavigation: (input: {
         codebaseRoot: string;
         registryManifestHash?: string;
@@ -329,6 +330,7 @@ export async function runExactRegistryFastPath(
             () => validateCurrentSourceSymbolSpansWithEvidence({
                 codebaseRoot: input.effectiveRoot,
                 symbols: [exactRegistrySymbol],
+                validatePreparedAuthority: host.validatePreparedAuthority,
             }),
         );
         const [validation] = validationResult.validations;
@@ -437,12 +439,15 @@ export async function runExactRegistryFastPath(
         relationshipPassUsed = true;
     }
 
+    const readExactSource = (file: string) => readCurrentSourceEvidence(input.effectiveRoot, file, {
+        validatePreparedAuthority: host.validatePreparedAuthority,
+    });
     const exactMatches = await perfSpan('search.exact_source_preview', () => Promise.all(resultSymbols.map(async (symbol) => {
         const sourceEvidence = publicationOnlyStaleRead || !host.isPublishedSource(symbol)
             ? undefined
             : (symbol.symbolInstanceId === exactRegistrySymbol.symbolInstanceId
-                ? (currentSourceEvidence ??= await readCurrentSourceEvidence(input.effectiveRoot, symbol.file))
-                : await readCurrentSourceEvidence(input.effectiveRoot, symbol.file));
+                ? (currentSourceEvidence ??= await readExactSource(symbol.file))
+                : await readExactSource(symbol.file));
         const sourceContent = sourceEvidence
             ? sliceHashMatchedCurrentSourceSymbolContent(
                 sourceEvidence,

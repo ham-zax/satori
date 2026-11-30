@@ -61,3 +61,38 @@ test("search diagnostics and final delivery share one correlation receipt across
     }
     assert.equal(invocationJsonHeadroom(), 0);
 });
+
+test("nested CodeMode search receipts use the active sink and correlate to the script receipt", async t => {
+    const rows: Readonly<Record<string, unknown>>[] = [];
+    const stderr = t.mock.method(process.stderr, "write", () => true);
+    const response = await withInvocationTelemetry({
+        tool: "run_script", toolsCatalogSha256: "0123456789ab", indexSchemaVersion: "test-schema",
+        transportRequestId: "12345678-abcd-abcd-abcd-123456789abc", sessionId: "nested-session",
+        receiptSink: receipt => rows.push(receipt),
+    }, async () => {
+        emitSearchTelemetry({
+            event: "search_executed", tool_name: "search_codebase", profile: "offline",
+            query_length: 42, limit_requested: 1, results_before_filter: 1,
+            results_after_filter: 1, results_returned: 1, excluded_by_ignore: 0,
+            reranker_used: false, latency_ms: 3, error: "private error text",
+        });
+        return { content: [{ type: "text", text: "script output" }] };
+    });
+    assert.equal(stderr.mock.callCount(), 0);
+    assert.equal(rows.length, 2);
+    const [search, script] = rows;
+    assert.equal(script?.event, "tool_completed");
+    assert.equal(script?.tool_name, "run_script");
+    assert.equal(script?.request_id, (response._meta as Record<string, unknown>)["satori/request_id"]);
+    assert.equal(search?.event, "search_executed");
+    assert.equal(search?.tool_name, "search_codebase");
+    assert.match(String(search?.request_id), /^[\w-]{22}$/);
+    assert.notEqual(search?.request_id, script?.request_id);
+    assert.equal(search?.parent_request_id, script?.request_id);
+    assert.equal(search?.nested_in_tool, "run_script");
+    for (const key of ["tools_catalog_sha256", "index_schema_version", "transport_request_id", "session_id"]) {
+        assert.equal(search?.[key], script?.[key], key);
+    }
+    assert.equal(search?.query_length, 42);
+    assert.equal(search?.error, "TOOL_ERROR");
+});

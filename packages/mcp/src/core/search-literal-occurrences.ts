@@ -25,72 +25,100 @@ export type LiteralRequest = {
     phrases: string[];
     phrasesTruncated: boolean;
     kind: "quoted" | "diagnostic";
-    /** Original operator prefix with literal text masked, never reparse literal bytes as operators. */
+    /** Original operator tokens only. Literal bytes are never reparsed as operators. */
     operatorQuery?: string;
 };
 
+const LOCATOR_WORDS = new Set((
+    "where is are the a an this that message error warning diagnostic string text literal phrase "
+    + "emitted logged thrown raised printed defined found located returned from in find locate show "
+    + "search for me code file source"
+).split(" "));
+
 /**
- * Detection uses the original query, not the normalized semantic planner.
- * Only explicit quotation or a conservative diagnostic shape opens the lane.
- * Quoted operator values are scope, not literal requests. Escapes inside a
- * quoted phrase remain literal bytes; this is not a regexp or JS parser.
+ * Inspect the original query for standalone quotations, explicit locator
+ * phrases, or pasted diagnostics. Single quotes and backticks preserve their
+ * contents verbatim. Double quotes decode only escaped quotes and backslashes.
  */
 export function resolveLiteralRequest(query: string, prefixBlockChars: number): LiteralRequest | undefined {
-    // Keep ordinary language out of this route. Never infer literal intent
-    // from word count or an isolated word such as "error" in a question.
     if (query.length > 16_384) return undefined;
-    const quoted: string[] = [];
-    const literalRanges: Array<{start: number; end: number}> = [];
-    let withoutLeadingOperators = query;
-    const leading = /^\s*(?:(?:lang|path|-path|must|exclude):(?:"(?:\\[\s\S]|[^"\\])*"|[^\s]+)\s+)*/.exec(query)?.[0] ?? "";
-    if (leading.length <= prefixBlockChars) withoutLeadingOperators = query.slice(leading.length);
-    const diagnostic = withoutLeadingOperators.trim();
+    const operatorToken = /(?:lang|path|-path|must|exclude):(?:"(?:\\[\s\S]|[^"\\])+"|(?:\\[\s\S]|[^"\s\\])+)(?=\s|$)/y;
+    const readOperator = (start: number): string | undefined => {
+        if (start >= prefixBlockChars || (start > 0 && !/\s/.test(query[start - 1]!))) return undefined;
+        operatorToken.lastIndex = start;
+        const token = operatorToken.exec(query)?.[0];
+        return token && start + token.length <= prefixBlockChars ? token : undefined;
+    };
+    const operators: string[] = [];
+    let start = 0;
+    for (; start < query.length;) {
+        if (/\s/.test(query[start]!)) { start++; continue; }
+        const operator = readOperator(start);
+        if (!operator) break;
+        operators.push(operator);
+        start += operator.length;
+    }
+    const diagnostic = query.slice(start).trim();
     const question = /^(?:where|how|why|what|which|who|when|find|show|explain|search|locate|does|do|is|can|could|should)\b/i;
     // A pasted diagnostic may itself contain quotes; its entire text wins.
     const diagnosticShape = !question.test(diagnostic) && !diagnostic.endsWith("?") && (
         /^(?:[A-Za-z]*Error|[A-Za-z]*Exception|error|fatal|panic):\s*\S/.test(diagnostic)
         || /^\[?E_[A-Z0-9_]+\]?(?:\s|:)\s*\S/.test(diagnostic)
-        || /^[A-Z][^\r\n?]{2,240}\b(?:is|are|was|were|has|have)\s+(?:incomplete|invalid|missing|unavailable|not found|not supported|not configured|drifted|failed|corrupt)(?:[.!])?$/.test(diagnostic)
+        || /^[A-Z][^\r\n?]{2,240}\b(?:(?:is|are|was|were|has|have)\s+(?:incomplete|invalid|missing|unavailable|not found|not supported|not configured|drifted|failed|corrupt)|(?:does not|do not|cannot|must not|failed to|unable to)\s+[a-z]{2,24}\b[^\r\n?]{0,120}|unavailable\s+(?:during|for|while|in)\b[^\r\n?]{0,120})(?:[.!])?$/.test(diagnostic)
     );
-    // When an outer quote is present, its inner bytes, not the delimiters,
-    // define the literal. Do not classify a quoted operator value as text.
     if (diagnosticShape) {
-        return Buffer.byteLength(diagnostic) <= MAX_PHRASE_BYTES && Buffer.from(diagnostic, "utf8").toString("utf8") === diagnostic
-            ? { kind: "diagnostic", phrases: [diagnostic], phrasesTruncated: false, operatorQuery: leading.length <= prefixBlockChars ? leading : "" }
-            : { kind: "diagnostic", phrases: [], phrasesTruncated: true, operatorQuery: leading.length <= prefixBlockChars ? leading : "" };
+        const fits = Buffer.byteLength(diagnostic) <= MAX_PHRASE_BYTES
+            && Buffer.from(diagnostic, "utf8").toString("utf8") === diagnostic;
+        return {
+            kind: "diagnostic", phrases: fits ? [diagnostic] : [],
+            phrasesTruncated: !fits, operatorQuery: operators.join(" "),
+        };
     }
-    for (let i = 0; i < query.length; i++) {
+
+    const quoted: Array<{ start: number; end: number; quote: string; content: string }> = [];
+    const maskedRanges: Array<{ start: number; end: number }> = [];
+    for (let i = start; i < query.length; i++) {
+        const operator = readOperator(i);
+        if (operator) {
+            operators.push(operator);
+            maskedRanges.push({ start: i, end: i + operator.length });
+            i += operator.length - 1;
+            continue;
+        }
         const quote = query[i];
-        if (quote !== '"' && quote !== "'" && quote !== String.fromCharCode(96)) continue;
-        const previous = i === 0 ? "" : query[i - 1]!;
-        // Apostrophes in words and escaped delimiters are not quotations.
-        if (previous && /[\w\\]/.test(previous)) continue;
+        if (quote !== '"' && quote !== "'" && quote !== "`") continue;
+        // Apostrophes in words and escaped opening delimiters are not quotations.
+        if (i > 0 && /[\w\\]/.test(query[i - 1]!)) continue;
         let end = i + 1;
-        for (; end < query.length; end++) {
-            if (query[end] === "\\") { end++; continue; }
-            if (query[end] === quote) break;
+        for (; end < query.length && query[end] !== quote; end++) {
+            if (quote === '"' && query[end] === "\\" && /["\\]/.test(query[end + 1] ?? "")) end++;
         }
         if (end >= query.length) continue;
-        const isOperatorValue = i < prefixBlockChars
-            && /(?:^|\s)(?:lang|path|-path|must|exclude):$/.test(query.slice(0, i));
-        const content = query.slice(i + 1, end);
-        if (!isOperatorValue && content.length > 0) {
-            quoted.push(content);
-            literalRanges.push({start: i, end: end + 1});
-        }
+        if (end === i + 1) { i = end; continue; }
+        const raw = query.slice(i + 1, end);
+        const span = { start: i, end: end + 1, quote, content: quote === '"' ? raw.replace(/\\(["\\])/g, "$1") : raw };
+        quoted.push(span);
+        maskedRanges.push(span);
         i = end;
     }
     if (quoted.length === 0) return undefined;
-    const unique = [...new Set(quoted)];
+    const proseParts: string[] = [];
+    for (const range of maskedRanges) {
+        proseParts.push(query.slice(start, range.start));
+        start = range.end;
+    }
+    proseParts.push(query.slice(start));
+    const prose = proseParts.join(" ").trim();
+    if (prose && (
+        !quoted.every(span => span.quote === '"')
+        || !quoted.some(({ content }) => content.length >= 8 && /[\s:/=\[\]]/.test(content))
+        || !prose.toLowerCase().split(/\s+/).every(word => LOCATOR_WORDS.has(word.replace(/[?.,:]+$/, "")))
+    )) return undefined;
+
+    const unique = [...new Set(quoted.map(span => span.content))];
     const phrases = unique.filter(value => Buffer.byteLength(value) <= MAX_PHRASE_BYTES
         && Buffer.from(value, "utf8").toString("utf8") === value).slice(0, MAX_PHRASES);
-    let operatorQuery = query.slice(0, prefixBlockChars);
-    for (const {start, end} of literalRanges) {
-        if (start >= operatorQuery.length) continue;
-        const boundedEnd = Math.min(end, operatorQuery.length);
-        operatorQuery = operatorQuery.slice(0, start) + " ".repeat(boundedEnd - start) + operatorQuery.slice(boundedEnd);
-    }
-    return { kind: "quoted", phrases, phrasesTruncated: phrases.length !== unique.length, operatorQuery };
+    return { kind: "quoted", phrases, phrasesTruncated: phrases.length !== unique.length, operatorQuery: operators.join(" ") };
 }
 
 export type LiteralOccurrence = {
@@ -172,6 +200,7 @@ export async function findSearchLiteralOccurrences(input: {
     const maxPositions = Math.min(LITERAL_SCAN_MAX_POSITIONS, input.budget?.positions ?? LITERAL_SCAN_MAX_POSITIONS);
     const occurrences: LiteralOccurrence[] = [];
     const stamps = new Map<string, FileStamp>();
+    const matchedByFile = new Map<string, number>();
     let inspectedFiles = 0, bytesBudgeted = 0, matchedOccurrences = 0, positions = 0, unverifiedFilterOccurrences = 0;
     let cappedByFiles = false, cappedByBytes = false, cappedByOccurrences = false;
     for (let i = 0; i < files.length; i++) {
@@ -182,6 +211,7 @@ export async function findSearchLiteralOccurrences(input: {
         const file = files[i]!;
         if (!input.isPublishedSource(file)) continue;
         let source: Awaited<ReturnType<typeof readAuthorizedPublishedSource>>;
+        let fileText: string;
         try {
             const requestedPath = path.resolve(input.root, file.path);
             if (input.workspacePolicy.authorizePath(requestedPath).canonicalPath !== requestedPath) continue;
@@ -196,7 +226,7 @@ export async function findSearchLiteralOccurrences(input: {
                 },
             });
             if (source.relativePath !== file.path) continue;
-            decoder.decode(source.bytes);
+            fileText = decoder.decode(source.bytes);
         } catch (error) {
             input.signal?.throwIfAborted();
             if (error instanceof AuthorizedSourceReadError && error.code === "FILE_TOO_LARGE") cappedByBytes = true;
@@ -208,6 +238,7 @@ export async function findSearchLiteralOccurrences(input: {
         let fileHash: string | undefined;
         let returnedForFile = false;
         let fileComplete = true;
+        let filterDecision: { accepted: boolean | undefined } | undefined;
         for (;;) {
             let first: typeof cursors[number] | undefined;
             for (const cursor of cursors) {
@@ -224,6 +255,15 @@ export async function findSearchLiteralOccurrences(input: {
             for (const cursor of cursors) {
                 if (cursor.start === startByte) cursor.start = bytes.indexOf(cursor.bytes, startByte + 1);
             }
+            filterDecision ??= { accepted: input.accepts(file.path, fileText, false) };
+            if (filterDecision.accepted === false) break;
+            if (filterDecision.accepted === undefined) {
+                unverifiedFilterOccurrences++;
+                continue;
+            }
+            matchedOccurrences++;
+            matchedByFile.set(file.path, (matchedByFile.get(file.path) ?? 0) + 1);
+            if (occurrences.length >= input.limit || (input.groupByFile && returnedForFile)) continue;
             while (traversed < startByte) {
                 if (isLineBreak(bytes, traversed)) { line++; lineStart = traversed + 1; }
                 traversed++;
@@ -237,11 +277,6 @@ export async function findSearchLiteralOccurrences(input: {
                 && bytes[contextEnd] !== 10 && bytes[contextEnd] !== 13) contextEnd++;
             const contextTruncated = contextEnd - lineStart > MAX_CONTEXT_BYTES;
             const preview = contextTruncated ? matchedText : bytes.toString("utf8", lineStart, contextEnd);
-            const accepted = input.accepts(file.path, preview, contextTruncated);
-            if (accepted === undefined) unverifiedFilterOccurrences++;
-            if (!accepted) continue;
-            matchedOccurrences++;
-            if (occurrences.length >= input.limit || (input.groupByFile && returnedForFile)) continue;
             fileHash ??= createHash("sha256").update(bytes).digest("hex");
             occurrences.push({
                 file: file.path, language: file.language,
@@ -280,6 +315,9 @@ export async function findSearchLiteralOccurrences(input: {
                 }
             } finally { await current.handle.close(); }
         } catch { input.signal?.throwIfAborted(); invalidated.add(file); }
+    }
+    for (const file of invalidated) {
+        matchedOccurrences -= matchedByFile.get(file) ?? 0;
     }
     const invalidatedFiles = invalidated.size;
     const retained = occurrences.filter(hit => !invalidated.has(hit.file));

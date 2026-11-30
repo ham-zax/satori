@@ -1,7 +1,7 @@
 export type SearchFlags = {
-    /** Display-only verified top-result source; experimental, off until qualified. */
+    /** Display-only verified top-result source excerpt on clean Publication hits. On by default. */
     source_excerpts?: boolean;
-    /** Scoped exact occurrence retrieval, opt-in pending promotion. */
+    /** Scoped exact occurrence retrieval for explicit quoted strings and diagnostics. On by default. */
     literal_occurrences?: boolean;
     /** Use generation-bound source vocabulary when the caller does not supply alt_terms. */
     repo_vocab?: boolean;
@@ -61,8 +61,8 @@ export type SearchFlags = {
 
 /** All flags with their compile-time defaults, before env or explicit overrides. */
 export const DEFAULT_SEARCH_FLAGS: Required<SearchFlags> = {
-    source_excerpts: false,
-    literal_occurrences: false,
+    source_excerpts: true,
+    literal_occurrences: true,
     repo_vocab: false,
     compound_join: true,
     path_demotion: true,

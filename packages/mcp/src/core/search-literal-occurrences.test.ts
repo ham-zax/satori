@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { SymbolRegistry } from "@satori-code/core";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { parseSearchOperators } from "./search-query-planning.js";
 import { resolveLiteralRequest, findSearchLiteralOccurrences, type LiteralRequest } from "./search-literal-occurrences.js";
@@ -43,9 +44,11 @@ function fixture(t: { after(fn: () => void): void }) {
 test("explicit quoted and high-signal diagnostic requests preserve the original bytes", () => {
     assert.deepEqual(request(diagnostic), {kind: "diagnostic", phrases: [diagnostic], phrasesTruncated: false, operatorQuery: ""});
     for (const quote of ['"', "'", String.fromCharCode(96)]) {
+        assert.equal(request(quote + "  a\t  b\r\nc  " + quote)?.kind, "quoted");
         assert.deepEqual(request(quote + "  a\t  b\r\nc  " + quote)?.phrases, ["  a\t  b\r\nc  "]);
     }
     const scoped = request('path:"src folder" "' + diagnostic + '"')!;
+    assert.equal(scoped.kind, "quoted");
     assert.deepEqual(scoped.phrases, [diagnostic]);
     assert.deepEqual(parseSearchOperators(scoped.operatorQuery!).path, ["src folder"]);
     const literalOperator = request("path:src 'some path:elsewhere must:literal text'")!;
@@ -145,6 +148,11 @@ test("a returned file changed during later scan is removed, with honest coverage
         return true;
     }});
     assert.deepEqual(result.occurrences.map(hit=>hit.file),["b.ts"]);
+    assert.equal(result.coverage.matchedOccurrences, 1);
+    assert.equal(result.coverage.returnedOccurrences, 1);
+    assert.equal(result.coverage.omittedOccurrences, 0);
+    assert.equal(result.coverage.resultsTruncated, false);
+    assert.equal(result.coverage.inspectionStatus, "partial");
     assert.equal(result.coverage.invalidatedFiles,1);
     assert.equal(result.coverage.status,"partial");
 });
@@ -176,4 +184,108 @@ test("file grouping and response trimming preserve exact occurrence evidence and
         assert.equal(small.hints?.literalCoverage?.returnedOccurrences,small.results.length);
         assert.equal(small.hints?.literalCoverage?.omittedOccurrences,3-small.results.length);
     }
+});
+
+test("conceptual questions keep their quoted terms in ordinary search", () => {
+    for (const query of [
+        "How does `runExactRegistryFastPath` handle dirty files?",
+        "where does `handleSearchCode` validate `workspacePolicy`",
+        'how does "rate limiting" work in the broker?',
+        'where does "handleSearchCode" handle retries',
+        "where is 'retry' handled",
+        'where is "sync"',
+    ]) {
+        assert.equal(request(query), undefined, query);
+    }
+    const locator = request('where is the message "Managed Satori runtime package identity is incomplete" emitted');
+    assert.equal(locator?.kind, "quoted");
+    const scopedLocator = request('where is "Error: path:hidden file" emitted -path:test lang:ts')!;
+    const operators = parseSearchOperators(scopedLocator.operatorQuery!);
+    assert.deepEqual(operators.path, []);
+    assert.deepEqual(operators.excludePath, ["test"]);
+    assert.deepEqual(operators.lang, ["typescript"]);
+});
+
+test("double quotes decode only escaped quotes and backslashes, while single quotes and backticks are raw", () => {
+    assert.deepEqual(request(String.raw`"say \"hi\""`)?.phrases, ['say "hi"']);
+    assert.deepEqual(request(String.raw`"a\\b"`)?.phrases, [String.raw`a\b`]);
+    assert.deepEqual(request(String.raw`"\n\t\d"`)?.phrases, [String.raw`\n\t\d`]);
+    assert.equal(request('"" "foo"'), undefined);
+    assert.equal(request("Canonical JSON does not accept non-finite numbers")?.kind, "diagnostic");
+    assert.equal(request("Terminal broker unavailable during wait")?.kind, "diagnostic");
+    for (const quote of ["'", "`"]) {
+        assert.deepEqual(request(quote + "C:\\dir\\" + quote)?.phrases, ["C:\\dir\\"]);
+    }
+});
+
+test("content filters run once per matching file and inspect lines beyond the preview", async t => {
+    const f = fixture(t);
+    f.publish("a.ts", "required\n" + diagnostic + "\n" + diagnostic);
+    f.publish("b.ts", diagnostic + "\nrequired forbidden");
+    f.publish("c.ts", diagnostic + " ".repeat(5000) + "required");
+    f.publish("d.ts", "required");
+    f.publish("e.ts", diagnostic);
+    const literalRequest = request('must:required exclude:forbidden "' + diagnostic + '"')!;
+    const operators = parseSearchOperators(literalRequest.operatorQuery!);
+    const filtered: string[] = [];
+    const result = await f.scan({
+        request: literalRequest,
+        accepts: (file, content, truncated) => {
+            filtered.push(file);
+            if (truncated) return undefined;
+            return operators.must.every(token => [file, content].some(field => field.includes(token)))
+                && !operators.exclude.some(token => [file, content].some(field => field.includes(token)));
+        },
+    });
+    assert.deepEqual(filtered, ["a.ts", "b.ts", "c.ts", "e.ts"]);
+    assert.deepEqual(result.occurrences.map(hit => hit.file), ["a.ts", "a.ts", "c.ts"]);
+    assert.equal(result.occurrences[2]?.literalEvidence.contextTruncated, true);
+    assert.equal(result.coverage.unverifiedFilterOccurrences, 0);
+    assert.equal(result.coverage.matchedOccurrences, 3);
+    assert.equal(result.coverage.status, "complete");
+});
+
+test("grouped literal responses attach enclosing published symbol only for hash-matched files", async t => {
+    const f = fixture(t);
+    const cleanBody = "export function emitClean() {\n    throw new Error(\"" + diagnostic + "\");\n}\n";
+    const dirtyBody = "export function emitDirty() {\n    throw new Error(\"" + diagnostic + "\");\n}\n";
+    const cleanRec = f.publish("clean.ts", cleanBody);
+    const dirtyRec = f.publish("dirty.ts", dirtyBody);
+    fs.writeFileSync(path.join(f.root, "dirty.ts"), "// shifted\n" + dirtyBody);
+    const registry = {
+        symbolsByFile: new Map([
+            ["clean.ts", [{
+                symbolInstanceId: "sym-clean", symbolKey: "clean", language: "typescript",
+                kind: "function", name: "emitClean", qualifiedName: "emitClean",
+                label: "function emitClean()", file: "clean.ts", parentQualifiedNamePath: [],
+                span: { startLine: 1, endLine: 3 }, fileHash: cleanRec.hash, extractorVersion: "1",
+            }]],
+            ["dirty.ts", [{
+                symbolInstanceId: "sym-dirty", symbolKey: "dirty", language: "typescript",
+                kind: "function", name: "emitDirty", qualifiedName: "emitDirty",
+                label: "function emitDirty()", file: "dirty.ts", parentQualifiedNamePath: [],
+                span: { startLine: 1, endLine: 3 }, fileHash: dirtyRec.hash, extractorVersion: "1",
+            }]],
+        ]),
+    } as unknown as SymbolRegistry;
+    const scan = await f.scan();
+    const response = buildLiteralSearchResponse({
+        scan, registry, codebaseRoot: f.root, absolutePath: f.root, query: '"' + diagnostic + '"',
+        scope: "runtime", groupBy: "symbol", limit: 10, resultMode: "grouped", debugMode: "none",
+        freshnessDecision: { mode: "skipped_recent", checkedAt: "2026-11-30", thresholdMs: 100 },
+        freshnessSummary: { syncMode: "skipped_recent", lastSyncAt: null, changedFileCount: 0,
+            gitDirtyFilesConsidered: true, changedFilesBoostApplied: false, changedFilesBoostSkippedForLargeChangeSet: false },
+        warnings: [], includeResultIndex: false, maxResponseBytes: 48 * 1024,
+    });
+    assert.equal(response.resultMode, "grouped");
+    const cleanHit = response.results.find(r => r.target.file === "clean.ts")!;
+    const dirtyHit = response.results.find(r => r.target.file === "dirty.ts")!;
+    assert.equal(cleanHit.target.symbolId, "sym-clean");
+    assert.deepEqual(cleanHit.target.span, { startLine: 1, endLine: 3 });
+    assert.deepEqual(cleanHit.evidenceSpan, { startLine: 2, endLine: 2 });
+    assert.equal(cleanHit.displayLabel, "function emitClean()");
+    assert.equal(cleanHit.symbolKind, "function");
+    assert.equal(dirtyHit.target.symbolId, undefined);
+    assert.deepEqual(dirtyHit.target.span, { startLine: 3, endLine: 3 });
+    assert.equal(dirtyHit.displayLabel, "dirty.ts:3 (literal occurrence)");
 });

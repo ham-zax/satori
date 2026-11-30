@@ -9,6 +9,7 @@ import { resolveBehaviorSearchTerms } from './search-behavior-aliases.js';
 import { allowsRepositoryVocabulary, buildRepositoryVocabularyFilter, resolveRepositorySearchTerms } from './search-repository-vocabulary.js';
 import {
     COLLECTION_LIMIT_MESSAGE,
+    getLanguageIdFromFilename,
     type PublicationLease,
     type PublicationRef,
     JsonNavigationStore,
@@ -1608,9 +1609,6 @@ export class SearchRequestCoordinator {
                         ? warnedEnvelope
                         : boundEnvelope;
                 };
-                // Only explicit literal treatment enters this branch. Ordinary
-                // conceptual/identifier searches keep the original warm-up,
-                // retrieval, scoring and continuation paths unchanged.
                 if (literalRequest) {
                     const literalOperators = this.searchQuerySupport.parseSearchOperators(literalRequest.operatorQuery ?? "");
                     const registryState = navigationAuthority === "valid"
@@ -1618,10 +1616,12 @@ export class SearchRequestCoordinator {
                         : undefined;
                     const registry = registryState?.status === "ok" ? registryState.registry : undefined;
                     const ignores = registry ? this.searchQuerySupport.buildActiveIgnoreMatcher(effectiveRoot) : undefined;
-                    const files = registry && selectSearchPublicationFiles({
-                        files: registry.manifest.files,
+                    const literalScope = {
                         scope: input.scope, parsedOperators: literalOperators, requestedSubdirectory,
-                        matchesPath: (file, patterns) => this.searchQuerySupport.pathMatchesAnyPattern(file, patterns),
+                        matchesPath: (file: string, patterns: string[]) => this.searchQuerySupport.pathMatchesAnyPattern(file, patterns),
+                    };
+                    const files = registry && selectSearchPublicationFiles({
+                        ...literalScope, files: registry.manifest.files,
                     }).filter(file => !ignores?.(file.path));
                     const publishedHashes = files ? this.preparedRead.getPublicationSourceHashes?.(lease) : null;
                     const scan = workspacePolicy && files && publishedHashes !== null
@@ -1635,39 +1635,57 @@ export class SearchRequestCoordinator {
                             isPublishedSource: file => publishedHashes
                                 ? publishedHashes.get(file.path) === file.hash
                                 : this.preparedRead.isPublishedSource?.(lease, file.path, file.hash) === true,
-                            accepts: (file, content, contextTruncated) => {
-                                if (contextTruncated && (literalOperators.must.length > 0 || literalOperators.exclude.length > 0)) return undefined;
-                                return literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
-                                    && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]));
-                            },
+                            accepts: (file, content) =>
+                                literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
+                                && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content])),
                             signal,
                         }))
                         : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,
                             workspacePolicy ? "publication_manifest_unavailable" : "workspace_authority_unavailable") };
-                    if (staleWhileSync || partialIndexSearchWarnings.length > 0) {
+                    const unscannedDirtyFile = initialDirtyFilesNotFreshened && publishedHashes
+                        && [...initialObservedChangedFilesState.files].some(relativePath => {
+                            const file = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
+                            return !publishedHashes.has(file) && !ignores?.(file)
+                                && selectSearchPublicationFiles({
+                                    ...literalScope, files: [{ path: file, language: getLanguageIdFromFilename(file) }],
+                                }).length > 0;
+                        });
+                    const partialIndexOnlyWarnings = partialIndexSearchWarnings.filter(
+                        warning => warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT,
+                    );
+                    if (staleWhileSync || partialIndexOnlyWarnings.length > 0 || unscannedDirtyFile) {
                         scan.coverage = { ...scan.coverage, status: "partial", inspectionStatus: "partial" };
                     }
-                    const envelope = buildLiteralSearchResponse({
-                        codebaseRoot: effectiveRoot, absolutePath, query: input.query,
-                        scope: input.scope, groupBy: input.groupBy, limit: input.limit, resultMode: input.resultMode,
-                        debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,
-                        warnings: [...partialIndexSearchWarnings, ...buildFreshnessWarningCodes(freshnessDecision),
-                            ...(initialDirtyFilesNotFreshened ? [WARNING_CODES.SEARCH_DIRTY_WORKTREE_NOT_SYNCED] : [])],
-                        scan, includeResultIndex: input.includeResultIndex === true,
-                        maxResponseBytes: input.resultMode === "raw" && debugMode !== "full"
-                            ? 32768 - invocationJsonHeadroom() : responseByteLimit,
-                    });
-                    searchDiagnostics.routeKind = "literal";
-                    searchDiagnostics.retrievalMode = "lexical";
-                    searchDiagnostics.resultsBeforeFilter = scan.coverage.matchedOccurrences;
-                    searchDiagnostics.resultsAfterFilter = envelope.results.length;
-                    searchDiagnostics.candidatesWithCurrentSourceEvidence = envelope.results.length;
-                    signal?.throwIfAborted();
-                    return {
-                        content: [{ type: "text", text: this.hints.stringifyToolJson(envelope) }],
-                        ...(envelope.status === "not_ready" ? { isError: true } : {}),
-                        meta: { searchDiagnostics },
-                    };
+                    const diagnosticMiss = literalRequest.kind === "diagnostic" && scan.occurrences.length === 0
+                        && scan.coverage.inspectionStatus === "complete" && !scan.coverage.unavailableReason;
+                    if (!diagnosticMiss) {
+                        const envelope = buildLiteralSearchResponse({
+                            codebaseRoot: effectiveRoot, absolutePath, query: input.query,
+                            scope: input.scope, groupBy: input.groupBy, limit: input.limit, resultMode: input.resultMode,
+                            debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,
+                            warnings: [...partialIndexSearchWarnings, ...buildFreshnessWarningCodes(freshnessDecision),
+                                ...(initialDirtyFilesNotFreshened ? [WARNING_CODES.SEARCH_DIRTY_WORKTREE_NOT_SYNCED] : [])],
+                            scan, registry, includeResultIndex: input.includeResultIndex === true,
+                            maxResponseBytes: input.resultMode === "raw" && debugMode !== "full"
+                                ? 32768 - invocationJsonHeadroom() : responseByteLimit,
+                        });
+                        searchDiagnostics.routeKind = "literal";
+                        searchDiagnostics.retrievalMode = "lexical";
+                        searchDiagnostics.resultsBeforeFilter = scan.coverage.matchedOccurrences;
+                        searchDiagnostics.resultsAfterFilter = envelope.results.length;
+                        searchDiagnostics.candidatesWithCurrentSourceEvidence = envelope.results.length;
+                        if (envelope.status !== "not_ready") {
+                            await this.readiness.touchWatchedCodebaseBestEffort(effectiveRoot);
+                            signal?.throwIfAborted();
+                            this.preparedRead.seedPreparedRead(preparedReadState, preservePreparedProofAge);
+                        }
+                        signal?.throwIfAborted();
+                        return {
+                            content: [{ type: "text", text: this.hints.stringifyToolJson(envelope) }],
+                            ...(envelope.status === "not_ready" ? { isError: true } : {}),
+                            meta: { searchDiagnostics },
+                        };
+                    }
                 }
                 const exactFastPath = await runExactRegistryFastPath({
                     absolutePath,
@@ -1714,6 +1732,7 @@ export class SearchRequestCoordinator {
                         readinessDebug.operations,
                     ),
                     isPublishedSource: (symbol) => this.preparedRead.isPublishedSource?.(lease, symbol.file, symbol.fileHash) === true,
+                    validatePreparedAuthority: () => this.preparedRead.isPublicationLeaseAdmitted(lease),
                     loadRegistryValidatedRelationshipNavigation: (exactInput) => this.readiness.loadRegistryValidatedRelationshipNavigation({
                         ...exactInput,
                         preparedRead: preparedReadState,
@@ -1771,6 +1790,7 @@ export class SearchRequestCoordinator {
                                     envelope: exactEnvelope,
                                     sourceExcerpt: exactFastPath.sourceExcerpt,
                                     referenceSeeking: queryPlan.referenceSeeking,
+                                    referenceDirection: queryPlan.referenceDirection,
                                     maxResponseBytes: responseByteLimit,
                                 });
                             }
@@ -2275,7 +2295,7 @@ export class SearchRequestCoordinator {
                 if (barrierChanged) {
                     return undefined;
                 }
-                const sourceExcerpt = sourceExcerpts && !staleWhileSync
+                const sourceExcerpt = sourceExcerpts && input.hydrateExact !== false && !staleWhileSync
                     && navigationAuthority === "valid" && finalized.kind === "ok"
                     && envelope.resultMode === "grouped" && envelope.status === "ok"
                     ? await perfSpan("search.source_excerpt", () => prepareSearchSourceExcerpt({
@@ -2302,6 +2322,7 @@ export class SearchRequestCoordinator {
                                 envelope,
                                 sourceExcerpt,
                                 referenceSeeking: queryPlan.referenceSeeking || answerFocus === "references",
+                                referenceDirection: queryPlan.referenceDirection,
                                 maxResponseBytes: responseByteLimit,
                             });
                         }

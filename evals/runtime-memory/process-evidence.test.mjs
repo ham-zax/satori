@@ -126,31 +126,48 @@ test('a process that exits mid-sample is omitted cleanly without failing the sam
   assert.deepEqual(sample.processes, []);
 });
 
-test('ESRCH during memory read can precede the zombie state; retry confirms retirement', (t) => {
+test('ESRCH during memory read can precede the zombie state; bounded backoff confirms retirement with evidence', (t) => {
   const f = fixture(t);
+  const delays = [];
+  const ledger = new LinuxProcessLedger({
+    procRoot: f.root,
+    load: () => [0, 0, 0],
+    sleepMs: (ms) => delays.push(ms),
+  });
   const dir = f.process(100);
-  f.ledger.addRoot(100, 'lateon');
+  ledger.addRoot(100, 'lateon');
   const read = fs.readFileSync;
   let attempts = 0;
   t.mock.method(fs, 'readFileSync', (file, ...args) => {
     if (file === path.join(dir, 'smaps_rollup')) {
       attempts += 1;
-      if (attempts === 2) f.process(100, { state: 'Z' });
+      if (attempts === 3) f.process(100, { state: 'Z' });
       throw Object.assign(new Error('process mm detached'), { code: 'ESRCH' });
     }
     return read(file, ...args);
   });
-  const sample = f.ledger.capture('qualification');
-  assert.equal(attempts, 2);
+  const sample = ledger.capture('qualification');
+  assert.equal(attempts, 3);
+  assert.deepEqual(delays, [2, 5]);
   assert.equal(sample.complete, true);
   assert.deepEqual(sample.errors, []);
   assert.deepEqual(sample.processes, []);
+  assert.deepEqual(sample.retiredDuringSample, [{
+    pid: 100, startTime: '1234', bootId: 'test-boot',
+    role: 'lateon', reason: 'zombie', attempts: 3, code: 'ESRCH',
+  }]);
 });
 
-test('ESRCH retry never hides a still-live process with unreadable memory', (t) => {
+test('ESRCH bounded retries never hide a still-live process with unreadable memory', (t) => {
   const f = fixture(t);
+  const delays = [];
+  const ledger = new LinuxProcessLedger({
+    procRoot: f.root,
+    load: () => [0, 0, 0],
+    sleepMs: (ms) => delays.push(ms),
+  });
   const dir = f.process(100);
-  f.ledger.addRoot(100, 'engine');
+  ledger.addRoot(100, 'engine');
   const read = fs.readFileSync;
   let attempts = 0;
   t.mock.method(fs, 'readFileSync', (file, ...args) => {
@@ -160,10 +177,44 @@ test('ESRCH retry never hides a still-live process with unreadable memory', (t) 
     }
     return read(file, ...args);
   });
-  const sample = f.ledger.capture('qualification');
-  assert.equal(attempts, 2);
+  const sample = ledger.capture('qualification');
+  assert.equal(attempts, 5);
+  assert.deepEqual(delays, [2, 5, 10, 20]);
   assert.equal(sample.complete, false);
   assert.deepEqual(sample.errors, [{ pid: 100, counter: 'memory', code: 'ESRCH' }]);
+  assert.equal(sample.retiredDuringSample, undefined);
+});
+
+test('ENOENT on exe during Linux exit_mm precedes zombie state; bounded backoff confirms retirement', (t) => {
+  const f = fixture(t);
+  const delays = [];
+  const ledger = new LinuxProcessLedger({
+    procRoot: f.root,
+    load: () => [0, 0, 0],
+    sleepMs: (ms) => delays.push(ms),
+  });
+  const dir = f.process(100);
+  ledger.addRoot(100, 'other');
+  const readlink = fs.readlinkSync;
+  let attempts = 0;
+  t.mock.method(fs, 'readlinkSync', (file, ...args) => {
+    if (file === path.join(dir, 'exe')) {
+      attempts += 1;
+      if (attempts === 2) f.process(100, { state: 'Z' });
+      throw Object.assign(new Error('exe detached during exit_mm'), { code: 'ENOENT' });
+    }
+    return readlink(file, ...args);
+  });
+  const sample = ledger.capture('bootstrap');
+  assert.equal(attempts, 2);
+  assert.deepEqual(delays, [2]);
+  assert.equal(sample.complete, true);
+  assert.deepEqual(sample.errors, []);
+  assert.deepEqual(sample.processes, []);
+  assert.deepEqual(sample.retiredDuringSample, [{
+    pid: 100, startTime: '1234', bootId: 'test-boot',
+    role: 'other', reason: 'zombie', attempts: 2, code: 'ENOENT',
+  }]);
 });
 
 test('a declared root must match the expected boot and start identities', (t) => {

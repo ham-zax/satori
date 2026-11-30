@@ -1,4 +1,5 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
+import { hasFaithfulUtf8, selectVerifiedSymbolExcerpt } from "./search-evidence-composer.js";
 import { perfSpan, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
 import {
     SEARCH_CHANGED_FIRST_MAX_CHANGED_FILES,
@@ -87,6 +88,7 @@ export type SearchExactFastPathInput = {
     disclosureLimit: number;
     includeResultIndex: boolean;
     hydrateExact?: boolean;
+    sourceExcerpts?: boolean;
     debugMode: "none" | "summary" | "ranking" | "freshness" | "full";
     rankingMode: "default" | "auto_changed_first";
     semanticQuery: string;
@@ -121,6 +123,7 @@ type SearchExactFastPathHandled = {
     exactRegistryFallbackForTrackedLexical: boolean;
     finalized: FinalizedSearchResults;
     hydratedExactSource?: ReturnType<typeof buildHydratedExactSource>;
+    sourceExcerpt?: ReturnType<typeof selectVerifiedSymbolExcerpt>;
     resultsBeforeFilter: number;
     resultsAfterFilter: number;
 };
@@ -450,6 +453,8 @@ export async function runExactRegistryFastPath(
         return {
             symbol,
             sourceContent,
+            ...(input.sourceExcerpts && sourceEvidence && hasFaithfulUtf8(sourceEvidence.sourceBytes)
+                ? { faithfulSource: true } : {}),
             preview: sourceContent === undefined
                 ? ""
                 : buildSearchGroupPreview(symbol.label, sourceContent, input.previewMaxBytes),
@@ -666,6 +671,21 @@ export async function runExactRegistryFastPath(
         };
     }
 
+    // Reuse the existing hash-matched preview observation; no additional
+    // source read for exact-registry results. Select only the disclosed top
+    // owner, including when A5 is ineligible or the initial page has a cursor.
+    const top = finalized.envelope.resultMode === "grouped" && finalized.envelope.status === "ok"
+        ? finalized.envelope.results[0] : undefined;
+    const topMatch = input.sourceExcerpts && input.hydrateExact !== false && top && !publicationOnlyStaleRead
+        ? exactMatches.find(match => match.symbol.file === top.target.file
+            && match.symbol.symbolInstanceId === top.target.symbolId && match.faithfulSource)
+        : undefined;
+    const sourceExcerpt = topMatch?.sourceContent === undefined ? undefined : selectVerifiedSymbolExcerpt({
+        symbol: topMatch.symbol,
+        sourceContent: topMatch.sourceContent,
+        terms: input.queryPlan.lexicalTerms.map(term => term.value),
+        evidenceSpan: top?.evidenceSpan,
+    });
     return {
         kind: "handled",
         exactRegistryDebug,
@@ -674,6 +694,7 @@ export async function runExactRegistryFastPath(
         exactRegistryFallbackForTrackedLexical: true,
         finalized,
         ...(hydratedExactSource ? { hydratedExactSource } : {}),
+        ...(sourceExcerpt ? { sourceExcerpt } : {}),
         resultsBeforeFilter: exactRegistryMatch.debug.inspectedSymbolCount,
         resultsAfterFilter: resultSymbols.length,
     };

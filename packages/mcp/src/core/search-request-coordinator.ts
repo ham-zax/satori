@@ -114,6 +114,7 @@ import {
 } from "./entrypoint-owner-evidence.js";
 import { runExactRegistryFastPath } from "./search-exact-fast-path.js";
 import { attachHydratedExactSource } from "./search-exact-registry-hit.js";
+import { attachSearchEvidence, prepareSearchSourceExcerpt } from "./search-evidence-composer.js";
 import {
     finalizeSearchResults,
     type FinalizedSearchResultSet,
@@ -1453,6 +1454,7 @@ export class SearchRequestCoordinator {
                     },
                     navigationStatus,
                 };
+                const sourceExcerpts = resolveSearchFlags(input.flags).source_excerpts === true;
                 const responseByteLimit = (debugMode === "full"
                     ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
                     : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom();
@@ -1607,6 +1609,7 @@ export class SearchRequestCoordinator {
                     disclosureLimit: retrievalPolicy.disclosureResultLimit,
                     includeResultIndex: input.includeResultIndex === true,
                     ...(input.hydrateExact !== undefined ? { hydrateExact: input.hydrateExact } : {}),
+                    sourceExcerpts,
                     debugMode,
                     rankingMode: input.rankingMode,
                     semanticQuery,
@@ -1691,6 +1694,14 @@ export class SearchRequestCoordinator {
                                 groupedEnvelope, resultSet, false, "retrieval_order",
                             ));
                             exactEnvelope = attachHydratedExactSource(indexedEnvelope, exactFastPath.hydratedExactSource, responseByteLimit);
+                            if (sourceExcerpts) {
+                                exactEnvelope = attachSearchEvidence({
+                                    envelope: exactEnvelope,
+                                    sourceExcerpt: exactFastPath.sourceExcerpt,
+                                    referenceSeeking: queryPlan.referenceSeeking,
+                                    maxResponseBytes: responseByteLimit,
+                                });
+                            }
                         }
                         return {
                             content: [{ type: "text", text: measureResponsePhase('search.exact_serialize', () => this.hints.stringifyToolJson(exactEnvelope)) }],
@@ -2192,6 +2203,19 @@ export class SearchRequestCoordinator {
                 if (barrierChanged) {
                     return undefined;
                 }
+                const sourceExcerpt = sourceExcerpts && !staleWhileSync
+                    && navigationAuthority === "valid" && finalized.kind === "ok"
+                    && envelope.resultMode === "grouped" && envelope.status === "ok"
+                    ? await perfSpan("search.source_excerpt", () => prepareSearchSourceExcerpt({
+                        root: effectiveRoot,
+                        result: envelope.resultMode === "grouped" ? envelope.results[0] : undefined,
+                        registry: searchSymbolRegistry,
+                        terms: [...queryPlan.quotedLiteralPhrases, ...queryPlan.lexicalTerms.map(term => term.value)],
+                        isPublishedSource: symbol => this.preparedRead.isPublishedSource?.(lease, symbol.file, symbol.fileHash) === true,
+                        validatePreparedAuthority: () => this.preparedRead.isPublicationLeaseAdmitted(lease),
+                        signal,
+                    }))
+                    : undefined;
                 signal?.throwIfAborted();
                 await this.readiness.touchWatchedCodebaseBestEffort(effectiveRoot);
                 signal?.throwIfAborted();
@@ -2201,6 +2225,14 @@ export class SearchRequestCoordinator {
                         envelope = attachSearchResultSet(
                             envelope, finalized.resultSet, searchDiagnostics.rerankerUsed, execution.orderAuthority,
                         );
+                        if (sourceExcerpt) {
+                            envelope = attachSearchEvidence({
+                                envelope,
+                                sourceExcerpt,
+                                referenceSeeking: queryPlan.referenceSeeking || answerFocus === "references",
+                                maxResponseBytes: responseByteLimit,
+                            });
+                        }
                     }
                     return {
                         content: [{ type: "text", text: this.hints.stringifyToolJson(envelope) }],

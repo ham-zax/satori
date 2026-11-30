@@ -3,7 +3,7 @@ import { StdioServerTransport } from "@modelcontextprotocol/server/stdio";
 import type { Readable, Writable } from "node:stream";
 import fs from "node:fs";
 import { createHash } from "node:crypto";
-import { withInvocationTelemetry } from "../telemetry/invocation.js";
+import { withInvocationTelemetry, type InvocationReceiptSink } from "../telemetry/invocation.js";
 import os from "node:os";
 import path from "node:path";
 import { withSourceMeasurementOperation } from "@satori-code/core";
@@ -287,6 +287,7 @@ export class SharedRuntimeHost {
     private shutdownStarted = false;
     private shutdownPromise: Promise<void> | null = null;
     private readonly activityListeners = new Set<() => void>();
+    readonly invocationReceiptSink?: InvocationReceiptSink;
 
     constructor(
         readonly config: ContextMcpConfig,
@@ -296,8 +297,10 @@ export class SharedRuntimeHost {
             sourceObservation: SourceObservationDriver;
             onExecutionPlanSelected?: (plan: LateOnExecutionPlanObservation) => void;
             lateOnExecutionPlan?: import("./lateon-execution-plan.js").LateOnExecutionPlan;
+            invocationReceiptSink?: InvocationReceiptSink;
         },
     ) {
+        this.invocationReceiptSink = native?.invocationReceiptSink;
         this.capabilities = new CapabilityResolver(config);
         this.readFileMaxLines = Math.max(1, config.readFileMaxLines ?? 1000);
         this.readFileMaxBytes = Math.max(1, config.readFileMaxBytes ?? 8 * 1024 * 1024);
@@ -847,11 +850,12 @@ export class McpSession {
             const { name, arguments: args } = request.params;
             const { toolContext } = this.resources;
             return await withInvocationTelemetry({
-                tool: name,
+                tool: Object.hasOwn(toolRegistry, name) ? name : "unknown_tool",
                 toolsCatalogSha256: advertisedCatalogHash ??= catalogHash(getMcpToolList(toolContext)),
                 indexSchemaVersion: toolContext.runtimeFingerprint?.schemaVersion,
                 transportRequestId: request.params._meta?.["webharness/call-id"],
                 sessionId: this.server.transport?.sessionId,
+                receiptSink: this.host.invocationReceiptSink,
             }, async () => {
                 const tool = isDirectMcpToolEnabled(name, toolContext) ? resolveMcpTool(name, toolContext) : undefined;
                 if (!tool) return this.unknownTool(name);

@@ -1,0 +1,159 @@
+# Cross-Model Agent-First MCP Ergonomics & Lookup Plan, 30 November 2026
+
+Status: Revised (30 November 2026 — native-runtime measurement complete; performance follow-ups deferred; four-stream ergonomics work remains proposed)
+Prototype baseline: `264f8f09`; integration control must include the qualified navigation-snapshot milestone and final runtime receipts in [native-runtime-memory-2026-11-29.md](native-runtime-memory-2026-11-29.md).
+Synthesis inputs: 48-hour and all-time multi-client WebHarness telemetry (`telemetry.jsonl`), live MCP reproductions on `264f8f09`, prior ergonomics evidence ([agent-first-mcp-ergonomics-plan-2026-11-23.md](agent-first-mcp-ergonomics-plan-2026-11-23.md), [mcp-ergonomics-a5-default-on-2026-11-25.md](mcp-ergonomics-a5-default-on-2026-11-25.md), [satori-codemode-plan-2026-11-27.md](satori-codemode-plan-2026-11-27.md), [native-runtime-memory-2026-11-29.md](native-runtime-memory-2026-11-29.md)), read-only `gpt-6-astra` reviews (`ac5f1dafa896`, `4adb6a0a776b`), and Satori-specialist architecture review of prototype worktree `88bac4d34f93`.
+
+---
+
+## 1. Executive Thesis & Ownership Boundary
+
+Satori's evidence-integrity machinery (atomic Publications, hash/span validation, workspace authorization, dirty-source honesty, and replay-safe continuations) is stronger than its day-to-day workflow ergonomics. The objective is **not** to make agents call Satori more often, nor to let WebHarness-specific routing quirks dictate Satori's architecture. The objective is to **help autonomous coding agents reach correct, verified, actionable code evidence with fewer calls, lower latency, and lower context consumption** across Claude, OpenAI (Codex/ChatGPT), Gemini, and budget/open models—while keeping all 12 tools (including `call_graph`, `find_references`, `trace_path`, `detect_changes`, and `architecture_overview`) intact.
+
+| Satori owns | Agent harness owns |
+|---|---|
+| Finding unfamiliar code and implementation owners | Reading already-known files directly |
+| Exact source-occurrence discovery (explicitly literal / diagnostic) | Arbitrary shell and filesystem operations |
+| Publication-backed source evidence | Tool routing and cross-server scheduling |
+| Caller, dependency, and impact analysis | Model-specific tool-schema adaptation |
+| Search relevance and freshness guarantees | Transport reliability and output visibility |
+
+---
+
+## 2. Verified Ground-Truth Evidence
+
+### Live Multi-Client Telemetry (`telemetry.jsonl`, observed 30 November 2026)
+
+* **Outer call mix:** `default` (OpenAI Codex / ChatGPT): `3,923`–`3,936`; `gemini`: `1,229`–`1,234`.
+* **Satori tool distribution (all-time in window):** `default:search_codebase` `44`, `gemini:search_codebase` `18`, `default:read_file` `17`, `gemini:list_codebases` `8`, `default:file_outline` `6`, `default:list_codebases` `2`, `default:manage_index` `1`. Zero live calls to `continue_search`, `call_graph`, `find_references`, `trace_path`, `detect_changes`, `architecture_overview`, or `run_script` during a window dominated by release and memory maintenance on known paths.
+* **Denominator caveat:** Native `dev/read` (`1,593`), `dev/exec` (`1,644`), `dev/bash` (`484`), and `dev/search` (`416`) on `satori` include git operations, tests, edits, and reads of already-known paths—all legitimate native-tool territory. Headline call share is not a valid product metric.
+* **Immediate next call within 2 minutes of `satori/search_codebase`:** `default -> dev/read` (`21`), `default -> dev/bash` (`9`), `default -> dev/exec` (`8`), `default -> dev/search` (`6`), `default -> satori/search_codebase` (`3`), `default -> dev/edit` (`3`), `default -> satori/read_file` (`2`), `default -> dev/wait` (`2`), `gemini -> dev/read` (`1`), `gemini -> dev/exec` (`1`). Over half of follow-ups immediately read the file through Dev rather than following `read_file(open_symbol)`.
+* **Latency:** Pre-native rollout (29 Nov, `n=40`): `13.9 s` p50 / `21.7 s` p90 / `23.3 s` max (batch durations included). Post-native rollout (30 Nov, `n=3`): `433 ms` warm, `4.67 s` cold/sync.
+
+### Live & Component Reproductions on `264f8f09`
+
+* **Literal error-string miss:** Querying `search_codebase` on `/home/hamza/repo/satori` with both unquoted `Managed Satori runtime package identity is incomplete` and quoted `"Managed Satori runtime package identity is incomplete"` returned 8 results and **missed** `packages/cli/src/runtime-upgrade.ts:224,241`, even though `readInstalledMcpLauncher` in that exact file is indexed and returns full 61-line `hydratedExactSource` on an identifier query.
+* **Signature-only preview on top semantic hit:** Querying `"continue_search expectedOffset continuation handle replay check"` ranked `continueOwned` (`packages/mcp/src/core/search-request-coordinator.ts:2295-2334`) at `#1`, but returned only a 5-line signature preview (0 body lines), sliced `#2` mid-word (`"alid search result-set checkpoint replay"`), stripped indentation, and spent ~6.4 KB on envelope metadata while rationing actual code to ~200 bytes.
+* **Live advertised catalog (`packages/mcp/src/tools/registry.ts`):** `23,066` serialized UTF-8 bytes across 12 tools (`search_codebase`: `4,652 B` / 15 top-level params; `call_graph`: `3,071 B` / 6 params; `find_references`: `2,624 B` / 7 params; `read_file`: `2,369 B` / 8 params; `file_outline`: `2,349 B` / 9 params; `continue_search`: `1,080 B` / 3 params; `run_script`: `493 B` / 1 param).
+
+---
+
+## 3. Structural Problems Ranked by Cross-Model Impact
+
+1. **"Exact" is an overloaded ranking signal, not a reliable literal-search contract.**
+   * **Evidence:** `packages/mcp/src/core/search-lexical-scoring.ts:191` sets the same `exactLexicalMatch` boolean for both a complete quoted phrase and individual whole-word hits. `packages/mcp/src/core/search-query-support.ts:790,971` scans at most `128` files / `2 MiB`, sorts by `exactLexicalMatch`, content evidence, and earliest line (not phrase completeness), and keeps `16` candidates. Component probes confirmed a partial-word hit (`cli-command.ts`) outranks the exact phrase (`runtime-upgrade.ts`), and unquoted error text disables the tracked supplement completely.
+   * **Why patches fail:** Raising the 128-file cap only shifts the failure to larger repositories; boosting phrase weight cannot recover a file excluded before ranking.
+2. **Source delivery is coupled to retrieval route rather than source authority.**
+   * **Evidence:** `A5` (`hydrateExact`) requires one unique exact-registry hit, no relationship expansion, clean source, and no continuation (`packages/mcp/src/core/search-exact-fast-path.ts:457`, `search-exact-registry-hit.ts:98`). Every ordinary semantic/hybrid hit falls back to `buildSearchGroupPreview` (`search-response-helpers.ts:895`), which returns 5 whitespace-collapsed lines (often only a signature).
+   * **Why patches fail:** Raising preview lines from 5 to 7 still breaks on long signatures and does not select query-relevant body lines. Relevance uncertainty and source-byte authority are independent.
+3. **Runtime validation erased the machine-readable schema on `read_file(open_symbol)`.**
+   * **Evidence:** `packages/mcp/src/core/symbol-context-public-contract.ts:174` uses `z.unknown()` with custom post-parse validation, causing live `tools/list` to advertise `contractVersion`, `symbolId`, `symbolLabel`, `context`, and `continuation` as `{}`. Meanwhile `search_codebase` mixes everyday task arguments with operator tuning (`reservation_policy`, arbitrary `flags`, `debugCandidateLimit`) and splits `limit` (frozen total) from `disclosureLimit` (visible page).
+   * **Cross-model constraint:** Claude benefits from clear descriptions and examples alongside JSON Schema; OpenAI strict function calling prefers typed, closed objects; Gemini has schema-complexity ceilings. A small, shallow, typed common path verified on each host adapter helps every family without overfitting.
+4. **Relationship capabilities exist, but the default discovery flow does not surface their payoff at the decision point.**
+   * **Evidence:** `search-response-helpers.ts:518` defaults `recommendedNextAction` to `read_file`. `call_graph` accepts `{file, symbolLabel}`, yet its description leads with requiring a graph-ready search result.
+   * **Why patches fail:** Prompting models to "use `call_graph` more" measures compliance rather than utility, while deleting relationship tools before measuring demand on impact/caller tasks would discard irreplaceable capabilities.
+5. **Repository-wide freshness warnings leave the agent to guess the scope of distrust.**
+   * **Evidence:** `SOURCE_CHANGES_PENDING` (`search-response-helpers.ts:135`) fires at repository scope even when an agent edited one unrelated file, despite `exact-reference-search.ts:252` already distinguishing `current_source_text` vs. `published_source_text`.
+   * **Why patches fail:** Hiding the warning breaks honesty; repeating it pushes agents to re-read clean files via Dev. Responses need separate, explicit statements for returned source bytes, symbol identity, relationship edges, and retrieval coverage.
+6. **Cheap evidence operations still pay heavy provider-readiness and scheduling costs.**
+   * **Evidence:** `packages/mcp/src/tools/provider-context.ts:81` (`resolveVectorBackedToolContext`) routes symbol reads and graph tools through `vector_only`, and search resolves provider context before the exact-registry fast path. The final registered runtime matrix measures x64 ranked wake at `2338/2958 ms` (one/three roots) against `2000 ms`, and ARM64 at `4198/7146 ms`. Despite serialized single-session reranking, the combined native-runtime treatment improves three-client request p95 by 82.7% on x64 and 80.0% on ARM64; preserve those gains ([native-runtime-memory-2026-11-29.md](native-runtime-memory-2026-11-29.md)).
+7. **Evaluation coverage lags behind product default decisions.**
+   * **Evidence:** `A5` was gated on one model (`deepseek-v4.1-flash-free`), one repo, and scripted Call 1; `CodeMode`'s `67.6%` token reduction came from synthetic replay of preselected facts. Unscripted multi-model selection across Claude, Codex/ChatGPT, Gemini, and budget models is not yet part of promotion gates.
+
+---
+
+## 4. Feedback Loop Policy: Passive Trajectory Telemetry Over In-Loop Self-Reports
+
+**Decision:** Do **not** ask coding agents to log 2–3 lines of friction after Satori calls during normal sessions.
+
+* **Why in-loop self-reporting fails:** It adds recurring attention and token overhead to every turn, only fires when the agent *already chose* Satori (missing the larger population that skipped Satori for `rg`), and produces plausible post-hoc rationalizations rather than reliable causal data.
+* **Lightweight passive alternative:** Extend harness and Satori telemetry (`packages/mcp/src/telemetry/search.ts` + gateway trajectory logs) to correlate:
+  * `request_id`, host/model identity (when available), schema version, dispatch/completion/visibility timestamps, nested-call IDs, and host truncation.
+  * Returned targets/spans, source-authority class, continuation state, `recommendedNextAction`, and byte split (`source` vs. `metadata`).
+  * Subsequent-call transitions within the same session—classified accurately:
+    * `search_codebase -> dev/read` on a returned target = discovery followed by needed source (flag as duplication/distrust only when complete source was already hydrated).
+    * `search_codebase -> rg/dev_search` finding a target **absent** from Satori results = high-confidence retrieval failure.
+    * Schema validation errors and immediate retries = schema-ergonomics defect.
+    * Calls dispatched before the previous result became visible = parallel dispatch, not ignored output.
+    * Ambiguous transitions remain explicitly labelled `unknown`.
+* **Targeted post-task audit (optional):** Only after a flagged anomalous session, ask one specific question with the exact tool output attached, treating the answer as a reproduction lead—never inside the active coding loop.
+
+---
+
+## 5. Five System-Level Bets
+
+1. **Scoped source-occurrence retrieval contract (Bet 1 — revised):** Separate explicitly requested literal lookups (quoted phrases and high-signal diagnostic strings) from ordinary conceptual semantic queries. **Do not** run multi-thousand-file source scans on every 3+ word English query (all 45 queries in Satori's frozen qualification workload have ≥3 words, and scanning up to 4,096 files / 48 MiB per ordinary semantic query risks hundreds of milliseconds of latency regression on repos like TruffleHog with 3,454 files / 15.7 MiB). Reuse authorized published/current-source reading and hashing machinery with exact inner-byte fidelity. Either expose a truly executable, query/scope/source-hash-guarded continuation cursor for literal recovery, or report partial coverage honestly without emitting an unexecutable `resumeFrom` field. If broader exact recall is later needed, evaluate publication-bound text postings rather than repeated filesystem scans.
+2. **Route-independent evidence composition & stop-when-sufficient actions (Bet 2 — revised):** Introduce one post-ranking evidence composer that covers both ordinary grouped hits and exact-registry hits when A5 cannot hydrate, budgeting response bytes across faithful indented excerpts, actionable freshness/coverage state, and remaining locators. Measure source I/O and context-size impact independently before making excerpts default-on. When complete verified evidence for the requested decision is already inline, **allow the agent to stop**—recommend `call_graph` or `call_context` only when relationship evidence is actually requested or useful, rather than automatically nudging another `read_file(call_context)` call after every complete symbol.
+3. **Typed, shallow schemas & cross-layer correlation (Bet 3 — revised):** Replace `z.unknown()` (`{}`) in `open_symbol` with explicit closed typed schemas while preserving server-side validation diagnostics; demote experimental controls (`reservation_policy`, arbitrary `flags`, `debugCandidateLimit`) from the everyday advertised profile; add a single opaque continuation cursor alongside legacy `{handle, expectedOffset}`; fix `call_graph`'s description so `{file, symbolLabel}` callers do not think a prerequisite search is mandatory. For passive telemetry, establish a real cross-layer correlation contract: propagate the generated `request_id` (or accept a caller/transport request ID) through response metadata so harness trajectories can join it live, and record an actual fingerprint/hash of the advertised MCP tool catalog (`tools_catalog_sha256`) separately from the runtime index schema version (`runtimeFingerprint.schemaVersion`).
+4. **Capability-specific readiness without regressing semantic warm-up (Bet 4 — revised):** Keep lazy initialization strictly for genuinely cheap operations (source reads, exact-symbol lookups, explicit literal lookups, relationship reads) so they never initialize or block behind embedding/reranking bootstrap, while guaranteeing cold/warm result equivalence. **Preserve `reranker.warmUp()` overlap for ordinary semantic searches** (do not delete warm-up overlap that hides cold LateOn ONNX startup behind readiness and retrieval—first ranked wake is currently `2,958 ms` against the `2,000 ms` target). Qualify readiness/scheduling changes independently against the measured native runtime and snapshot custody; the 24-trial measurement is complete but the original absolute performance gates remain unmet and deferred.
+5. **Unscripted cross-model outcome promotion (Bet 5):** Extend `evals/agent-discovery/ergonomics-scorer.mjs` and telemetry to compare native-only, current hybrid, and treatment hybrid with **unscripted Call 1** across Claude, GPT/Codex, Gemini, and one budget/open model over three repositories (known paths, unknown ownership, literals, relationships, dirty edits, cold wake). Promote changes only on per-family task outcomes, never on raw Satori call share.
+
+---
+
+## 6. Simplification & Consolidation List (What to Fold vs. Keep)
+
+**Simplify / fold / demote:**
+1. Demote experimental search knobs (`reservation_policy`, arbitrary `flags`, `debugCandidateLimit`) out of the everyday advertised profile.
+2. Consolidate `A5` attachment, ordinary previews, and symbol excerpts behind one evidence-budget owner while preserving distinct source-authority labels.
+3. Demote non-actionable infrastructure metadata (`servedCollection`, `rankedSetDigest`, repeated `indexedAt`, verbose `structuralAnalysis`) to debug mode.
+4. Repair `{}` (`z.unknown()`) on `open_symbol`, unify internal target resolution across reads/references/graphs, and evaluate a single opaque continuation cursor.
+5. Keep all 5 relationship tools (`call_graph`, `find_references`, `trace_path`, `detect_changes`, `architecture_overview`) intact while sharing underlying evidence and composition primitives.
+
+**Preserve unconditionally (durable truth):**
+* Atomic Publication acquisition and `PreparedPublicationReadSession` lease custody, source-hash and span validation, workspace authorization, honest partial coverage, bounded traversal, continuation replay checks, and explicit cancellation/drain ownership.
+
+---
+
+## 7. Four-Stream Independently Qualified Integration Plan
+
+Do **not** integrate all streams as one monolithic change. Split prototype worktree `88bac4d34f93` into four independently qualified PRs/streams:
+
+### Stream 1 — Contract Ergonomics & Live Telemetry Correlation
+* **Scope:** Typed closed `open_symbol` public schema, demoted experimental search knobs, single opaque continuation `cursor` (preserving legacy `{handle, expectedOffset}`), `call_graph` description fix, hardened transition classifier (`ergonomics-scorer.mjs`), and real end-to-end passive telemetry correlation (propagated `request_id` + advertised MCP tool-catalog hash separate from runtime index `schemaVersion`).
+* **Exit gates:**
+  * Full `tools/list` stays `<= 24,576 B` with zero `{}` properties under `open_symbol`.
+  * **≥95% first-attempt schema validity** on changed contracts in every tested model family (Claude, GPT/Codex, Gemini, budget/open).
+  * One demonstrated live end-to-end joined trajectory witness (not synthetic-only scorer tests).
+  * Zero regressions in publication authority, authorization, span validation, or continuation replay.
+
+### Stream 2 — Route-Independent Evidence Delivery & Stop-When-Sufficient Actions
+* **Scope:** Unified `composeSearchEvidence` covering both grouped semantic hits and exact-registry hits when A5 cannot hydrate (preserving A5 without duplication), plus decision-aware `recommendedNextAction` that surfaces `call_graph` when relationships are requested and **allows the agent to stop** when complete symbol source is already sufficient (no automatic `call_context` nudge on non-relationship lookups).
+* **Exit gates:**
+  * Independent before/after measurement of source I/O overhead, response byte split, and context consumption.
+  * On eligible discovery tasks: **≥1 fewer call** to sufficient evidence and **≥20% median reduction in time to verified evidence**, with zero drop in strict correctness and **≤5%** total input-token regression per family.
+  * Caller/impact tasks demonstrate measurable source-backed relationship value; maintenance tasks remain free to use native reads.
+  * Host truncation preserves required evidence and recovery handles.
+
+### Stream 3 — Scoped Literal Retrieval (No Tax on Conceptual Search)
+* **Scope:** Reliable exact-literal lookup for explicitly quoted literals (preserving exact inner bytes/whitespace) and explicitly recognized diagnostic-string queries—**never** invoking multi-thousand-file source scans on ordinary 3+ word conceptual semantic queries. Honest partial coverage reporting, with a literal continuation mechanism exposed **only** when publicly executable, query/scope-bound, and source-hash-guarded against file drift. Evaluate publication-bound text postings only if measured latency requires broader exact recall.
+* **Exit gates:**
+  * Both quoted and diagnostic error-string reproductions rank the emitting source #1 with full-phrase priority over partial-word distractors.
+  * Zero filesystem-scan latency regression across the frozen 45-query qualification workload (including 3,454-file TruffleHog).
+  * Cold and warm literal paths produce identical results, coverage, warnings, and dirty-source targets.
+
+### Stream 4 — Capability-Specific Readiness & Scheduling Isolation (Post-Memory Qualification)
+* **Scope:** Non-blocking `vector_only` readiness and cheap-first preflight for exact-symbol and explicit literal lookups while **preserving `reranker.warmUp()` overlap for ordinary semantic searches**, coordinated with the integrated `navigation/snapshot` lifecycle. The native-runtime measurement is complete; use its same-host control and qualify this stream independently after Streams 1–3. Do not fold in deferred runtime redesign.
+* **Exit gates:**
+  * Cheap source, exact-symbol, and explicit literal operations initialize zero embedding/reranking resources and never block behind an in-flight embedding bootstrap.
+  * Ordinary semantic searches retain `reranker.warmUp()` overlap. No warm p50 or ranked-wake regression against a matched contemporary control on either host and scenario (historical x64 warm/wake: one root 584/2338 ms, three roots 526/2958 ms; ARM64 1639/4198 and 1843/7146 ms). Retain original deferred absolute runtime gates; historical medians are context, not a replacement control.
+  * Mixed multi-client bursts meet a preregistered latency bound without starving cheap lookups; paired runs confirm exact cold/warm parity and Phase/Stream 2 cross-model gains hold on held-out hybrid tasks.
+
+---
+
+## 8. Prototype Audit Status (`88bac4d34f93`) & Remaining Fixes Before Splitting
+
+Prototype worktree `/home/hamza/.local/state/claive/88bac4d34f93/worktree` (`HEAD 264f8f09`) implemented an initial combined pass and closed Astra's H1/H2/M1–M4 component findings (`190` focused MCP tests + `37` eval tests passing), but **must not be merged as-is**. Before splitting into Streams 1–4, fix these five verified gaps caught by the Satori-specialist review:
+
+1. **Remove broad 3-word literal scanning on ordinary semantic searches** (`search-literal-occurrences.ts:52`, `search-execution.ts:804`): gate literal scanning to quoted literals and explicit diagnostic patterns so the 45-query conceptual workload pays zero repository-scan tax.
+2. **Do not expose unexecutable `resumeFrom` in `literalCoverage`** (`search-literal-occurrences.ts:35,113`): either wire an executable, query/scope/source-hash-validated continuation path or omit `resumeFrom` and report honest partial coverage (`status: "partial"`, `resultsTruncated`, `omittedOccurrences`).
+3. **Restore `this.reranker?.warmUp?.()` overlap for ordinary semantic searches** (`search-request-coordinator.ts`): keep `warmUp()` skipped only on `cheapPreflightOnly` / exact-symbol / literal paths.
+4. **Stop auto-nudging `read_file(call_context)` after complete symbol delivery** (`search-response-helpers.ts:575`): recommend `call_graph` only when relationship-seeking (and graph-ready), and omit or neutralize unnecessary follow-up prompts when complete source already answers the lookup.
+5. **Fix cross-layer telemetry correlation** (`search_codebase.ts:438`, `telemetry/search.ts`): propagate `request_id` (or accept a caller-supplied correlation ID) in response metadata and log an actual advertised MCP tool-catalog hash separately from `runtimeFingerprint.schemaVersion`.
+
+---
+
+## 9. Limits & Operational Guardrails
+
+* Live multi-model unscripted trials have not been run yet; cross-model effects above are testable hypotheses gated by Streams 1–4.
+* Run one heavy benchmark/qualification job at a time on the workstation to avoid CPU/memory interference.
+* Never promote a change merely because it increases Satori's share of total tool calls.

@@ -95,7 +95,7 @@ function contextFor(probe: PublicationPathProbe, cwd: string): SessionStartHookO
         return {
             hookSpecificOutput: {
                 hookEventName: "SessionStart",
-                additionalContext: `[satori] ${safeRoot} is indexed by Satori. When ownership, behavior location, or callers are not yet known, call search_codebase with path=${JSON.stringify(safeRoot)}; use native tools for known paths and literals. The satori skill has the full workflow.`,
+                additionalContext: `[satori] ${safeRoot} is indexed by Satori. For unfamiliar behavior, ownership, or quoted exact literals/diagnostics, call search_codebase with path=${JSON.stringify(safeRoot)} (returns verified top-owner excerpts); use file_outline/call_graph for structure and callers, and native tools for edits or already-known file slices. The satori skill has the full workflow.`,
             },
         };
     }

@@ -55,6 +55,16 @@ test('generated ListTools payload returns the twelve tools', () => {
     assert.deepEqual(names, ['manage_index', 'search_codebase', 'architecture_overview', 'continue_search', 'call_graph', 'trace_path', 'find_references', 'detect_changes', 'file_outline', 'read_file', 'list_codebases', 'run_script']);
 });
 
+test('the tool catalog advertises read-only hints only for audited lookups', () => {
+    const advertised = getMcpToolList(buildContext());
+    assert.deepEqual(
+        advertised.filter((tool) => tool.annotations?.readOnlyHint === true).map((tool) => tool.name),
+        ['file_outline', 'list_codebases'],
+    );
+    assert.equal(advertised.find((tool) => tool.name === 'search_codebase')?.annotations, undefined);
+    assert.equal(advertised.find((tool) => tool.name === 'read_file')?.annotations, undefined);
+});
+
 test('find_references description exposes observational and completeness semantics', () => {
     const tools = getMcpToolList(buildContext());
     const references = tools.find((tool) => tool.name === 'find_references');
@@ -77,6 +87,9 @@ test('search_codebase description exposes current retrieval and remediation guid
     assert.match(searchTool!.description, /must:/);
     assert.match(searchTool!.description, /debugMode=summary\|ranking\|freshness\|full/i);
     assert.match(searchTool!.description, /hints/i);
+    assert.match(searchTool!.description, /sourceExcerpt/);
+    assert.match(searchTool!.description, /stop without calling read_file/i);
+    assert.match(searchTool!.description, /exact substring lookup/i);
 });
 
 // F-AC-01: MCP tool description must calibrate CALLS as capability-gated, conservative, bounded, and advisory.

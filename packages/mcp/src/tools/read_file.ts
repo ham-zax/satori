@@ -633,7 +633,7 @@ function resolveIndexingBlockForFile(absolutePath: string, ctx: ToolContext, bou
 export const readFileTool: McpTool = {
     name: "read_file",
     description: () =>
-        "Read exact source within a current Satori Publication (prefer canonical read_file requests from search_codebase). open_symbol / symbol_context returns bounded symbol source with continuation-aware excerpts and relationships. Explicit start_line/end_line reads return the exact requested source range; presentation=\"full\" returns raw multiline source. Restricted to published files plus searchable, non-ignored git-changed/untracked files.",
+        "Read exact source within a current Satori Publication. Skip if search_codebase already returned complete inline source; otherwise prefer its recommendedNextAction. open_symbol / symbol_context returns bounded symbol source with continuation-aware excerpts and relationships. Explicit start_line/end_line reads return the exact requested source range; presentation=\"full\" returns raw multiline source. Restricted to published or searchable git-changed files.",
     inputSchemaZod: () => readFileInputSchema,
     advertisedInputSchemaZod: () => z.strictObject({
         ...readFileInputSchema.shape,

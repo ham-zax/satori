@@ -1,6 +1,6 @@
 ---
 name: satori
-description: "Satori MCP workflow for repository code intelligence: finding where unfamiliar behavior lives, tracing ownership and callers, reviewing change impact, and handling index readiness (create, sync, reindex, cancel). Use when a task needs Satori search, navigation, or index lifecycle decisions beyond a known path or literal."
+description: "Satori MCP workflow for repository code intelligence: finding where unfamiliar behavior lives, quoted exact literal/diagnostic lookups, tracing ownership and callers, reviewing change impact, and handling index readiness (create, sync, reindex, cancel). Use for repository search, structure, navigation, or index lifecycle decisions."
 ---
 
 <!-- satori-managed-skill: installed by satori-cli; edits are replaced on reinstall -->
@@ -12,24 +12,29 @@ This skill adds the working procedure for multi-step investigations.
 
 ## When to use native tools instead
 
-Use the host's own file read, grep, or edit tools when the path, literal, or
-symbol is already known, or the change is small and local. Use Satori when
-ownership, behavior location, or related implementation is not yet known.
+Use the host's own edit, git, build/test, or targeted file-read tools when the
+exact file and line range are already known or the change is small and local.
+Use Satori when ownership, behavior location, structure, callers, or exact
+quoted strings/diagnostics across the repository are needed.
 
 ## Investigation loop
 
 1. Pass the path the user asked about. If Satori resolves an indexed parent,
    use the returned `codebaseRoot` afterwards.
-2. `search_codebase` with a plain-language description of the behavior. Switch
-   to exact identifiers, error codes, or `path:`/`lang:`/`must:` prefixes only
-   for proof lookups. When the description uses words the code likely does
-   not, also pass up to 4 likely identifiers or code terms in `alt_terms`
-   (e.g. `["destroy", "unmount"]` for "cleanup of useEffect"). Keep them
-   grounded in the question; unrelated terms can rank worse than none.
-3. Follow `recommendedNextAction`. It is the ranked next proof step, usually a
-   canonical `read_file` request. Do not invent spans.
-4. Use `continue_search` only with a returned continuation handle and its exact
-   `nextOffset`; it pages the same frozen ranking and never searches again.
+2. `search_codebase` with a plain-language description of the behavior, or quote
+   exact strings (`"..."`) / paste error diagnostics for scoped exact substring
+   lookup (clean hits include verified enclosing owner excerpts). Add
+   `path:`/`lang:`/`must:`/`exclude:` prefixes to narrow scope. When a
+   conceptual query uses words the code likely does not, pass up to 4 likely
+   identifiers or code terms in `alt_terms` (e.g. `["destroy", "unmount"]` for
+   "cleanup of useEffect"). Keep them grounded in the question; unrelated terms
+   can rank worse than none.
+3. Read inline `sourceExcerpt` first when present; if `recommendedNextAction`
+   is returned (usually a canonical `read_file` or `call_graph` request),
+   follow it instead of inventing spans.
+4. Use `continue_search` only with a returned `cursor` (legacy `handle` and
+   `nextOffset` also supported); it pages the same frozen ranking and never
+   searches again.
 5. Before editing, read the implementation and its call sites.
 6. Keep parallel `search_codebase` calls to 1–3 focused queries (using `alt_terms`
    up to 4 grounded terms); local reranking serializes concurrent searches,

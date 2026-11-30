@@ -63,7 +63,7 @@ function formatWorkspaceAuthorizationError(
 export const findReferencesTool: McpTool = {
     name: "find_references",
     description: () =>
-        "Find exact textual occurrences of one published symbol across the Publication source universe. Ranking-independent and observational (does not promote matches into authoritative CALLS). coverage=complete means every eligible file matched its Publication content hash and all hits were returned; changed/unverified source, unreadable files, or truncation yield coverage=partial with reasons. Filter with subtree/includePaths/excludePaths; page with cursor=nextCursor.",
+        "Find exact textual occurrences of one published symbol across the Publication (for arbitrary strings/errors, use quoted search_codebase). Ranking-independent and observational (not authoritative CALLS). coverage=complete means every eligible file matched its Publication hash and all hits returned; edited/unreadable files or truncation yield coverage=partial with reasons. Filter with subtree/includePaths/excludePaths; page with cursor=nextCursor.",
     inputSchemaZod: () => findReferencesInputSchema,
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = findReferencesInputSchema.safeParse(args || {});

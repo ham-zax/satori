@@ -26,7 +26,6 @@ const runtimeEntry = path.resolve("dist/index.js");
 function offlineEnv(root: string): NodeJS.ProcessEnv {
     return {
         SATORI_STATE_ROOT: root,
-        XDG_RUNTIME_DIR: path.join(root, "xdg"),
         SATORI_RUNTIME_PROFILE: "offline",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "potion-test",
@@ -60,7 +59,6 @@ test("shared offline eligibility supports Linux x64 and arm64", () => {
 
 test("shared runtime identity is exact, non-secret, and bounded to eligible Linux configurations", (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-identity-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const env = offlineEnv(root);
     env.VOYAGEAI_API_KEY = "must-not-be-hashed";
@@ -149,7 +147,7 @@ test("shared runtime identity is exact, non-secret, and bounded to eligible Linu
         identity.hash,
     );
 
-    const paths = resolveSharedRuntimePaths(identity, env);
+    const paths = resolveSharedRuntimePaths(identity);
     assert.equal(paths.metadataPath.includes(identity.hash), true);
     assert.equal(Buffer.byteLength(paths.socketPath), Buffer.byteLength(paths.socketPath, "utf8"));
     assert.ok(Buffer.byteLength(paths.socketPath, "utf8") <= 100);
@@ -290,17 +288,15 @@ test("concurrent stale-lock recovery never admits two lifecycle owners", async (
 
 test("lifecycle cleanup removes only the socket and metadata owned by the exiting host", (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-cleanup-"));
-    const xdg = path.join(root, "xdg");
-    fs.mkdirSync(xdg, { mode: 0o700 });
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
     const env = offlineEnv(root);
-    env.XDG_RUNTIME_DIR = xdg;
     const identity = buildSharedRuntimeIdentity(runtimeEntry, env);
-    const paths = resolveSharedRuntimePaths(identity, env);
+    const paths = resolveSharedRuntimePaths(identity);
     const current = readLinuxProcessIdentity();
     assert.ok(current);
 
+    t.after(() => fs.rmSync(paths.socketPath, { force: true }));
     fs.writeFileSync(paths.socketPath, "not-a-socket");
     const socketStat = fs.lstatSync(paths.socketPath);
     const original = {
@@ -338,7 +334,6 @@ test("lifecycle cleanup removes only the socket and metadata owned by the exitin
 
 test("shared runtime identity binds the LateOn profile projection digest", (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-contract-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const env = offlineEnv(root);
 

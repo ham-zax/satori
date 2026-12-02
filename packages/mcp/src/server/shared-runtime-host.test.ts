@@ -60,7 +60,6 @@ function config(root: string): ContextMcpConfig {
 function env(root: string): NodeJS.ProcessEnv {
     return {
         SATORI_STATE_ROOT: root,
-        XDG_RUNTIME_DIR: path.join(root, "xdg"),
         SATORI_RUNTIME_PROFILE: "offline",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: POTION_MODEL_ID,
@@ -380,7 +379,6 @@ test("bounded socket transport frees cancelled slots and accepts the id again", 
 
 test("private socket host keeps MCP sessions independent and shares one runtime owner", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-host-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -392,7 +390,7 @@ test("private socket host keeps MCP sessions independent and shares one runtime 
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(
         runtimeHost,
         identity,
@@ -526,13 +524,12 @@ test("private socket host keeps MCP sessions independent and shares one runtime 
 
 test("the disabled shared-runtime identity serves stdio without run_script", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-codemode-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const runtimeEntry = path.resolve("dist/index.js");
     const runtimeEnv = { ...env(root), SATORI_CODEMODE: "0", SATORI_TOOL_PROFILE: "compact" };
     const identity = buildSharedRuntimeIdentity(runtimeEntry, runtimeEnv);
     const runtimeConfig = { ...config(root), codeMode: { enabled: false, compact: false, configPath: undefined } };
     const host = new SharedRuntimeHost(runtimeConfig, buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION), "host");
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(host, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -558,7 +555,6 @@ test("the disabled shared-runtime identity serves stdio without run_script", asy
 
 test("a stale SATORI_RERANK_APPLICATION_MODE blocks shared-runtime attach", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-host-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -570,7 +566,7 @@ test("a stale SATORI_RERANK_APPLICATION_MODE blocks shared-runtime attach", asyn
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(
         runtimeHost,
         identity,
@@ -608,7 +604,6 @@ test("a stale SATORI_RERANK_APPLICATION_MODE blocks shared-runtime attach", asyn
 
 test("protocol v2 echoes challengeNonce", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-nonce-echo-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -620,7 +615,7 @@ test("protocol v2 echoes challengeNonce", async (t) => {
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -645,7 +640,6 @@ test("protocol v2 echoes challengeNonce", async (t) => {
 
 test("protocol v1 is rejected", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-v1-reject-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -657,7 +651,7 @@ test("protocol v1 is rejected", async (t) => {
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -683,7 +677,6 @@ test("protocol v1 is rejected", async (t) => {
 
 test("protocol v2 rejects a legacy-only launcherNonce attach request", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-v2-legacy-only-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -695,7 +688,7 @@ test("protocol v2 rejects a legacy-only launcherNonce attach request", async (t)
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -724,7 +717,6 @@ test("protocol v2 rejects a legacy-only launcherNonce attach request", async (t)
 
 test("protocol v2 rejects a request carrying the legacy launcherNonce alongside challengeNonce", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-v2-ambiguous-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -736,7 +728,7 @@ test("protocol v2 rejects a request carrying the legacy launcherNonce alongside 
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -765,7 +757,6 @@ test("protocol v2 rejects a request carrying the legacy launcherNonce alongside 
 
 test("ownershipToken is not described as launcher authentication", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-token-role-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -777,7 +768,7 @@ test("ownershipToken is not described as launcher authentication", async (t) => 
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -811,7 +802,6 @@ test("ownershipToken is not described as launcher authentication", async (t) => 
 
 test("socket host shutdown closes active sessions before awaiting listener closure", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-shutdown-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -823,7 +813,7 @@ test("socket host shutdown closes active sessions before awaiting listener closu
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
 
     try {
@@ -853,7 +843,6 @@ test("socket host shutdown closes active sessions before awaiting listener closu
 
 test("a new session cancels idle shutdown before listener closure", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-idle-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -865,7 +854,7 @@ test("a new session cancels idle shutdown before listener closure", async (t) =>
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 100);
     await socketHost.start();
     let client: Awaited<ReturnType<typeof createBridge>> | undefined;
@@ -886,7 +875,6 @@ test("a new session cancels idle shutdown before listener closure", async (t) =>
 
 test("a rejected handshake does not suppress idle shutdown", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-reject-idle-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -898,7 +886,7 @@ test("a rejected handshake does not suppress idle shutdown", async (t) => {
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 50);
     await socketHost.start();
     t.after(async () => {
@@ -920,7 +908,6 @@ test("a rejected handshake does not suppress idle shutdown", async (t) => {
 
 test("host-owned operation activity resets idle shutdown until the operation completes", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-active-idle-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -932,7 +919,7 @@ test("host-owned operation activity resets idle shutdown until the operation com
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 50);
     await socketHost.start();
     t.after(async () => {
@@ -956,7 +943,6 @@ test("host-owned operation activity resets idle shutdown until the operation com
 
 test("host startup failure closes its listener and shared runtime authorities", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-start-failure-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -968,7 +954,7 @@ test("host startup failure closes its listener and shared runtime authorities", 
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     fs.mkdirSync(paths.metadataPath);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 50);
     t.after(() => {
@@ -989,7 +975,6 @@ test("host startup failure closes its listener and shared runtime authorities", 
 
 test("attach with more than 16 workspace roots is rejected", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-too-many-roots-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1001,7 +986,7 @@ test("attach with more than 16 workspace roots is rejected", async (t) => {
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -1030,7 +1015,6 @@ test("attach with more than 16 workspace roots is rejected", async (t) => {
 
 test("attach with a broad workspace root is rejected", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-broad-root-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1042,7 +1026,7 @@ test("attach with a broad workspace root is rejected", async (t) => {
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 5_000);
     await socketHost.start();
     t.after(async () => {
@@ -1068,7 +1052,6 @@ test("attach with a broad workspace root is rejected", async (t) => {
 
 test("idle shutdown waits for a held lifecycle lock and preserves an attached session", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-lock-session-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1080,7 +1063,7 @@ test("idle shutdown waits for a held lifecycle lock and preserves an attached se
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     let bridge: Awaited<ReturnType<typeof createBridge>> | undefined;
     let held: Awaited<ReturnType<typeof acquireLifecycleLock>> | undefined;
@@ -1117,7 +1100,6 @@ test("idle shutdown waits for a held lifecycle lock and preserves an attached se
 
 test("idle shutdown waits for a held lifecycle lock and preserves a pending handshake", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-lock-handshake-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1129,7 +1111,7 @@ test("idle shutdown waits for a held lifecycle lock and preserves a pending hand
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     let socket: net.Socket | undefined;
     let held: Awaited<ReturnType<typeof acquireLifecycleLock>> | undefined;
@@ -1179,7 +1161,6 @@ test("idle shutdown waits for a held lifecycle lock and preserves a pending hand
 
 test("forced shutdown destroys pending handshakes without waiting for the handshake timeout", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-forced-handshake-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1191,7 +1172,7 @@ test("forced shutdown destroys pending handshakes without waiting for the handsh
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     let socket: net.Socket | undefined;
     t.after(async () => {
@@ -1221,7 +1202,6 @@ test("forced shutdown destroys pending handshakes without waiting for the handsh
 
 test("a second shutdown request after a waiting idle attempt still closes the host", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-second-shutdown-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1233,7 +1213,7 @@ test("a second shutdown request after a waiting idle attempt still closes the ho
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     let bridge: Awaited<ReturnType<typeof createBridge>> | undefined;
     let held: Awaited<ReturnType<typeof acquireLifecycleLock>> | undefined;
@@ -1268,7 +1248,6 @@ test("a second shutdown request after a waiting idle attempt still closes the ho
 
 test("shared runtime disables session-start auto-indexing for cli/postflight attaches and rejects non-boolean autoIndexOnStart", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-autoindex-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1284,7 +1263,7 @@ test("shared runtime disables session-start auto-indexing for cli/postflight att
     runtimeHost.indexWorkspaceRoots = async (policy) => {
         indexedPolicies.push(policy);
     };
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     const bridges: Array<Awaited<ReturnType<typeof createBridge>>> = [];
     t.after(async () => {
@@ -1370,7 +1349,6 @@ test("acquireLifecycleLock release verifies inode identity and tolerates already
 
 test("forced socket-host shutdown waits for a disconnected draining session before tearing down the host", async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-drain-host-"));
-    fs.mkdirSync(path.join(root, "xdg"), { mode: 0o700 });
     const previousStateRoot = process.env.SATORI_STATE_ROOT;
     process.env.SATORI_STATE_ROOT = root;
     const runtimeEntry = path.resolve("dist/index.js");
@@ -1382,7 +1360,7 @@ test("forced socket-host shutdown waits for a disconnected draining session befo
         buildRuntimeIndexFingerprint(runtimeConfig, POTION_DIMENSION),
         "host",
     );
-    const paths = resolveSharedRuntimePaths(identity, runtimeEnv);
+    const paths = resolveSharedRuntimePaths(identity);
     const socketHost = new SharedRuntimeSocketHost(runtimeHost, identity, paths, 60_000);
     const originalManageIndex = toolRegistry.manage_index!;
     let releaseHandler!: () => void;

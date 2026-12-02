@@ -523,7 +523,7 @@ export async function startSharedRuntimeHostFromEnv(): Promise<SharedRuntimeSock
     if (process.env.SATORI_SHARED_RUNTIME_EXPECTED_HASH !== identity.hash) {
         throw new Error("Shared runtime host identity differs from the starting launcher.");
     }
-    const paths = resolveSharedRuntimePaths(identity, process.env);
+    const paths = resolveSharedRuntimePaths(identity);
     const existing = readHostMetadata(paths.metadataPath);
     if (existing) {
         throw new Error("Shared runtime host metadata already exists; launcher recovery must resolve it.");

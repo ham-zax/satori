@@ -102,7 +102,7 @@ export function execNativeRuntimeRelay(options: {
     const bootstrap = {
         protocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION,
         runtime: { hash: identity.hash, installedRuntimeRoot: identity.installedRuntimeRoot, mcpVersion: identity.mcpVersion },
-        paths: resolveSharedRuntimePaths(identity, options.env),
+        paths: resolveSharedRuntimePaths(identity),
         engine: {
             execPath: process.execPath, entry: path.resolve(options.runtimeEntry), cwd: process.cwd(),
             mmapThresholdBytes: resolveNativeEngineMmapThresholdBytes(options.env),

@@ -80,7 +80,7 @@ export async function runTrial({ configPath, outputDirectory }) {
     report.recordedSettings = settings.recordedSettings;
     ports = await loadRuntimePorts(launcher.runtimeEntry);
     identity = ports.buildSharedRuntimeIdentity(launcher.runtimeEntry, settings.effective);
-    paths = ports.resolveSharedRuntimePaths(identity, settings.effective);
+    paths = ports.resolveSharedRuntimePaths(identity);
     report.runtimeIdentityHash = identity.hash;
     report.metadataPath = paths.metadataPath;
     const observeMetadata = () => {

@@ -355,7 +355,7 @@ function startDetachedHost(
             SATORI_RUN_MODE: "host",
             SATORI_SHARED_RUNTIME_EXPECTED_HASH: identity.hash,
             SATORI_SHARED_RUNTIME_ENTRY: runtimeEntry,
-            SATORI_SHARED_RUNTIME_ERROR_PATH: resolveSharedRuntimePaths(identity, env).errorPath,
+            SATORI_SHARED_RUNTIME_ERROR_PATH: resolveSharedRuntimePaths(identity).errorPath,
         },
     });
     child.unref();
@@ -365,7 +365,7 @@ async function connectOrStart(options: SharedRuntimeClientOptions): Promise<net.
     const timeoutMs = options.attachTimeoutMs ?? SHARED_RUNTIME_ATTACH_TIMEOUT_MS;
     const deadline = Date.now() + timeoutMs;
     const identity = buildSharedRuntimeIdentity(options.runtimeEntry, options.env);
-    const paths = resolveSharedRuntimePaths(identity, options.env);
+    const paths = resolveSharedRuntimePaths(identity);
     // The launcher captures its immutable workspace roots before connecting;
     // the host binds them to the session from the attach request, along with
     // the per-session broad-root opt-in. The flag stays out of the shared

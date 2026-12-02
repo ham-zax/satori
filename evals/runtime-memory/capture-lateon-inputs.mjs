@@ -52,7 +52,7 @@ export async function captureLateOnInputs({ configPath, outputDirectory }) {
     });
     const ports = await loadRuntimePorts(launcher.runtimeEntry);
     const identity = ports.buildSharedRuntimeIdentity(launcher.runtimeEntry, settings.effective);
-    const paths = ports.resolveSharedRuntimePaths(identity, settings.effective);
+    const paths = ports.resolveSharedRuntimePaths(identity);
     report.runtimeIdentityHash = identity.hash;
     report.recordedSettings = settings.recordedSettings;
     observe = () => {

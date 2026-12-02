@@ -930,7 +930,7 @@ export async function runPackedOfflineJourney(options: {
         const identity = options.packedSharedIdentity.buildSharedRuntimeIdentity(
             options.runtimeCommand.args[0]!, effectiveEnv,
         );
-        const sharedPaths = options.packedSharedIdentity.resolveSharedRuntimePaths(identity, effectiveEnv);
+        const sharedPaths = options.packedSharedIdentity.resolveSharedRuntimePaths(identity);
         const readSharedHost = () => {
             const metadata = options.packedSharedLifecycle.readHostMetadata(sharedPaths.metadataPath);
             if (!metadata || metadata.sharedRuntimeIdentityHash !== identity.hash
@@ -949,14 +949,21 @@ export async function runPackedOfflineJourney(options: {
             command: process.execPath,
             args: [launcherPath],
             cwd: fixtureRepo,
-            env: journeyEnv,
+            env: { ...journeyEnv, XDG_RUNTIME_DIR: undefined },
             startupTimeoutMs: 30_000,
             callTimeoutMs: 60_000,
             writeStderr: (text: string) => process.stderr.write(text),
         };
-        session = await options.packedClient.connectCliMcpSession(connection);
+        const runtimeDir = path.join(modeHome, "xdg");
+        fs.mkdirSync(runtimeDir, { mode: 0o700 });
+        const desktopConnection = { ...connection, env: { ...journeyEnv, XDG_RUNTIME_DIR: runtimeDir } };
+        // The two offline journeys exercise both orders of desktop and Codex-style startup.
+        const [firstConnection, peerConnection] = options.reranker === undefined
+            ? [desktopConnection, connection]
+            : [connection, desktopConnection];
+        session = await options.packedClient.connectCliMcpSession(firstConnection);
         const firstHost = readSharedHost();
-        peerSession = await options.packedClient.connectCliMcpSession(connection);
+        peerSession = await options.packedClient.connectCliMcpSession(peerConnection);
         const peerHost = readSharedHost();
         if (peerHost.hostPid !== firstHost.hostPid || peerHost.bootId !== firstHost.bootId
             || peerHost.processStartTime !== firstHost.processStartTime

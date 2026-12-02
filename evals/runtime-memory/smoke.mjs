@@ -44,7 +44,7 @@ export async function runTransportSmoke({ configPath, outputDirectory }) {
     });
     const ports = await loadRuntimePorts(launcher.runtimeEntry);
     const identity = ports.buildSharedRuntimeIdentity(launcher.runtimeEntry, settings.effective);
-    const paths = ports.resolveSharedRuntimePaths(identity, settings.effective);
+    const paths = ports.resolveSharedRuntimePaths(identity);
     let metadata;
     const status = async (command = 'status') => {
       metadata = observeHost({ ports, paths, identity, ledger, native: true });

@@ -269,40 +269,21 @@ function ensureOwnedDirectory(directory: string): void {
     assertOwnedDirectory(directory);
 }
 
-function resolveSocketDirectory(env: NodeJS.ProcessEnv, stateRoot: string): string {
-    const configured = env.XDG_RUNTIME_DIR;
-    if (configured && path.isAbsolute(configured) && fs.existsSync(configured)) {
-        assertOwnedDirectory(configured);
-        const directory = path.join(configured, "satori");
-        ensureOwnedDirectory(directory);
-        return directory;
-    }
-
-    const uid = typeof process.getuid === "function" ? process.getuid() : process.pid;
-    const rawTmp = os.tmpdir();
-    const tmpRoot = process.platform !== "win32"
-        && Buffer.byteLength(rawTmp, "utf8") > 40
-        && fs.existsSync("/tmp")
-        ? "/tmp"
-        : rawTmp;
-    const base = path.join(tmpRoot, `satori-${uid}`);
+function resolveSocketDirectory(): string {
+    // Shared Linux clients need the same short socket path even when their environments differ.
+    const uid = process.getuid!();
+    const base = path.join("/tmp", `satori-${uid}`);
     ensureOwnedDirectory(base);
     const directory = path.join(base, "runtime");
     ensureOwnedDirectory(directory);
-    // The state root is intentionally not used for the socket. A managed home
-    // can exceed Linux's small sockaddr_un path limit.
-    void stateRoot;
     return directory;
 }
 
-export function resolveSharedRuntimePaths(
-    identity: SharedRuntimeIdentity,
-    env: NodeJS.ProcessEnv,
-): SharedRuntimePaths {
+export function resolveSharedRuntimePaths(identity: SharedRuntimeIdentity): SharedRuntimePaths {
     const stateRoot = identity.stateRoot;
     const metadataDirectory = path.join(stateRoot, "runtime-host", identity.hash);
     ensureOwnedDirectory(metadataDirectory);
-    const socketDirectory = resolveSocketDirectory(env, stateRoot);
+    const socketDirectory = resolveSocketDirectory();
     const socketPath = path.join(socketDirectory, `${identity.hash.slice(0, 24)}.sock`);
     if (Buffer.byteLength(socketPath, "utf8") > 100) {
         throw new Error(`Shared runtime socket path is too long: '${socketPath}'.`);

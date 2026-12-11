@@ -52,6 +52,24 @@ export type SearchResponseCommonInput = {
     mustCoverageHint?: SearchMustCoverage;
 };
 
+function responseFreshness(input: SearchResponseCommonInput): Pick<SearchResponseEnvelope, "freshness"> {
+    const decision = input.freshnessDecision;
+    const paths = input.overlaidPaths;
+    if (decision?.mode !== "served_previous_generation") {
+        return paths?.length ? { freshness: { state: "working_tree_overlay", overlaidPaths: paths } } : {};
+    }
+    return {
+        freshness: {
+            state: "sync_in_progress",
+            ...(decision.servedCollection ? { servedCollection: decision.servedCollection } : {}),
+            ...(decision.servedPublicationId ? { servedPublicationId: decision.servedPublicationId } : {}),
+            ...(decision.servedGeneration ? { servedGeneration: decision.servedGeneration } : {}),
+            ...(decision.pendingOperation ? { pendingOperation: decision.pendingOperation } : {}),
+            ...(paths?.length ? { overlaidPaths: paths } : {}),
+        },
+    };
+}
+
 function buildSearchResponseHints(input: SearchResponseCommonInput): { hints?: Record<string, unknown> } {
     const responseHints: Record<string, unknown> = {};
 
@@ -226,16 +244,7 @@ export function buildGroupedSearchEnvelope(input: SearchResponseCommonInput & {
         groupBy: input.groupBy,
         limit: input.limit,
         resultMode: "grouped",
-        ...(input.freshnessDecision?.mode === "served_previous_generation" ? {
-            freshness: {
-                state: "sync_in_progress" as const,
-                ...(input.freshnessDecision.servedCollection ? { servedCollection: input.freshnessDecision.servedCollection } : {}),
-                ...(input.freshnessDecision.servedPublicationId ? { servedPublicationId: input.freshnessDecision.servedPublicationId } : {}),
-                ...(input.freshnessDecision.servedGeneration ? { servedGeneration: input.freshnessDecision.servedGeneration } : {}),
-                ...(input.freshnessDecision.pendingOperation ? { pendingOperation: input.freshnessDecision.pendingOperation } : {}),
-                ...(input.overlaidPaths && input.overlaidPaths.length > 0 ? { overlaidPaths: input.overlaidPaths } : {}),
-            },
-        } : {}),
+        ...responseFreshness(input),
         ...(exposeFreshnessEvidence ? {
             freshnessDecision: input.freshnessDecision,
             freshnessSummary: input.freshnessSummary,
@@ -266,16 +275,7 @@ export function buildRawSearchEnvelope(input: SearchResponseCommonInput & {
         groupBy: input.groupBy,
         limit: input.limit,
         resultMode: "raw",
-        ...(input.freshnessDecision?.mode === "served_previous_generation" ? {
-            freshness: {
-                state: "sync_in_progress" as const,
-                ...(input.freshnessDecision.servedCollection ? { servedCollection: input.freshnessDecision.servedCollection } : {}),
-                ...(input.freshnessDecision.servedPublicationId ? { servedPublicationId: input.freshnessDecision.servedPublicationId } : {}),
-                ...(input.freshnessDecision.servedGeneration ? { servedGeneration: input.freshnessDecision.servedGeneration } : {}),
-                ...(input.freshnessDecision.pendingOperation ? { pendingOperation: input.freshnessDecision.pendingOperation } : {}),
-                ...(input.overlaidPaths && input.overlaidPaths.length > 0 ? { overlaidPaths: input.overlaidPaths } : {}),
-            },
-        } : {}),
+        ...responseFreshness(input),
         ...(exposeFreshnessEvidence ? {
             freshnessDecision: input.freshnessDecision,
             freshnessSummary: input.freshnessSummary,

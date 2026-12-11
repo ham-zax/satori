@@ -889,7 +889,7 @@ interface SearchBaseResponseEnvelope {
     freshnessDecision?: FreshnessDecision | { mode: "skipped_requires_reindex" | "skipped_indexing" } | null;
     freshnessSummary?: SearchFreshnessSummary;
     freshness?: {
-        state: "sync_in_progress";
+        state: "sync_in_progress" | "working_tree_overlay";
         servedCollection?: string;
         servedPublicationId?: string;
         servedGeneration?: number;

@@ -59,6 +59,21 @@ test("indexed subdirectory points the agent at the indexed root", (t) => {
     assert.equal(output!.systemMessage, undefined);
 });
 
+test("nested worktrees never inherit the enclosing checkout's index", (t) => {
+    const directory = tempDir(t);
+    const stateRoot = path.join(directory, "state");
+    const repo = path.join(directory, "repo");
+    const nested = path.join(repo, "copy");
+    const cwd = path.join(nested, "src");
+    fs.mkdirSync(cwd, { recursive: true });
+    fs.writeFileSync(path.join(nested, ".git"), "gitdir: ../.git/worktrees/copy");
+    writeCurrentPublication(stateRoot, repo, 2);
+    const guidance = () => buildSessionStartHookOutput({ cwd }, { stateRoot })?.hookSpecificOutput.additionalContext;
+    assert.ok(guidance()?.includes(`${nested} is not indexed yet`));
+    writeCurrentPublication(stateRoot, nested, 2);
+    assert.ok(guidance()?.includes(`${nested} is indexed by Satori`));
+});
+
 test("incompatible index reports automatic background rebuild guidance without user prompt", (t) => {
     const directory = tempDir(t);
     const stateRoot = path.join(directory, "state");

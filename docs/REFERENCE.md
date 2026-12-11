@@ -178,6 +178,22 @@ Give tools absolute paths. Follow `recommendedNextAction` from a search response
 
 In grouped search, `limit` bounds the frozen result set and `disclosureLimit` bounds the first page. Continue with the returned handle and exact next offset. A completed continuation covers that frozen set. It can still omit results beyond the limit.
 
+### Checkout identity and revision pins
+
+Navigation results report `revision.publicationId`, `revision.indexed` and `revision.current`. The indexed observation belongs to the publication that served the result. The current observation comes from the checkout on the MCP server. Each observation contains the full Git commit ID and a dirty flag covering staged, unstaged and non-ignored untracked changes. A null observation means the evidence was unavailable or unstable. An unborn branch has a null commit. Search lists files reread from the working tree in `freshness.overlaidPaths`.
+
+MCP clients can also read `_meta["satori/revision"]`. For `read_file`, use this metadata so raw source stays byte-for-byte intact.
+
+For a remote checkout, run the stdio server on the machine that owns the checkout. For example, configure an MCP client to launch the following command with your SSH host, absolute repository path and remote Node executable.
+
+```sh
+ssh -T arm 'cd /home/hamza/repo/project && exec node "$HOME/.satori/bin/satori-mcp.js"'
+```
+
+Use the remote absolute path in tool calls. Get the intended full commit ID from the release or checkout you are verifying. Pass it as `revision` to search and subsequent navigation calls. For example, in CodeMode with `path` and `commit` set to those values, call `await tools.search_codebase({path, query: "request routing", revision: commit})`. Search recommendations carry the pin, and `continue_search` inherits it from the cursor.
+
+A pin requires a clean publication and clean checkout at the same full commit ID. A mismatch returns `REVISION_MISMATCH`. Missing evidence returns `REVISION_UNVERIFIED`. Older indexes need a reindex to capture Git identity. A commit that changed only unindexed files may also require a reindex because sync can retain the previous publication. Pinning never fetches or switches branches. For a second revision, point the server at a separate clean Git worktree.
+
 ### CodeMode
 
 Send `run_script` a `code` string containing a JavaScript function body. Use `return` for a value and `text()` to emit text. Scripts can call all ten Satori read and discovery tools and `tools.manage_index({ action: "status", path })` under the originating session's workspace policy. Use a direct `manage_index` call for index mutations. Nested calls return structured content, decoded Satori JSON, or plain text. Tool errors reject the promise and can be caught inside the script. Set `SATORI_CODEMODE=0` in the Satori server environment to disable CodeMode.

@@ -1,4 +1,5 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
+import { bindNavigationRevision, requestedRevision } from "./navigation-revision.js";
 import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import crypto from "node:crypto";
 import { readCurrentSourceEvidence } from "./current-source-symbols.js";
@@ -211,6 +212,7 @@ type SearchPhaseTimingKey =
     | 'finalSourceValidation';
 
 export type FrozenSearchResultSet = {
+    revision?: string;
     canonicalRoot: string;
     /** Original canonicalized & authorized search scope (may be a subdirectory of `canonicalRoot`). */
     authorizedScopePath?: string;
@@ -1536,6 +1538,7 @@ export class SearchRequestCoordinator {
                             value: {
                                 canonicalRoot: effectiveRoot,
                                 authorizedScopePath: absolutePath,
+                                revision: requestedRevision(),
                                 publication: structuredClone({
                                     id: lease.id,
                                     publication: lease.publication,
@@ -2579,6 +2582,7 @@ export class SearchRequestCoordinator {
             return fail("SEARCH_RESULT_SET_STALE", "Search Publication is no longer admitted by current selection controls. Run search_codebase again.");
         }
 
+        await bindNavigationRevision(entry.publication, entry.revision);
         const pageSize = Number.isFinite(requestedLimit)
             ? requestedLimit
             : entry.pageSize;

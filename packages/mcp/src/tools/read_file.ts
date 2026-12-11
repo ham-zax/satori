@@ -1,3 +1,4 @@
+import { bindNavigationRevision } from "../core/navigation-revision.js";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -384,9 +385,10 @@ const READ_FILE_CHANGED_FILES_CACHE = new Map<string, ChangedFilesCacheEntry>();
  * Publication unprocessedPaths are deliberately excluded because those paths
  * were not published into the vector generation.
  */
-function resolvePublishedRelativePaths(codebaseRoot: string, ctx: ToolContext): Set<string> {
+async function resolvePublishedRelativePaths(codebaseRoot: string, ctx: ToolContext): Promise<Set<string>> {
     const publication = ctx.context.getCurrentPublication(codebaseRoot);
     if (!publication) return new Set<string>();
+    await bindNavigationRevision(publication);
     const checkpoint = ctx.context.getPublicationSourceCheckpoint(publication);
     return new Set(
         (checkpoint?.fileHashes ?? []).map(([relativePath]) => normalizeRelativePath(relativePath)),
@@ -922,7 +924,7 @@ export const readFileTool: McpTool = {
             // check runs after workspace and root authorization and gives the same
             // denial for every destination. Unpublished regular and missing paths
             // get the same denial from the publication gate.
-            const publishedRelativePaths = resolvePublishedRelativePaths(allowedRoot, ctx);
+            const publishedRelativePaths = await resolvePublishedRelativePaths(allowedRoot, ctx);
             const requestedRelativePath = normalizeRelativePath(path.relative(allowedRoot, absolutePath));
             if (
                 requestedRelativePath.length > 0

@@ -1,4 +1,5 @@
 import type { PublicationLease } from "@satori-code/core";
+import { bindNavigationRevision } from "./navigation-revision.js";
 
 /**
  * One request, one immutable Publication lease.
@@ -58,6 +59,7 @@ export class PreparedPublicationReadSession<
             const admitted = await this.deps.isLeaseAdmitted(prepared, lease);
             signal?.throwIfAborted();
             if (!admitted) return { status: "stale" };
+            await bindNavigationRevision(lease);
             const result = await execute(prepared, lease);
             signal?.throwIfAborted();
             const stillAdmitted = await this.deps.isLeaseAdmitted(prepared, lease);

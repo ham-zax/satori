@@ -8,6 +8,7 @@
  * `Context` re-exports the current product-facing Publication contracts.
  */
 import type { ResolvedIndexPolicy } from '../policy/index-policy-runtime-service';
+import type { GitCheckout } from './git-checkout';
 
 export type PublicationId = string;
 
@@ -16,6 +17,8 @@ export interface Publication {
     readonly id: PublicationId;
     readonly canonicalRoot: string;
     readonly createdAt: string;
+    /** Absent on older publications, null when no stable checkout could be observed. */
+    readonly git?: GitCheckout | null;
     readonly status: 'complete' | 'partial';
     readonly policy: Readonly<{
         profile: ResolvedIndexPolicy['profile'];

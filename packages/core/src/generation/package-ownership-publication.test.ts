@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
@@ -56,6 +57,31 @@ function createContext(databasePath: string, navigationStore?: JsonNavigationSto
     });
     return { database, context };
 }
+
+test('publication remembers the observed Git checkout across full and incremental builds', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-revision-'));
+    const root = path.join(tempRoot, 'repo');
+    const fixture = createContext(path.join(tempRoot, 'vectors'));
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+    try {
+        writeFile(root, 'main.py', 'def main():\n    return 1\n');
+        git('init', '-q');
+        git('add', 'main.py');
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'initial');
+        const commit = git('rev-parse', 'HEAD');
+        await fixture.context.indexCodebase(root);
+        const initial = fixture.context.getCurrentPublication(root);
+        assert.deepEqual(initial?.publication.git, { commit, dirty: false });
+        writeFile(root, 'extra.py', 'def extra():\n    return 2\n');
+        await fixture.context.reindexByChange(root);
+        assert.deepEqual(fixture.context.getCurrentPublication(root)?.publication.git, { commit, dirty: true });
+        assert.deepEqual(initial?.publication.git, { commit, dirty: false });
+    } finally {
+        await fixture.context.dispose();
+        await fixture.database.close();
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
 
 test('warm publication admission reuses parsed navigation across validation reads', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-navigation-admission-'));

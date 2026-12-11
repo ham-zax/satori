@@ -34,6 +34,99 @@ class Control {
     }
 }
 
+function pendingParity(t: test.TestContext) {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "satori-watch-parity-"));
+    const control = new Control();
+    const driver = new NativeSourceObservationDriver(control);
+    t.after(() => { driver.close(); fs.rmSync(base, { recursive: true, force: true }); });
+    // The broker marks a newly installed manifest coverageLost until its first parity ACK.
+    const receive = control.listener!;
+    let rootId: string;
+    control.listener = frame => {
+        const { payload } = frame.envelope;
+        if (payload.stage === "installed") {
+            for (const root of payload.roots as { rootId: string; coverageLost: boolean }[]) {
+                root.coverageLost = true;
+                rootId = root.rootId;
+            }
+        }
+        receive(frame);
+    };
+    const watch = (name: string) => {
+        const canonicalRoot = path.join(base, name);
+        fs.mkdirSync(canonicalRoot);
+        return driver.watch({ canonicalRoot, shouldIgnorePath: file => file.endsWith(".log"),
+            onObservation: () => {}, onError: error => assert.fail(String(error)) });
+    };
+    const event = (kind: string, relativePath: string | null) => receive({ envelope: {
+        protocolVersion: SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION, engineEpoch: 1, requestId: null,
+        type: "watch.event", payload: { rootId, generation: 1, dirtyEpoch: ++control.epoch,
+            coverageLost: true, kind, relativePath, reason: "inotify" },
+    } });
+    return { control, driver, watch, event };
+}
+
+test("file events before first parity keep the installed watches and advance only the writing root", async t => {
+    const { control, driver, watch, event } = pendingParity(t);
+    const quiet = await watch("quiet");
+    const busy = await watch("busy");
+    assert.ok((await quiet.acknowledge(quiet.getSnapshot())).accepted);
+    const baseline = quiet.getSnapshot();
+    const installed = busy.getSnapshot();
+    event("change", "ignored.log");
+    event("add", "source.ts");
+    event("remove", "source.ts");
+    assert.deepEqual(busy.getSnapshot(), { ...installed, dirtyEpoch: control.epoch });
+    assert.equal((await busy.acknowledge(installed)).accepted, false);
+    assert.ok(driver.hasUnacknowledgedRoots());
+    assert.ok((await busy.acknowledge(busy.getSnapshot())).accepted);
+    assert.deepEqual(quiet.getSnapshot(), baseline);
+    assert.equal(control.requests.filter(request => request.type === "watch.replace").length, 2);
+    assert.ok(driver.isQuiescent());
+});
+
+test("a file event in the same channel read as the install ACK supersedes that ACK", async t => {
+    const { control, watch, event } = pendingParity(t);
+    const receive = control.listener!;
+    control.listener = frame => {
+        receive(frame);
+        if (frame.envelope.payload.stage === "installed") event("change", "ignored.log");
+    };
+    const lease = await watch("busy");
+    assert.deepEqual(lease.getSnapshot(), { generation: 1, dirtyEpoch: 2, ready: true, coverageLost: true });
+    assert.ok((await lease.acknowledge(lease.getSnapshot())).accepted);
+});
+
+test("directory and unknown events still replace a watch pending its first parity check", async t => {
+    for (const [kind, file] of [["directory", "new"], ["unknown", null]] as const) {
+        const { control, watch, event } = pendingParity(t);
+        const lease = await watch("busy");
+        const before = lease.getSnapshot();
+        event(kind, file);
+        assert.equal(lease.getSnapshot().ready, false);
+        assert.equal((await lease.acknowledge(before)).accepted, false);
+        await lease.close(); // Serialized behind the replacement.
+        assert.deepEqual(control.requests.map(request => (request.payload.roots as unknown[]).length), [1, 1, 0]);
+    }
+});
+
+test("a failed manifest change can recover the previous watches on broker coverage loss", async t => {
+    const { control, watch, event } = pendingParity(t);
+    const lease = await watch("existing");
+    const send = control.send.bind(control);
+    control.send = async () => {
+        control.send = send;
+        throw new Error("manifest install failed");
+    };
+    await assert.rejects(watch("new"), /manifest install failed/);
+    event("unknown", null);
+    event("unknown", null);
+    assert.equal(lease.getSnapshot().ready, false);
+    const barrier = await watch("next");
+    assert.deepEqual(control.requests.map(request => (request.payload.roots as unknown[]).length), [1, 1, 2]);
+    await barrier.close();
+});
+
 test("native source driver shares one selected manifest and rejects a stale parity receipt", async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-watch-"));
     fs.mkdirSync(path.join(root, "included"));

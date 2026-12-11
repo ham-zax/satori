@@ -119,7 +119,7 @@ import { attachSearchEvidence, prepareSearchSourceExcerpt } from "./search-evide
 import { findSearchLiteralOccurrences, resolveLiteralRequest, unavailableLiteralCoverage } from "./search-literal-occurrences.js";
 import { buildLiteralSearchResponse } from "./search-literal-response.js";
 import { buildFreshnessWarningCodes } from "./warnings.js";
-import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
+import { WorkspaceAuthorizationError, type SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import {
     finalizeSearchResults,
     type FinalizedSearchResultSet,
@@ -212,6 +212,8 @@ type SearchPhaseTimingKey =
 
 export type FrozenSearchResultSet = {
     canonicalRoot: string;
+    /** Original canonicalized & authorized search scope (may be a subdirectory of `canonicalRoot`). */
+    authorizedScopePath?: string;
     publication: PublicationRef;
     queryPolicyDigest: string;
     rankedSetBinding: SearchRankedSetBinding;
@@ -1533,6 +1535,7 @@ export class SearchRequestCoordinator {
                         const stored = this.continuationCoordinator.store(this, {
                             value: {
                                 canonicalRoot: effectiveRoot,
+                                authorizedScopePath: absolutePath,
                                 publication: structuredClone({
                                     id: lease.id,
                                     publication: lease.publication,
@@ -2438,6 +2441,7 @@ export class SearchRequestCoordinator {
         args: ToolArgs,
         routedLookup?: SearchContinuationLookup,
         signal?: AbortSignal,
+        workspacePolicy?: SessionWorkspacePolicy,
     ): Promise<{
         content: Array<{ type: "text"; text: string }>;
         isError?: boolean;
@@ -2492,10 +2496,36 @@ export class SearchRequestCoordinator {
             return fail("SEARCH_RESULT_SET_STALE", "Search continuation runtime is no longer available. Run search_codebase again.");
         }
         if (lookup.owner !== this) {
-            return lookup.owner.continueOwned(args, lookup, signal);
+            return lookup.owner.continueOwned(args, lookup, signal, workspacePolicy);
         }
 
         const entry = lookup.entry;
+        if (workspacePolicy) {
+            const authorizedScope = entry.authorizedScopePath
+                || entry.canonicalRoot
+                || entry.publication.publication.canonicalRoot;
+            try {
+                workspacePolicy.authorizePath(authorizedScope);
+            } catch (error) {
+                if (error instanceof WorkspaceAuthorizationError) {
+                    this.continuationCoordinator.remove(handle);
+                    return {
+                        content: [{
+                            type: "text" as const,
+                            text: this.hints.stringifyToolJson({
+                                status: "error",
+                                reason: error.code.toLowerCase(),
+                                code: error.code,
+                                path: authorizedScope,
+                                message: error.message,
+                            }),
+                        }],
+                        isError: true,
+                    };
+                }
+                throw error;
+            }
+        }
         let bindingValid: boolean;
         try {
             const rerankerIdentity = resolveSearchRerankerBindingIdentity(

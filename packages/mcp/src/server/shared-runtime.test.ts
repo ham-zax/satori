@@ -23,6 +23,15 @@ import {
     createSessionWorkspacePolicy,
 } from "../core/session-workspace-policy.js";
 import {
+    SATORI_WORKSPACE_POLICY_FILENAME,
+    SATORI_WORKSPACE_POLICY_VERSION,
+} from "@satori-code/core/runtime-contract";
+import {
+    buildSearchRankedSetBinding,
+    resolveSearchRankingPolicyIdentity,
+} from "../core/search-result-set-identity.js";
+import { SEARCH_DISCLOSURE_POLICY_VERSION } from "../core/search-disclosure.js";
+import {
     SharedRuntimeHost,
     createSessionWorkspacePolicyFromEnv,
     resolveSessionWorkspaceRoots,
@@ -445,31 +454,41 @@ test("tool context receives the session policy", async (t) => {
     );
 });
 
-test("published reads retain request policy through session and provider resolution", async (t) => {
-    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-published-")));
-    const stateRoot = path.join(base, "state");
-    const workspace = path.join(base, "workspace");
-    const external = path.join(base, "external");
-    const sibling = path.join(base, "unindexed");
-    for (const dir of [workspace, external, sibling]) fs.mkdirSync(dir, { recursive: true });
-    fs.writeFileSync(path.join(external, "main.ts"), "export function run() {}\n");
-    const publicationRoot = path.join(stateRoot, "publications", crypto.createHash("sha256").update(external).digest("hex"));
-    const generation = path.join(publicationRoot, "generations", "pub");
-    fs.mkdirSync(generation, { recursive: true });
-    fs.writeFileSync(path.join(publicationRoot, "current.json"), JSON.stringify({ version: 1, publicationId: "pub" }));
-    fs.writeFileSync(path.join(generation, "publication.json"), JSON.stringify({
-        version: 2, id: "pub", canonicalRoot: external, createdAt: "2026-01-01T00:00:00.000Z",
-        status: "partial", navigation: null, packageOwnership: false,
-        policy: { profile: "default", customExtensions: [], customIgnorePatterns: [], effectiveIgnorePatterns: [], fileBasedIgnorePatterns: [], supportedExtensions: [".ts"], policyHash: "fixture", controlSignature: "fixture" },
-        format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
-        vector: { collectionName: "fixture", indexedFiles: 0, totalChunks: 0 },
-    }));
+test("implicit automatic mode admits sibling $HOME Git repos across read/index seams, rejects non-Git warm publications, and keeps clear launch-scoped", async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-automatic-")));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "workspace");
+    const externalGit = path.join(home, "repo", "external-git");
+    const nonGitPublished = path.join(home, "non-git-published");
+    for (const dir of [
+        path.join(workspace, ".git"),
+        path.join(externalGit, ".git"),
+        nonGitPublished,
+    ]) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+    fs.writeFileSync(path.join(externalGit, "main.ts"), "export function run() {}\n");
+    fs.writeFileSync(path.join(nonGitPublished, "main.ts"), "export function secret() {}\n");
+    for (const root of [externalGit, nonGitPublished]) {
+        const publicationRoot = path.join(stateRoot, "publications", crypto.createHash("sha256").update(root).digest("hex"));
+        const generation = path.join(publicationRoot, "generations", "pub");
+        fs.mkdirSync(generation, { recursive: true });
+        fs.writeFileSync(path.join(publicationRoot, "current.json"), JSON.stringify({ version: 1, publicationId: "pub" }));
+        fs.writeFileSync(path.join(generation, "publication.json"), JSON.stringify({
+            version: 2, id: "pub", canonicalRoot: root, createdAt: "2026-01-01T00:00:00.000Z",
+            status: "partial", navigation: null, packageOwnership: false,
+            policy: { profile: "default", customExtensions: [], customIgnorePatterns: [], effectiveIgnorePatterns: [], fileBasedIgnorePatterns: [], supportedExtensions: [".ts"], policyHash: "fixture", controlSignature: "fixture" },
+            format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
+            vector: { collectionName: "fixture", indexedFiles: 0, totalChunks: 0 },
+        }));
+    }
     const runtimeConfig = { ...config(), stateRoot };
     const host = new SharedRuntimeHost(runtimeConfig, buildRuntimeIndexFingerprint(runtimeConfig, 1024), "cli");
-    const policy = createSessionWorkspacePolicy({ roots: [workspace], homeDirectory: base, stateRoot, allowImplicitBroadContainerRoot: true });
+    const policy = createSessionWorkspacePolicy({ roots: [workspace], homeDirectory: home, stateRoot, allowImplicitBroadContainerRoot: true });
     const session = host.createSession(policy, { autoIndexOnStart: false });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    const client = new Client({ name: "published-policy", version: "1" });
+    const client = new Client({ name: "automatic-policy", version: "1" });
     await session.connect(serverTransport);
     await client.connect(clientTransport);
     t.after(async () => { await client.close(); await session.shutdown(); await host.shutdown(); fs.rmSync(base, { recursive: true, force: true }); });
@@ -498,37 +517,56 @@ test("published reads retain request policy through session and provider resolut
         }) as typeof handlers[typeof method]);
     }
     for (const [name, args] of [
-        ["call_graph", { path: external, symbolRef: { file: "main.ts", symbolLabel: "run" } }],
-        ["file_outline", { path: external, file: "main.ts" }],
+        ["call_graph", { path: externalGit, symbolRef: { file: "main.ts", symbolLabel: "run" } }],
+        ["file_outline", { path: externalGit, file: "main.ts" }],
     ] as const) {
         const response = await client.callTool({ name, arguments: args });
         const payload = JSON.parse((response.content as Array<{ text: string }>)[0]!.text);
         assert.equal(payload.status, "requires_reindex");
-        assert.equal(payload.path, external);
+        assert.equal(payload.path, externalGit);
         const received = receivedPolicies.shift();
         assert.ok(received, `${name} reached its provider-backed handler: ${JSON.stringify(response)}`);
-        assert.equal(received.authorizePath(path.join(external, "main.ts")).workspaceRoot, external);
-        const denied = await client.callTool({ name, arguments: { ...args, path: sibling } });
+        assert.equal(received.authorizePath(path.join(externalGit, "main.ts")).workspaceRoot, externalGit);
+        // Warm publication on a non-Git dir is denied (published-read exception retired).
+        const denied = await client.callTool({ name, arguments: { ...args, path: nonGitPublished } });
         assert.equal(JSON.parse((denied.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
     }
-    const source = await client.callTool({ name: "read_file", arguments: { path: path.join(external, "main.ts") } });
+    const source = await client.callTool({ name: "read_file", arguments: { path: path.join(externalGit, "main.ts") } });
     assert.equal(source.isError, undefined, JSON.stringify(source));
     assert.match((source.content as Array<{ text: string }>)[0]!.text, /export function run/);
-    const status = await client.callTool({ name: "manage_index", arguments: { action: "status", path: external } });
+    const deniedSource = await client.callTool({ name: "read_file", arguments: { path: path.join(nonGitPublished, "main.ts") } });
+    assert.equal(deniedSource.isError, true);
+    assert.equal(JSON.parse((deniedSource.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+
+    const status = await client.callTool({ name: "manage_index", arguments: { action: "status", path: externalGit } });
     const statusPayload = JSON.parse((status.content as Array<{ text: string }>)[0]!.text);
     assert.equal(statusPayload.status, "requires_reindex");
-    assert.equal(statusPayload.path, external);
-    for (const action of ["create", "sync", "reindex", "clear"]) {
-        const denied = await client.callTool({ name: "manage_index", arguments: { action, path: external } });
-        assert.equal(JSON.parse((denied.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
-    }
-    const requests: string[] = [];
-    t.mock.method(provider, "requestAutomaticReindex", async (root: string) => { requests.push(root); return { outcome: "unavailable" }; });
-    const readiness = (handlers as unknown as { trackedRootReadiness: { host: { requestAutomaticReindex(root: string, reason: "requires_reindex"): Promise<unknown> } } }).trackedRootReadiness;
-    assert.deepEqual(await readiness.host.requestAutomaticReindex(external, "requires_reindex"), { outcome: "unavailable" });
-    assert.deepEqual(requests, []);
+    assert.equal(statusPayload.path, externalGit);
+
+    // Clear stays launch-scoped in automatic mode: denied on ambient sibling Git repo.
+    const deniedClear = await client.callTool({ name: "manage_index", arguments: { action: "clear", path: externalGit } });
+    assert.equal(JSON.parse((deniedClear.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+
+    // Automatic reindex/create shares the same admission gate: admits sibling Git repo, denies non-Git warm dir.
+    const reindexRequests: string[] = [];
+    const createRequests: string[] = [];
+    t.mock.method(provider, "requestAutomaticReindex", async (root: string) => { reindexRequests.push(root); return { outcome: "unavailable" }; });
+    t.mock.method(provider, "requestAutomaticCreate", (root: string) => { createRequests.push(root); return true; });
+    const readiness = (handlers as unknown as {
+        trackedRootReadiness: {
+            host: {
+                requestAutomaticCreate(root: string): boolean;
+                requestAutomaticReindex(root: string, reason: "requires_reindex"): Promise<unknown>;
+            };
+        };
+    }).trackedRootReadiness;
+    assert.equal(readiness.host.requestAutomaticCreate(nonGitPublished), false);
+    assert.equal(readiness.host.requestAutomaticCreate(externalGit), true);
+    assert.deepEqual(createRequests, [externalGit]);
+    assert.deepEqual(await readiness.host.requestAutomaticReindex(nonGitPublished, "requires_reindex"), { outcome: "unavailable" });
+    await readiness.host.requestAutomaticReindex(externalGit, "requires_reindex");
     await readiness.host.requestAutomaticReindex(workspace, "requires_reindex");
-    assert.deepEqual(requests, [workspace]);
+    assert.deepEqual(reindexRequests, [externalGit, workspace]);
 });
 
 test("two sessions may have different immutable workspace policies", async (t) => {
@@ -1144,4 +1182,247 @@ test("SharedRuntimeSession normalizes casing aliases and stringified ints while 
         assert.match(conflictText.text, /Invalid arguments for 'read_file'/);
         assert.match(conflictText.text, /conflicting values/i);
     }
+});
+
+test("v1 acceptance: one direct MCP session auto-indexes cold sibling Git repo, then denies fresh search and open cursors after switching to approved_only", async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-v1-acceptance-")));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const webharness = path.join(home, "repo", "webharness");
+    const gemini = path.join(home, "repo", "gemini-autopilot");
+    fs.mkdirSync(path.join(webharness, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(gemini, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(gemini, "src"), { recursive: true });
+    fs.writeFileSync(path.join(gemini, "src", "autopilot.ts"), "export function dispatchTurn() { return 1; }\n");
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const runtimeConfig = { ...config(), stateRoot, executionProfile: "offline" as const, autoIndexWorkspace: true };
+    const host = new SharedRuntimeHost(runtimeConfig, buildRuntimeIndexFingerprint(runtimeConfig, 1024), "cli");
+    const policy = createSessionWorkspacePolicy({
+        roots: [webharness],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const session = host.createSession(policy, { autoIndexOnStart: false });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const client = new Client({ name: "v1-acceptance", version: "1" });
+    await session.connect(serverTransport);
+    await client.connect(clientTransport);
+    t.after(async () => {
+        await client.close();
+        await session.shutdown();
+        await host.shutdown();
+        fs.rmSync(base, { recursive: true, force: true });
+    });
+
+    assert.match(client.getInstructions() ?? "", /pass its absolute path to search_codebase on the same connection/);
+    assert.match(client.getInstructions() ?? "", /ROOT_NOT_AUTHORIZED, report the blocked path/);
+    const { tools } = await client.listTools();
+    const searchTool = tools.find(({ name }) => name === "search_codebase")!;
+    assert.match(searchTool.description ?? "", /Switch repositories by passing the new absolute path/);
+    const searchProperties = searchTool.inputSchema.properties as Record<string, { description?: string }>;
+    assert.match(searchProperties.path!.description ?? "", /Eligible unindexed Git repositories can auto-index/);
+
+    const emptyList = await client.callTool({ name: "list_codebases", arguments: {} });
+    assert.match((emptyList.content as Array<{ text: string }>)[0]!.text, /call search_codebase directly/);
+
+    const resources = (session as unknown as {
+        continuationCoordinator: {
+            store(owner: unknown, input: unknown): { status: string; handle?: string };
+        };
+        resources: { toolContext: ToolContext };
+    });
+    const provider = host.getProviderRuntime();
+    const sharedProviderContext = {
+        context: resources.resources.toolContext.context,
+        syncManager: resources.resources.toolContext.syncManager,
+        runtimeFingerprint: resources.resources.toolContext.runtimeFingerprint,
+        capabilities: resources.resources.toolContext.capabilities,
+        reranker: null,
+        runtimeOwnerGate: resources.resources.toolContext.runtimeOwnerGate,
+        readFileMaxBytes: resources.resources.toolContext.readFileMaxBytes,
+    };
+    t.mock.method(provider, "requireToolContext", async () => sharedProviderContext);
+    t.mock.method(provider, "getToolContextRole", () => "vector_only");
+
+    // 1. Cold sibling Git repo under $HOME: search_codebase triggers automatic create with zero prompts.
+    const autoCreateCalls: string[] = [];
+    t.mock.method(provider, "requestAutomaticCreate", (root: string) => {
+        autoCreateCalls.push(root);
+        return true;
+    });
+    const coldStatus = await client.callTool({
+        name: "manage_index",
+        arguments: { action: "status", path: gemini },
+    });
+    const coldStatusPayload = JSON.parse((coldStatus.content as Array<{ text: string }>)[0]!.text);
+    assert.equal(coldStatusPayload.status, "not_indexed");
+    assert.match(coldStatusPayload.message, /Try search_codebase with this path/);
+    assert.deepEqual(autoCreateCalls, []);
+    const coldSearch = await client.callTool({
+        name: "search_codebase",
+        arguments: { path: gemini, query: "\"dispatchTurn\"" },
+    });
+    const coldPayload = JSON.parse((coldSearch.content as Array<{ text: string }>)[0]!.text);
+    assert.deepEqual(autoCreateCalls, [gemini]);
+    assert.equal(coldPayload.status, "not_ready");
+    assert.equal(coldPayload.reason, "indexing");
+    assert.ok(coldPayload.retryAfterMs > 0);
+    assert.match(coldPayload.message, /retry search_codebase/);
+
+    // Destructive clear on ambient sibling repo is denied in automatic mode.
+    const deniedClear = await client.callTool({
+        name: "manage_index",
+        arguments: { action: "clear", path: gemini },
+    });
+    assert.equal(deniedClear.isError, true);
+    assert.equal(JSON.parse((deniedClear.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+
+    // 2. Publish gemini and open a live continuation cursor on the same MCP session.
+    const resolvedProvider = await resources.resources.toolContext.providerRuntime!.requireToolContext("vector_only");
+    assert.ok("toolHandlers" in resolvedProvider);
+    const coordinator = (resolvedProvider.toolHandlers as unknown as {
+        searchRequestCoordinator: {
+            preparedRead: { isPublicationAdmitted: () => Promise<boolean> };
+        };
+    }).searchRequestCoordinator;
+    t.mock.method(coordinator.preparedRead, "isPublicationAdmitted", async () => true);
+
+    const publication = {
+        id: "pub-gemini",
+        publication: {
+            version: 2,
+            id: "pub-gemini",
+            canonicalRoot: gemini,
+            createdAt: "2026-12-11T00:00:00.000Z",
+            status: "complete",
+            navigation: null,
+            packageOwnership: false,
+            policy: {
+                profile: "default",
+                customExtensions: [],
+                customIgnorePatterns: [],
+                effectiveIgnorePatterns: [],
+                fileBasedIgnorePatterns: [],
+                supportedExtensions: [".ts"],
+                policyHash: "policy-gemini",
+                controlSignature: "sig-gemini",
+            },
+            format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
+            vector: { collectionName: "col-gemini", indexedFiles: 1, totalChunks: 2 },
+        },
+    } as unknown as FrozenSearchResultSet["publication"];
+    const orderedResults = [
+        {
+            target: { file: "src/autopilot.ts", span: { startLine: 1, endLine: 1 } },
+            symbolLabel: "dispatchTurn",
+            score: 0.9,
+        },
+        {
+            target: { file: "src/autopilot.ts", span: { startLine: 1, endLine: 1 } },
+            symbolLabel: "dispatchTurnSecond",
+            score: 0.8,
+        },
+    ] as unknown as FrozenSearchResultSet["orderedResults"];
+    const recommendedActions: FrozenSearchResultSet["recommendedActions"] = [null, null];
+    const queryPolicyDigest = `q:${SEARCH_DISCLOSURE_POLICY_VERSION}`;
+    const rankedSetBinding = buildSearchRankedSetBinding({
+        queryPolicyDigest,
+        rankingPolicyIdentity: resolveSearchRankingPolicyIdentity({ orderAuthority: "retrieval_order" }),
+        disclosurePolicyVersion: SEARCH_DISCLOSURE_POLICY_VERSION,
+        publicationIdentity: {
+            publicationId: publication.id,
+            collectionName: "col-gemini",
+            policyHash: "policy-gemini",
+            navigation: { status: "not_bound" },
+        },
+        rerankerIdentity: { kind: "deterministic_baseline", policy: "B" },
+        rerankerProjectionIdentity: "not_applicable",
+        rerankerRequestIdentity: null,
+        orderedResults,
+        recommendedActions,
+    });
+    const stored = resources.continuationCoordinator.store(coordinator, {
+        value: {
+            canonicalRoot: gemini,
+            publication,
+            queryPolicyDigest,
+            rankedSetBinding,
+            responseByteLimit: 32_000,
+            pageSize: 1,
+            baseEnvelope: {
+                query: "dispatchTurn",
+                scope: "runtime",
+                rankedSetDigest: rankedSetBinding.rankedSetDigest,
+            },
+            orderedResults,
+            recommendedActions,
+        },
+        nextOffset: 0,
+        reservedReplayBytes: 32_000,
+        nowMs: Date.now(),
+    });
+    assert.equal(stored.status, "stored");
+    const handle = stored.handle!;
+
+    // Page 0 succeeds while in automatic mode.
+    const page0 = await client.callTool({
+        name: "continue_search",
+        arguments: { cursor: `${handle}:0` },
+    });
+    assert.equal(page0.isError, undefined, JSON.stringify(page0));
+
+    // 3. Switch live to literal approved_only (approving only webharness).
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [webharness],
+    }));
+
+    // Fresh search on gemini is immediately denied on the same connection.
+    const freshDenied = await client.callTool({
+        name: "search_codebase",
+        arguments: { path: gemini, query: "\"dispatchTurn\"" },
+    });
+    assert.equal(freshDenied.isError, true);
+    const freshDenial = JSON.parse((freshDenied.content as Array<{ text: string }>)[0]!.text);
+    assert.equal(freshDenial.code, "ROOT_NOT_AUTHORIZED");
+    assert.equal(freshDenial.path, gemini);
+    assert.match(freshDenial.message, /ask the user to approve access/);
+
+    // Existing gemini cursor (same-offset replay and next offset) is immediately denied and evicted.
+    const replayDenied = await client.callTool({
+        name: "continue_search",
+        arguments: { cursor: `${handle}:0` },
+    });
+    assert.equal(replayDenied.isError, true);
+    const replayDenial = JSON.parse((replayDenied.content as Array<{ text: string }>)[0]!.text);
+    assert.equal(replayDenial.code, "ROOT_NOT_AUTHORIZED");
+    assert.equal(replayDenial.path, gemini);
+    assert.match(replayDenial.message, /ask the user to approve access/);
+
+    // Literal approved_only with empty list also denies the launch repo and skips startup auto-index cleanly.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [],
+    }));
+    const launchDenied = await client.callTool({
+        name: "search_codebase",
+        arguments: { path: webharness, query: "\"dispatchTurn\"" },
+    });
+    assert.equal(launchDenied.isError, true);
+    assert.equal(JSON.parse((launchDenied.content as Array<{ text: string }>)[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+    await assert.doesNotReject(() => host.indexWorkspaceRoots(policy));
+
+    // 4. Malformed policy file fails closed on both repos.
+    fs.writeFileSync(policyPath, "{corrupt");
+    const malformedDenied = await client.callTool({
+        name: "search_codebase",
+        arguments: { path: webharness, query: "\"dispatchTurn\"" },
+    });
+    assert.equal(malformedDenied.isError, true);
+    assert.equal(JSON.parse((malformedDenied.content as Array<{ text: string }>)[0]!.text).code, "INVALID_WORKSPACE_ROOT");
 });

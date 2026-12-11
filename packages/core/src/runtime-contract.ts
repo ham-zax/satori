@@ -7,6 +7,10 @@
 /** Managed launcher process leases shared by CLI retention and native transport custody. */
 export const SATORI_MANAGED_RUNTIME_LEASE_VERSION = 1 as const;
 
+/** User-controlled workspace access policy file shared by MCP sessions and the CLI. */
+export const SATORI_WORKSPACE_POLICY_VERSION = 1 as const;
+export const SATORI_WORKSPACE_POLICY_FILENAME = 'workspace-policy.json' as const;
+
 /** Private native relay/broker to engine wire; native builds inject this canonical value. */
 export const SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION = 3 as const;
 

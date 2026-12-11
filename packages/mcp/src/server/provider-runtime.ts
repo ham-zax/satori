@@ -71,6 +71,12 @@ export const UNBOUND_WORKSPACE_POLICY: SessionWorkspacePolicy = {
             "Tool context has not been bound to an MCP session.",
         );
     },
+    authorizeDestructiveRoot() {
+        throw new WorkspaceAuthorizationError(
+            "WORKSPACE_POLICY_NOT_BOUND",
+            "Tool context has not been bound to an MCP session.",
+        );
+    },
 };
 
 type VectorSearchResults = Awaited<ReturnType<VectorDatabase["retrieveDense"]>>;

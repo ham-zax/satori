@@ -831,3 +831,59 @@ test("manage_index status forwards requestSignal and rethrows abort without swal
     );
     assert.equal(receivedSignal, controller.signal);
 });
+
+test("manage_index gates clear via authorizeDestructiveRoot while allowing sibling Git indexing in automatic mode", async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-manage-destructive-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const launchRepo = path.join(home, "repo", "webharness");
+    const siblingRepo = path.join(home, "repo", "gemini-autopilot");
+    fs.mkdirSync(path.join(launchRepo, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(siblingRepo, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const capabilities = new CapabilityResolver(buildConfig());
+    const policy = createSessionWorkspacePolicy({
+        roots: [launchRepo],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const invoked: string[] = [];
+    const ok = (label: string) => async () => {
+        invoked.push(label);
+        return { content: [{ type: "text", text: JSON.stringify({ status: "ok", label }) }] };
+    };
+    const ctx = {
+        capabilities,
+        workspacePolicy: policy,
+        toolHandlers: {
+            handleGetIndexingStatus: ok("status"),
+            handleIndexCodebase: ok("create"),
+            handleReindexCodebase: ok("reindex"),
+            handleSyncCodebase: ok("sync"),
+            handleCancelIndexOperation: ok("cancel"),
+            handleClearIndex: ok("clear"),
+        },
+    } as unknown as ToolContext;
+
+    for (const action of ["status", "create", "reindex", "sync", "cancel"] as const) {
+        const res = await manageIndexTool.execute({
+            action,
+            path: siblingRepo,
+            ...(action === "cancel" ? { operationId: "op-1" } : {}),
+        }, ctx);
+        assert.equal(res.isError, undefined, `${action} should succeed on sibling Git repo: ${res.content[0]?.text}`);
+    }
+    assert.deepEqual(invoked, ["status", "create", "reindex", "sync", "cancel"]);
+
+    const deniedClear = await manageIndexTool.execute({ action: "clear", path: siblingRepo }, ctx);
+    assert.equal(deniedClear.isError, true);
+    assert.equal(JSON.parse(deniedClear.content[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+    assert.deepEqual(invoked, ["status", "create", "reindex", "sync", "cancel"]);
+
+    const allowedClear = await manageIndexTool.execute({ action: "clear", path: launchRepo }, ctx);
+    assert.equal(allowedClear.isError, undefined);
+    assert.deepEqual(invoked, ["status", "create", "reindex", "sync", "cancel", "clear"]);
+});

@@ -84,3 +84,28 @@ test('stale lock recovery prunes abandoned helper links and backs off for a live
     assert.equal(claimAndUnlinkStaleFileLock(lockPath, () => true), true);
     assert.deepEqual(fs.readdirSync(dir), []);
 });
+
+test('stale lock recovery preserves a replacement when a peer has unlinked the old lock but still holds its claim', (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-file-lock-replacement-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lockPath = path.join(dir, 'test.lock');
+    const peer = `${lockPath}.${process.pid}.00000000-0000-4000-8000-000000000001.stale-claim`;
+    fs.writeFileSync(lockPath, 'stale');
+    fs.linkSync(lockPath, peer);
+
+    const lstat = fs.lstatSync;
+    let replaced = false;
+    t.mock.method(fs, 'lstatSync', (file: fs.PathLike) => {
+        const observed = lstat(file);
+        if (file === lockPath && !replaced) {
+            replaced = true;
+            fs.unlinkSync(lockPath);
+            fs.writeFileSync(lockPath, 'new owner');
+        }
+        return observed;
+    });
+
+    assert.equal(claimAndUnlinkStaleFileLock(lockPath, () => true), false);
+    assert.equal(replaced, true);
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), 'new owner');
+});

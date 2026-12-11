@@ -263,7 +263,7 @@ function formatWorkspaceAuthorizationError(
 }
 
 const buildSearchSchema = (ctx: ToolContext) => z.object({
-    path: absoluteFilesystemPathSchema("ABSOLUTE filesystem path to an indexed codebase or subdirectory (relative paths are rejected)."),
+    path: absoluteFilesystemPathSchema("Absolute path to a repository or subdirectory. Eligible unindexed Git repositories can auto-index on demand."),
     query: z.string().min(1).describe("Plain English or identifier for behavior/ownership, OR \"quoted exact text\" / pasted error message for exact substring lookup. Supports lang:, path:, -path:, must:, exclude: prefixes."),
     scope: z.enum(["runtime", "mixed", "docs"]).optional().meta({ default: "runtime" }).describe("Search scope policy. runtime includes source/runtime code and tests while excluding docs/generated/artifacts/landing/fixtures; docs returns documentation paths only (not tests); mixed includes all. Docs scope skips reranker by policy in the current tool surface."),
     resultMode: z.enum(["grouped", "raw"]).optional().meta({ default: "grouped" }).describe("Output mode. grouped returns merged search groups, raw returns chunk hits."),
@@ -321,7 +321,7 @@ const buildSearchSchema = (ctx: ToolContext) => z.object({
 export const searchCodebaseTool: McpTool = {
     name: "search_codebase",
     description: () =>
-        `First-stop repository search (runtime-first scope="runtime"). Use plain English (+ up to ${SEARCH_ALT_TERMS_MAX} alt_terms) for behavior/ownership, OR quote exact text ("...") / paste an error for exact substring lookup (hints.literalCoverage). Supports lang:, path:, -path:, must:, exclude: prefixes. Top grouped hits include verified inline source (sourceExcerpt / hydratedExactSource), graph state, recommendedNextAction, and hints—if inline source already suffices and recommendedNextAction is omitted, stop without calling read_file. Bounded recall; page via continue_search(cursor). Use .satoriignore + manage_index sync for noise; debugMode=summary|ranking|freshness|full for diagnostics.`,
+        `First-stop search (runtime-first scope=\"runtime\"). Switch repositories by passing the new absolute path. Eligible Git repos auto-index on demand. Use plain language (+ up to ${SEARCH_ALT_TERMS_MAX} alt_terms), or quote text/paste diagnostics for exact substring lookup (hints.literalCoverage). Filters: lang:, path:, -path:, must:, exclude:. Grouped hits can include sourceExcerpt / hydratedExactSource, graph state, hints, and recommendedNextAction. If inline source suffices, stop without calling read_file. Page via continue_search(cursor). Use .satoriignore + manage_index sync for noise. debugMode=summary|ranking|freshness|full.`,
     inputSchemaZod: (ctx: ToolContext) => buildSearchSchema(ctx),
     advertisedInputSchemaZod: (ctx) => z.strictObject(buildSearchSchema(ctx).shape)
         .omit({ reservation_policy: true, flags: true, debugCandidateLimit: true }),

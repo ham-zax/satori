@@ -5,6 +5,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
+    SATORI_WORKSPACE_POLICY_FILENAME,
+    SATORI_WORKSPACE_POLICY_VERSION,
+} from "@satori-code/core/runtime-contract";
+import {
     createSessionWorkspacePolicy,
     WorkspaceAuthorizationError,
     type WorkspaceAuthorizationCode,
@@ -50,46 +54,185 @@ function makeTempDir(prefix: string): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-test("implicit local reads can bind one existing publication outside the workspace", (t) => {
-    const base = fs.realpathSync(makeTempDir("satori-published-read-"));
+test("implicit local automatic mode admits $HOME Git repos + launch scope, rejects non-Git warm publications, and keeps destructive clear launch-scoped", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-automatic-policy-"));
     t.after(() => fs.rmSync(base, { recursive: true, force: true }));
-    const workspace = path.join(base, "workspace");
-    const stateRoot = path.join(base, "state");
-    const roots = [path.join(base, "published"), path.join(base, "other-published")];
-    for (const canonicalRoot of roots) {
-        fs.mkdirSync(path.join(canonicalRoot, "src"), { recursive: true });
-        const publicationRoot = path.join(stateRoot, "publications", crypto.createHash("sha256").update(canonicalRoot).digest("hex"));
-        const generation = path.join(publicationRoot, "generations", "pub");
-        fs.mkdirSync(generation, { recursive: true });
-        fs.writeFileSync(path.join(publicationRoot, "current.json"), JSON.stringify({ version: 1, publicationId: "pub" }));
-        fs.writeFileSync(path.join(generation, "publication.json"), JSON.stringify({
-            version: 2, id: "pub", canonicalRoot, createdAt: "2026-01-01T00:00:00.000Z",
-            status: "partial", navigation: null, packageOwnership: false,
-            policy: {
-                profile: "default", customExtensions: [], customIgnorePatterns: [],
-                effectiveIgnorePatterns: [], fileBasedIgnorePatterns: [], supportedExtensions: [".ts"],
-                policyHash: "fixture", controlSignature: "fixture",
-            },
-            format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
-            vector: { collectionName: "fixture", indexedFiles: 0, totalChunks: 0 },
-        }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "webharness");
+    const siblingGit = path.join(home, "repo", "gemini-autopilot");
+    const worktreeGit = path.join(home, "repo", "worktree-repo");
+    const nonGitPublished = path.join(home, "published-non-git");
+    const outsideGit = path.join(base, "outside-git");
+    for (const dir of [
+        path.join(workspace, ".git"),
+        path.join(workspace, "src"),
+        path.join(siblingGit, ".git"),
+        path.join(siblingGit, "src"),
+        path.join(worktreeGit, "src"),
+        path.join(nonGitPublished, "src"),
+        path.join(outsideGit, ".git"),
+    ]) {
+        fs.mkdirSync(dir, { recursive: true });
     }
-    const config = { roots: [workspace], homeDirectory: base, stateRoot };
+    fs.writeFileSync(path.join(worktreeGit, ".git"), "gitdir: ../sibling/.git/worktrees/wt\n");
+
+    // Create a warm publication for a non-Git directory to verify published-read bypass is retired.
+    const publicationRoot = path.join(stateRoot, "publications", crypto.createHash("sha256").update(nonGitPublished).digest("hex"));
+    const generation = path.join(publicationRoot, "generations", "pub");
+    fs.mkdirSync(generation, { recursive: true });
+    fs.writeFileSync(path.join(publicationRoot, "current.json"), JSON.stringify({ version: 1, publicationId: "pub" }));
+    fs.writeFileSync(path.join(generation, "publication.json"), JSON.stringify({
+        version: 2, id: "pub", canonicalRoot: nonGitPublished, createdAt: "2026-01-01T00:00:00.000Z",
+        status: "partial", navigation: null, packageOwnership: false,
+        policy: {
+            profile: "default", customExtensions: [], customIgnorePatterns: [],
+            effectiveIgnorePatterns: [], fileBasedIgnorePatterns: [], supportedExtensions: [".ts"],
+            policyHash: "fixture", controlSignature: "fixture",
+        },
+        format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
+        vector: { collectionName: "fixture", indexedFiles: 0, totalChunks: 0 },
+    }));
+
+    const config = { roots: [workspace], homeDirectory: home, stateRoot };
     const local = createSessionWorkspacePolicy({ ...config, allowImplicitBroadContainerRoot: true });
     const strict = createSessionWorkspacePolicy(config);
-    const [published, sibling] = roots as [string, string];
-    const unindexed = path.join(base, "unindexed");
+
     assert.deepEqual(local.roots, [workspace]);
-    expectCode(() => local.authorizeRoot(published), "ROOT_NOT_AUTHORIZED");
-    assert.equal(strict.createPublishedReadPolicy, undefined);
-    const read = local.createPublishedReadPolicy?.();
-    assert.ok(read);
-    expectCode(() => read.authorizePath(unindexed), "ROOT_NOT_AUTHORIZED");
-    expectCode(() => read.authorizeRoot(base), "BROAD_ROOT_NOT_ALLOWED");
-    assert.equal(read.authorizePath(path.join(published, "src")).workspaceRoot, published);
-    assert.equal(read.authorizePath(path.join(published, "src", "main.ts")).relativePath, "src/main.ts");
-    expectCode(() => read.authorizeRoot(sibling), "ROOT_NOT_AUTHORIZED");
-    assert.equal(local.createPublishedReadPolicy?.().authorizeRoot(sibling).workspaceRoot, sibling);
+    assert.equal(local.authorizeRoot(workspace).workspaceRoot, workspace);
+    assert.equal(local.authorizeRoot(siblingGit).workspaceRoot, siblingGit);
+    assert.equal(local.authorizePath(path.join(siblingGit, "src", "main.ts")).relativePath, "src/main.ts");
+    assert.equal(local.authorizeRoot(worktreeGit).workspaceRoot, worktreeGit);
+
+    // Warm non-Git publications and Git repos outside $HOME are denied.
+    expectCode(() => local.authorizeRoot(nonGitPublished), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizePath(path.join(nonGitPublished, "src", "main.ts")), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizeRoot(outsideGit), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizeRoot(home), "BROAD_ROOT_NOT_ALLOWED");
+
+    // Destructive actions stay scoped to launch roots (not ambient $HOME siblings).
+    assert.equal(local.authorizeDestructiveRoot(workspace).workspaceRoot, workspace);
+    expectCode(() => local.authorizeDestructiveRoot(siblingGit), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizeDestructiveRoot(worktreeGit), "ROOT_NOT_AUTHORIZED");
+
+    // Explicit sessions stay pinned to configured roots and ignore sibling repos and user policy files.
+    expectCode(() => strict.authorizeRoot(siblingGit), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => strict.authorizeDestructiveRoot(siblingGit), "ROOT_NOT_AUTHORIZED");
+});
+
+test("implicit local policy supports live literal approved_only, empty allow list, and stat-witness reload", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-approved-only-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "webharness");
+    const sibling = path.join(home, "repo", "gemini-autopilot");
+    fs.mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(sibling, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    const local = createSessionWorkspacePolicy({
+        roots: [workspace],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const explicit = createSessionWorkspacePolicy({
+        roots: [workspace],
+        homeDirectory: home,
+        stateRoot,
+    });
+
+    // Absent policy file defaults to automatic.
+    assert.equal(local.authorizeRoot(workspace).workspaceRoot, workspace);
+    assert.equal(local.authorizeRoot(sibling).workspaceRoot, sibling);
+    expectCode(() => local.authorizeDestructiveRoot(sibling), "ROOT_NOT_AUTHORIZED");
+
+    // Switch live to literal approved_only listing only sibling: launch repo is NOT grandfathered.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [sibling],
+    }));
+    assert.equal(local.authorizeRoot(sibling).workspaceRoot, sibling);
+    assert.equal(local.authorizeDestructiveRoot(sibling).workspaceRoot, sibling);
+    expectCode(() => local.authorizeRoot(workspace), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizeDestructiveRoot(workspace), "ROOT_NOT_AUTHORIZED");
+
+    // Explicit session ignores the user policy file completely.
+    assert.equal(explicit.authorizeRoot(workspace).workspaceRoot, workspace);
+    expectCode(() => explicit.authorizeRoot(sibling), "ROOT_NOT_AUTHORIZED");
+
+    // Empty approvedRoots in approved_only denies everything.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [],
+    }));
+    expectCode(() => local.authorizeRoot(workspace), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => local.authorizeRoot(sibling), "ROOT_NOT_AUTHORIZED");
+
+    // Removing the policy file restores automatic mode on the next check.
+    fs.unlinkSync(policyPath);
+    assert.equal(local.authorizeRoot(workspace).workspaceRoot, workspace);
+    assert.equal(local.authorizeRoot(sibling).workspaceRoot, sibling);
+    expectCode(() => local.authorizeDestructiveRoot(sibling), "ROOT_NOT_AUTHORIZED");
+});
+
+test("malformed, symlinked, broad-root, or oversized workspace-policy.json fails closed", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-policy-fail-closed-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "webharness");
+    fs.mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    const local = createSessionWorkspacePolicy({
+        roots: [workspace],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+
+    const badPayloads: Array<{ label: string; content: string; code: WorkspaceAuthorizationCode }> = [
+        { label: "invalid JSON", content: "{not json", code: "INVALID_WORKSPACE_ROOT" },
+        { label: "wrong version", content: JSON.stringify({ version: 99, mode: "automatic", approvedRoots: [] }), code: "INVALID_WORKSPACE_ROOT" },
+        { label: "unknown field", content: JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode: "automatic", approvedRoots: [], extra: true }), code: "INVALID_WORKSPACE_ROOT" },
+        { label: "invalid mode", content: JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode: "ask_first", approvedRoots: [] }), code: "INVALID_WORKSPACE_ROOT" },
+        { label: "relative approved root", content: JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: ["relative/repo"] }), code: "INVALID_WORKSPACE_ROOT" },
+        { label: "broad approved root", content: JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [home] }), code: "BROAD_ROOT_NOT_ALLOWED" },
+        { label: "oversized file", content: " ".repeat(65 * 1024), code: "INVALID_WORKSPACE_ROOT" },
+    ];
+
+    for (const bad of badPayloads) {
+        fs.writeFileSync(policyPath, bad.content);
+        expectCode(() => local.authorizeRoot(workspace), bad.code);
+        expectCode(() => local.authorizeDestructiveRoot(workspace), bad.code);
+    }
+
+    // Symlinked policy file must fail closed.
+    const realTarget = path.join(base, "external-policy.json");
+    fs.writeFileSync(realTarget, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "automatic",
+        approvedRoots: [],
+    }));
+    fs.unlinkSync(policyPath);
+    if (createFileSymlinkOrSkip(t, realTarget, policyPath)) {
+        expectCode(() => local.authorizeRoot(workspace), "INVALID_WORKSPACE_ROOT");
+        fs.unlinkSync(policyPath);
+    }
+
+    // Restoring a valid policy file recovers cleanly.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [workspace],
+    }));
+    assert.equal(local.authorizeRoot(workspace).workspaceRoot, workspace);
 });
 
 test("rejects filesystem root by default", () => {
@@ -471,4 +614,44 @@ test("allowImplicitBroadContainerRoot permits descendant Git repos under HOME or
     } finally {
         fs.rmSync(base, { recursive: true, force: true });
     }
+});
+
+test("allowBroadRoots=true on an ordinary launch repo preserves $HOME Git-repo discovery and launch-scoped clear", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-broad-roots-sibling-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const launchRepo = path.join(home, "repo", "webharness");
+    const siblingRepo = path.join(home, "repo", "gemini-autopilot");
+    const nonGitUnderHome = path.join(home, "Documents");
+    for (const dir of [
+        path.join(launchRepo, ".git"),
+        path.join(siblingRepo, ".git"),
+        nonGitUnderHome,
+        stateRoot,
+    ]) {
+        fs.mkdirSync(dir, { recursive: true });
+    }
+
+    const policy = createSessionWorkspacePolicy({
+        roots: [launchRepo],
+        homeDirectory: home,
+        stateRoot,
+        allowBroadRoots: true,
+        allowImplicitBroadContainerRoot: true,
+    });
+    assert.equal(policy.authorizeRoot(launchRepo).workspaceRoot, launchRepo);
+    assert.equal(policy.authorizeRoot(siblingRepo).workspaceRoot, siblingRepo);
+    assert.equal(policy.authorizeDestructiveRoot(launchRepo).workspaceRoot, launchRepo);
+    expectCode(() => policy.authorizeDestructiveRoot(siblingRepo), "ROOT_NOT_AUTHORIZED");
+    expectCode(() => policy.authorizeRoot(nonGitUnderHome), "ROOT_NOT_AUTHORIZED");
+
+    // Explicit session with allowBroadRoots=true still stays pinned to configured roots.
+    const explicit = createSessionWorkspacePolicy({
+        roots: [launchRepo],
+        homeDirectory: home,
+        stateRoot,
+        allowBroadRoots: true,
+    });
+    expectCode(() => explicit.authorizeRoot(siblingRepo), "ROOT_NOT_AUTHORIZED");
 });

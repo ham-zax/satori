@@ -395,6 +395,7 @@ test("tool advertisements are cached by capability and profile while CodeMode di
         if (tool.name !== "run_script") assert.deepEqual(tool, fullList.find(({ name }) => name === tool.name));
     }
     assert.match(compactList.find(({ name }) => name === "run_script")!.description, /tools\.trace_path\(/);
+    assert.match(compactList.find(({ name }) => name === "run_script")!.description, /use search_codebase directly for a known path/);
     assert.doesNotMatch(fullList.find(({ name }) => name === "run_script")!.description, /tools\.trace_path\(/);
     assert.equal(getMcpToolList(disabled).some((tool) => tool.name === "run_script"), false);
 });

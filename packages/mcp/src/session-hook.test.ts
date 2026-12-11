@@ -51,6 +51,8 @@ test("indexed subdirectory points the agent at the indexed root", (t) => {
     assert.match(output!.hookSpecificOutput.additionalContext, new RegExp(`search_codebase with path="${repo}"`));
     assert.match(output!.hookSpecificOutput.additionalContext, /quoted exact literals\/diagnostics/);
     assert.match(output!.hookSpecificOutput.additionalContext, /verified top-owner excerpts/);
+    assert.match(output!.hookSpecificOutput.additionalContext, /pass its absolute path to search_codebase on the same connection/);
+    assert.match(output!.hookSpecificOutput.additionalContext, /report the blocked path/);
     assert.doesNotMatch(output!.hookSpecificOutput.additionalContext, /use native tools for known paths and literals/);
     assert.match(output!.hookSpecificOutput.additionalContext, /If run_script is available, use it to chain related tool calls/);
     assert.match(output!.hookSpecificOutput.additionalContext, /description gives the tools\.<name>\(args\) signatures for compact mode/);

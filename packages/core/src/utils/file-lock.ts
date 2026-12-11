@@ -2,11 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
-// Any `.stale-claim` or `.candidate` helper link older than this (or owned by a
-// dead PID) was abandoned by a crashed contender and may be pruned so stale lock
-// recovery can make progress.
-const ABANDONED_LOCK_HELPER_MAX_AGE_MS = 5_000;
-
 function isPidAliveForLockHelper(pid: number): boolean {
     if (!Number.isSafeInteger(pid) || pid <= 0) return false;
     try {
@@ -42,7 +37,6 @@ function pruneAbandonedHelperLinksForInode(
     } catch {
         return;
     }
-    const now = Date.now();
     for (const entry of entries) {
         if (entry === lockBaseName || entry === ownClaimBaseName) continue;
         const helperPid = parseHelperLinkPid(entry, lockBaseName);
@@ -55,9 +49,8 @@ function pruneAbandonedHelperLinksForInode(
             continue;
         }
         if (!sameFileLockIdentity(helperStat, targetInode)) continue;
-        const abandoned = !isPidAliveForLockHelper(helperPid)
-            || (now - helperStat.mtimeMs) > ABANDONED_LOCK_HELPER_MAX_AGE_MS;
-        if (!abandoned) continue;
+        // A hard link has the stale lock inode's mtime, even when its claim is new.
+        if (isPidAliveForLockHelper(helperPid)) continue;
         try {
             fs.unlinkSync(helperPath);
         } catch {
@@ -206,28 +199,19 @@ export function claimAndUnlinkStaleFileLock(
         let lockStat: fs.Stats;
         let currentClaimStat: fs.Stats;
         try {
-            lockStat = fs.lstatSync(lockPath);
             currentClaimStat = fs.lstatSync(claimPath);
+            if (currentClaimStat.nlink > 2) {
+                pruneAbandonedHelperLinksForInode(lockPath, currentClaimStat, claimPath);
+                currentClaimStat = fs.lstatSync(claimPath);
+            }
+            // Read the canonical name last: two links can also mean two claims
+            // after a peer has already unlinked the original lock name.
+            lockStat = fs.lstatSync(lockPath);
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
                 return true;
             }
             throw error;
-        }
-        if (!sameFileLockIdentity(lockStat, currentClaimStat)) {
-            return false;
-        }
-        if (currentClaimStat.nlink > 2) {
-            pruneAbandonedHelperLinksForInode(lockPath, currentClaimStat, claimPath);
-            try {
-                lockStat = fs.lstatSync(lockPath);
-                currentClaimStat = fs.lstatSync(claimPath);
-            } catch (error) {
-                if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-                    return true;
-                }
-                throw error;
-            }
         }
         if (!sameFileLockIdentity(lockStat, currentClaimStat) || currentClaimStat.nlink !== 2) {
             return false;

@@ -75,6 +75,10 @@ import {
     type GcCommandOptions,
     type GcResult,
 } from "./gc.js";
+import {
+    executeWorkspacePolicyCommand,
+    formatWorkspacePolicyText,
+} from "./workspace-policy.js";
 import { sanitizeTerminalText } from "./terminal-sanitize.js";
 
 interface RunCliOptions {
@@ -418,6 +422,7 @@ function buildHelpPayload() {
             "upgrade",
             "terminate",
             "reranker use <provider> [--model <name>] [--no-verify]|enable|disable|status [--purge] (select and inspect the reranker for the installed runtime)",
+            "policy [status|mode <automatic|approved_only>|approve <path...>|revoke <path...>] (inspect or restrict implicit local workspace access)",
             "uninstall [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--dry-run] [--purge] (default: all supported clients; --purge also stops servers and deletes the runtime, models, and indexes)",
             "doctor [--verbose] [--json]",
             "gc [--dry-run] [--older-than <days>] [--worktree-days <days>] [--max-size <gib>]",
@@ -460,6 +465,7 @@ function formatHelpText(): string {
         "  upgrade       Update the CLI and its compatible MCP/Core runtime",
         "  terminate     Stop all running Satori MCP servers",
         "  reranker      Select or show reranking for the installed runtime",
+        "  policy        Inspect or restrict implicit local workspace access (automatic or approved_only)",
         "  doctor        Check installation, runtime, and client configuration",
         "  gc            Inspect Satori disk usage and reclaim orphaned or idle index storage",
         "  uninstall     Remove Satori-managed client configuration; add --purge to delete all Satori data",
@@ -852,6 +858,20 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                 emitJson(writers, result);
             } else {
                 writers.writeStdout(formatRerankerText(result, stdoutIsTTY));
+            }
+            return 0;
+        }
+
+        if (parsed.command.kind === "policy") {
+            const result = executeWorkspacePolicyCommand(parsed.command, {
+                homeDir,
+                env: effectiveEnv,
+                cwd: options.cwd ?? process.cwd(),
+            });
+            if (parsed.globals.formatExplicit && parsed.globals.format === "json") {
+                emitJson(writers, result);
+            } else {
+                writers.writeStdout(formatWorkspacePolicyText(result));
             }
             return 0;
         }

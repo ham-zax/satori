@@ -16,7 +16,7 @@ const LIST_CODEBASES_QUALITY_READ_CONCURRENCY = 4;
 
 export const listCodebasesTool: McpTool = {
     name: "list_codebases",
-    description: () => "List known Satori codebases and their Publication/index readiness. Use this when the target root or readiness is unknown; use manage_index status for detailed capabilities or diagnostics.",
+    description: () => "List visible indexes and active builds. Search known repository paths directly, even if absent here. Use manage_index status for detailed readiness and diagnostics.",
     inputSchemaZod: () => listCodebasesInputSchema,
     execute: async (args: unknown, ctx: ToolContext) => {
         const normalizedArgs = (args ?? {}) as Record<string, unknown>;
@@ -67,8 +67,7 @@ export const listCodebasesTool: McpTool = {
             // Missing/unbound policy fails closed to an empty listing.
             if (!ctx.workspacePolicy) return false;
             try {
-                const policy = ctx.workspacePolicy.createPublishedReadPolicy?.() ?? ctx.workspacePolicy;
-                policy.authorizeRoot(entry.path);
+                ctx.workspacePolicy.authorizeRoot(entry.path);
                 return true;
             } catch {
                 return false;
@@ -80,9 +79,9 @@ export const listCodebasesTool: McpTool = {
                 content: [{
                     type: "text",
                     text: [
-                        "No codebases are currently tracked.",
+                        "No codebases are currently tracked for this session.",
                         "",
-                        "Use manage_index with action='create' to index one.",
+                        "If you know the repository path, call search_codebase directly. Eligible Git repositories can auto-index on demand.",
                     ].join("\n")
                 }]
             };

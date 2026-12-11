@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { probeCurrentPublicationForPath, type PublicationPathProbe } from "@satori-code/core/integration";
 import { CODEMODE_AGENT_GUIDANCE } from "./codemode/tool-guide.js";
+import { SESSION_WORKSPACE_AGENT_GUIDANCE } from "./core/session-workspace-roots.js";
 
 /**
  * Claude Code SessionStart hook body, loaded by the installer-managed
@@ -137,7 +138,7 @@ export function buildSessionStartHookOutput(
     }
     const output = contextFor(probeCurrentPublicationForPath(cwd, { stateRoot: options.stateRoot }), cwd);
     // The hook process and the MCP server can have different environments.
-    if (output) output.hookSpecificOutput.additionalContext += ` ${CODEMODE_AGENT_GUIDANCE}`;
+    if (output) output.hookSpecificOutput.additionalContext += ` ${SESSION_WORKSPACE_AGENT_GUIDANCE} ${CODEMODE_AGENT_GUIDANCE}`;
     return output;
 }
 

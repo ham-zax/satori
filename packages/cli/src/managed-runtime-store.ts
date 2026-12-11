@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import {
+    claimAndUnlinkStaleFileLock,
+    publishAtomicFileLock,
+    removeOwnedFileLockIfUnchanged,
+} from "./file-lock.cjs";
 import { discoverRuntimeOwnerRegistryPaths } from "./runtime-owner-path.js";
 import { SATORI_MANAGED_RUNTIME_LEASE_VERSION } from "./local-runtime-contract.js";
 
@@ -487,7 +492,7 @@ function acquireStoreLock(
     let lockFd: number | null = null;
     while (now() <= deadline) {
         try {
-            const openedFd = fs.openSync(lockPath, "wx");
+            const openedFd = fs.openSync(lockPath, "wx", 0o600);
             try {
                 const current = inspectProcess(process.pid) ?? { pid: process.pid };
                 fs.writeFileSync(openedFd, JSON.stringify({
@@ -512,9 +517,19 @@ function acquireStoreLock(
             if (!isRecord(error) || error.code !== "EEXIST") {
                 throw error;
             }
+            let lstat: fs.Stats;
+            try {
+                lstat = fs.lstatSync(lockPath);
+            } catch (statError) {
+                if ((statError as NodeJS.ErrnoException).code === "ENOENT") continue;
+                throw statError;
+            }
+            if (lstat.isSymbolicLink() || !lstat.isFile()) {
+                throw new Error(`Refusing to use ${lockPath}: lock must be a regular file.`, { cause: error });
+            }
             let existingFd: number;
             try {
-                existingFd = fs.openSync(lockPath, "r");
+                existingFd = fs.openSync(lockPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
             } catch (error) {
                 if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
                 throw error;
@@ -540,7 +555,7 @@ function acquireStoreLock(
         }
     }
     if (lockFd === null) {
-        throw new Error(`Timed out waiting for managed runtime lock ${lockFileName}.`);
+        throw new Error(`Timed out waiting for lock ${lockFileName}.`);
     }
     return () => {
         try {
@@ -549,6 +564,46 @@ function acquireStoreLock(
             fs.closeSync(lockFd);
         }
     };
+}
+
+export function acquireStateFileLock(
+    directory: string,
+    lockFileName: string,
+    options: Omit<ManagedRuntimeMutationLockOptions, "homeDir"> & { waitMs?: number } = {},
+): () => void {
+    const inspectProcess = options.inspectProcess ?? inspectProcessDefault;
+    const now = options.now ?? (() => Date.now());
+    const deadline = now() + (options.waitMs ?? LOCK_WAIT_MS);
+    const lockPath = path.join(directory, lockFileName);
+    const owner: ProcessIdentity = inspectProcess(process.pid) ?? { pid: process.pid };
+    const payload = JSON.stringify({ formatVersion: 1, ...owner });
+
+    fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+    while (now() <= deadline) {
+        try {
+            const identity = publishAtomicFileLock(lockPath, payload);
+            return () => { removeOwnedFileLockIfUnchanged(lockPath, identity); };
+        } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+        }
+
+        // Keep a recovery claim on the observed inode until the stale name is removed.
+        const reclaimed = claimAndUnlinkStaleFileLock(lockPath, (claimPath, stat) => {
+            if (!stat.isFile()) {
+                throw new Error(`Refusing to use ${lockPath}: lock must be a regular file.`);
+            }
+            let existing: unknown;
+            try {
+                existing = readJson(claimPath);
+            } catch (error) {
+                if (!(error instanceof SyntaxError)) throw error;
+                existing = null;
+            }
+            return shouldRecoverLock(stat, existing, inspectProcess, now);
+        });
+        if (!reclaimed) sleepSync(LOCK_RETRY_MS);
+    }
+    throw new Error(`Timed out waiting for lock ${lockFileName}.`);
 }
 
 export function acquireManagedRuntimeLeaseLock(

@@ -38,6 +38,7 @@ import {
     type SessionWorkspacePolicy,
 } from "../core/session-workspace-policy.js";
 import {
+    SESSION_WORKSPACE_AGENT_GUIDANCE,
     SESSION_WORKSPACE_ROOTS_MAX,
     WorkspaceAuthorizationError,
     hasExplicitSessionWorkspaceRoots,
@@ -74,11 +75,6 @@ type SessionOptions = {
     compactToolProfile?: boolean;
     nativeState?: NativeSessionState;
 };
-
-const PUBLISHED_READ_TOOLS = new Set([
-    "architecture_overview", "call_graph", "detect_changes", "file_outline",
-    "find_references", "read_file", "search_codebase", "trace_path",
-]);
 
 export {
     SESSION_WORKSPACE_ROOTS_MAX,
@@ -480,10 +476,16 @@ export class SharedRuntimeHost {
             try {
                 authorized = policy.authorizeRoot(root);
             } catch (error) {
-                if (error instanceof WorkspaceAuthorizationError && error.code === "BROAD_ROOT_NOT_ALLOWED") {
-                    // Implicit IDE container roots ($HOME or /) are never indexed directly;
-                    // descendant Git repositories auto-index on first tool demand.
-                    continue;
+                if (error instanceof WorkspaceAuthorizationError) {
+                    if (error.code === "BROAD_ROOT_NOT_ALLOWED" || error.code === "ROOT_NOT_AUTHORIZED") {
+                        // Implicit IDE container roots ($HOME or /) and launch directories outside
+                        // an approved_only allow list are skipped cleanly on session start.
+                        continue;
+                    }
+                    if (error.code === "INVALID_WORKSPACE_ROOT") {
+                        console.warn(`[AUTO-INDEX] '${root}': ${error.message}`);
+                        continue;
+                    }
                 }
                 throw error;
             }
@@ -772,6 +774,7 @@ export class McpSession {
                 },
                 instructions: [
                     SATORI_MCP_INSTRUCTIONS,
+                    SESSION_WORKSPACE_AGENT_GUIDANCE,
                     host.config.codeMode?.enabled === false ? "" : CODEMODE_AGENT_GUIDANCE,
                     "Use architecture_overview for repository-wide areas, cross-area boundaries, and hotspots.",
                 ].filter(Boolean).join(" "),
@@ -846,12 +849,9 @@ export class McpSession {
                 await this.resources.providerRuntime.restoreOwnerForHandle(continuation.data.handle, signal);
             }
         }
-        // Mixed-action tools retain the launcher policy and opt in after validating their read operation.
-        const publishedReadPolicy = PUBLISHED_READ_TOOLS.has(tool.name)
-            ? this.workspacePolicy.createPublishedReadPolicy?.() : undefined;
         const requestToolContext: ToolContext = {
             ...this.resources.toolContext,
-            workspacePolicy: publishedReadPolicy ?? this.workspacePolicy,
+            workspacePolicy: this.workspacePolicy,
             requestSignal: signal,
             ...(tool.name === "run_script" ? {
                 callSessionTool: (name: string, nestedArgs: unknown, nestedSignal: AbortSignal) => {

@@ -1,5 +1,13 @@
 import path from "node:path";
 
+export const SESSION_WORKSPACE_AGENT_GUIDANCE = [
+    "When work moves to another repository, pass its absolute path to search_codebase on the same connection.",
+    "Automatic mode is the default for implicit local sessions. It admits Git repositories under the local home directory and can start indexing them on demand within the configured budgets.",
+    "Approved-only sessions use the user's allow list. Launcher-pinned sessions use their configured roots.",
+    "list_codebases shows visible index state, so search a known path even if it is absent from the list.",
+    "If a call returns ROOT_NOT_AUTHORIZED, report the blocked path and respect the workspace scope across tools. Ask the user about access if it is needed.",
+].join(" ");
+
 export type WorkspaceAuthorizationCode =
     | "ROOT_NOT_AUTHORIZED"
     | "BROAD_ROOT_NOT_ALLOWED"

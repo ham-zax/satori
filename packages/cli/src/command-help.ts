@@ -80,6 +80,28 @@ const COMMAND_HELP: Readonly<Record<HelpTopic, CommandHelp>> = {
             "satori reranker enable",
         ],
     },
+    policy: {
+        usage: [
+            "satori policy",
+            "satori policy status",
+            "satori policy mode <automatic|approved_only>",
+            "satori policy approve <path...>",
+            "satori policy revoke <path...>",
+        ],
+        summary: "Inspect or restrict which repositories implicit local Satori sessions may access.",
+        notes: [
+            "Applies live to implicit local sessions (where SATORI_SESSION_ROOTS_JSON is unset).",
+            "automatic (default) allows the launch scope plus Git repositories under $HOME; clear stays launch-scoped.",
+            "approved_only is literal: only approved roots are allowed, including the launch repository.",
+        ],
+        examples: [
+            "satori policy status",
+            "satori policy mode approved_only",
+            "satori policy approve /abs/path/to/repo",
+            "satori policy revoke /abs/path/to/repo",
+            "satori policy mode automatic",
+        ],
+    },
     version: {
         usage: ["satori version", "satori -v", "satori --version"],
         summary: "Show installed CLI, MCP, and Core versions.",

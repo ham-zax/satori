@@ -101,10 +101,9 @@ export const manageIndexTool: McpTool = {
         }
         let authorizedRoot: AuthorizedWorkspacePath;
         try {
-            const policy = parsed.data.action === "status"
-                ? workspacePolicy.createPublishedReadPolicy?.() ?? workspacePolicy
-                : workspacePolicy;
-            authorizedRoot = policy.authorizeRoot(absolutePathResult.absolutePath);
+            authorizedRoot = parsed.data.action === "clear"
+                ? workspacePolicy.authorizeDestructiveRoot(absolutePathResult.absolutePath)
+                : workspacePolicy.authorizeRoot(absolutePathResult.absolutePath);
         } catch (error) {
             if (error instanceof WorkspaceAuthorizationError) {
                 return manageIndexWorkspaceDenial({

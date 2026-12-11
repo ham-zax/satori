@@ -1,7 +1,15 @@
 import { continueSearchTool } from "../tools/continue_search.js";
 import type { ToolContext } from "../tools/types.js";
 import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
+import {
+    SATORI_WORKSPACE_POLICY_FILENAME,
+    SATORI_WORKSPACE_POLICY_VERSION,
+} from "@satori-code/core/runtime-contract";
+import { createSessionWorkspacePolicy, type SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { serializeCanonicalJson } from "./canonical-json.js";
 import { SEARCH_DISCLOSURE_POLICY_VERSION } from "./search-disclosure.js";
 import {
@@ -1211,7 +1219,15 @@ test("cursor-only tool calls and legacy calls share actual continuation replay",
     }));
     const ctx = {
         capabilities: { getMaxFrozenSearchResults: () => 100, getMaxSearchPageSize: () => 100 },
-        toolHandlers: { handleContinueSearch: (args: Record<string, unknown>) => owner.continueOwned(args) },
+        workspacePolicy: createSessionWorkspacePolicy({
+            roots: ["/repo"],
+            homeDirectory: "/home/tester",
+            stateRoot: "/home/tester/.satori",
+        }),
+        toolHandlers: {
+            handleContinueSearch: (args: Record<string, unknown>, signal?: AbortSignal, policy?: SessionWorkspacePolicy) =>
+                owner.continueOwned(args, undefined, signal, policy),
+        },
     } as unknown as ToolContext;
     const cursor = `${handle}:0`;
     const first = await continueSearchTool.execute({ cursor }, ctx);
@@ -1220,4 +1236,149 @@ test("cursor-only tool calls and legacy calls share actual continuation replay",
     assert.deepEqual(await continueSearchTool.execute({ handle, expectedOffset: 0 }, ctx), first);
     const wrongPageSize = await continueSearchTool.execute({ cursor, limit: 2 }, ctx);
     assert.equal(JSON.parse(wrongPageSize.content[0]!.text).code, "SEARCH_RESULT_SET_CONFLICT");
+});
+
+test("continueOwned reauthorizes publication root before replay or admission and evicts revoked handles", async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-cursor-reauth-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const repoA = path.join(home, "repo", "webharness");
+    const repoB = path.join(home, "repo", "gemini-autopilot");
+    fs.mkdirSync(path.join(repoA, ".git"), { recursive: true });
+    fs.mkdirSync(path.join(repoB, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const fixture = checkpointContinuationFixture();
+    fixture.snapshot.canonicalRoot = repoB;
+    (fixture.snapshot.publication.publication as { canonicalRoot: string }).canonicalRoot = repoB;
+
+    const session = new SearchContinuationCoordinator();
+    const owner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, session);
+    t.after(() => owner.releaseContinuationOwnership());
+
+    const policy = createSessionWorkspacePolicy({
+        roots: [repoA],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const ctx = {
+        capabilities: { getMaxFrozenSearchResults: () => 100, getMaxSearchPageSize: () => 100 },
+        workspacePolicy: policy,
+        toolHandlers: {
+            handleContinueSearch: (args: Record<string, unknown>, signal?: AbortSignal, requestPolicy?: SessionWorkspacePolicy) =>
+                owner.continueOwned(args, undefined, signal, requestPolicy),
+        },
+    } as unknown as ToolContext;
+
+    const { handle } = requireStored(session.store(owner, {
+        value: fixture.snapshot, nextOffset: 0, reservedReplayBytes: 32_000, nowMs: 0,
+    }));
+
+    // Automatic mode: page 0 succeeds and caches lastPage for offset 0.
+    const page0 = await continueSearchTool.execute({ cursor: `${handle}:0` }, ctx);
+    assert.equal(page0.isError, undefined);
+    const checksAfterPage0 = fixture.state.admissionChecks;
+
+    // Switch live to approved_only without repoB: BOTH same-offset replay (0) and next offset (1) must deny before admission.
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [repoA],
+    }));
+
+    const replayDenied = await continueSearchTool.execute({ cursor: `${handle}:0` }, ctx);
+    assert.equal(replayDenied.isError, true);
+    assert.equal(JSON.parse(replayDenied.content[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+    assert.equal(fixture.state.admissionChecks, checksAfterPage0);
+
+    // Handle was evicted on denial, so even restoring automatic mode cannot resurrect it.
+    fs.unlinkSync(policyPath);
+    const evicted = await continueSearchTool.execute({ cursor: `${handle}:1` }, ctx);
+    assert.equal(evicted.isError, true);
+    assert.equal(JSON.parse(evicted.content[0]!.text).code, "SEARCH_RESULT_SET_NOT_FOUND");
+});
+
+test("continueOwned reauthorizes original subdirectory scope inside a containing publication", async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-cursor-subdir-")));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const monorepo = path.join(home, "repo", "monorepo");
+    const pkgApp = path.join(monorepo, "packages", "app");
+    const pkgOther = path.join(monorepo, "packages", "other");
+    fs.mkdirSync(path.join(monorepo, ".git"), { recursive: true });
+    fs.mkdirSync(pkgApp, { recursive: true });
+    fs.mkdirSync(pkgOther, { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [pkgApp],
+    }));
+
+    const fixture = checkpointContinuationFixture();
+    fixture.snapshot.canonicalRoot = monorepo;
+    fixture.snapshot.authorizedScopePath = pkgApp;
+    (fixture.snapshot.publication.publication as { canonicalRoot: string }).canonicalRoot = monorepo;
+
+    const session = new SearchContinuationCoordinator();
+    const owner = new SearchRequestCoordinator(fixture.collaborators, fixture.support, null, session);
+    t.after(() => owner.releaseContinuationOwnership());
+
+    const policy = createSessionWorkspacePolicy({
+        roots: [pkgApp],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const ctx = {
+        capabilities: { getMaxFrozenSearchResults: () => 100, getMaxSearchPageSize: () => 100 },
+        workspacePolicy: policy,
+        toolHandlers: {
+            handleContinueSearch: (args: Record<string, unknown>, signal?: AbortSignal, requestPolicy?: SessionWorkspacePolicy) =>
+                owner.continueOwned(args, undefined, signal, requestPolicy),
+        },
+    } as unknown as ToolContext;
+
+    const { handle } = requireStored(session.store(owner, {
+        value: fixture.snapshot, nextOffset: 0, reservedReplayBytes: 32_000, nowMs: 0,
+    }));
+
+    // Package-only approval can page through results served by the containing monorepo publication.
+    const page0 = await continueSearchTool.execute({ cursor: `${handle}:0` }, ctx);
+    assert.equal(page0.isError, undefined, JSON.stringify(page0));
+    const page1 = await continueSearchTool.execute({ cursor: `${handle}:1` }, ctx);
+    assert.equal(page1.isError, undefined, JSON.stringify(page1));
+
+    // Revoking pkgApp denies and evicts the cursor immediately.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [pkgOther],
+    }));
+    const revoked = await continueSearchTool.execute({ cursor: `${handle}:2` }, ctx);
+    assert.equal(revoked.isError, true);
+    assert.equal(JSON.parse(revoked.content[0]!.text).code, "ROOT_NOT_AUTHORIZED");
+
+    // Conversely, a cursor created for the whole monorepo is denied when approval narrows to pkgApp.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION,
+        mode: "approved_only",
+        approvedRoots: [pkgApp],
+    }));
+    const wholeRepoSnapshot = {
+        ...fixture.snapshot,
+        authorizedScopePath: monorepo,
+    };
+    const { handle: wholeHandle } = requireStored(session.store(owner, {
+        value: wholeRepoSnapshot, nextOffset: 0, reservedReplayBytes: 32_000, nowMs: 0,
+    }));
+    const narrowedDenied = await continueSearchTool.execute({ cursor: `${wholeHandle}:0` }, ctx);
+    assert.equal(narrowedDenied.isError, true);
+    assert.equal(JSON.parse(narrowedDenied.content[0]!.text).code, "ROOT_NOT_AUTHORIZED");
 });

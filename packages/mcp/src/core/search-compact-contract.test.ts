@@ -659,6 +659,21 @@ test('normal raw and grouped search envelopes serialize published parser degrada
     }
 });
 
+test('dirty overlay paths remain visible even without an active sync', () => {
+    const common = {
+        codebaseRoot: ROOT, absolutePath: ROOT, query: "saved", scope: "mixed" as const,
+        groupBy: "symbol" as const, limit: 1, debugMode: "none" as const,
+        freshnessDecision: FRESHNESS_DECISION, freshnessSummary: FRESHNESS_SUMMARY,
+        overlaidPaths: ["src/a.ts"], warnings: [],
+    };
+    for (const envelope of [
+        buildRawSearchEnvelope({ ...common, results: [] }),
+        buildGroupedSearchEnvelope({ ...common, results: [makeGroup(0, { file: "src/a.ts" })] }),
+    ]) {
+        assert.deepEqual(envelope.freshness?.overlaidPaths, ["src/a.ts"]);
+    }
+});
+
 test('stale raw and grouped search envelopes report the paths the dirty overlay answered', () => {
     const common = {
         codebaseRoot: ROOT, absolutePath: ROOT, query: 'saved', scope: 'mixed' as const,

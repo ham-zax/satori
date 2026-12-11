@@ -10,6 +10,7 @@ import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingMemory
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
+import { observeGitCheckout, stableGitCheckout, type GitCheckout } from './git-checkout';
 import type {
     IndexCodebaseResult,
     ObservedResolvedIndexPolicy,
@@ -717,6 +718,7 @@ export class IndexGenerationWorkflow {
     }
 
     private buildTask2Publication(input: {
+        git: GitCheckout | null;
         publicationId: string;
         canonicalRoot: string;
         indexPolicy: ObservedResolvedIndexPolicy;
@@ -730,6 +732,7 @@ export class IndexGenerationWorkflow {
         return Object.freeze({
             version: 2 as const,
             id: input.publicationId,
+            git: input.git,
             canonicalRoot: input.canonicalRoot,
             createdAt: new Date().toISOString(),
             status: input.status,
@@ -796,6 +799,7 @@ export class IndexGenerationWorkflow {
         }
         this.ports.recordIndexingMemoryBudget?.(canonicalRoot, resourcePlan.memoryBudget);
         const publicationId = mutationLease.operationId;
+        const initialGit = await observeGitCheckout(canonicalRoot);
         const isHybrid = this.ports.getIsHybrid();
         const searchType = isHybrid === true ? 'hybrid search' : 'semantic search';
         console.log(`[Context] 🚀 Starting to index codebase with ${searchType}: ${codebasePath}`);
@@ -994,6 +998,7 @@ export class IndexGenerationWorkflow {
                 );
                 if (checkpointStartedAt !== undefined) perfTrace('publication.source_checkpoint', performance.now() - checkpointStartedAt);
                 const sourceCurrentStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
+                const git = await stableGitCheckout(canonicalRoot, initialGit);
                 await preparedChanges.assertSourceObservationCurrent();
                 if (sourceCurrentStartedAt !== undefined) perfTrace('publication.source_current', performance.now() - sourceCurrentStartedAt);
                 const policyCurrentStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -1008,6 +1013,7 @@ export class IndexGenerationWorkflow {
                 }
                 const publicationBuildStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                 const publication = this.buildTask2Publication({
+                    git,
                     publicationId,
                     canonicalRoot,
                     indexPolicy,
@@ -1108,6 +1114,7 @@ export class IndexGenerationWorkflow {
                     );
                     if (checkpointStartedAt !== undefined) perfTrace('publication.source_checkpoint', performance.now() - checkpointStartedAt);
                     const sourceCurrentStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
+                    const git = await stableGitCheckout(canonicalRoot, initialGit);
                     await preparedChanges.assertSourceObservationCurrent();
                     if (sourceCurrentStartedAt !== undefined) perfTrace('publication.source_current', performance.now() - sourceCurrentStartedAt);
                     const policyCurrentStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -1118,6 +1125,7 @@ export class IndexGenerationWorkflow {
                     const publicationStartedAt = Date.now();
                     const publicationBuildStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                     const publication = this.buildTask2Publication({
+                        git,
                         publicationId,
                         canonicalRoot,
                         indexPolicy,
@@ -1315,6 +1323,7 @@ export class IndexGenerationWorkflow {
     }
 
     private async performAtomicDeltaPublication(input: {
+        initialGit: GitCheckout | null;
         codebasePath: string;
         canonicalRoot: string;
         sourcePublication: PublicationRef;
@@ -1659,6 +1668,7 @@ export class IndexGenerationWorkflow {
                         preparedNavigation,
                         observedTotalChunks,
                     ));
+                    const git = await stableGitCheckout(input.canonicalRoot, input.initialGit);
                     await perfSpan('sync.source_current', () => input.preparedChanges.assertSourceObservationCurrent());
                     if (!await this.ports.isObservedIndexPolicyControlSignatureCurrent(
                         input.sealedPolicy as ObservedResolvedIndexPolicy,
@@ -1669,6 +1679,7 @@ export class IndexGenerationWorkflow {
                     }
                     input.options.assertMutationCurrent?.();
                     const publication = this.buildTask2Publication({
+                        git,
                         publicationId,
                         canonicalRoot: input.canonicalRoot,
                         indexPolicy: input.sealedPolicy as ObservedResolvedIndexPolicy,
@@ -1879,6 +1890,7 @@ export class IndexGenerationWorkflow {
         );
 
         progressCallback?.({ phase: 'Checking for file changes...', current: 0, total: 100, percentage: 0 });
+        const initialGit = await observeGitCheckout(canonicalRoot);
         let preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges());
         const nextResolutionSourcePaths = new Set(currentSynchronizer.getTrackedRelativePaths());
         for (const filePath of preparedChanges.changes.removed) nextResolutionSourcePaths.delete(filePath);
@@ -1931,6 +1943,7 @@ export class IndexGenerationWorkflow {
         }
 
         return this.performAtomicDeltaPublication({
+            initialGit,
             codebasePath,
             canonicalRoot,
             sourcePublication: currentPublicationSource.ref,

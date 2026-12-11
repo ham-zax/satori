@@ -15,6 +15,7 @@ import { readFileTool } from "./read_file.js";
 import { listCodebasesTool } from "./list_codebases.js";
 import { runScriptTool } from "./run_script.js";
 import { McpTool, ToolContext } from "./types.js";
+import { revisionAware } from "./revision.js";
 
 type ToolDescriptor = ListToolsResult["tools"][number];
 type ToolInputSchema = ToolDescriptor["inputSchema"];
@@ -49,15 +50,15 @@ function resolveCapabilityCacheWitness(ctx: ToolContext): Readonly<CapabilityMat
 
 export const toolList: McpTool[] = [
     manageIndexTool,
-    searchCodebaseTool,
-    architectureOverviewTool,
-    continueSearchTool,
-    callGraphTool,
-    tracePathTool,
-    findReferencesTool,
-    detectChangesTool,
-    fileOutlineTool,
-    readFileTool,
+    revisionAware(searchCodebaseTool),
+    revisionAware(architectureOverviewTool),
+    revisionAware(continueSearchTool),
+    revisionAware(callGraphTool),
+    revisionAware(tracePathTool),
+    revisionAware(findReferencesTool),
+    revisionAware(detectChangesTool),
+    revisionAware(fileOutlineTool),
+    revisionAware(readFileTool),
     listCodebasesTool,
     runScriptTool,
 ];

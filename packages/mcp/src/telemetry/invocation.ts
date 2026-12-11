@@ -3,8 +3,8 @@ import { randomBytes } from "node:crypto";
 import type { ToolResponse } from "../tools/types.js";
 import type { SearchTelemetryEvent } from "./search.js";
 
-/** Reserved in search response construction for the text-only compatibility carrier. */
-export const INVOCATION_JSON_HEADROOM_BYTES = 96;
+/** Reserve the request ID and two SHA-256 Git observations plus publication ID. */
+export const INVOCATION_JSON_HEADROOM_BYTES = 512;
 const TRANSPORT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type InvocationReceiptSink = (receipt: Readonly<Record<string, unknown>>) => void;
@@ -67,7 +67,7 @@ export function captureInvocationSearchTelemetry(detail: SearchTelemetryEvent): 
 
 export function invocationJsonHeadroom(): number {
     const tool = invocation.getStore()?.tool;
-    return tool === "search_codebase" || tool === "continue_search" ? INVOCATION_JSON_HEADROOM_BYTES : 0;
+    return tool === "search_codebase" || tool === "continue_search" || tool === "run_script" ? INVOCATION_JSON_HEADROOM_BYTES : 0;
 }
 
 function isObject(value: unknown): value is Record<string, unknown> {

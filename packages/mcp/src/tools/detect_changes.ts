@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { bindNavigationRevision } from "../core/navigation-revision.js";
 import { detectChangeImpact } from "../core/change-impact.js";
 import type { CallGraphResponseEnvelope, FileOutlineResponseEnvelope } from "../core/search-types.js";
 import { absoluteFilesystemPathSchema, formatZodError, type McpTool } from "./types.js";
@@ -59,6 +60,8 @@ export const detectChangesTool: McpTool = {
             // An unindexed path keeps itself as the root; its outlines then report not_indexed.
             const input = { ...parsed.data, path: authorized.canonicalPath,
                 codebaseRoot: handlers.resolveIndexedRoot(authorized.canonicalPath) ?? authorized.canonicalPath };
+            const publication = resolved.context.context?.getCurrentPublication?.(input.codebaseRoot);
+            if (publication) await bindNavigationRevision(publication);
             const result = await detectChangeImpact(input, {
                 outline: (file, publishedSource) => readCompleteFileOutline(async startLine => {
                     const response = await handlers.handleFileOutline({ path: input.path, file, limitSymbols: 500,

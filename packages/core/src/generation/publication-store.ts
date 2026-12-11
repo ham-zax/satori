@@ -3,6 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveSatoriStateRoot } from '../config/runtime-state-root';
+import { GIT_COMMIT_PATTERN } from './git-checkout';
 import type {
     Publication,
     PublicationId,
@@ -149,7 +150,7 @@ export type PublicationPathProbe =
 
 /**
  * Read-only lookup of the nearest root at or above `requestedPath` with a current
- * Publication pointer. Unlike PublicationStore it never prunes, leases, or writes,
+ * Publication pointer within the same checkout. Unlike PublicationStore it never prunes, leases, or writes,
  * so short-lived processes such as session hooks can call it. Advisory only: the
  * serving runtime still decides readiness through getCurrentState.
  */
@@ -182,6 +183,7 @@ export function probeCurrentPublicationForPath(
                 throw error;
             }
         }
+        if (fs.existsSync(path.join(candidate, '.git'))) return { kind: 'missing' };
         const parent = path.dirname(candidate);
         if (parent === candidate) return { kind: 'missing' };
         candidate = parent;
@@ -282,11 +284,19 @@ function parsePublication(value: unknown, sourcePath: string): Publication {
         throw new Error(`Invalid Publication descriptor at '${sourcePath}'.`);
     }
     assertPublicationId(value.id);
+    const git = value.git;
+    if (git != null && (!isRecord(git) || typeof git.dirty !== 'boolean'
+        || (git.commit !== null && (typeof git.commit !== 'string' || !GIT_COMMIT_PATTERN.test(git.commit))))) {
+        throw new Error(`Invalid Publication Git checkout at '${sourcePath}'.`);
+    }
     const publication: Publication = {
         version: 2,
         id: value.id,
         canonicalRoot: value.canonicalRoot,
         createdAt: value.createdAt,
+        ...(git !== undefined ? { git: git === null ? null : Object.freeze({
+            commit: git.commit as string | null, dirty: git.dirty as boolean,
+        }) } : {}),
         status: value.status,
         policy: Object.freeze({
             profile: value.policy.profile as Publication['policy']['profile'],

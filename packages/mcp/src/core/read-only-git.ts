@@ -1,3 +1,4 @@
+import { buildReadOnlyGitArgs } from "@satori-code/core/integration";
 import { execFile, execFileSync } from "node:child_process";
 import { promisify } from "node:util";
 
@@ -5,39 +6,6 @@ const execFileAsync = promisify(execFile);
 
 const DEFAULT_READ_ONLY_GIT_TIMEOUT_MS = 30_000;
 const DEFAULT_READ_ONLY_GIT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
-
-/**
- * Global flags enforced on every read-only Git invocation in Satori MCP:
- * - `--no-pager`: never spawn a pager process.
- * - `--no-optional-locks`: never acquire `.git/index.lock` or rewrite `.git/index`
- *   during read-only probes (`SECURITY.md` read-only contract).
- * - `-c core.fsmonitor=false`: never execute repository-local `core.fsmonitor`
- *   commands from an untrusted `.git/config`.
- * - `-c core.untrackedCache=false` & `-c core.preloadIndex=false`: avoid optional
- *   index/cache refreshes.
- */
-export const READ_ONLY_GIT_GLOBAL_ARGS: readonly string[] = Object.freeze([
-    "--no-pager",
-    "--no-optional-locks",
-    "-c",
-    "core.fsmonitor=false",
-    "-c",
-    "core.untrackedCache=false",
-    "-c",
-    "core.preloadIndex=false",
-]);
-
-export function buildReadOnlyGitArgs(
-    codebaseRoot: string,
-    subcommandArgs: readonly string[],
-): string[] {
-    return [
-        ...READ_ONLY_GIT_GLOBAL_ARGS,
-        "-C",
-        codebaseRoot,
-        ...subcommandArgs,
-    ];
-}
 
 export type ReadOnlyGitOptions = Readonly<{
     timeoutMs?: number;

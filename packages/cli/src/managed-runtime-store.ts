@@ -555,7 +555,7 @@ function acquireStoreLock(
         }
     }
     if (lockFd === null) {
-        throw new Error(`Timed out waiting for lock ${lockFileName}.`);
+        throw new Error(`Timed out waiting for managed runtime lock ${lockFileName}.`);
     }
     return () => {
         try {

@@ -7,6 +7,7 @@ import {
   CANONICAL_MASTER_FETCH_ARGS,
   CANONICAL_RELEASE_REF,
   CANONICAL_RELEASE_REPOSITORY,
+  ensureNpmAuthenticated,
   publishReleaseGraph,
 } from './publish-release-graph.mjs';
 import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-process.mjs';
@@ -524,6 +525,36 @@ test('publish itself is never automatically retried', async () => {
   });
   await assert.rejects(publishReleaseGraph(options), /The publish command for @satori-code\/mcp@6\.8\.0 failed/);
   assert.equal(mcpAttempts, 1);
+});
+
+test('GitHub tag releases defer authentication to npm publish without starting a web login', () => {
+  const env = {
+    GITHUB_ACTIONS: 'true', GITHUB_REF_TYPE: 'tag',
+    ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid/oidc',
+    ACTIONS_ID_TOKEN_REQUEST_TOKEN: 'test-request-token',
+  };
+  const commands = [];
+  const options = { env, log: () => {}, execFileSyncImpl: (_, args) => commands.push(args[0]) };
+  ensureNpmAuthenticated(options);
+  assert.deepEqual(commands, []);
+  for (const key of ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']) {
+    assert.throws(() => ensureNpmAuthenticated({ ...options, env: { ...env, [key]: '' } }), /id-token: write/);
+  }
+  assert.deepEqual(commands, []);
+});
+
+test('a local release still verifies the npm account and opens web login when expired', () => {
+  const commands = [];
+  const username = ensureNpmAuthenticated({
+    env: {}, log: () => {},
+    execFileSyncImpl: (_, args) => {
+      commands.push(args[0]);
+      if (commands.length === 1) throw Object.assign(new Error('expired'), { status: 1, stderr: 'npm error code E401' });
+      return 'maintainer\n';
+    },
+  });
+  assert.equal(username, 'maintainer');
+  assert.deepEqual(commands, ['whoami', 'login', 'whoami']);
 });
 
 test('default publish uses the exact verified tarballs in graph order', async () => {

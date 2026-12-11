@@ -54,7 +54,17 @@ export function ensureNpmAuthenticated(options = {}) {
   const cwd = options.cwd || process.cwd();
   const log = options.log || ((line) => console.log(line));
   const execFileSyncImpl = options.execFileSyncImpl || execFileSync;
-  const env = createNpmChildEnvironment(process.env);
+  const env = createNpmChildEnvironment(options.env ?? process.env);
+  // npm exchanges the GitHub identity for a package-specific token during
+  // publish. There is no logged-in user for npm whoami to verify beforehand.
+  if (env.GITHUB_ACTIONS === 'true' && env.GITHUB_REF_TYPE === 'tag') {
+    if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
+      throw new Error('GitHub tag releases require id-token: write for npm trusted publishing.');
+    }
+    log('Using GitHub Actions OIDC for npm trusted publishing.');
+    return;
+  }
+
   const whoami = () => execFileSyncImpl(
     'npm',
     ['whoami', '--registry', PRODUCTION_NPM_REGISTRY],

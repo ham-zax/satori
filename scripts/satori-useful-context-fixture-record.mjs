@@ -223,7 +223,9 @@ export async function recordFixtureSuite(rawSuite, options) {
     let serverInfo;
 
     for (const unexpandedTask of validated.tasks) {
-        const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-useful-context-fixture-"));
+        // Reserve a private parent so cpSync can create its exclusive destination.
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-useful-context-fixture-"));
+        const fixtureRoot = path.join(tempRoot, "repo");
         let session;
         let createAttempted = false;
         let clearSucceeded = false;
@@ -324,9 +326,9 @@ export async function recordFixtureSuite(rawSuite, options) {
                 }
             }
             if (!createAttempted || clearSucceeded) {
-                fs.rmSync(fixtureRoot, { recursive: true, force: true });
+                fs.rmSync(tempRoot, { recursive: true, force: true });
             } else {
-                cleanupErrors.push(`isolated root retained for operator cleanup: ${fixtureRoot}`);
+                cleanupErrors.push(`isolated root retained for operator cleanup: ${fixtureRoot} (temporary directory: ${tempRoot})`);
             }
         }
         if (primaryError || cleanupErrors.length > 0) {

@@ -49,7 +49,7 @@ export function parseContinueSearchRequest(args: unknown, ctx: ToolContext) {
 export const continueSearchTool: McpTool = {
     name: "continue_search",
     description: () =>
-        "Page the frozen search ranking with cursor, or handle and expectedOffset. Retrying the same position and limit replays the page. Cursors belong to this session and expire.",
+        "Page a frozen search with cursor, or handle and expectedOffset. Same position and limit replay the page. Cursors are session-bound, expire, and require current workspace access.",
     inputSchemaZod: (ctx: ToolContext) => buildContinueSearchSchema(ctx),
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = parseContinueSearchRequest(args, ctx);
@@ -62,6 +62,20 @@ export const continueSearchTool: McpTool = {
                 isError: true,
             };
         }
-        return ctx.toolHandlers.handleContinueSearch(parsed.data, ctx.requestSignal);
+        if (!ctx.workspacePolicy) {
+            return {
+                content: [{
+                    type: "text",
+                    text: JSON.stringify({
+                        status: "error",
+                        reason: "workspace_policy_not_bound",
+                        code: "WORKSPACE_POLICY_NOT_BOUND",
+                        message: "Tool context has not been bound to an MCP session workspace policy.",
+                    }),
+                }],
+                isError: true,
+            };
+        }
+        return ctx.toolHandlers.handleContinueSearch(parsed.data, ctx.requestSignal, ctx.workspacePolicy);
     },
 };

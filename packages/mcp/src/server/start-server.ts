@@ -35,8 +35,9 @@ export class ContextMcpServer {
         this.host = new SharedRuntimeHost(config, runtimeFingerprint, runMode);
         // Direct stdio sessions bind the same environment-derived workspace
         // policy as the shared-runtime launcher: SATORI_SESSION_ROOTS_JSON
-        // when present, otherwise [process.cwd()] with per-request access to
-        // existing publications. Startup indexing uses only the session roots.
+        // when present, otherwise [process.cwd()] with user-controlled
+        // workspace-policy.json (automatic $HOME Git-repo admission by default,
+        // or literal approved_only). Startup indexing uses only launch roots.
         this.session = this.host.createSession(
             createSessionWorkspacePolicyFromEnv(process.env),
         );

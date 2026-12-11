@@ -1,23 +1,35 @@
 import fs from "node:fs";
 import path from "node:path";
-import { probeCurrentPublicationForPath } from "@satori-code/core/integration";
 import {
     WorkspaceAuthorizationError,
     type WorkspaceAuthorizationCode,
 } from "./session-workspace-roots.js";
+import {
+    createUserWorkspacePolicyReader,
+    type LoadedUserWorkspacePolicy,
+    type UserWorkspacePolicyMode,
+} from "./user-workspace-policy-file.js";
 
 export {
     WorkspaceAuthorizationError,
     type WorkspaceAuthorizationCode,
+    type UserWorkspacePolicyMode,
 };
 
 /**
  * Canonical workspace authorization for one MCP session.
  *
- * The policy is immutable: roots are fixed at construction from launcher
- * configuration. An implicit local session can bind an existing Publication
- * for one read request while retaining its original startup and mutation roots.
- * Authorization uses canonical separator-boundary containment of real paths.
+ * Explicit sessions (`SATORI_SESSION_ROOTS_JSON`) are immutable: roots are
+ * fixed at construction from launcher configuration.
+ *
+ * Implicit local sessions (`allowImplicitBroadContainerRoot: true`) consult
+ * `<stateRoot>/workspace-policy.json` behind a stat witness:
+ * - Missing file or `mode: "automatic"`: authorizes non-broad launch roots plus
+ *   descendant Git repositories under `$HOME` (and `/` only when launched from
+ *   `/`), while destructive operations (`clear`) stay bounded to launch scope.
+ * - `mode: "approved_only"`: literal allow list — only `approvedRoots` are
+ *   authorized (for both normal and destructive operations).
+ * - Malformed, symlinked, or unreadable policy file: fails closed.
  */
 
 export type AuthorizedWorkspacePath = Readonly<{
@@ -30,7 +42,7 @@ export interface SessionWorkspacePolicy {
     readonly roots: readonly string[];
     authorizeRoot(candidateRoot: string): AuthorizedWorkspacePath;
     authorizePath(candidatePath: string): AuthorizedWorkspacePath;
-    createPublishedReadPolicy?(): SessionWorkspacePolicy;
+    authorizeDestructiveRoot(candidateRoot: string): AuthorizedWorkspacePath;
 }
 
 /**
@@ -135,6 +147,26 @@ function isGitProjectDirectory(candidateDir: string): boolean {
     return dotGitStat !== undefined && (dotGitStat.isDirectory() || dotGitStat.isFile());
 }
 
+function reduceCanonicalRoots(canonicalRoots: readonly string[]): readonly string[] {
+    const reducedRoots: string[] = [];
+    const sorted = [...canonicalRoots].sort((a, b) => a.length - b.length);
+    for (const root of sorted) {
+        if (reducedRoots.some((kept) => isPathInsideRoot(root, kept))) {
+            continue;
+        }
+        reducedRoots.push(root);
+    }
+    return Object.freeze(reducedRoots);
+}
+
+type ProjectedUserPolicy =
+    | Readonly<{ mode: "automatic" }>
+    | Readonly<{
+        mode: "approved_only";
+        approvedRoots: readonly string[];
+        hasExplicitChildUnderStateRoot: boolean;
+    }>;
+
 export function createSessionWorkspacePolicy(input: {
     roots: readonly string[];
     homeDirectory: string;
@@ -142,12 +174,10 @@ export function createSessionWorkspacePolicy(input: {
     allowBroadRoots?: boolean;
     /**
      * Set only when `roots` fell back to `[process.cwd()]` because no explicit
-     * `SATORI_SESSION_ROOTS_JSON` was supplied (e.g. global IDE hosts such as
-     * Cursor, VS Code, Windsurf, or Antigravity spawning MCP servers in `$HOME`
-     * or `/`). Allows `$HOME` or `/` to act as a container only for descendant
-     * Git project paths while rejecting `$HOME`, `/`, `stateRoot`, and any path
-     * outside a Git repository. Such local sessions can also read an existing
-     * Publication outside their startup roots when explicitly addressed.
+     * `SATORI_SESSION_ROOTS_JSON` was supplied. Enables user-controlled
+     * workspace admission (`automatic` default: launch roots plus descendant
+     * Git repositories under `$HOME`, or `/` when launched from `/`; literal
+     * `approved_only` via `<stateRoot>/workspace-policy.json`).
      */
     allowImplicitBroadContainerRoot?: boolean;
 }): SessionWorkspacePolicy {
@@ -191,15 +221,7 @@ export function createSessionWorkspacePolicy(input: {
 
     // Reduce duplicate and nested roots to the narrowest set that expresses
     // the same authority: a root contained in another root adds nothing.
-    const reducedRoots: string[] = [];
-    const sorted = [...canonicalRoots].sort((a, b) => a.length - b.length);
-    for (const root of sorted) {
-        if (reducedRoots.some((kept) => isPathInsideRoot(root, kept))) {
-            continue;
-        }
-        reducedRoots.push(root);
-    }
-    const roots = Object.freeze(reducedRoots);
+    const roots = reduceCanonicalRoots(canonicalRoots);
     const hasExplicitChildUnderStateRoot = roots.some(
         (root) => root !== canonicalStateRoot && isPathInsideRoot(root, canonicalStateRoot),
     );
@@ -208,6 +230,51 @@ export function createSessionWorkspacePolicy(input: {
             ? roots.filter((root) => isAllowedImplicitContainer(root))
             : [],
     );
+
+    // Automatic Git-project discovery containers for implicit local sessions:
+    // always includes `$HOME` (unless `$HOME` lies inside `stateRoot`), plus
+    // `/` only when `/` itself was an implicit container launch root. This
+    // stays independent of `allowBroadRoots` so relaxing broad-root launch
+    // validation never narrows sibling Git discovery from an ordinary repo.
+    const automaticContainerRoots = new Set<string>(implicitContainerRoots);
+    if (
+        allowImplicitBroadContainerRoot
+        && !isPathInsideRoot(canonicalHome, canonicalStateRoot)
+    ) {
+        automaticContainerRoots.add(canonicalHome);
+    }
+
+    const projectUserPolicy = (loaded: LoadedUserWorkspacePolicy): ProjectedUserPolicy => {
+        if (loaded.kind === "absent") {
+            return Object.freeze({ mode: "automatic" });
+        }
+        const canonicalApproved: string[] = [];
+        for (const entry of loaded.policy.approvedRoots) {
+            const canonical = canonicalizePath(entry);
+            if (!allowBroadRoots && isBroadPath(canonical)) {
+                throw new WorkspaceAuthorizationError(
+                    "BROAD_ROOT_NOT_ALLOWED",
+                    `Broad approved workspace root is not allowed without allowBroadRoots: ${canonical}`,
+                );
+            }
+            canonicalApproved.push(canonical);
+        }
+        if (loaded.policy.mode === "automatic") {
+            return Object.freeze({ mode: "automatic" });
+        }
+        const reducedApproved = reduceCanonicalRoots(canonicalApproved);
+        return Object.freeze({
+            mode: "approved_only",
+            approvedRoots: reducedApproved,
+            hasExplicitChildUnderStateRoot: reducedApproved.some(
+                (root) => root !== canonicalStateRoot && isPathInsideRoot(root, canonicalStateRoot),
+            ),
+        });
+    };
+
+    const readUserPolicy = allowImplicitBroadContainerRoot
+        ? createUserWorkspacePolicyReader(canonicalStateRoot, projectUserPolicy)
+        : undefined;
 
     const resolveImplicitGitProjectRoot = (canonicalPath: string, containerRoot: string): string | null => {
         let cursor = canonicalPath;
@@ -235,9 +302,10 @@ export function createSessionWorkspacePolicy(input: {
         canonicalPath,
         relativePath: normalizeRelativePath(path.relative(workspaceRoot, canonicalPath)),
     });
+
     const authorize = (
         candidate: string,
-        resolvePublishedRoot?: (canonicalPath: string) => string | undefined,
+        options: { allowAutomaticDiscovery: boolean },
     ): AuthorizedWorkspacePath => {
         if (typeof candidate !== "string" || !path.isAbsolute(candidate)) {
             throw new WorkspaceAuthorizationError(
@@ -245,7 +313,29 @@ export function createSessionWorkspacePolicy(input: {
                 `Authorization candidates must be absolute paths; rejected candidate: ${String(candidate)}`,
             );
         }
+        const userPolicy = readUserPolicy?.();
         const canonicalPath = canonicalizePath(candidate);
+
+        if (userPolicy?.mode === "approved_only") {
+            const isBlockedStateSubpath = !userPolicy.hasExplicitChildUnderStateRoot
+                && isPathInsideRoot(canonicalPath, canonicalStateRoot);
+            if (!allowBroadRoots && (isBroadPath(canonicalPath) || isBlockedStateSubpath)) {
+                throw new WorkspaceAuthorizationError(
+                    "BROAD_ROOT_NOT_ALLOWED",
+                    "Broad path is not authorized.",
+                );
+            }
+            for (const root of userPolicy.approvedRoots) {
+                if (isPathInsideRoot(canonicalPath, root)) {
+                    return authorizedPath(root, canonicalPath);
+                }
+            }
+            throw new WorkspaceAuthorizationError(
+                "ROOT_NOT_AUTHORIZED",
+                "Path is not in the approved_only workspace allow list. Report the blocked path and ask the user to approve access if needed.",
+            );
+        }
+
         const isBlockedStateSubpath = !hasExplicitChildUnderStateRoot
             && isPathInsideRoot(canonicalPath, canonicalStateRoot);
         if (!allowBroadRoots && (isBroadPath(canonicalPath) || isBlockedStateSubpath)) {
@@ -260,51 +350,29 @@ export function createSessionWorkspacePolicy(input: {
                 return authorizedPath(root, canonicalPath);
             }
         }
-        for (const containerRoot of implicitContainerRoots) {
+        const containers = options.allowAutomaticDiscovery
+            ? automaticContainerRoots
+            : implicitContainerRoots;
+        for (const containerRoot of containers) {
             if (!isPathInsideRoot(canonicalPath, containerRoot)) continue;
             const projectRoot = resolveImplicitGitProjectRoot(canonicalPath, containerRoot);
             if (projectRoot) {
                 return authorizedPath(projectRoot, canonicalPath);
             }
         }
-        const publishedRoot = resolvePublishedRoot?.(canonicalPath);
-        if (publishedRoot) return authorizedPath(publishedRoot, canonicalPath);
         throw new WorkspaceAuthorizationError(
             "ROOT_NOT_AUTHORIZED",
-            "Path is not inside any authorized workspace root.",
+            "Path is outside this session's workspace scope. Report the blocked path and ask the user about access if needed.",
         );
-    };
-
-    const createPublishedReadPolicy = (): SessionWorkspacePolicy => {
-        // A positive grant lives for one tool request. File-by-file readers
-        // reuse it inside the granted root and cannot switch to another index.
-        let publishedRoot: string | undefined;
-        const resolvePublishedRoot = (canonicalPath: string): string | undefined => {
-            if (isBroadPath(canonicalPath) || isPathInsideRoot(canonicalPath, canonicalStateRoot)) return undefined;
-            if (publishedRoot === undefined) {
-                try {
-                    const probe = probeCurrentPublicationForPath(canonicalPath, { stateRoot: canonicalStateRoot });
-                    if (probe.kind === "current"
-                        && !isBroadPath(probe.canonicalRoot)
-                        && !isPathInsideRoot(probe.canonicalRoot, canonicalStateRoot)
-                        && isPathInsideRoot(canonicalPath, probe.canonicalRoot)) {
-                        publishedRoot = probe.canonicalRoot;
-                    }
-                } catch {
-                    // Missing or unreadable publication evidence grants no scope.
-                    return undefined;
-                }
-            }
-            return publishedRoot && isPathInsideRoot(canonicalPath, publishedRoot) ? publishedRoot : undefined;
-        };
-        const authorizeRead = (candidate: string) => authorize(candidate, resolvePublishedRoot);
-        return Object.freeze({ roots, authorizeRoot: authorizeRead, authorizePath: authorizeRead });
     };
 
     return Object.freeze({
         roots,
-        authorizeRoot: (candidateRoot: string): AuthorizedWorkspacePath => authorize(candidateRoot),
-        authorizePath: (candidatePath: string): AuthorizedWorkspacePath => authorize(candidatePath),
-        ...(allowImplicitBroadContainerRoot ? { createPublishedReadPolicy } : {}),
+        authorizeRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
+            authorize(candidateRoot, { allowAutomaticDiscovery: true }),
+        authorizePath: (candidatePath: string): AuthorizedWorkspacePath =>
+            authorize(candidatePath, { allowAutomaticDiscovery: true }),
+        authorizeDestructiveRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
+            authorize(candidateRoot, { allowAutomaticDiscovery: false }),
     });
 }

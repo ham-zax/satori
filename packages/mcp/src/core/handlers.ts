@@ -2083,8 +2083,8 @@ export class ToolHandlers {
         return this.searchRequestCoordinator.attempt(args, 0, signal, workspacePolicy);
     }
 
-    public async handleContinueSearch(args: ToolArgs, signal?: AbortSignal) {
-        return this.searchRequestCoordinator.continueOwned(args, undefined, signal);
+    public async handleContinueSearch(args: ToolArgs, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy) {
+        return this.searchRequestCoordinator.continueOwned(args, undefined, signal, workspacePolicy);
     }
 
     public getSearchContinuationBinding(): SearchContinuationOwnerBinding {

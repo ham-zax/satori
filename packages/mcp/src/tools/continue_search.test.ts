@@ -3,12 +3,26 @@ import assert from "node:assert/strict";
 import os from "node:os";
 import path from "node:path";
 import { CapabilityResolver } from "../core/capabilities.js";
+import { createSessionWorkspacePolicy, type SessionWorkspacePolicy } from "../core/session-workspace-policy.js";
 import { continueSearchTool } from "./continue_search.js";
 import type { ToolContext } from "./types.js";
 
-function buildContext(handleContinueSearch: (args: Record<string, unknown>) => Promise<{
-    content: Array<{ type: string; text: string }>;
-}>): ToolContext {
+const DEFAULT_TEST_POLICY = createSessionWorkspacePolicy({
+    roots: ["/repo"],
+    homeDirectory: "/home/tester",
+    stateRoot: "/home/tester/.satori",
+});
+
+function buildContext(
+    handleContinueSearch: (
+        args: Record<string, unknown>,
+        signal?: AbortSignal,
+        workspacePolicy?: SessionWorkspacePolicy,
+    ) => Promise<{
+        content: Array<{ type: string; text: string }>;
+    }>,
+    workspacePolicy: SessionWorkspacePolicy | null = DEFAULT_TEST_POLICY,
+): ToolContext {
     return {
         capabilities: new CapabilityResolver({
             name: "test",
@@ -20,6 +34,7 @@ function buildContext(handleContinueSearch: (args: Record<string, unknown>) => P
             encoderProvider: "VoyageAI",
             encoderModel: "voyage-4-large",
         }),
+        workspacePolicy: workspacePolicy ?? undefined,
         toolHandlers: { handleContinueSearch },
     } as unknown as ToolContext;
 }
@@ -110,4 +125,30 @@ test("cursor and legacy controls normalize to one replay request", async () => {
         assert.equal(result.isError, true, JSON.stringify(args));
     }
     assert.equal(calls.length, 3);
+});
+
+test("continue_search fails closed without workspacePolicy and forwards bound policy", async () => {
+    const handle = "b".repeat(48);
+    let calls = 0;
+    const unbound = await continueSearchTool.execute(
+        { cursor: `${handle}:0` },
+        buildContext(async () => {
+            calls += 1;
+            return { content: [{ type: "text", text: "unexpected" }] };
+        }, null),
+    );
+    assert.equal(unbound.isError, true);
+    assert.equal(JSON.parse(unbound.content[0]!.text).code, "WORKSPACE_POLICY_NOT_BOUND");
+    assert.equal(calls, 0);
+
+    let forwardedPolicy: SessionWorkspacePolicy | undefined;
+    const bound = await continueSearchTool.execute(
+        { cursor: `${handle}:0` },
+        buildContext(async (_args, _signal, policy) => {
+            forwardedPolicy = policy;
+            return { content: [{ type: "text", text: "ok" }] };
+        }, DEFAULT_TEST_POLICY),
+    );
+    assert.equal(bound.isError, undefined);
+    assert.equal(forwardedPolicy, DEFAULT_TEST_POLICY);
 });

@@ -466,7 +466,7 @@ export class ManageMaintenanceHandlers {
                 envelopeStatus = "not_indexed";
                 envelopeReason = "not_indexed";
                 envelopeHints = { create: this.host.buildCreateHint(absolutePath) };
-                statusMessage = `❌ Codebase '${absolutePath}' is not indexed. Call manage_index with {"action":"create","path":"${absolutePath}"} to index it first.`;
+                statusMessage = `❌ Codebase '${absolutePath}' is not indexed. Try search_codebase with this path to trigger eligible Git auto-indexing. If search still reports not_indexed and an index is needed, use manage_index action='create' within the configured limits.`;
             } else if (trackedRootState.state === "stale_local") {
                 envelopePath = trackedRootState.codebasePath;
                 envelopeStatus = "requires_reindex";

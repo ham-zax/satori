@@ -19,8 +19,14 @@ quoted strings/diagnostics across the repository are needed.
 
 ## Investigation loop
 
-1. Pass the path the user asked about. If Satori resolves an indexed parent,
-   use the returned `codebaseRoot` afterwards.
+1. Pass the absolute path the user asked about. When work moves to another
+   repository, search its path on the same MCP connection. Automatic mode can
+   admit Git repositories under the local home directory and index them on demand
+   within the existing limits, even when they are absent from `list_codebases`.
+   If Satori resolves an indexed parent, keep the requested subdirectory as the
+   scope of subsequent searches. On `ROOT_NOT_AUTHORIZED`, report the blocked
+   path, respect the workspace scope across tools, and ask the user about access
+   if needed.
 2. `search_codebase` with a plain-language description of the behavior, or quote
    exact strings (`"..."`) / paste error diagnostics for scoped exact substring
    lookup (clean hits include verified enclosing owner excerpts). Add

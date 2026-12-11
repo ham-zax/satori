@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { CliError } from "./errors.js";
 import { RERANKER_PROVIDERS, type InstallReranker } from "./reranker-providers.js";
+import type { WorkspacePolicyMode, WorkspacePolicyOperation } from "./workspace-policy.js";
 
 export interface GlobalOptions {
     startupTimeoutMs: number;
@@ -24,6 +25,7 @@ export type HelpTopic =
     | "upgrade"
     | "terminate"
     | "reranker"
+    | "policy"
     | "version"
     | "tools-list"
     | "tool-call";
@@ -36,6 +38,7 @@ export type ParsedCommand =
     | { kind: "upgrade" }
     | { kind: "terminate" }
     | { kind: "reranker"; operation: RerankerOperation; provider?: InstallReranker; model?: string; noVerify?: boolean; purge: boolean }
+    | { kind: "policy"; operation: WorkspacePolicyOperation; mode?: WorkspacePolicyMode; paths?: string[] }
     | {
         kind: "install";
         client: InstallClient;
@@ -137,6 +140,7 @@ export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOp
         { flag: "--no-verify", description: "Skip the Voyage reranker test call" },
         { flag: "--purge", description: "With disable: also delete the downloaded LateOn model files" },
     ],
+    policy: [],
     version: [],
     "tools-list": [],
     "tool-call": [
@@ -153,6 +157,7 @@ const HELP_TOPIC_BY_COMMAND: Readonly<Record<string, HelpTopic>> = {
     upgrade: "upgrade",
     terminate: "terminate",
     reranker: "reranker",
+    policy: "policy",
     version: "version",
     tools: "tools-list",
     tool: "tool-call",
@@ -170,6 +175,7 @@ const RESERVED_SUBCOMMANDS = new Set([
     "upgrade",
     "terminate",
     "reranker",
+    "policy",
 ]);
 const PRIMITIVE_TYPES = new Set(["string", "number", "integer", "boolean"]);
 
@@ -617,6 +623,45 @@ export function parseCliArgs(argv: string[]): ParsedCliInput {
             globals,
             command: { kind: "reranker", operation: "use", provider, ...(model ? { model } : {}), ...(noVerify ? { noVerify: true } : {}), purge: false },
         };
+    }
+
+    if (rest[0] === "policy") {
+        const subcommand = rest[1];
+        if (subcommand === undefined || subcommand === "status") {
+            if (rest.length > 2) {
+                throw new CliError("E_USAGE", `Unknown argument for policy status: ${rest[2]}`, 2);
+            }
+            return { globals, command: { kind: "policy", operation: "status" } };
+        }
+        if (subcommand === "mode") {
+            const mode = rest[2];
+            if (mode !== "automatic" && mode !== "approved_only") {
+                throw new CliError("E_USAGE", "policy mode requires 'automatic' or 'approved_only'.", 2);
+            }
+            if (rest.length > 3) {
+                throw new CliError("E_USAGE", `Unknown argument for policy mode: ${rest[3]}`, 2);
+            }
+            return { globals, command: { kind: "policy", operation: "mode", mode } };
+        }
+        if (subcommand === "approve" || subcommand === "revoke") {
+            const paths: string[] = [];
+            let afterSeparator = false;
+            for (const token of rest.slice(2)) {
+                if (!afterSeparator && token === "--") {
+                    afterSeparator = true;
+                    continue;
+                }
+                if (!afterSeparator && token.startsWith("-")) {
+                    throw new CliError("E_USAGE", `Unknown option for policy ${subcommand}: ${token}`, 2);
+                }
+                paths.push(token);
+            }
+            if (paths.length === 0) {
+                throw new CliError("E_USAGE", `policy ${subcommand} requires at least one directory path.`, 2);
+            }
+            return { globals, command: { kind: "policy", operation: subcommand, paths } };
+        }
+        throw new CliError("E_USAGE", "policy requires status, mode <automatic|approved_only>, approve <path...>, or revoke <path...>.", 2);
     }
 
     if (rest[0] === "gc") {

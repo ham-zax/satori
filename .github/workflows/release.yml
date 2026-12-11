@@ -1,6 +1,12 @@
 name: Release
 
 on:
+  workflow_dispatch:
+    inputs:
+      expected_sha:
+        required: true
+        type: string
+        description: Exact master commit prepared by the release command
   push:
     tags:
       - 'v*'
@@ -24,10 +30,16 @@ jobs:
         ref: master
         fetch-depth: 0
 
-    - name: Require tag to match master
+    - name: Require the requested release to match master
+      env:
+        EXPECTED_SHA: ${{ inputs.expected_sha }}
       run: |
+        if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$GITHUB_REF" != "refs/heads/master" || "$EXPECTED_SHA" != "$GITHUB_SHA" ) ]]; then
+          echo "::error::Release request does not match the prepared master commit."
+          exit 1
+        fi
         if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]; then
-          echo "::error::Release tag does not match master; nothing was published."
+          echo "::error::Release commit does not match master. Nothing was published."
           exit 1
         fi
 

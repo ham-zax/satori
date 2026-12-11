@@ -527,7 +527,7 @@ test('publish itself is never automatically retried', async () => {
   assert.equal(mcpAttempts, 1);
 });
 
-test('GitHub tag releases defer authentication to npm publish without starting a web login', () => {
+test('GitHub releases defer authentication to npm publish without starting a web login', () => {
   const env = {
     GITHUB_ACTIONS: 'true', GITHUB_REF_TYPE: 'tag',
     ACTIONS_ID_TOKEN_REQUEST_URL: 'https://example.invalid/oidc',
@@ -536,6 +536,8 @@ test('GitHub tag releases defer authentication to npm publish without starting a
   const commands = [];
   const options = { env, log: () => {}, execFileSyncImpl: (_, args) => commands.push(args[0]) };
   ensureNpmAuthenticated(options);
+  assert.deepEqual(commands, []);
+  ensureNpmAuthenticated({ ...options, env: { ...env, GITHUB_REF_TYPE: 'branch', GITHUB_EVENT_NAME: 'workflow_dispatch' } });
   assert.deepEqual(commands, []);
   for (const key of ['ACTIONS_ID_TOKEN_REQUEST_URL', 'ACTIONS_ID_TOKEN_REQUEST_TOKEN']) {
     assert.throws(() => ensureNpmAuthenticated({ ...options, env: { ...env, [key]: '' } }), /id-token: write/);

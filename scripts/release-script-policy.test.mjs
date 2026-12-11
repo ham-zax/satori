@@ -47,6 +47,15 @@ test('tag releases use the graph publisher and guard the tagged source', () => {
   assert.doesNotMatch(workflow, /NPM_TOKEN|NODE_AUTH_TOKEN|npm login/);
 });
 
+test('the release command and workflow bind dispatch to the requested master commit', () => {
+  assert.equal(packageJson.scripts.release, 'node scripts/release.mjs');
+  const workflow = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
+  assert.match(workflow, /workflow_dispatch:\s+inputs:\s+expected_sha:\s+required: true/);
+  assert.match(workflow, /EXPECTED_SHA: \$\{\{ inputs\.expected_sha \}\}/);
+  assert.match(workflow, /"\$EXPECTED_SHA" != "\$GITHUB_SHA"/);
+  assert.match(workflow, /"\$GITHUB_REF" != "refs\/heads\/master"/);
+});
+
 test('release qualification owns the complete production gate', () => {
   const commands = RELEASE_QUALIFICATION_COMMANDS.map((entry) => `${entry.command} ${entry.args.join(' ')}`);
   for (const expected of [

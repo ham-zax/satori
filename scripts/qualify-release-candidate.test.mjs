@@ -58,18 +58,21 @@ test('qualification runs with async runner', async () => {
 
 test('qualification gives inherited test output exclusive use of the terminal', async () => {
   const output = [];
+  let sawWorkspaceTests = false;
   await qualifyReleaseCandidate({
     cwd: '/repo',
     progressOptions: { interactive: true, write: (chunk) => output.push(chunk) },
     gitStatusImpl: () => '',
     runCommandImpl: (entry, options) => {
-      if (entry.label === 'Core tests') {
+      if (entry.label === 'Workspace tests') {
+        sawWorkspaceTests = true;
         assert.equal(options.stdio, 'inherit');
         assert.doesNotMatch(output.at(-1), /Satori release qualification/);
       }
     },
     checkGraphImpl: () => ({ valid: true }),
   });
+  assert.equal(sawWorkspaceTests, true);
 });
 
 test('qualification stops subsequent phases when a command fails', async () => {

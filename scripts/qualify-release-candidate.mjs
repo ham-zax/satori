@@ -10,9 +10,7 @@ export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
   Object.freeze({ label: 'refresh workspace links', command: 'pnpm', args: Object.freeze(['install', '--frozen-lockfile', '--ignore-scripts']) }),
   Object.freeze({ label: 'repository lint and version checks', command: 'pnpm', args: Object.freeze(['run', 'check:fast']) }),
   Object.freeze({ label: 'clean release build', command: 'pnpm', args: Object.freeze(['run', 'build']) }),
-  Object.freeze({ label: 'Core tests', cached: true, command: 'pnpm', args: Object.freeze(['-C', 'packages/core', 'run', 'test:raw']) }),
-  Object.freeze({ label: 'MCP tests', cached: true, command: 'pnpm', args: Object.freeze(['-C', 'packages/mcp', 'run', 'test:raw']) }),
-  Object.freeze({ label: 'CLI tests', cached: true, command: 'pnpm', args: Object.freeze(['-C', 'packages/cli', 'run', 'test:raw']) }),
+  Object.freeze({ label: 'Workspace tests', cached: true, command: 'pnpm', args: Object.freeze(['test', '--no-cache']) }),
   Object.freeze({ label: 'release script tests', cached: true, command: 'pnpm', args: Object.freeze(['run', 'test:scripts']) }),
   Object.freeze({ label: 'MCP documentation', cached: true, command: 'pnpm', args: Object.freeze(['-C', 'packages/mcp', 'docs:check']) }),
   Object.freeze({ label: 'MCP manifest', command: 'pnpm', args: Object.freeze(['-C', 'packages/mcp', 'manifest:check']) }),
@@ -170,9 +168,7 @@ export async function qualifyReleaseCandidate(options = {}) {
       if (failed) throw failed.reason;
       continue;
     }
-    const ownsScreen = entry.label === 'Core tests'
-      || entry.label === 'MCP tests'
-      || entry.label === 'CLI tests';
+    const ownsScreen = entry.label === 'Workspace tests';
     if (progress.interactive && ownsScreen && !(alreadyQualified && entry.cached)) {
       progress.suspend();
       await runEntry(index, 'inherit');

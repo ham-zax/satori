@@ -89,6 +89,55 @@ function request(id: number | string): JSONRPCMessage {
     return { jsonrpc: "2.0", id, method: "tools/list" };
 }
 
+test("fragmented input keeps its frame boundary without repeatedly copying buffered bytes", async (t) => {
+    const message = { jsonrpc: "2.0", method: "探".repeat(32) };
+    const serialized = Buffer.from(JSON.stringify(message));
+    const maximumMessageBytes = serialized.length + 1; // The carriage return counts, the newline does not.
+    const { socket, transport, errors } = createTransport(2, maximumMessageBytes);
+    const received: JSONRPCMessage[] = [];
+    transport.onmessage = (frame) => received.push(frame);
+    await transport.start();
+
+    const concat = Buffer.concat;
+    let concatenatedBytes = 0;
+    t.mock.method(Buffer, "concat", (chunks: Uint8Array[], length?: number) => {
+        const result = concat(chunks, length);
+        concatenatedBytes += result.length;
+        return result;
+    });
+    for (const byte of serialized) socket.emit("data", Buffer.from([byte]));
+    assert.deepEqual(received, []);
+    assert.ok(concatenatedBytes <= maximumMessageBytes, `copied ${concatenatedBytes} bytes while buffering ${serialized.length}`);
+
+    const next = { jsonrpc: "2.0", method: "ping" };
+    socket.emit("data", Buffer.from(`\r\n${JSON.stringify(next)}\n`));
+    assert.deepEqual(received, [message, next]);
+    assert.deepEqual([...errors], []);
+
+    socket.emit("data", Buffer.alloc(maximumMessageBytes, 0x20));
+    assert.equal(socket.destroyed, false);
+    socket.emit("data", Buffer.from(" "));
+    assert.equal(socket.destroyed, true);
+    assert.equal(errors.length, 1);
+    assert.match(errors[0]!.message, /JSON-RPC frame exceeds/);
+});
+
+test("socket startup processes complete frames and keeps the partial frame from the handshake", async () => {
+    const socket = new ControlledDuplex();
+    const first = { jsonrpc: "2.0", method: "ping" };
+    const second = { jsonrpc: "2.0", method: "pong" };
+    const remaining = JSON.stringify(second);
+    const initial = Buffer.from(`${JSON.stringify(first)}\n${remaining.slice(0, 12)}`);
+    const transport = new BoundedSocketTransport(socket as unknown as Socket, () => {}, initial, 64);
+    const received: JSONRPCMessage[] = [];
+    transport.onmessage = (frame) => received.push(frame);
+    await transport.start();
+    assert.deepEqual(received, [first]);
+    socket.emit("data", Buffer.from(`${remaining.slice(12)}\n`));
+    assert.deepEqual(received, [first, second]);
+    await transport.close();
+});
+
 function response(id: number | string): JSONRPCMessage {
     return { jsonrpc: "2.0", id, result: { tools: [] } };
 }

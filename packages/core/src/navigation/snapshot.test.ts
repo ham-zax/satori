@@ -394,7 +394,9 @@ test('default adjacency residency holds 3 roots without thrashing and snapshot h
         await createPublicationFixture(path.join(tempRoot, 'r3'), 'pub-r3', 'r3'),
     ];
 
-    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    // Exercise the normal residency cap independently of host memory pressure.
+    const availableMemoryBytes = () => 4 * 1024 ** 3;
+    const writer = new JsonNavigationStore({ persistentSnapshots: true, availableMemoryBytes });
     for (const pub of pubs) {
         assert.equal((await writer.getManifest(pub.baseInput)).status, 'ok');
         assert.equal((await writer.verifyRelationships({
@@ -410,7 +412,7 @@ test('default adjacency residency holds 3 roots without thrashing and snapshot h
     await writer.drainPendingSnapshotWrites();
 
     // Default 3-root store keeps all 3 compact adjacencies resident and drains handoff completely.
-    const defaultStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const defaultStore = new JsonNavigationStore({ persistentSnapshots: true, availableMemoryBytes });
     for (const pub of pubs) {
         assert.equal((await defaultStore.getManifest(pub.baseInput)).status, 'ok');
         assert.equal((await defaultStore.verifyRelationships({
@@ -438,6 +440,7 @@ test('default adjacency residency holds 3 roots without thrashing and snapshot h
     // adjacency via snapshot never retains a duplicate registry in loadedSnapshots.
     const tightAdjStore = new JsonNavigationStore({
         persistentSnapshots: true,
+        availableMemoryBytes,
         maxRegistryRoots: 4,
         maxRelationshipAdjacencyRoots: 1,
     });

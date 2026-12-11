@@ -227,6 +227,7 @@ test('compact publication ownership replaces old state and respects LRU, idle an
     const other = await publication(path.join(root, 'other'));
     const third = await publication(path.join(root, 'third'));
     let available = 1000;
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     const store = new JsonNavigationStore({
         maxRelationshipRoots: 2, idleMs: 20, lowMemoryThresholdBytes: 100,
         availableMemoryBytes: () => available,
@@ -244,7 +245,9 @@ test('compact publication ownership replaces old state and respects LRU, idle an
     assert.equal(store.hasResidentRelationshipAdjacency(other), false);
     assert.equal(store.hasResidentRelationshipAdjacency(third), false);
     assert.equal(store.hasResidentRelationshipAdjacency(replacement), true);
-    await new Promise(resolve => setTimeout(resolve, 60));
+    t.mock.timers.tick(19);
+    assert.equal(store.hasResidentRelationshipAdjacency(replacement), true);
+    t.mock.timers.tick(1);
     assert.equal(store.hasResidentRelationshipAdjacency(replacement), false);
 });
 

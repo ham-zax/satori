@@ -38,6 +38,8 @@ export class BoundedSocketTransport implements Transport {
     onerror?: (error: Error) => void;
     onmessage?: <T extends JSONRPCMessage>(message: T, extra?: MessageExtraInfo) => void;
     private buffer = Buffer.alloc(0);
+    private bufferedBytes = 0;
+    private initialBytes?: Buffer;
     private readonly pendingRequests = new Set<string>();
     private readonly pendingWrites = new Set<PendingWrite>();
     private pendingWriteBytes = 0;
@@ -52,7 +54,7 @@ export class BoundedSocketTransport implements Transport {
         private readonly maximumPendingRequests = SHARED_RUNTIME_MAX_PENDING_REQUESTS,
     ) {
         if (initialBytes && initialBytes.length > 0) {
-            this.buffer = Buffer.from(initialBytes);
+            this.initialBytes = Buffer.from(initialBytes);
         }
     }
 
@@ -64,8 +66,10 @@ export class BoundedSocketTransport implements Transport {
         this.socket.on("data", this.handleData);
         this.socket.on("error", this.handleError);
         this.socket.on("close", this.handleClose);
-        if (this.buffer.length > 0) {
-            this.processBuffer();
+        if (this.initialBytes) {
+            const initialBytes = this.initialBytes;
+            this.initialBytes = undefined;
+            this.handleData(initialBytes);
         }
         this.socket.resume();
     }
@@ -159,47 +163,45 @@ export class BoundedSocketTransport implements Transport {
             const newline = chunk.indexOf(0x0a, offset);
             const end = newline < 0 ? chunk.length : newline;
             const segment = chunk.subarray(offset, end);
-            if (this.buffer.length + segment.length > this.maximumMessageBytes) {
+            if (this.bufferedBytes + segment.length > this.maximumMessageBytes) {
                 this.fail(new Error(
                     `Shared runtime JSON-RPC frame exceeds ${this.maximumMessageBytes} bytes.`,
                 ));
                 return;
             }
-            if (segment.length > 0) {
-                this.buffer = this.buffer.length === 0
-                    ? Buffer.from(segment)
-                    : Buffer.concat([this.buffer, segment]);
+            if (newline < 0) {
+                this.appendFragment(segment);
+                return;
             }
-            if (newline < 0) return;
-            this.processCompleteLine();
+            if (this.bufferedBytes === 0) {
+                this.processCompleteLine(segment);
+            } else {
+                this.appendFragment(segment);
+                const line = this.buffer.subarray(0, this.bufferedBytes);
+                this.buffer = Buffer.alloc(0);
+                this.bufferedBytes = 0;
+                this.processCompleteLine(line);
+            }
             offset = newline + 1;
         }
     };
 
-    private processBuffer(): void {
-        for (;;) {
-            const newline = this.buffer.indexOf(0x0a);
-            if (newline < 0) {
-                if (this.buffer.length > this.maximumMessageBytes) {
-                    this.fail(new Error(
-                        `Shared runtime JSON-RPC frame exceeds ${this.maximumMessageBytes} bytes.`,
-                    ));
-                }
-                return;
-            }
-            const line = this.buffer.subarray(0, newline);
-            this.buffer = this.buffer.subarray(newline + 1);
-            if (line.length === 0) continue;
-            this.processCompleteLine(line);
+    private appendFragment(segment: Buffer): void {
+        const size = this.bufferedBytes + segment.length;
+        if (size > this.buffer.length) {
+            // The frame limit is checked before appending. Grow geometrically so
+            // fragmented frames do not recopy the pending prefix on every read.
+            const capacity = Math.min(this.maximumMessageBytes, Math.max(size, this.buffer.length * 2));
+            const buffer = Buffer.alloc(capacity);
+            this.buffer.copy(buffer, 0, 0, this.bufferedBytes);
+            this.buffer = buffer;
         }
+        segment.copy(this.buffer, this.bufferedBytes);
+        this.bufferedBytes = size;
     }
 
-    private processCompleteLine(line?: Buffer): void {
-        const completeLine = line ?? this.buffer;
-        if (line === undefined) {
-            this.buffer = Buffer.alloc(0);
-        }
-        const serialized = completeLine.toString("utf8").replace(/\r$/, "");
+    private processCompleteLine(line: Buffer): void {
+        const serialized = line.toString("utf8").replace(/\r$/, "");
         if (!serialized) return;
         try {
             const message = JSONRPCMessageSchema.parse(JSON.parse(serialized));
@@ -252,6 +254,8 @@ export class BoundedSocketTransport implements Transport {
         this.socket.off("error", this.handleError);
         this.socket.off("close", this.handleClose);
         this.buffer = Buffer.alloc(0);
+        this.bufferedBytes = 0;
+        this.initialBytes = undefined;
         this.pendingRequests.clear();
         this.rejectPendingWrites(new Error("Shared runtime session transport is closed."));
     }

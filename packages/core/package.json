@@ -51,15 +51,16 @@
     "./package.json": "./package.json"
   },
   "scripts": {
-    "build": "pnpm clean && node ../../node_modules/typescript7/bin/tsc --build",
+    "build": "pnpm clean && pnpm run build:incremental",
+    "build:incremental": "node ../../node_modules/typescript7/bin/tsc --build",
     "dev": "node ../../node_modules/typescript7/bin/tsc --watch",
     "clean": "rimraf dist tsconfig.tsbuildinfo .tsbuildinfo",
     "lint": "oxlint --config ../../.oxlintrc.json src",
     "lint:fix": "oxlint --config ../../.oxlintrc.json src --fix",
     "typecheck": "node ../../node_modules/typescript7/bin/tsc --build",
     "test": "pnpm run test:raw",
-    "test:raw": "node --liftoff-only --import tsx --import ./src/test-state-root.ts --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=8 \"src/**/!(index-equivalence-sync-*|index-equivalence-toggles|typescript-semantic-publication).test.ts\" && pnpm run test:raw:heavy",
-    "test:raw:heavy": "node --liftoff-only --import tsx --import ./src/test-state-root.ts --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=1 \"src/generation/{index-equivalence-sync-*,index-equivalence-toggles,typescript-semantic-publication}.test.ts\"",
+    "test:raw": "node ../../scripts/run-tests.mjs --suite core",
+    "test:raw:heavy": "node ../../scripts/run-tests.mjs --suite core-heavy",
     "test:integration": "pnpm run build && HOME=/tmp node --test --test-concurrency=1 ../../tests/integration/*.test.mjs"
   },
   "dependencies": {

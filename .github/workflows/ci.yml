@@ -212,11 +212,5 @@ jobs:
       - name: Build packages
         run: pnpm build
 
-      - name: Run core unit tests
-        run: pnpm --filter @satori-code/core test
-
-      - name: Run MCP unit tests
-        run: pnpm --filter @satori-code/mcp test
-
-      - name: Run CLI unit tests
-        run: pnpm --filter @satori-code/cli test
+      - name: Run workspace unit tests
+        run: pnpm test --no-cache

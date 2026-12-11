@@ -28,13 +28,18 @@ function createMockVectorDb(): VectorDatabase {
 }
 
 
+const MOCK_EMBEDDING_RESULT = {
+    vector: new Array<number>(768).fill(0),
+    dimension: 768,
+};
+
 function createMockEmbedding(): Embedding {
     return {
         getDimension: () => 768,
         getProvider: () => 'test',
         detectDimension: async () => 768,
-        embedQuery: async () => ({ vector: new Array(768).fill(0), dimension: 768 }),
-        embedDocuments: async (texts: string[]) => texts.map(() => ({ vector: new Array(768).fill(0), dimension: 768 })),
+        embedQuery: async () => MOCK_EMBEDDING_RESULT,
+        embedDocuments: async (texts: string[]) => texts.map(() => MOCK_EMBEDDING_RESULT),
         getIdentity: () => ({
             provider: 'test',
             model: 'test',
@@ -530,9 +535,8 @@ test('eager and deferred indexing publish every chunk past 450,000 in the same o
             const database = createMockVectorDb();
             database.writeDocuments = async (_collection, documents) => {
                 for (const { document, projections } of documents) {
-                    const metadata = Object.fromEntries(
-                        Object.entries(document.metadata).filter(([key]) => key !== 'indexedAt'),
-                    );
+                    const metadata: Record<string, unknown> = { ...document.metadata };
+                    delete metadata.indexedAt;
                     rowDigest.update(JSON.stringify({
                         id: document.id,
                         content: document.content,

@@ -16,7 +16,7 @@ type Root = {
     observation: SourceObservationSnapshot; acknowledgedEpoch: number; verifiedManifestGeneration: number;
     verifiedManifestPolicy?: WatchPolicyWitness;
     restoredManifest?: RestoredManifest;
-    subscribers: Set<WatchInput>; policy?: WatchInput; refreshing: boolean; selecting?: boolean;
+    subscribers: Set<WatchInput>; policy?: WatchInput; refreshQueued?: boolean;
 };
 const MANIFEST_MAX_BYTES = 48 * 1024;
 const MAX_DIRECTORIES = 8192;
@@ -82,7 +82,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             root = {
                 rootId, canonicalRoot: input.canonicalRoot, directories: [],
                 observation: { generation: 0, dirtyEpoch: 0, coverageLost: true, ready: false },
-                acknowledgedEpoch: -1, verifiedManifestGeneration: 0, subscribers: new Set(), policy: input, refreshing: false,
+                acknowledgedEpoch: -1, verifiedManifestGeneration: 0, subscribers: new Set(), policy: input,
             };
             this.roots.set(rootId, root);
         }
@@ -160,22 +160,16 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
     private async collectAndInstall(root: Root): Promise<void> {
         if (this.closed || this.retainForPark) throw new Error("Native observation selection is closed.");
         const wasReady = root.observation.ready;
-        root.selecting = true;
         root.observation = { ...root.observation, ready: false };
         for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
-        try {
-            const directories = await this.selectDirectories(root);
-            if (wasReady && !root.observation.coverageLost
-                && JSON.stringify(directories) === JSON.stringify(root.directories)) {
-                root.observation = { ...root.observation, ready: true };
-                for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
-                return;
-            }
-            await this.installManifest(root, directories);
-            if (!root.observation.ready) throw new Error("Native watcher did not acknowledge every selected directory.");
-        } finally {
-            root.selecting = false;
+        const directories = await this.selectDirectories(root);
+        if (wasReady && !root.observation.coverageLost
+            && JSON.stringify(directories) === JSON.stringify(root.directories)) {
+            root.observation = { ...root.observation, ready: true };
+            for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
+            return;
         }
+        await this.installManifest(root, directories);
     }
 
     private async installManifest(replacing?: Root, directories?: string[]): Promise<void> {
@@ -187,14 +181,11 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             throw new Error("Native watch manifests exceed the aggregate byte capacity; coverage remains uncertain.");
         }
         const affected = [...this.roots.values()].filter(value => roots.some(root => root.rootId === value.rootId));
-        const selecting = affected.map(root => [root, root.selecting] as const);
         for (const root of affected) {
-            root.selecting = true;
             root.observation = { ...root.observation, ready: false };
             for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
         }
-        try {
-            const response = await this.request("watch.replace", { roots });
+        await this.request("watch.replace", { roots }, response => {
             const observations = response.roots;
             if (!Array.isArray(observations) || observations.length !== roots.length
                 || roots.some(expected => !observations.some((value: unknown) => isRecord(value) && value.rootId === expected.rootId))) {
@@ -202,9 +193,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             }
             if (replacing) replacing.directories = directories!;
             this.applySnapshots(response.roots, "installed");
-        } finally {
-            for (const [root, previous] of selecting) root.selecting = previous;
-        }
+        });
     }
 
     private acknowledge(root: Root, observed: Pick<SourceObservationSnapshot, "generation" | "dirtyEpoch">) {
@@ -241,14 +230,15 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
     }
 
     private async requestParity(root: Root, observed: Pick<SourceObservationSnapshot, "generation" | "dirtyEpoch">): Promise<boolean> {
-        const response = await this.request("watch.ack", {
+        return this.request("watch.ack", {
             stage: "parity", roots: [{
                 rootId: root.rootId, generation: observed.generation, dirtyEpoch: observed.dirtyEpoch,
                 acknowledgedEpoch: root.acknowledgedEpoch, coverageLost: root.observation.coverageLost,
             }],
+        }, response => {
+            this.applySnapshots(response.roots, "parity");
+            return response.accepted === true;
         });
-        this.applySnapshots(response.roots, "parity");
-        return response.accepted === true;
     }
 
     private applySnapshots(values: unknown, stage: "installed" | "parity"): void {
@@ -262,7 +252,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
                 || observation.generation < root.observation.generation) {
                 throw new Error("Native watch observation moved backwards.");
             }
-            root.observation = { ...observation, ready: stage === "installed" || !root.selecting };
+            root.observation = { ...observation, ready: stage === "installed" || root.observation.ready };
             if (Number.isSafeInteger(value.acknowledgedEpoch)) root.acknowledgedEpoch = value.acknowledgedEpoch as number;
             if (stage === "installed") {
                 root.verifiedManifestGeneration = 0;
@@ -273,7 +263,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
         this.onActivity();
     }
 
-    private request(type: string, payload: Record<string, unknown>): Promise<Record<string, unknown>> {
+    private request<T>(type: string, payload: Record<string, unknown>, apply: (reply: Record<string, unknown>) => T): Promise<T> {
         if (this.closed) return Promise.reject(new Error("Native source observation driver is closed."));
         const requestId = "watch-" + (++this.sequence);
         return new Promise((resolve, reject) => {
@@ -282,7 +272,11 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
                 reject(new Error("Native watcher control request timed out."));
                 this.onActivity();
             }, 10_000);
-            this.pending.set(requestId, { resolve, reject, timer });
+            // The channel can deliver an ACK and a newer event in one read. Apply
+            // the ACK in wire order, before yielding to the promise continuation.
+            this.pending.set(requestId, { reject, timer, resolve: reply => {
+                try { resolve(apply(reply)); } catch (error) { reject(error); }
+            } });
             void this.channel.send(type, payload, requestId).catch(error => {
                 const pending = this.pending.get(requestId);
                 if (!pending) return;
@@ -310,12 +304,18 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             if (observation.dirtyEpoch < root.observation.dirtyEpoch || observation.generation < root.observation.generation) {
                 throw new Error("Native watch event moved backwards.");
             }
-            root.observation = { ...observation, ready: !root.selecting && !observation.coverageLost };
             const relativePath = typeof payload.relativePath === "string" ? payload.relativePath : undefined;
             if (relativePath !== undefined && (path.isAbsolute(relativePath)
                 || relativePath.split("/").some(part => part === ".." || part === ""))) {
                 throw new Error("Native watch event escaped its authorized root.");
             }
+            // The broker keeps coverageLost set after installation until parity.
+            // A known file write in that generation advances only the dirty epoch.
+            const previous = root.observation;
+            const pendingParity = previous.coverageLost && previous.generation === observation.generation
+                && relativePath !== undefined && (payload.kind === "add" || payload.kind === "change" || payload.kind === "remove");
+            const lostCoverage = observation.coverageLost && !pendingParity;
+            root.observation = { ...observation, ready: previous.ready && !lostCoverage };
             const kind = ["add", "change", "unlink", "addDir", "unlinkDir", "unknown"].includes(String(payload.kind))
                 ? payload.kind as SourceObservationEvent["kind"] : "unknown";
             for (const subscriber of root.subscribers) {
@@ -324,10 +324,13 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
                     subscriber.onObservation({ ...root.observation, kind: "unknown" });
                 } else subscriber.onObservation({ ...root.observation, relativePath, kind });
             }
-            if (observation.coverageLost && root.policy && !root.refreshing && !this.retainForPark) {
-                root.refreshing = true;
-                void this.change(() => this.collectAndInstall(root)).catch(error => this.report(root, error))
-                    .finally(() => { root.refreshing = false; });
+            if (lostCoverage && root.policy && !root.refreshQueued && !this.retainForPark) {
+                root.refreshQueued = true;
+                void this.change(async () => {
+                    root.refreshQueued = false;
+                    // A successful install ahead of us already restored the watches.
+                    if (!root.observation.ready && root.policy) await this.collectAndInstall(root);
+                }).catch(error => this.report(root, error));
             }
             this.onActivity();
         } catch (error) { this.report(root, error); }
@@ -386,7 +389,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
                 ...(reusable ? { restoredManifest: { generation: observation.generation, dirtyEpoch: observation.dirtyEpoch, fingerprint } } : {}),
                 acknowledgedEpoch: Number.isSafeInteger(live.acknowledgedEpoch)
                     ? live.acknowledgedEpoch as number : (stored.acknowledgedEpoch as number),
-                verifiedManifestGeneration: 0, subscribers: new Set(), refreshing: false,
+                verifiedManifestGeneration: 0, subscribers: new Set(),
             });
         }
     }

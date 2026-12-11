@@ -57,9 +57,9 @@ export function ensureNpmAuthenticated(options = {}) {
   const env = createNpmChildEnvironment(options.env ?? process.env);
   // npm exchanges the GitHub identity for a package-specific token during
   // publish. There is no logged-in user for npm whoami to verify beforehand.
-  if (env.GITHUB_ACTIONS === 'true' && env.GITHUB_REF_TYPE === 'tag') {
+  if (env.GITHUB_ACTIONS === 'true' && (env.GITHUB_REF_TYPE === 'tag' || env.GITHUB_EVENT_NAME === 'workflow_dispatch')) {
     if (!env.ACTIONS_ID_TOKEN_REQUEST_URL || !env.ACTIONS_ID_TOKEN_REQUEST_TOKEN) {
-      throw new Error('GitHub tag releases require id-token: write for npm trusted publishing.');
+      throw new Error('GitHub releases require id-token: write for npm trusted publishing.');
     }
     log('Using GitHub Actions OIDC for npm trusted publishing.');
     return;

@@ -61,9 +61,11 @@ incomplete, mismatched, out-of-root, or downgrade-producing closures.
 
 ### GitHub Actions with npm trusted publishing
 
-Push a `v*` tag on the current `master` commit after the version bump has been
-pushed. The Release workflow runs `pnpm run release:all` and publishes the
-verified tarballs with provenance. Pushing `master` alone does not publish.
+From a clean `master` checkout, run `npm run release`. The command uses your
+GitHub CLI login (`gh auth status`) to start the Release workflow and wait for
+the result. The workflow runs `pnpm run release:all` and publishes verified
+tarballs with provenance. Pushing a `v*` tag on the current `master` commit
+also triggers that workflow. Pushing `master` alone does not publish.
 
 Each of the three npm packages must trust GitHub Actions for the repository
 `ham-zax/satori` and workflow filename `release.yml`, with direct publishing
@@ -74,7 +76,7 @@ runner. See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/)
 
 ### Local authentication
 
-Running `pnpm release` or `pnpm run release:all` locally uses your npm account.
+Running `pnpm run release:all` locally uses your npm account.
 The publisher checks `npm whoami` and opens web login if the session has expired.
 To authenticate ahead of time, run
 
@@ -222,7 +224,7 @@ prepared-but-unpublished state, a version already high enough for the requested
 intent remains unchanged and absorbs the coordinated changes. Always use the
 planner output rather than copying version numbers from this document.
 
-### `pnpm release [major|minor|patch]`
+### `npm run release` or `pnpm release [major|minor|patch]`
 
 The one-command release. The bump defaults to `minor`; pass `major` or `patch`
 only when you need them. The command requires a clean working tree and a local
@@ -236,18 +238,20 @@ changes first. It then:
 4. applies the coordinated bump (`release:bump`) to every package whose content
    changed since publication, with downstream pins following, and commits only
    the release manifests as `chore(release): bump ...`;
-5. pushes `master` to the canonical repository (never force-pushing), then runs
-   the `release:all` publication workflow.
+5. pushes `master` to the canonical repository, requests the GitHub Actions
+   release for that commit, and watches the returned run. The job stops before
+   publishing if `master` has moved.
 
 ```bash
-pnpm release        # minor bump for whichever packages changed
+npm run release           # default minor bump for changed packages
+npm run release -- patch  # patch bump for changed packages
 pnpm release major
 ```
 
-A prepared version that is not published yet is not bumped again. If commit,
-push, or publication fails, the command stops and preserves the prepared commit.
-After you resolve the failure, rerun the same command to retry without another
-version bump.
+An unpublished prepared version is reused. If the command loses contact with
+GitHub, check the [Release runs](https://github.com/ham-zax/satori/actions/workflows/release.yml)
+before retrying. Stopping the local watch leaves the remote job running.
+After resolving a failed run, rerun the same command to compare npm again.
 
 `pnpm release --allow-unpushed-head` and `pnpm run release:all` only publish
 and never bump.
@@ -292,8 +296,8 @@ A final-check failure includes package status and does not claim that `latest`
 tags form a complete release. Check exact versions, metadata, and `latest` tags
 before retrying. A later run skips versions that qualification finds identical.
 
-The GitHub tag workflow uses the same publisher. It requires the tagged commit
-to equal canonical `master` and serializes release jobs. It retains npm provenance.
+The GitHub workflow uses the same publisher for dispatches and tags. It requires
+the requested commit to equal canonical `master` and serializes release jobs.
 
 Registry reads normalize and validate both npm 11 and npm 12 `npm view --json`
 shapes. Final propagation checks retry transient network, not-found, and

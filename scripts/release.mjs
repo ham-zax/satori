@@ -29,12 +29,32 @@ export function changedReleaseTargets(report) {
   return RELEASE_ORDER.filter((key) => NEEDS_BUMP_STATUSES.has(report.packages[key].status));
 }
 
+function dispatchRelease({ cwd, execImpl, log }) {
+  const repository = new URL(CANONICAL_RELEASE_REPOSITORY).pathname.slice(1).replace(/\.git$/, '');
+  const sha = execImpl('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
+  const response = execImpl('gh', [
+    'api', '--hostname', 'github.com', '--method', 'POST', '-H', 'X-GitHub-Api-Version: 2026-03-10',
+    `repos/${repository}/actions/workflows/release.yml/dispatches`, '--input', '-',
+  ], {
+    cwd, encoding: 'utf8',
+    input: JSON.stringify({ ref: 'master', inputs: { expected_sha: sha } }),
+  });
+  const runId = JSON.parse(response || '{}').workflow_run_id;
+  if (!Number.isSafeInteger(runId) || runId < 1) {
+    throw new Error(`GitHub returned no workflow run ID. Check https://github.com/${repository}/actions before retrying.`);
+  }
+  log(`Watching https://github.com/${repository}/actions/runs/${runId}`);
+  execImpl('gh', [
+    'run', 'watch', String(runId), '--repo', `github.com/${repository}`, '--exit-status', '--interval', '15',
+  ], { cwd, stdio: 'inherit' });
+  return runId;
+}
+
 export async function runRelease(options = {}) {
   const cwd = options.cwd || process.cwd();
   const argv = (options.argv || []).filter((arg) => arg !== '--');
-  const publishImpl = options.publishImpl || publishReleaseGraph;
   if (argv.length === 1 && argv[0] === '--allow-unpushed-head') {
-    return publishImpl({ cwd, allowUnpushedHead: true });
+    return (options.publishImpl || publishReleaseGraph)({ cwd, allowUnpushedHead: true });
   }
   if (argv.length > 1 || (argv.length === 1 && !BUMP_KINDS.includes(argv[0]))) {
     throw new Error('Usage: pnpm release [major|minor|patch|--allow-unpushed-head]');
@@ -74,6 +94,11 @@ export async function runRelease(options = {}) {
   const detectImpl = options.detectImpl || (() => checkReleaseGraph({ cwd, requireValid: false }));
   const report = await detectImpl();
   const statuses = RELEASE_ORDER.map((key) => report.packages[key].status);
+  for (const status of statuses) {
+    if (!NEEDS_BUMP_STATUSES.has(status) && status !== 'published-identical' && status !== 'unpublished') {
+      throw new Error(`Cannot release with registry status ${status}.`);
+    }
+  }
   if (statuses.every((status) => status === 'published-identical')) {
     log('Every package matches its published version; nothing to release.');
     return null;
@@ -94,7 +119,7 @@ export async function runRelease(options = {}) {
   }
   // A failed push leaves the release commit available for a normal retry.
   git('push', CANONICAL_RELEASE_REPOSITORY, 'HEAD:refs/heads/master');
-  return publishImpl({ cwd });
+  return (options.publishImpl || dispatchRelease)({ cwd, execImpl, log });
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

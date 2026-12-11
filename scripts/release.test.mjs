@@ -78,6 +78,60 @@ test('prepared but unpublished versions publish without another bump', async () 
   assert.deepEqual(calls.slice(-2).map(([name]) => name), ['push', 'publish']);
 });
 
+test('the normal release dispatches the pushed commit and watches that exact GitHub run', async () => {
+  const { calls, options } = harness({ statuses: report('published-identical', 'unpublished', 'unpublished') });
+  delete options.publishImpl;
+  const exec = options.execFileSyncImpl;
+  const sha = 'a'.repeat(40);
+  options.execFileSyncImpl = (command, args, opts) => {
+    if (command === 'git' && args[0] === 'rev-parse') return sha + '\n';
+    if (command !== 'gh') {
+      assert.notEqual(command, 'npm', 'the local command must not log in or publish');
+      return exec(command, args, opts);
+    }
+    calls.push(['gh', args, opts]);
+    if (args[0] === 'api') {
+      return JSON.stringify({ workflow_run_id: 1234, html_url: 'https://github.com/ham-zax/satori/actions/runs/1234' });
+    }
+    return '';
+  };
+  await runRelease(options);
+  const github = calls.filter(([command]) => command === 'gh');
+  const [, dispatch, { input }] = github[0];
+  assert.ok(calls.indexOf(github[0]) > calls.findIndex(([name]) => name === 'push'));
+  assert.ok(dispatch.includes('repos/ham-zax/satori/actions/workflows/release.yml/dispatches'));
+  assert.deepEqual(JSON.parse(input), { ref: 'master', inputs: { expected_sha: sha } });
+  assert.deepEqual(github[1][1].slice(0, 3), ['run', 'watch', '1234']);
+  assert.ok(github[1][1].includes('--exit-status'));
+  assert.equal(github.length, 2);
+});
+
+test('failed or unconfirmed dispatch and failed runs never fall back to a local publish', async () => {
+  for (const failure of ['dispatch', 'missing receipt', 'watch']) {
+    const { options } = harness({ statuses: report('published-identical', 'unpublished', 'unpublished') });
+    delete options.publishImpl;
+    const exec = options.execFileSyncImpl;
+    let attempts = 0;
+    options.execFileSyncImpl = (command, args, opts) => {
+      if (command !== 'gh') return exec(command, args, opts);
+      if (args[0] === 'api') {
+        attempts++;
+        if (failure === 'dispatch') throw new Error('dispatch failed');
+        return failure === 'missing receipt' ? '' : JSON.stringify({ workflow_run_id: 42 });
+      }
+      throw new Error('watch failed');
+    };
+    await assert.rejects(runRelease(options), /dispatch failed|workflow run ID|watch failed/);
+    assert.equal(attempts, 1);
+  }
+});
+
+test('an inconsistent registry response stops the release before commit or push', async () => {
+  const { calls, options } = harness({ statuses: report('invalid-graph', 'stale-version') });
+  await assert.rejects(runRelease(options), /invalid-graph/);
+  assert.equal(calls.some(([name]) => ['bump', 'commit', 'push', 'publish'].includes(name)), false);
+});
+
 test('a bump that changes no version does not create an empty commit', async () => {
   const { calls, options } = harness({ changed: [] });
   await runRelease(options);

@@ -42,6 +42,9 @@ test('tag releases use the graph publisher and guard the tagged source', () => {
   assert.match(workflow, /git rev-parse "\$GITHUB_SHA\^\{commit\}"/);
   assert.match(workflow, /group: npm-release\n  cancel-in-progress: false/);
   assert.match(workflow, /NPM_CONFIG_PROVENANCE: 'true'/);
+  assert.match(workflow, /id-token: write/);
+  assert.match(workflow, /package-manager-cache: false/);
+  assert.doesNotMatch(workflow, /NPM_TOKEN|NODE_AUTH_TOKEN|npm login/);
 });
 
 test('release qualification owns the complete production gate', () => {

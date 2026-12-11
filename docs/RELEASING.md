@@ -59,9 +59,24 @@ incomplete, mismatched, out-of-root, or downgrade-producing closures.
 
 ## Release Procedure
 
-The repository enforces the release graph before any publication. Authenticate
-with npm separately before the publication command; `release:all` deliberately
-does not start an interactive login flow.
+### GitHub Actions with npm trusted publishing
+
+Push a `v*` tag on the current `master` commit after the version bump has been
+pushed. The Release workflow runs `pnpm run release:all` and publishes the
+verified tarballs with provenance. Pushing `master` alone does not publish.
+
+Each of the three npm packages must trust GitHub Actions for the repository
+`ham-zax/satori` and workflow filename `release.yml`, with direct publishing
+enabled. The GitHub-hosted runner grants `id-token: write` to the release job.
+The npm CLI exchanges the job identity for a short-lived credential when it
+publishes each package. No npm secret or interactive login is needed on the
+runner. See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/).
+
+### Local authentication
+
+Running `pnpm release` or `pnpm run release:all` locally uses your npm account.
+The publisher checks `npm whoami` and opens web login if the session has expired.
+To authenticate ahead of time, run
 
 ```bash
 pnpm run release:login
@@ -248,7 +263,8 @@ The coordinated publication path for all three packages. It runs:
 4. final verification that all exact versions and all three `latest` tags form
    the expected local Core -> MCP -> CLI closure.
 
-Preconditions: a valid npm login with publish access to the scoped packages, a
+Preconditions: GitHub Actions trusted publishing or a local npm account with
+publish access to the scoped packages, a
 clean working tree, `master` branch, `HEAD` exactly equal to `master` fetched
 directly from `https://github.com/ham-zax/satori.git` into the dedicated
 `refs/remotes/satori-release/master` authority ref, and a valid monotonic

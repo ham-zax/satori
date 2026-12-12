@@ -1139,3 +1139,40 @@ test("detect_changes trims directSeedTestReferences first under the 20 KiB budge
         fs.rmSync(repo, { recursive: true, force: true });
     }
 });
+
+test("a large change retains caller paths and the seeds they explain within the response budget", async t => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "satori-impact-many-seeds-"));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const file = "seed.ts";
+    const seeds = Array.from({ length: 46 }, (_, index) => ({
+        ...node("s".repeat(120) + index, file), kind: "function",
+        span: { startLine: index + 1, endLine: index + 1 },
+    }));
+    const write = (value: number) => fs.writeFileSync(path.join(repo, file),
+        seeds.map((_, i) => `export function f${i}() { return ${value}; }\n`).join(""));
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    write(1);
+    execFileSync("git", ["add", file], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base"], { cwd: repo });
+    write(2);
+    const result = await detectChangeImpact({ path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 1, limit: 25 }, {
+        outline: async () => ({ status: "ok", path: repo, file, outline: { symbols: seeds }, hasMore: false } as FileOutlineResponseEnvelope),
+        callers: async (_root, seed) => {
+            const caller = node("caller" + (46 - seed.span.startLine), "other.ts");
+            return {
+                status: "ok", path: repo, symbolRef: seed, supported: true, nodes: [seed, caller],
+                edges: [{ srcSymbolId: caller.symbolId, dstSymbolId: seed.symbolId, kind: "call",
+                    site: { file: caller.file, startLine: 1 }, confidence: 1, resolutionAuthority: "direct_binding" }],
+                notes: [], exactReferences: [],
+            } as unknown as CallGraphResponseEnvelope;
+        },
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(result)) <= DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES);
+    assert.ok(result.impacted.length > 0);
+    assert.equal(result.impacted.length + result.omitted.impacted, 25);
+    assert.equal(result.seeds.length + result.omitted.seeds, seeds.length);
+    for (const caller of result.impacted) {
+        assert.ok(result.seeds.some(seed => seed.symbolId === caller.seedSymbolId));
+        assert.equal(caller.causalPath[0].calleeSymbolId, caller.seedSymbolId);
+    }
+});

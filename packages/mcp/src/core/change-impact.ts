@@ -547,7 +547,7 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     let visibleDirectSeedTestCount = 0;
     let visibleUncertainCount = uncertainValues.length;
     let visibleImpactedCount = impactedValues.length;
-    let visibleSeedCount = seedValues.length;
+    let visibleSeeds = seedValues;
     let visibleChangedFileCount = changedFiles.length;
     // Seeds dropped by the 50-seed budget never reach seedValues, so the
     // byte-budget count below would miss them. Fold them into omitted.seeds
@@ -561,10 +561,9 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
             impacted: impactedValues.length - visibleImpactedCount,
             uncertainCallReferences: uncertainValues.length - visibleUncertainCount,
             ...(includeTests ? { directSeedTestReferences: omittedTests } : {}),
-            seeds: seedBudgetOmittedCount + (seedValues.length - visibleSeedCount),
+            seeds: seedBudgetOmittedCount + (seedValues.length - visibleSeeds.length),
         };
         const finalWarnings = new Set(warnings);
-        const visibleSeeds = seedValues.slice(0, visibleSeedCount);
         const hasPublishedSpans = visibleSeeds.some(seed => seed.spanBasis === "published");
         const hasCurrentSpans = visibleSeeds.some(seed => seed.spanBasis === "current");
         // Global caveats describe retained seeds. Each seed identifies its own coordinates.
@@ -576,7 +575,7 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
             || impactedValues.length - visibleImpactedCount > 0
             || uncertainValues.length - visibleUncertainCount > 0
             || (includeTests && omittedTests > 0)
-            || seedValues.length - visibleSeedCount > 0;
+            || seedValues.length - visibleSeeds.length > 0;
         if (byteBudgetTrimmed) {
             finalTruncated = true;
             finalWarnings.add("IMPACT_RESPONSE_BYTE_LIMIT");
@@ -643,34 +642,35 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         return low;
     };
     if (!responseFits(renderPayload())) {
-        // Preserve seeds last when trimming the primary CALLS projection.
         const fits = () => responseFits(renderPayload());
-        const trimStages: Array<{ total: number; set: (count: number) => void }> = [
-            { total: uncertainValues.length, set: (count) => { visibleUncertainCount = count; } },
-            { total: impactedValues.length, set: (count) => { visibleImpactedCount = count; } },
-            { total: changedFiles.length, set: (count) => { visibleChangedFileCount = count; } },
-            { total: seedValues.length, set: (count) => { visibleSeedCount = count; } },
-        ];
-        for (const stage of trimStages) {
-            if (fits()) break;
-            const count = longestFittingCount(stage.total, (candidate) => {
-                stage.set(candidate);
+        // Trim uncertain references before the primary CALLS projection.
+        visibleUncertainCount = 0;
+        if (fits()) {
+            visibleUncertainCount = longestFittingCount(uncertainValues.length, count => {
+                visibleUncertainCount = count;
                 return fits();
             });
-            stage.set(count);
-        }
-        // Omitted-count digit growth can overshoot the binary search by a few
-        // bytes; close any remaining gap one entry at a time, seeds last.
-        const counts = () => [
-            visibleUncertainCount,
-            visibleImpactedCount,
-            visibleChangedFileCount,
-            visibleSeedCount,
-        ];
-        while (!fits()) {
-            const stageIndex = counts().findIndex((count) => count > 0);
-            if (stageIndex < 0) break;
-            trimStages[stageIndex].set(counts()[stageIndex] - 1);
+        } else {
+            // Each causal path needs its seed. Keep the longest prefix of
+            // complete paths, then fill spare space in seed allocation order.
+            visibleChangedFileCount = 0;
+            const selectPaths = (count: number) => {
+                visibleImpactedCount = count;
+                const required = new Set(impactedValues.slice(0, count).map(node => node.seedSymbolId));
+                visibleSeeds = seedValues.filter(seed => required.has(seed.symbolId));
+                return fits();
+            };
+            selectPaths(longestFittingCount(impactedValues.length, selectPaths));
+            const linked = new Set(visibleSeeds);
+            const fillSeeds = (count: number) => {
+                visibleSeeds = seedValues.filter((seed, index) => index < count || linked.has(seed));
+                return fits();
+            };
+            fillSeeds(longestFittingCount(seedValues.length, fillSeeds));
+            visibleChangedFileCount = longestFittingCount(changedFiles.length, count => {
+                visibleChangedFileCount = count;
+                return fits();
+            });
         }
     }
     // Optional TESTS metadata and rows share the space left by the frozen projection.

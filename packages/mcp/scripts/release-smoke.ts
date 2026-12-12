@@ -266,10 +266,8 @@ export async function runPackedPotionSmoke(runtimeRoot: string): Promise<void> {
 
 function runPackedCoreParserSmoke(runtimeRoot: string): void {
     const script = [
-        "const { createLanguageAnalysisService, GeminiEmbedding } = require('@satori-code/core');",
+        "const { createLanguageAnalysisService } = require('@satori-code/core');",
         "const analyzer = createLanguageAnalysisService();",
-        "const gemini = new GeminiEmbedding({ model: 'gemini-embedding-001', apiKey: 'release-smoke-no-network' });",
-        "if (gemini.getClient()?.constructor?.name !== 'GoogleGenAI') process.exit(10);",
         "const tsSource = 'const label = é;\\nexport function run() { return \"你好😀\"; }';",
         "const pySource = '# café 😀\\ndef run():\\n    return \"你好\"';",
         "const scalaSource = '// café 😀\\nclass Service { def run(): String = \"你好\" }';",

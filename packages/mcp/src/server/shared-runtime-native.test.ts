@@ -12,12 +12,12 @@ import { parseNativeSessionState } from "./native-session-state.js";
 
 function host(stateRoot: string) {
     const config: ContextMcpConfig = {
-        name: "native-state-test", version: "1", stateRoot, executionProfile: "connected",
-        networkPolicy: { kind: "remote-allowed" }, vectorStoreProvider: "Milvus",
-        milvusEndpoint: "localhost:19530", encoderProvider: "VoyageAI",
-        encoderModel: "voyage-code-3", encoderOutputDimension: 1024, watchSyncEnabled: false,
+        name: "native-state-test", version: "1", stateRoot, executionProfile: "offline",
+        networkPolicy: { kind: "local-only" }, vectorStoreProvider: "LanceDB",
+        lanceDbPath: path.join(stateRoot, "vector", "lancedb"), encoderProvider: "Potion",
+        encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b", encoderOutputDimension: 256, watchSyncEnabled: false,
     };
-    return new SharedRuntimeHost(config, buildRuntimeIndexFingerprint(config, 1024), "cli");
+    return new SharedRuntimeHost(config, buildRuntimeIndexFingerprint(config, 256), "cli");
 }
 type SessionInternals = {
     continuationCoordinator: SearchContinuationCoordinator;

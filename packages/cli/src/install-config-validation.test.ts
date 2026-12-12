@@ -38,12 +38,14 @@ test("a custom command introduced during preflight is reread and protected", asy
     const custom = '[mcp_servers.satori]\ncommand="node"\nargs=["/custom.js"]\n';
     try {
         await assert.rejects(executeInstallCommand({
-            kind: "install", client: "codex", runtime: "voyage", dryRun: false,
+            kind: "install", client: "codex", runtime: "offline", reranker: "none", dryRun: false,
         }, {
             homeDir, env: {}, runtimeCommand: { command: process.execPath, args: ["/fixture/runtime.js"] },
+            potionAssetsRoot: path.join(homeDir, "potion-assets"),
+            potionModelPath: path.join(homeDir, "potion-model"),
             preflightRunner: async () => {
                 fs.writeFileSync(configPath, custom);
-                return { runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "connected" }) };
+                return { runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "offline" }) };
             },
         }), /unmanaged Satori config/);
         assert.equal(fs.readFileSync(configPath, "utf8"), custom);
@@ -58,10 +60,12 @@ test("install recovers a Codex-rewritten entry, preserves other servers, and is 
     const unrelated = '\n[mcp_servers.other]\ncommand="keep"\n';
     fs.mkdirSync(path.dirname(configPath), { recursive: true });
     fs.writeFileSync(configPath, `[mcp_servers.satori]\ncommand="node"\nargs=[${JSON.stringify(launcher)}]\nstartup_timeout_sec=90\n${unrelated}# <<< satori-cli managed satori end <<<\n`);
-    const command = { kind: "install" as const, client: "codex" as const, runtime: "voyage" as const, dryRun: false };
+    const command = { kind: "install" as const, client: "codex" as const, runtime: "offline" as const, reranker: "none" as const, dryRun: false };
     const options = {
         homeDir, env: {}, runtimeCommand: { command: process.execPath, args: ["/fixture/runtime.js"] },
-        preflightRunner: async () => ({ runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "connected" }) }),
+        potionAssetsRoot: path.join(homeDir, "potion-assets"),
+        potionModelPath: path.join(homeDir, "potion-model"),
+        preflightRunner: async () => ({ runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "offline" }) }),
     };
     try {
         const first = await executeInstallCommand(command, options);

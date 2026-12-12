@@ -21,8 +21,6 @@ import {
 export const DEFAULT_OFFLINE_SESSION_OPEN_MAX_BYTES = 20 * 1024 * 1024;
 /** 150 MiB eligible source on active Satori tool demand (offline). */
 export const DEFAULT_OFFLINE_TOOL_DEMAND_MAX_BYTES = 150 * 1024 * 1024;
-/** 8 MiB eligible source (~2M tokens, <1% of Voyage 200M free tier) on active tool demand for paid/connected APIs. */
-export const DEFAULT_CONNECTED_TOOL_DEMAND_MAX_BYTES = 8 * 1024 * 1024;
 /** Matches codebase-memory-mcp's CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50_000 OOM safety fuse. */
 export const DEFAULT_AUTO_INDEX_MAX_FILES_FUSE = 50_000;
 
@@ -35,7 +33,6 @@ export type AutoIndexSkipReason =
     | "disabled"
     | "not_git_repository"
     | "deferred_until_tool_use"
-    | "paid_runtime_budget_exceeded"
     | "repository_too_large"
     | "probe_incomplete";
 
@@ -54,7 +51,6 @@ export interface RepositoryScaleProbe {
 export interface AutoIndexBudgets {
     readonly offlineSessionOpenMaxBytes: number;
     readonly offlineToolDemandMaxBytes: number;
-    readonly connectedToolDemandMaxBytes: number;
     readonly sessionOpenMaxFiles: number;
     readonly maxFilesFuse: number;
 }
@@ -107,14 +103,9 @@ export function resolveAutoIndexBudgets(env: NodeJS.ProcessEnv = process.env): A
             DEFAULT_OFFLINE_TOOL_DEMAND_MAX_BYTES,
         ),
     );
-    const connectedToolDemandMaxBytes = parsePositiveIntEnv(
-        env.SATORI_AUTO_INDEX_CONNECTED_MAX_BYTES,
-        DEFAULT_CONNECTED_TOOL_DEMAND_MAX_BYTES,
-    );
     return Object.freeze({
         offlineSessionOpenMaxBytes,
         offlineToolDemandMaxBytes,
-        connectedToolDemandMaxBytes,
         sessionOpenMaxFiles,
         maxFilesFuse,
     });
@@ -373,7 +364,7 @@ export function probeRepositoryScale(
 
 export function evaluateAutoIndexPolicy(input: {
     readonly rootPath: string;
-    readonly executionProfile: "offline" | "connected";
+    readonly executionProfile?: "offline";
     readonly autoIndexWorkspace: boolean;
     readonly trigger: AutoIndexTrigger;
     readonly requireGitRepository?: boolean;
@@ -381,10 +372,9 @@ export function evaluateAutoIndexPolicy(input: {
     readonly scaleProbe?: RepositoryScaleProbe;
 }): AutoIndexDecision {
     const budgets = resolveAutoIndexBudgets(input.env);
-    const isOffline = input.executionProfile === "offline";
-    const byteLimit = isOffline
-        ? (input.trigger === "session_open" ? budgets.offlineSessionOpenMaxBytes : budgets.offlineToolDemandMaxBytes)
-        : (input.trigger === "session_open" ? 0 : budgets.connectedToolDemandMaxBytes);
+    const byteLimit = input.trigger === "session_open"
+        ? budgets.offlineSessionOpenMaxBytes
+        : budgets.offlineToolDemandMaxBytes;
     const fileLimit = input.trigger === "session_open" ? budgets.sessionOpenMaxFiles : budgets.maxFilesFuse;
 
     if (!input.autoIndexWorkspace) {
@@ -399,25 +389,6 @@ export function evaluateAutoIndexPolicy(input: {
             allow: false,
             trigger: input.trigger,
             reason: "disabled",
-            scale: emptyScale,
-            byteLimit,
-            fileLimit,
-        });
-    }
-
-    // Paid/connected APIs never auto-index on idle session open—wait for active Satori tool demand.
-    if (!isOffline && input.trigger === "session_open") {
-        const emptyScale = input.scaleProbe ?? buildProbeResult(
-            input.rootPath,
-            fs.existsSync(path.join(input.rootPath, ".git")),
-            0,
-            0,
-            "complete",
-        );
-        return Object.freeze({
-            allow: false,
-            trigger: input.trigger,
-            reason: "deferred_until_tool_use",
             scale: emptyScale,
             byteLimit,
             fileLimit,
@@ -452,11 +423,9 @@ export function evaluateAutoIndexPolicy(input: {
         return Object.freeze({
             allow: false,
             trigger: input.trigger,
-            reason: !isOffline
-                ? "paid_runtime_budget_exceeded"
-                : input.trigger === "session_open"
-                    ? "deferred_until_tool_use"
-                    : "repository_too_large",
+            reason: input.trigger === "session_open"
+                ? "deferred_until_tool_use"
+                : "repository_too_large",
             scale,
             byteLimit,
             fileLimit,

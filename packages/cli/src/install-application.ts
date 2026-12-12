@@ -44,11 +44,8 @@ import {
     pruneManagedRuntimeStore,
 } from "./managed-runtime-store.js";
 import {
-    managedRuntimeClosureMatches,
-    resolveLanceDbNativePackage,
-    resolveLateOnNativePackages,
-    resolveOxcParserNativePackage,
-    resolveTypeScriptNativePackage,
+    isManagedRuntimeDependencyClosureValid,
+    resolveManagedRuntimeInstallTargets,
     type ManagedRuntimeClosure,
     writeManagedRuntimeClosureManifest,
 } from "./managed-runtime-closure.js";
@@ -139,7 +136,14 @@ export function findReusableManagedRuntime(
         true,
         expectedCoreVersion,
     );
-    if (existing && managedRuntimeClosureMatches(stableRuntimeRoot, closure)) {
+    if (
+        existing
+        && isManagedRuntimeDependencyClosureValid(
+            stableRuntimeRoot,
+            existing.command.args[0],
+            closure,
+        )
+    ) {
         return {
             ...existing,
             runtimeRoot: stableRuntimeRoot,
@@ -160,15 +164,7 @@ export function installManagedRuntimeCandidate(
     const stableRuntimeRoot = resolveRuntimeRoot(homeDir, packageSpecifier);
     const reusable = findReusableManagedRuntime(homeDir, packageSpecifier, expectedCoreVersion, closure);
     if (reusable) return reusable;
-    const installTargets = [
-        packageSpecifier,
-        ...(closure.vectorStore === "LanceDB"
-            ? [resolveLanceDbNativePackage(closure)]
-            : []),
-        resolveOxcParserNativePackage(closure),
-        resolveTypeScriptNativePackage(closure),
-        ...resolveLateOnNativePackages(closure),
-    ];
+    const installTargets = resolveManagedRuntimeInstallTargets(packageSpecifier, closure);
     // Never reinstall into a directory that may still be the target of the
     // active launcher. A failed or stale reinstall must leave the old runtime
     // bytes untouched.
@@ -433,10 +429,7 @@ export function applyInstallPlan(
                         options.execFileSyncImpl ?? execFileSync,
                         undefined,
                         {
-                            vectorStore: runtimeEnvironment.VECTOR_STORE_PROVIDER === "Milvus"
-                                ? "Milvus"
-                                : "LanceDB",
-                            lateOn: runtimeEnvironment.SATORI_RERANKER_PROVIDER === "lateon",
+                            vectorStore: "LanceDB",
                             platform: options.platform,
                             architecture: options.architecture,
                             libc: options.libc,

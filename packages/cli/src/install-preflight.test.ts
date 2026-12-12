@@ -18,6 +18,7 @@ import {
     type PotionRuntimeCoreModule,
 } from "./install-preflight.js";
 import { CliError } from "./errors.js";
+import { resolveManagedRuntimeDependencyClosure } from "./managed-runtime-closure.js";
 import { buildLauncherScript, parseManagedLauncherEnvironment } from "./managed-launcher-script.mjs";
 import { resolveOfflineReranker, resolveVerifiedPotionModel } from "./runtime-selection.js";
 import {
@@ -87,6 +88,12 @@ export class LanceDbVectorDatabase {
   async close() {}
 }
 `, "utf8");
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+            const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
+            fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
+            fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "");
+        }
         return "";
     }) as never;
 }
@@ -111,14 +118,18 @@ test("install preflight loads LanceDB from the installed MCP runtime", async () 
             kind: "install",
             client: "codex",
             dryRun: false,
-            runtime: "voyage",
+            runtime: "offline",
+            reranker: "none",
         }, {
             homeDir,
             env: {},
             packageSpecifier: "@satori-code/mcp@0.0.0-exact-runtime-test",
+            potionAssetsRoot: POTION_ASSETS_ROOT,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimeWithProbeMarker(markerPath),
             preflightDependencies: {
                 probeCandidateRuntime: async () => {},
+                verifyPotionRuntime: async () => {},
             },
         });
 
@@ -599,104 +610,30 @@ test("candidate probe failure leaves the existing managed launcher unchanged", a
     }
 });
 
-test("Voyage install preflight proves and pins the default LanceDB and Voyage identity", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-voyage-preflight-"));
+test("offline install preflight proves and pins the default LanceDB and Potion identity", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-offline-preflight-default-"));
     const probedPaths: string[] = [];
     try {
         const result = await runInstallPreflight({
-            runtime: "voyage",
+            runtime: "offline",
             homeDir,
             env: {},
+            reranker: "none",
+            potionAssetsRoot: POTION_ASSETS_ROOT,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
         }, {
             probeLanceDb: async (databasePath) => {
                 probedPaths.push(databasePath);
             },
+            verifyPotionRuntime: async () => {},
         });
 
         assert.deepEqual(probedPaths, [path.join(homeDir, ".satori", "vector", "lancedb")]);
-        assert.deepEqual(result.runtimeEnvironment, {
-            SATORI_RUNTIME_PROFILE: "connected",
-            SATORI_CBM_EXTENDED_DIR: "",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
-            EMBEDDING_PROVIDER: "VoyageAI",
-            EMBEDDING_MODEL: "voyage-code-3",
-            EMBEDDING_OUTPUT_DIMENSION: "1024",
-        });
+        assert.equal(result.runtimeEnvironment.SATORI_RUNTIME_PROFILE, "offline");
+        assert.equal(result.runtimeEnvironment.VECTOR_STORE_PROVIDER, "LanceDB");
+        assert.equal(result.runtimeEnvironment.EMBEDDING_PROVIDER, "Potion");
+        assert.equal(result.runtimeEnvironment.LANCEDB_PATH, path.join(homeDir, ".satori", "vector", "lancedb"));
         assert.equal(Object.isFrozen(result.runtimeEnvironment), true);
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("connected Milvus selection skips LanceDB and ignores irrelevant LanceDB path state", async () => {
-    let lanceDbProbeCalls = 0;
-    const result = await runInstallPreflight({
-        runtime: "voyage",
-        homeDir: "/tmp/satori-connected-milvus",
-        env: {
-            VECTOR_STORE_PROVIDER: "Milvus",
-            MILVUS_ADDRESS: "https://milvus.example.test",
-            LANCEDB_PATH: "relative/stale/value",
-            EMBEDDING_PROVIDER: "OpenAI",
-        },
-    }, {
-        probeLanceDb: async () => {
-            lanceDbProbeCalls += 1;
-        },
-    });
-
-    assert.equal(lanceDbProbeCalls, 0);
-    assert.deepEqual(result.runtimeEnvironment, {
-        SATORI_RUNTIME_PROFILE: "connected",
-        SATORI_CBM_EXTENDED_DIR: "",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        EMBEDDING_PROVIDER: "VoyageAI",
-        EMBEDDING_MODEL: "voyage-code-3",
-        EMBEDDING_OUTPUT_DIMENSION: "1024",
-    });
-});
-
-test("managed connected launcher pins the Milvus backend that passed preflight", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-milvus-install-"));
-    const externalEnvironment = {
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "https://milvus.example.test",
-        EMBEDDING_PROVIDER: "OpenAI",
-    };
-    let lanceDbProbeCalls = 0;
-    try {
-        await executeInstallCommand({
-            kind: "install",
-            client: "codex",
-            dryRun: false,
-            runtime: "voyage",
-        }, {
-            homeDir,
-            env: externalEnvironment,
-            packageSpecifier: "@satori-code/mcp@0.0.0-test",
-            runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
-            preflightDependencies: {
-                probeLanceDb: async () => {
-                    lanceDbProbeCalls += 1;
-                },
-            },
-        });
-
-        const launcherEnvironment = parseManagedLauncherEnvironment(
-            fs.readFileSync(path.join(homeDir, ".satori", "bin", "satori-mcp.js"), "utf8"),
-        );
-        assert.equal(lanceDbProbeCalls, 0);
-        assert.deepEqual(launcherEnvironment, {
-            SATORI_RUNTIME_PROFILE: "connected",
-            SATORI_CBM_EXTENDED_DIR: "",
-            VECTOR_STORE_PROVIDER: "Milvus",
-            EMBEDDING_PROVIDER: "VoyageAI",
-            EMBEDDING_MODEL: "voyage-code-3",
-            EMBEDDING_OUTPUT_DIMENSION: "1024",
-        });
-        assert.equal({ ...externalEnvironment, ...launcherEnvironment }.VECTOR_STORE_PROVIDER, "Milvus");
-        assert.equal({ ...externalEnvironment, ...launcherEnvironment }.EMBEDDING_PROVIDER, "VoyageAI");
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
@@ -1289,52 +1226,6 @@ test("an existing LanceDB target is inspected but never contains the synthetic p
     }
 });
 
-for (const currentPath of [undefined, ""] as const) {
-test(`connected reinstall preserves a managed custom LanceDB path when the shell supplies ${currentPath === undefined ? "no value" : "an empty value"}`, async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-path-reinstall-"));
-    const launcherPath = path.join(homeDir, ".satori", "bin", "satori-mcp.js");
-    const databasePath = path.join(homeDir, "custom", "lancedb");
-    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-    fs.writeFileSync(launcherPath, buildLauncherScript({
-        command: process.execPath,
-        args: ["/tmp/old-runtime.js"],
-        managedEnv: {
-            SATORI_RUNTIME_PROFILE: "connected",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: databasePath,
-            EMBEDDING_PROVIDER: "VoyageAI",
-            EMBEDDING_MODEL: "voyage-code-3",
-            EMBEDDING_OUTPUT_DIMENSION: "1024",
-        },
-    }), "utf8");
-    const probedPaths: string[] = [];
-    try {
-        const result = await executeInstallCommand({
-            kind: "install",
-            client: "codex",
-            dryRun: false,
-            runtime: "voyage",
-        }, {
-            homeDir,
-            env: currentPath === undefined ? {} : { LANCEDB_PATH: currentPath },
-            packageSpecifier: "@satori-code/mcp@0.0.0-test",
-            runtimeCommand: { command: process.execPath, args: ["/tmp/new-runtime.js"] },
-            preflightDependencies: {
-                probeLanceDb: async (candidate) => { probedPaths.push(candidate); },
-            },
-        });
-
-        assert.deepEqual(probedPaths, [databasePath]);
-        assert.equal(result.runtimeEnvironment?.LANCEDB_PATH, databasePath);
-        assert.equal(parseManagedLauncherEnvironment(
-            fs.readFileSync(launcherPath, "utf8"),
-        ).LANCEDB_PATH, databasePath);
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-}
-
 for (const currentValues of [
     {},
     { LANCEDB_PATH: "" },
@@ -1821,137 +1712,6 @@ test("--reranker none performs zero LateOn fetch calls", async () => {
     }
 });
 
-test("connected reinstall reads a literal Milvus selection from Codex config", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-client-selection-"));
-    const configPath = path.join(homeDir, ".codex", "config.toml");
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.writeFileSync(configPath, [
-        "[mcp_servers.satori.env]",
-        'VECTOR_STORE_PROVIDER = "Milvus"',
-        'MILVUS_ADDRESS = "https://milvus.example.test"',
-        "",
-    ].join("\n"), "utf8");
-    let lanceDbProbeCalls = 0;
-    try {
-        const result = await executeInstallCommand({
-            kind: "install",
-            client: "codex",
-            dryRun: false,
-            runtime: "voyage",
-        }, {
-            homeDir,
-            env: {},
-            packageSpecifier: "@satori-code/mcp@0.0.0-test",
-            runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
-            preflightDependencies: {
-                probeLanceDb: async () => {
-                    lanceDbProbeCalls += 1;
-                },
-            },
-        });
-
-        assert.equal(lanceDbProbeCalls, 0);
-        assert.equal(result.runtimeEnvironment?.VECTOR_STORE_PROVIDER, "Milvus");
-        assert.equal(parseManagedLauncherEnvironment(
-            fs.readFileSync(path.join(homeDir, ".satori", "bin", "satori-mcp.js"), "utf8"),
-        ).VECTOR_STORE_PROVIDER, "Milvus");
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("connected reinstall rejects launcher and client backend disagreement", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-selection-conflict-"));
-    const configPath = path.join(homeDir, ".codex", "config.toml");
-    const launcherPath = path.join(homeDir, ".satori", "bin", "satori-mcp.js");
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-    fs.writeFileSync(configPath, [
-        "[mcp_servers.satori.env]",
-        'VECTOR_STORE_PROVIDER = "Milvus"',
-        "",
-    ].join("\n"), "utf8");
-    fs.writeFileSync(launcherPath, buildLauncherScript({
-        command: process.execPath,
-        args: ["/tmp/satori-runtime.js"],
-        managedEnv: {
-            SATORI_RUNTIME_PROFILE: "connected",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-        },
-    }), "utf8");
-    try {
-        await assert.rejects(
-            executeInstallCommand({
-                kind: "install",
-                client: "codex",
-                dryRun: true,
-                runtime: "voyage",
-            }, { homeDir, env: {} }),
-            /installer environment, managed launcher, and configured Satori clients disagree/,
-        );
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("connected backend discovery includes configured clients outside --client", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-global-client-selection-"));
-    const claudePath = path.join(homeDir, ".claude.json");
-    fs.writeFileSync(claudePath, JSON.stringify({
-        mcpServers: {
-            satori: {
-                command: "node",
-                args: ["/tmp/satori.js"],
-                env: { VECTOR_STORE_PROVIDER: "Milvus" },
-            },
-        },
-    }), "utf8");
-    try {
-        const result = await executeInstallCommand({
-            kind: "install",
-            client: "codex",
-            dryRun: true,
-            runtime: "voyage",
-        }, { homeDir, env: {} });
-        assert.equal(result.runtimeEnvironment?.VECTOR_STORE_PROVIDER, "Milvus");
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("ambient backend values cannot suppress launcher and client disagreement", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-connected-ambient-conflict-"));
-    const configPath = path.join(homeDir, ".codex", "config.toml");
-    const launcherPath = path.join(homeDir, ".satori", "bin", "satori-mcp.js");
-    fs.mkdirSync(path.dirname(configPath), { recursive: true });
-    fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
-    fs.writeFileSync(configPath, [
-        "[mcp_servers.satori.env]",
-        'VECTOR_STORE_PROVIDER = "Milvus"',
-        "",
-    ].join("\n"), "utf8");
-    fs.writeFileSync(launcherPath, buildLauncherScript({
-        command: process.execPath,
-        args: ["/tmp/satori-runtime.js"],
-        managedEnv: { VECTOR_STORE_PROVIDER: "LanceDB" },
-    }), "utf8");
-    try {
-        for (const value of ["LanceDB", "Milvus"] as const) {
-            await assert.rejects(executeInstallCommand({
-                kind: "install",
-                client: "codex",
-                dryRun: true,
-                runtime: "voyage",
-            }, {
-                homeDir,
-                env: { VECTOR_STORE_PROVIDER: value },
-            }), /installer environment, managed launcher, and configured Satori clients disagree/);
-        }
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
 test("programmatic offline installs reject a contradictory Milvus backend", async () => {
     const command = {
         kind: "install",
@@ -1962,7 +1722,7 @@ test("programmatic offline installs reject a contradictory Milvus backend", asyn
     } as unknown as InstallCommandInput;
     await assert.rejects(
         executeInstallCommand(command, { homeDir: "/tmp/satori-offline-invalid", env: {} }),
-        /Offline install requires --vector-store lancedb/,
+        /only supports --vector-store lancedb/,
     );
 });
 
@@ -1980,15 +1740,18 @@ test("install reads mutable client configuration after awaited preflight", async
             kind: "install",
             client: "codex",
             dryRun: false,
-            runtime: "voyage",
+            runtime: "offline",
+            reranker: "none",
         }, {
             homeDir,
             packageSpecifier: "@satori-code/mcp@0.0.0-test",
             runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
+            potionAssetsRoot: POTION_ASSETS_ROOT,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             preflightRunner: async () => {
                 await preflightPending;
                 return {
-                    runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "connected" }),
+                    runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "offline" }),
                 };
             },
         });
@@ -2014,11 +1777,14 @@ test("rejected runtime preflight leaves managed client files byte-for-byte uncha
                 kind: "install",
                 client: "codex",
                 dryRun: false,
-                runtime: "voyage",
+                runtime: "offline",
+                reranker: "none",
             }, {
                 homeDir,
                 packageSpecifier: "@satori-code/mcp@0.0.0-test",
                 runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
+                potionAssetsRoot: POTION_ASSETS_ROOT,
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 preflightRunner: async () => {
                     throw new Error("native load rejected");
                 },
@@ -2470,24 +2236,6 @@ test("planned launcher environments carry Voyage provider and model in both runt
     });
     assert.equal(noneOffline.SATORI_RERANKER_PROVIDER, "none");
     assert.equal(noneOffline.VOYAGEAI_RERANKER_MODEL, undefined);
-
-    const voyageConnected = planInstallRuntimeEnvironment({
-        runtime: "voyage",
-        homeDir: "/tmp/satori-task6-connected",
-        env: { VOYAGEAI_API_KEY: "test-voyage-key", VOYAGEAI_RERANKER_MODEL: "" },
-        reranker: "voyage",
-    });
-    assert.equal(voyageConnected.SATORI_RERANKER_PROVIDER, "voyage");
-    assert.equal(voyageConnected.VOYAGEAI_RERANKER_MODEL, "rerank-3-lite");
-
-    const noneConnected = planInstallRuntimeEnvironment({
-        runtime: "voyage",
-        homeDir: "/tmp/satori-task6-connected",
-        env: { VOYAGEAI_API_KEY: "", VOYAGEAI_RERANKER_MODEL: "stale-model" },
-        reranker: "none",
-    });
-    assert.equal(noneConnected.SATORI_RERANKER_PROVIDER, "none");
-    assert.equal(noneConnected.VOYAGEAI_RERANKER_MODEL, undefined);
 });
 
 test("rebuilt launcher stores the Voyage model without the API key and removes it for LateOn", () => {

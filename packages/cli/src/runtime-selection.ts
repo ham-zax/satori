@@ -8,21 +8,11 @@ import {
 } from "./local-runtime-contract.js";
 import { CliError } from "./errors.js";
 import { satoriCliCommand } from "./cli-command.js";
-import type {
-    InstallVectorStore,
-} from "./args.js";
 import { RERANKER_PROVIDERS, type InstallReranker } from "./reranker-providers.js";
-import { resolveClientTargets } from "./client-targets.js";
 import {
     readPotionModelSpec,
-    selectedConnectedVectorStore,
     type InstallPreflightInput,
 } from "./install-preflight.js";
-import {
-    hasSatoriClientEntry,
-    readClientVectorStore,
-    readManagedLauncherVectorStore,
-} from "./client-config-inspection.js";
 import type { InstallCommandInput } from "./install-contracts.js";
 import {
     ensureDefaultLateOnModel,
@@ -188,32 +178,6 @@ function requireVoyageApiKey(env: NodeJS.ProcessEnv): void {
     }
 }
 
-export function resolveConnectedReranker(
-    command: Extract<InstallCommandInput, { kind: "install"; runtime: "voyage" }>,
-    managedEnvironment: Readonly<Record<string, string>>,
-    env: NodeJS.ProcessEnv,
-): Exclude<InstallReranker, "lateon"> | undefined {
-    const configured = env.SATORI_RERANKER_PROVIDER?.trim() || undefined;
-    const managedProfile = managedEnvironment.SATORI_RUNTIME_PROFILE;
-    const managed = (managedProfile === undefined || managedProfile === "connected")
-        ? managedEnvironment.SATORI_RERANKER_PROVIDER?.trim() || undefined
-        : undefined;
-    const selected = command.reranker ?? configured ?? managed;
-    if (selected === undefined) return undefined;
-    if (selected === "lateon") {
-        throw new CliError("E_USAGE", "LateOn reranking is only supported by the offline runtime.", 2);
-    }
-    if (selected !== "voyage" && selected !== "none") {
-        throw new CliError(
-            "E_USAGE",
-            `Unsupported SATORI_RERANKER_PROVIDER=${selected}. Use voyage or none for the connected runtime.`,
-            2,
-        );
-    }
-    if (selected === "voyage") requireVoyageApiKey(env);
-    return selected;
-}
-
 export function resolveRerankerModel(
     reranker: InstallReranker | undefined,
     commandModel: string | undefined,
@@ -364,69 +328,19 @@ export function assertOfflinePotionSelection(
             2,
         );
     }
-}
-
-export function readConfiguredClientVectorStore(
-    homeDir: string,
-    env: NodeJS.ProcessEnv = process.env,
-): InstallVectorStore | undefined {
-    const selections = resolveClientTargets(homeDir, env)
-        .filter(hasSatoriClientEntry)
-        .map(readClientVectorStore)
-        .filter((value): value is InstallVectorStore => value !== undefined);
-    const distinct = [...new Set(selections)];
-    if (distinct.length > 1) {
+    const configuredVectorStore = env.VECTOR_STORE_PROVIDER?.trim();
+    if (configuredVectorStore && configuredVectorStore !== "LanceDB") {
         throw new CliError(
             "E_USAGE",
-            "Configured Satori clients disagree about VECTOR_STORE_PROVIDER. Re-run install with an explicit --vector-store after reconciling literal client settings.",
+            `VECTOR_STORE_PROVIDER=${configuredVectorStore} is no longer supported; Satori uses local LanceDB. Remove the conflicting environment value.`,
             2,
         );
     }
-    return distinct[0];
-}
-
-export function resolveConnectedVectorStoreForInstall(
-    command: Extract<InstallCommandInput, { kind: "install" }>,
-    homeDir: string,
-    env: NodeJS.ProcessEnv,
-    managedEnvironment?: Readonly<Record<string, string>>,
-): InstallVectorStore {
-    if (command.vectorStore) {
-        return command.vectorStore;
-    }
-    const environmentSelection = env.VECTOR_STORE_PROVIDER === undefined
-        ? undefined
-        : selectedConnectedVectorStore({ runtime: "voyage", homeDir, env });
-    const managedSelection = readManagedLauncherVectorStore(homeDir, managedEnvironment);
-    const clientSelection = readConfiguredClientVectorStore(homeDir, env);
-    const discovered = [environmentSelection, managedSelection, clientSelection]
-        .filter((value): value is InstallVectorStore => value !== undefined);
-    if (new Set(discovered).size > 1) {
+    if (!configuredVectorStore && env.MILVUS_ADDRESS?.trim()) {
         throw new CliError(
             "E_USAGE",
-            "The installer environment, managed launcher, and configured Satori clients disagree about VECTOR_STORE_PROVIDER. Re-run install with an explicit --vector-store after reconciling literal client settings.",
+            "MILVUS_ADDRESS is no longer supported; Satori uses local LanceDB. Unset MILVUS_ADDRESS before installing.",
             2,
         );
-    }
-    return environmentSelection
-        ?? managedSelection
-        ?? clientSelection
-        ?? selectedConnectedVectorStore({ runtime: "voyage", homeDir, env });
-}
-
-export function resolveConnectedVectorStoreForInstallOrThrow(
-    command: Extract<InstallCommandInput, { kind: "install" }>,
-    homeDir: string,
-    env: NodeJS.ProcessEnv,
-    managedEnvironment?: Readonly<Record<string, string>>,
-): InstallVectorStore {
-    try {
-        return resolveConnectedVectorStoreForInstall(command, homeDir, env, managedEnvironment);
-    } catch (error) {
-        if (error instanceof CliError) {
-            throw error;
-        }
-        const message = error instanceof Error ? error.message : String(error);
-        throw new CliError("E_USAGE", message, 2);
     }
 }

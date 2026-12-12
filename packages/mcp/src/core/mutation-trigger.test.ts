@@ -22,12 +22,12 @@ function fixture(t: test.TestContext) {
         version: "1.0.0",
         stateRoot,
         executionProfile: "offline",
-        networkPolicy: { kind: "remote-allowed" },
-        vectorStoreProvider: "Milvus",
-        milvusEndpoint: "localhost:19530",
-        encoderProvider: "VoyageAI",
-        encoderModel: "voyage-code-3",
-        encoderOutputDimension: 1024,
+        networkPolicy: { kind: "local-only" },
+        vectorStoreProvider: "LanceDB",
+        lanceDbPath: path.join(stateRoot, "vector", "lancedb"),
+        encoderProvider: "Potion",
+        encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+        encoderOutputDimension: 256,
         watchSyncEnabled: false,
     };
     const mutationRuntime = new RootMutationRuntime({

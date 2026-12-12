@@ -144,32 +144,34 @@ test("parseCliArgs supports the offline LateOn reranker opt-out", () => {
 
     assert.throws(
         () => parseCliArgs(["install", "--runtime", "voyage", "--reranker", "lateon"]),
-        /only valid with --runtime offline/,
+        /--runtime voyage is no longer supported/,
     );
 });
 
-test("parseCliArgs accepts reranker providers and a trimmed model for either install runtime", () => {
-    for (const runtime of ["offline", "voyage"] as const) {
-        const parsed = parseCliArgs([
-            "install",
-            "--runtime",
-            runtime,
-            "--reranker",
-            "voyage",
-            "--reranker-model",
-            "  rerank-custom-model  ",
-        ]);
-        assert.equal(parsed.command.kind, "install");
-        if (parsed.command.kind !== "install") assert.fail("Expected install command parsing");
-        assert.equal(parsed.command.runtime, runtime);
-        assert.equal(parsed.command.reranker, "voyage");
-        assert.equal(parsed.command.rerankerModel, "rerank-custom-model");
-    }
+test("parseCliArgs accepts reranker providers and a trimmed model for offline install", () => {
+    const parsed = parseCliArgs([
+        "install",
+        "--runtime",
+        "offline",
+        "--reranker",
+        "voyage",
+        "--reranker-model",
+        "  rerank-custom-model  ",
+    ]);
+    assert.equal(parsed.command.kind, "install");
+    if (parsed.command.kind !== "install") assert.fail("Expected install command parsing");
+    assert.equal(parsed.command.runtime, "offline");
+    assert.equal(parsed.command.reranker, "voyage");
+    assert.equal(parsed.command.rerankerModel, "rerank-custom-model");
 
-    const connectedNone = parseCliArgs(["install", "--runtime", "voyage", "--reranker", "none"]);
-    assert.equal(connectedNone.command.kind, "install");
-    if (connectedNone.command.kind !== "install") assert.fail("Expected install command parsing");
-    assert.equal(connectedNone.command.reranker, "none");
+    assert.throws(
+        () => parseCliArgs(["install", "--runtime", "voyage"]),
+        /--runtime voyage is no longer supported/,
+    );
+    assert.throws(
+        () => parseCliArgs(["install", "--vector-store", "milvus"]),
+        /--vector-store milvus is no longer supported/,
+    );
 });
 
 test("parseCliArgs normalizes reranker aliases and parses provider use", () => {
@@ -213,7 +215,7 @@ test("parseCliArgs rejects unsupported reranker providers and invalid model opti
     assert.throws(() => parseCliArgs(["reranker", "use", "voyage", "--model", "  "]), /non-empty/);
     assert.throws(() => parseCliArgs(["install", "--reranker", "lateon", "--reranker-model", "rerank-user-model"]), /only valid.*voyage/);
     assert.throws(() => parseCliArgs(["install", "--reranker", "voyage", "--reranker-model", "  "]), /non-empty/);
-    assert.throws(() => parseCliArgs(["install", "--runtime", "voyage", "--reranker", "lateon"]), /only valid with --runtime offline/);
+    assert.throws(() => parseCliArgs(["install", "--runtime", "voyage", "--reranker", "lateon"]), /--runtime voyage is no longer supported/);
 });
 
 test("parseCliArgs scopes --no-verify to Voyage reranker use and install", () => {
@@ -240,10 +242,10 @@ test("parseCliArgs enables the skill by default for install and supports --no-sk
     const plain = parseCliArgs(["install"]).command;
     if (plain.kind !== "install") assert.fail("Expected install command parsing");
     assert.equal(plain.skill, true);
-    const withoutSkill = parseCliArgs(["install", "--runtime", "voyage", "--no-skill"]).command;
+    const withoutSkill = parseCliArgs(["install", "--no-skill"]).command;
     if (withoutSkill.kind !== "install") assert.fail("Expected install command parsing");
     assert.equal("skill" in withoutSkill, false);
-    const withSkill = parseCliArgs(["install", "--runtime", "voyage", "--skill"]).command;
+    const withSkill = parseCliArgs(["install", "--skill"]).command;
     if (withSkill.kind !== "install") assert.fail("Expected install command parsing");
     assert.equal(withSkill.skill, true);
     assert.throws(() => parseCliArgs(["uninstall", "--skill"]), /Unknown arguments for uninstall/);
@@ -260,11 +262,12 @@ test("parseCliArgs supports --index and --no-index for install only", () => {
     assert.throws(() => parseCliArgs(["uninstall", "--index"]), /Unknown arguments for uninstall/);
 });
 
-test("parseCliArgs accepts an explicit connected Milvus backend", () => {
-    const parsed = parseCliArgs(["install", "--runtime", "voyage", "--vector-store", "milvus"]);
+test("parseCliArgs accepts explicit lancedb and rejects milvus", () => {
+    const parsed = parseCliArgs(["install", "--vector-store", "lancedb"]);
     assert.equal(parsed.command.kind, "install");
     if (parsed.command.kind !== "install") assert.fail("Expected install command parsing");
-    assert.equal(parsed.command.vectorStore, "Milvus");
+    assert.equal(parsed.command.vectorStore, "LanceDB");
+    assert.throws(() => parseCliArgs(["install", "--vector-store", "milvus"]), /--vector-store milvus is no longer supported/);
 });
 
 test("parseCliArgs supports install profile selection", () => {

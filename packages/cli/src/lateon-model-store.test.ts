@@ -113,7 +113,7 @@ test("shipped dry-run profile ID equals the frozen shipped profile ID", () => {
     const runtimePackage = JSON.parse(fs.readFileSync(
         path.join(SHIPPED_MCP_PACKAGE_ROOT, "package.json"), "utf8",
     ));
-    assert.equal(profile.runtime.transformersJs, runtimePackage.dependencies["@huggingface/transformers"]);
+    assert.equal(profile.runtime.tokenizers, runtimePackage.dependencies["@huggingface/tokenizers"]);
     assert.equal(profile.runtime.onnxruntimeNode, runtimePackage.dependencies["onnxruntime-node"]);
 });
 

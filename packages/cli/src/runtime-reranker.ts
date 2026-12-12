@@ -9,7 +9,7 @@ import type { InstallCommandOptions, ManagedRerankerResult } from "./install-con
 import { LATEON_ACTIVATION_POLICY, LATEON_PROFILE_ID } from "./local-runtime-contract.js";
 import { resolveDefaultLateOnModelDirectory } from "./lateon-model-store.js";
 import { resolveInstalledPackageLateOnContract } from "./runtime-selection.js";
-import { managedRuntimeClosureMatches } from "./managed-runtime-closure.js";
+import { isManagedRuntimeDependencyClosureValid } from "./managed-runtime-closure.js";
 import { acquireManagedRuntimeMutationLock } from "./managed-runtime-store.js";
 import { resolveVoyageApiKey, type VoyageKeyInteraction } from "./voyage-api-key.js";
 import {
@@ -57,14 +57,13 @@ function describe(
         ? installed.managedEnv.SATORI_LATEON_MODEL_PATH ?? null
         : null;
     const managedModelsRoot = managedLateOnModelsRoot(homeDir);
-    const runtime = installed.managedEnv.SATORI_RUNTIME_PROFILE === "offline" ? "offline" : "voyage";
     return {
         action: "reranker",
-        runtime,
+        runtime: "offline",
         reranker,
         ...(profile ? { profile } : {}),
         model: reranker === "voyage" ? launcherModel(installed) : null,
-        network: reranker ? RERANKER_PROVIDERS[reranker].network : runtime === "voyage" ? "remote" : "local",
+        network: reranker ? RERANKER_PROVIDERS[reranker].network : "local",
         modelPath,
         managedModelsPresent: fs.existsSync(managedModelsRoot),
     };
@@ -150,7 +149,11 @@ export async function executeManagedRerankerCommand(
     const unchanged = launcherReranker(installed) === desired
         && currentModel === selectedModel
         && launcherLateOnContractCurrent
-        && managedRuntimeClosureMatches(installed.runtimeRoot, managedRuntimeClosureFor(selection, options));
+        && isManagedRuntimeDependencyClosureValid(
+            installed.runtimeRoot,
+            installed.runtimeEntry,
+            managedRuntimeClosureFor(selection, options),
+        );
     if (!unchanged) {
         await activateManagedRuntimeSelection({
             homeDir,
@@ -198,7 +201,7 @@ export async function executeManagedRerankerCommand(
 
 export function formatRerankerText(result: ManagedRerankerResult, showSwitchCommands = false): string {
     const state = result.reranker === null
-        ? "managed by the connected runtime's environment"
+        ? "not configured (reinstall required)"
         : result.reranker === "lateon"
             ? "LateOn (enabled)"
             : result.reranker === "voyage"

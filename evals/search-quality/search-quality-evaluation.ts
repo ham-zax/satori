@@ -30,11 +30,11 @@ const FIXED_INDEXED_AT = '2026-01-01T00:30:00.000Z';
 const REQUIRED_LIMITS = [1, 3, 5, 10, 20] as const;
 
 const RUNTIME_FINGERPRINT: IndexFingerprint = {
-    embeddingProvider: 'VoyageAI',
-    embeddingModel: 'voyage-4-large',
-    embeddingDimension: 1024,
+    embeddingProvider: 'Potion',
+    embeddingModel: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
+    embeddingDimension: 256,
     embeddingNormalizationPolicy: 'provider_output_v1',
-    vectorStoreProvider: 'Milvus',
+    vectorStoreProvider: 'LanceDB',
     schemaVersion: 'hybrid_v3',
     parserVersion: 'search-quality-v1-parser',
     extractorVersion: 'search-quality-v1-extractor',
@@ -535,14 +535,15 @@ async function createEvaluationEnvironment(workspaceRoot: string): Promise<Evalu
             name: 'search-quality-evaluation',
             stateRoot,
             version: '1.0.0',
-            executionProfile: 'connected',
-            networkPolicy: { kind: 'remote-allowed' },
-            encoderProvider: 'VoyageAI',
-            encoderModel: 'voyage-4-large',
+            executionProfile: 'offline',
+            networkPolicy: { kind: 'local-only' },
+            encoderProvider: 'Potion',
+            encoderModel: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
             voyageKey: 'hermetic-test-key',
-            vectorStoreProvider: 'Milvus',
+            vectorStoreProvider: 'LanceDB',
+            lanceDbPath: '/tmp/satori-search-quality-lancedb',
             rerankerProvider: 'voyage',
-            rankerModel: 'rerank-2.5',
+            rankerModel: 'rerank-3-lite',
         });
 
         const reranker = {

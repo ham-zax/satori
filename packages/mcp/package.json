@@ -30,7 +30,6 @@
     "lint:fix": "oxlint --config ../../.oxlintrc.json src --fix",
     "typecheck": "node ../../node_modules/typescript7/bin/tsc --build",
     "start": "tsx src/index.ts",
-    "start:with-env": "OPENAI_API_KEY=${OPENAI_API_KEY:-your-api-key-here} VECTOR_STORE_PROVIDER=Milvus MILVUS_ADDRESS=${MILVUS_ADDRESS:-localhost:19530} tsx src/index.ts",
     "docs:generate": "tsx scripts/generate-docs.ts",
     "docs:check": "tsx scripts/generate-docs.ts --check",
     "manifest:generate": "tsx scripts/generate-server-manifest.ts",
@@ -44,7 +43,7 @@
   },
   "dependencies": {
     "@earendil-works/pi-codemode": "1.5.2",
-    "@huggingface/transformers": "4.3.1",
+    "@huggingface/tokenizers": "0.2.0",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/core": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",

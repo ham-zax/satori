@@ -316,7 +316,6 @@ export class SharedRuntimeHost {
             stateDir: resolveRuntimeOwnerStateDir({
                 stateRoot: config.stateRoot,
                 vectorStoreProvider: config.vectorStoreProvider,
-                milvusEndpoint: config.milvusEndpoint,
                 homeDir: os.homedir(),
             }),
         });

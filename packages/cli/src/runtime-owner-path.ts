@@ -1,10 +1,8 @@
-import fs from "node:fs";
 import path from "node:path";
 import {
     resolveRuntimeOwnerStateDir,
     resolveSatoriStateRoot,
 } from "./local-runtime-contract.js";
-import { selectedVectorStore } from "./runtime-config.js";
 
 export function resolveRuntimeOwnerRegistryPath(
     homeDir: string,
@@ -16,8 +14,7 @@ export function resolveRuntimeOwnerRegistryPath(
     });
     const stateDir = resolveRuntimeOwnerStateDir({
         stateRoot,
-        vectorStoreProvider: selectedVectorStore(env) === "Milvus" ? "Milvus" : "LanceDB",
-        milvusEndpoint: env.MILVUS_ADDRESS,
+        vectorStoreProvider: "LanceDB",
         homeDir,
     });
     return path.join(stateDir, "owners.json");
@@ -31,16 +28,5 @@ export function discoverRuntimeOwnerRegistryPaths(
         configured: env.SATORI_STATE_ROOT,
         homeDir,
     });
-    const paths = new Set<string>([
-        path.join(stateRoot, "runtime-owner", "owners.json"),
-    ]);
-    const milvusRoot = path.join(homeDir, ".satori", "runtime-owner", "milvus");
-    if (fs.existsSync(milvusRoot)) {
-        for (const entry of fs.readdirSync(milvusRoot, { withFileTypes: true })) {
-            if (entry.isDirectory()) {
-                paths.add(path.join(milvusRoot, entry.name, "owners.json"));
-            }
-        }
-    }
-    return [...paths].sort();
+    return [path.join(stateRoot, "runtime-owner", "owners.json")];
 }

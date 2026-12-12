@@ -200,6 +200,10 @@ function validateCommonProfile(profile: Partial<LateOnRuntimeProfile>): void {
         || !Array.isArray(profile.artifacts)
         || profile.artifacts.length === 0
         || profile.runtime?.executionProvider !== "cpu"
+        || typeof profile.runtime?.tokenizers !== "string"
+        || profile.runtime.tokenizers.length === 0
+        || typeof profile.runtime?.onnxruntimeNode !== "string"
+        || profile.runtime.onnxruntimeNode.length === 0
         || profile.inference?.documentBatchSize !== 1
     ) {
         throw new Error("LateOn runtime profile is malformed or unsupported.");

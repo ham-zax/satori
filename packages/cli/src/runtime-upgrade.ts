@@ -24,9 +24,7 @@ import {
     assertDefaultLateOnProfile,
     assertOfflinePotionSelection,
     configuredLateOnModelPath,
-    resolveConnectedVectorStoreForInstallOrThrow,
     resolveOfflineReranker,
-    resolveConnectedReranker,
     resolveRerankerModel,
     resolveVerifiedLateOnModel,
     resolveVerifiedPotionModel,
@@ -60,7 +58,7 @@ import {
 import { assertFileContentUnchanged, readTextIfExists } from "./client-config-mutations.js";
 import { LATEON_ACTIVATION_POLICY, LATEON_PROFILE_ID } from "./local-runtime-contract.js";
 import {
-    managedRuntimeClosureMatches,
+    isManagedRuntimeDependencyClosureValid,
     type ManagedRuntimeClosure,
 } from "./managed-runtime-closure.js";
 import { resolveLauncherPath } from "./managed-runtime-paths.js";
@@ -87,70 +85,52 @@ export function upgradeRuntimeSelection(
     const envWithVoyageApiKey = withVoyageApiKeyFallback(homeDir, env);
     const effectiveEnv = runtimeEnvironmentWithManagedFallbacks(managedEnvironment, envWithVoyageApiKey);
     const profile = managedEnvironment.SATORI_RUNTIME_PROFILE;
-    if (profile === "offline") {
-        const command: Extract<InstallCommandInput, { kind: "install"; runtime: "offline" }> = {
-            kind: "install",
-            client: "all",
-            dryRun: false,
-            runtime: "offline",
-            ...(rerankerOverride ? { reranker: rerankerOverride } : {}),
-            ...(rerankerModelOverride ? { rerankerModel: rerankerModelOverride } : {}),
-        };
-        assertOfflinePotionSelection(managedEnvironment, envWithVoyageApiKey);
-        const reranker = resolveOfflineReranker(command, managedEnvironment, envWithVoyageApiKey, platform, architecture);
-        const rerankerModel = resolveRerankerModel(
-            reranker,
-            command.rerankerModel,
-            managedEnvironment,
-            envWithVoyageApiKey,
-        );
-        assertDefaultLateOnProfile(reranker, envWithVoyageApiKey, rerankerOverride !== undefined);
-        const lateOnModelPath = reranker === "lateon"
-            ? configuredLateOnModelPath(reranker, managedEnvironment, envWithVoyageApiKey)
-            : undefined;
-        return {
-            runtime: "offline",
-            vectorStore: "LanceDB",
-            reranker,
-            ...(rerankerModel ? { rerankerModel } : {}),
-            ...(lateOnModelPath ? { lateOnModelPath } : {}),
-            effectiveEnv,
-        };
-    }
-    if (rerankerOverride === "lateon") {
+    if (profile !== "offline") {
+        const description = profile === undefined
+            ? "missing SATORI_RUNTIME_PROFILE (legacy connected configuration)"
+            : `unsupported SATORI_RUNTIME_PROFILE=${profile}`;
         throw new CliError(
             "E_USAGE",
-            `Reranker selection applies only to the offline runtime. Rerun \`${satoriCliCommand("install --runtime offline")}\` first.`,
+            `Managed launcher has ${description}; Satori now uses local Potion embeddings with LanceDB. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
             2,
         );
     }
-    if (profile !== undefined && profile !== "connected") {
+    if (
+        managedEnvironment.VECTOR_STORE_PROVIDER !== undefined
+        && managedEnvironment.VECTOR_STORE_PROVIDER !== "LanceDB"
+    ) {
         throw new CliError(
             "E_USAGE",
-            `Managed launcher has unsupported SATORI_RUNTIME_PROFILE=${profile}. Rerun \`${satoriCliCommand("install")}\` with an explicit runtime.`,
+            `Managed launcher uses unsupported VECTOR_STORE_PROVIDER=${managedEnvironment.VECTOR_STORE_PROVIDER}; Satori uses local LanceDB. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
             2,
         );
     }
-    const command: Extract<InstallCommandInput, { kind: "install"; runtime: "voyage" }> = {
+    const command: Extract<InstallCommandInput, { kind: "install"; runtime: "offline" }> = {
         kind: "install",
         client: "all",
         dryRun: false,
-        runtime: "voyage",
+        runtime: "offline",
         ...(rerankerOverride ? { reranker: rerankerOverride } : {}),
         ...(rerankerModelOverride ? { rerankerModel: rerankerModelOverride } : {}),
     };
-    const reranker = resolveConnectedReranker(command, managedEnvironment, envWithVoyageApiKey);
-    const rerankerModel = resolveRerankerModel(reranker, command.rerankerModel, managedEnvironment, envWithVoyageApiKey);
+    assertOfflinePotionSelection(managedEnvironment, envWithVoyageApiKey);
+    const reranker = resolveOfflineReranker(command, managedEnvironment, envWithVoyageApiKey, platform, architecture);
+    const rerankerModel = resolveRerankerModel(
+        reranker,
+        command.rerankerModel,
+        managedEnvironment,
+        envWithVoyageApiKey,
+    );
+    assertDefaultLateOnProfile(reranker, envWithVoyageApiKey, rerankerOverride !== undefined);
+    const lateOnModelPath = reranker === "lateon"
+        ? configuredLateOnModelPath(reranker, managedEnvironment, envWithVoyageApiKey)
+        : undefined;
     return {
-        runtime: "voyage",
-        vectorStore: resolveConnectedVectorStoreForInstallOrThrow(
-            command,
-            homeDir,
-            env,
-            managedEnvironment,
-        ),
+        runtime: "offline",
+        vectorStore: "LanceDB",
         reranker,
         ...(rerankerModel ? { rerankerModel } : {}),
+        ...(lateOnModelPath ? { lateOnModelPath } : {}),
         effectiveEnv,
     };
 }
@@ -164,7 +144,7 @@ export interface InstalledMcpLauncher {
     mcpVersion: string;
 }
 
-export interface InstalledManagedRuntime extends Omit<InstalledMcpLauncher, "runtimeEntry"> {
+export interface InstalledManagedRuntime extends InstalledMcpLauncher {
     runtimeRoot: string;
     coreVersion: string;
 }
@@ -234,10 +214,10 @@ export function readInstalledMcpLauncher(homeDir: string, missingMessage: string
 
 /** Validates the package closure required for managed upgrades and reranker changes. */
 export function readInstalledManagedRuntime(homeDir: string, missingMessage: string): InstalledManagedRuntime {
-    const { runtimeEntry, ...launcher } = readInstalledMcpLauncher(homeDir, missingMessage);
+    const launcher = readInstalledMcpLauncher(homeDir, missingMessage);
     const runtimeRoot = resolveContainingManagedRuntimeRoot(homeDir, launcher.mcpPackageRoot);
     const coreIdentity = runtimeRoot
-        ? readRuntimeDependency(runtimeEntry, CORE_PACKAGE_NAME, runtimeRoot)
+        ? readRuntimeDependency(launcher.runtimeEntry, CORE_PACKAGE_NAME, runtimeRoot)
         : null;
     if (!runtimeRoot || !coreIdentity) {
         throw new CliError(
@@ -259,7 +239,6 @@ export function managedRuntimeClosureFor(
 ): ManagedRuntimeClosure {
     return {
         vectorStore: selection.vectorStore,
-        lateOn: selection.reranker === "lateon",
         platform: options.platform,
         architecture: options.architecture,
         libc: options.libc,
@@ -297,13 +276,14 @@ export async function activateManagedRuntimeSelection(input: {
         let candidate: ManagedRuntimeCandidate | undefined;
         let activated = false;
         try {
+            const closure = managedRuntimeClosureFor(selection, options);
             options.onUpgradeProgress?.("installing");
             const installedCandidate = installManagedRuntimeCandidate(
                 homeDir,
                 input.mcpPackageSpecifier,
                 options.execFileSyncImpl ?? execFileSync,
                 input.coreVersion,
-                managedRuntimeClosureFor(selection, options),
+                closure,
             );
             candidate = installedCandidate;
             options.onUpgradeProgress?.("verifying");
@@ -379,6 +359,8 @@ export async function activateManagedRuntimeSelection(input: {
                 inheritedEnvironment: selection.effectiveEnv,
                 homeDir,
                 expectedVersion: input.mcpVersion,
+                runtimeRoot: installedCandidate.runtimeRoot,
+                closure,
             });
 
             assertFileContentUnchanged(installed.launcherPath, installed.launcherContent);
@@ -474,7 +456,11 @@ export async function executeManagedRuntimeUpgrade(
         mcpComparison === 0
         && fromCoreVersion === target.coreVersion
         && launcherLateOnProfileMatches
-        && managedRuntimeClosureMatches(installed.runtimeRoot, managedRuntimeClosureFor(selection, options))
+        && isManagedRuntimeDependencyClosureValid(
+            installed.runtimeRoot,
+            installed.runtimeEntry,
+            managedRuntimeClosureFor(selection, options),
+        )
     ) {
         const releaseRuntimeMutationLock = acquireManagedRuntimeMutationLock({ homeDir });
         try {

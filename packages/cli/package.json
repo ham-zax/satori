@@ -49,22 +49,8 @@
     "oxcParser": "0.155.0",
     "typescript": "7.1.0-beta",
     "lateOn": {
-      "transformers": "4.3.1",
-      "onnxruntimeNode": "1.30.0",
-      "sharpNativePackages": {
-        "linux-x64-gnu": [
-          "@img/sharp-linux-x64@0.35.5",
-          "@img/sharp-libvips-linux-x64@1.3.4"
-        ],
-        "linux-x64-musl": [
-          "@img/sharp-linuxmusl-x64@0.35.5",
-          "@img/sharp-libvips-linuxmusl-x64@1.3.4"
-        ],
-        "linux-arm64-gnu": [
-          "@img/sharp-linux-arm64@0.35.5",
-          "@img/sharp-libvips-linux-arm64@1.3.4"
-        ]
-      }
+      "tokenizers": "0.2.0",
+      "onnxruntimeNode": "1.30.0"
     }
   },
   "devDependencies": {

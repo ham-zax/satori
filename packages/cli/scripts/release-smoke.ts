@@ -8,10 +8,9 @@ import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-    resolveLanceDbNativePackage,
-    resolveLateOnNativePackages,
-    resolveOxcParserNativePackage,
-    resolveTypeScriptNativePackage,
+    resolveManagedRuntimeDependencyClosure,
+    verifyManagedRuntimeDependencyClosure,
+    writeManagedRuntimeClosureManifest,
 } from "../src/managed-runtime-closure.js";
 import { pruneManagedRuntimeDeadWeight } from "../src/managed-runtime-prune.js";
 import { resolvePotionAssetsRoot } from "../src/managed-runtime-paths.js";
@@ -141,10 +140,8 @@ async function installAndVerifyPackedReleaseClosure(
     const sourceCore = readManifest(path.join(sourceRoots.core, "package.json"));
     const runtimeClosure = {
         vectorStore: "LanceDB" as const,
-        lateOn: isSupportedPackedLinuxHost(),
     };
-    const lanceDbNativePackage = resolveLanceDbNativePackage(runtimeClosure);
-    const lateOnNativePackages = resolveLateOnNativePackages(runtimeClosure);
+    const dependencyClosure = resolveManagedRuntimeDependencyClosure(runtimeClosure);
     execFileSync("npm", [
         "install",
         "--prefix",
@@ -160,10 +157,7 @@ async function installAndVerifyPackedReleaseClosure(
         tarballs.core,
         tarballs.mcp,
         tarballs.cli,
-        lanceDbNativePackage,
-        resolveOxcParserNativePackage(runtimeClosure),
-        resolveTypeScriptNativePackage(runtimeClosure),
-        ...lateOnNativePackages,
+        ...dependencyClosure.nativeInstallTargets,
     ], {
         cwd: installRoot,
         encoding: "utf8",
@@ -174,6 +168,7 @@ async function installAndVerifyPackedReleaseClosure(
     // Prune immediately after install so size measurement and every LateOn
     // probe exercise the exact tree users launch.
     pruneManagedRuntimeDeadWeight(installRoot);
+    writeManagedRuntimeClosureManifest(installRoot, runtimeClosure);
 
     const cliVersion = requireStableVersion(sourceCli.version, "Source CLI version");
     const mcpVersion = requireStableVersion(sourceMcp.version, "Source MCP version");
@@ -244,7 +239,7 @@ async function installAndVerifyPackedReleaseClosure(
 
     const requireFromMcp = createRequire(mcpEntry);
     const resolvedOxcPackageJson = requireFromMcp.resolve("oxc-parser/package.json");
-    const oxcNativeSpecifier = resolveOxcParserNativePackage({ vectorStore: "LanceDB" });
+    const oxcNativeSpecifier = dependencyClosure.identity.oxcParserNativePackage;
     const oxcNativePackageName = oxcNativeSpecifier.slice(0, oxcNativeSpecifier.lastIndexOf("@"));
     const resolvedOxcBinding = requireFromMcp.resolve(oxcNativePackageName);
     if (!isPathWithin(installRoot, resolvedOxcPackageJson)) {
@@ -253,7 +248,7 @@ async function installAndVerifyPackedReleaseClosure(
     if (!isPathWithin(installRoot, resolvedOxcBinding)) {
         throw new Error("Packed MCP resolved the oxc-parser native binding outside the installed release closure.");
     }
-    const typeScriptNativeSpecifier = resolveTypeScriptNativePackage({ vectorStore: "LanceDB" });
+    const typeScriptNativeSpecifier = dependencyClosure.identity.typeScriptNativePackage;
     const typeScriptNativePackageName = typeScriptNativeSpecifier.slice(
         0,
         typeScriptNativeSpecifier.lastIndexOf("@"),
@@ -349,6 +344,7 @@ function assertPackedBootstrapCli(
         path.join(nodeModulesRoot, "@satori-code", "mcp"),
         path.join(nodeModulesRoot, "onnxruntime-node"),
         path.join(nodeModulesRoot, "@huggingface", "transformers"),
+        path.join(nodeModulesRoot, "@huggingface", "tokenizers"),
     ]) {
         if (fs.existsSync(forbiddenPath)) {
             throw new Error(`Packed bootstrap CLI must not install managed-runtime dependency '${forbiddenPath}'.`);
@@ -435,17 +431,12 @@ export function assertPackedLateOnNativeRuntime(packedMcpRoot: string): void {
     if (!isSupportedPackedLinuxHost()) {
         return;
     }
-    const requireFromMcp = createRequire(path.join(packedMcpRoot, "package.json"));
-    const transformersEntry = requireFromMcp.resolve("@huggingface/transformers");
-    const requireFromTransformers = createRequire(transformersEntry);
-    try {
-        requireFromTransformers("sharp");
-    } catch (error) {
-        throw new Error(
-            `Packed LateOn runtime cannot load Sharp's Linux ${process.arch} native closure: ${error instanceof Error ? error.message : String(error)}`,
-            { cause: error },
-        );
+    const installRoot = path.resolve(packedMcpRoot, "..", "..", "..");
+    const runtimeEntry = path.join(packedMcpRoot, "package.json");
+    if (!fs.existsSync(runtimeEntry)) {
+        throw new Error(`Packed LateOn runtime cannot resolve direct tokenizer and ONNX dependencies on Linux ${process.arch}: Cannot find module '${runtimeEntry}'.`);
     }
+    verifyManagedRuntimeDependencyClosure(installRoot, runtimeEntry, { vectorStore: "LanceDB" });
 }
 
 function assertPackedCliLateOnAcquisition(packedCliRoot: string): void {

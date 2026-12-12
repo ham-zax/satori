@@ -19,14 +19,13 @@ export type RuntimeOwnerMutationAction = "create" | "reindex" | "sync" | "clear"
 
 
 export interface RuntimeOwnerConfigSummary {
-    executionProfile?: 'connected' | 'offline';
-    networkPolicy?: 'remote-allowed' | 'local-only';
+    executionProfile?: 'offline';
+    networkPolicy?: 'local-only';
     embeddingProvider: string;
     embeddingModel: string;
     embeddingDimension: number;
     vectorStoreProvider: string;
     schemaVersion: string;
-    milvusEndpoint?: string | null;
     lanceDbPath?: string | null;
     rerankerProvider?: string | null;
     rankerModel?: string | null;
@@ -165,13 +164,6 @@ function sha256(value: string): string {
     return crypto.createHash("sha256").update(value).digest("hex");
 }
 
-function normalizeEndpoint(endpoint: string | undefined): string | null {
-    if (!endpoint) {
-        return null;
-    }
-    return endpoint.trim().replace(/\/+$/, "") || null;
-}
-
 export function buildRuntimeOwnerIdentity(args: {
     satoriVersion: string;
     runtimeFingerprint: IndexFingerprint;
@@ -179,14 +171,13 @@ export function buildRuntimeOwnerIdentity(args: {
     configSummary: RuntimeOwnerConfigSummary;
 }): RuntimeOwnerIdentity {
     const normalizedSummary: RuntimeOwnerConfigSummary = {
-        executionProfile: args.configSummary.executionProfile ?? 'connected',
-        networkPolicy: args.configSummary.networkPolicy ?? 'remote-allowed',
+        executionProfile: args.configSummary.executionProfile ?? 'offline',
+        networkPolicy: args.configSummary.networkPolicy ?? 'local-only',
         embeddingProvider: args.configSummary.embeddingProvider,
         embeddingModel: args.configSummary.embeddingModel,
         embeddingDimension: args.configSummary.embeddingDimension,
         vectorStoreProvider: args.configSummary.vectorStoreProvider,
         schemaVersion: args.configSummary.schemaVersion,
-        milvusEndpoint: normalizeEndpoint(args.configSummary.milvusEndpoint ?? undefined),
         ...(args.configSummary.lanceDbPath
             ? { lanceDbPath: path.resolve(args.configSummary.lanceDbPath) }
             : {}),
@@ -226,7 +217,6 @@ export function buildRuntimeOwnerIdentityFromConfig(args: {
             embeddingDimension: args.runtimeFingerprint.embeddingDimension,
             vectorStoreProvider: args.runtimeFingerprint.vectorStoreProvider,
             schemaVersion: args.runtimeFingerprint.schemaVersion,
-            milvusEndpoint: args.config.milvusEndpoint,
             ...(args.config.lanceDbPath ? { lanceDbPath: args.config.lanceDbPath } : {}),
             rerankerProvider: args.config.rerankerProvider || null,
             rankerModel: args.config.rankerModel || null,

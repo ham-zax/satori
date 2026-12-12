@@ -40,9 +40,11 @@ import {
 import { plannedCbmExtendedDirectory } from "./cbm-extractor-store.js";
 import {
     planInstallRuntimeEnvironment,
+    plannedPotionModelDirectory,
     verifyBundledPotionRuntime,
     type PotionRuntimeCoreModule,
 } from "./install-preflight.js";
+import { resolveManagedRuntimeDependencyClosure } from "./managed-runtime-closure.js";
 import { loadAcquisitionAuthority } from "./lateon-model-store.js";
 import { formatInstallText } from "./install-format.js";
 import { upgradeRuntimeSelection } from "./runtime-upgrade.js";
@@ -72,7 +74,12 @@ function executeInstallCommand(
 ) {
     return executeInstallCommandProduction(command, {
         preflightRunner: async () => ({
-            runtimeEnvironment: Object.freeze({ SATORI_RUNTIME_PROFILE: "connected" }),
+            runtimeEnvironment: Object.freeze({
+                SATORI_RUNTIME_PROFILE: "offline",
+                VECTOR_STORE_PROVIDER: "LanceDB",
+                EMBEDDING_PROVIDER: "Potion",
+                SATORI_RERANKER_PROVIDER: "none",
+            }),
         }),
         preflightDependencies: {
             probeCandidateRuntime: async () => {},
@@ -207,11 +214,20 @@ async function assertLauncherReapsChild(
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
             runtimeCommand: { command: process.execPath, args: ["-e", runtimeCode] },
+            preflightRunner: async () => ({
+                runtimeEnvironment: Object.freeze({
+                    SATORI_RUNTIME_PROFILE: "offline",
+                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    EMBEDDING_PROVIDER: "Potion",
+                    SATORI_RERANKER_PROVIDER: "none",
+                    SATORI_SHARED_RUNTIME_DISABLE: "1",
+                }),
+            }),
         });
     }
 
@@ -277,6 +293,17 @@ function installRuntimePackageStub(
             }, null, 2), "utf8");
         }
         writeLateOnAcquisitionFixture(packageRoot);
+        const targetDir = process.platform === "linux" && process.arch === "arm64" ? "linux-arm64" : "linux-x64";
+        const sourcePotionRoot = targetDir === "linux-arm64" ? ARM64_POTION_ASSETS_ROOT : POTION_ASSETS_ROOT;
+        const destPotionRoot = path.join(packageRoot, "assets", "potion", targetDir);
+        fs.mkdirSync(destPotionRoot, { recursive: true });
+        fs.copyFileSync(path.join(sourcePotionRoot, "manifest.json"), path.join(destPotionRoot, "manifest.json"));
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+            const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
+            fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
+            fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "");
+        }
         return "";
     };
 }
@@ -323,14 +350,10 @@ test("Oxc native target resolution failure leaves no candidate runtime directory
                 kind: "install",
                 client: "codex",
                 dryRun: false,
-                runtime: "voyage",
-                vectorStore: "Milvus",
-            }, {
+                runtime: "offline", reranker: "none",
+                            }, {
                 homeDir,
-                env: {
-                    VECTOR_STORE_PROVIDER: "Milvus",
-                    MILVUS_ADDRESS: "localhost:19530",
-                },
+                env: {},
                 packageSpecifier: "@satori-code/mcp@6.8.1",
                 platform: "linux",
                 architecture: "s390x",
@@ -339,7 +362,7 @@ test("Oxc native target resolution failure leaves no candidate runtime directory
                     return "";
                 }) as never,
             }),
-            /unsupported on linux\/s390x\/gnu/,
+            /Potion offline installation supports Linux x64 and Linux arm64|unsupported on linux\/s390x\/gnu/,
         );
         assert.equal(installCalls, 0);
         assert.equal(fs.existsSync(runtimeRoot), false);
@@ -358,7 +381,7 @@ test("LanceDB native target resolution failure leaves no candidate runtime direc
                 kind: "install",
                 client: "codex",
                 dryRun: false,
-                runtime: "voyage",
+                runtime: "offline", reranker: "none",
                 vectorStore: "LanceDB",
             }, {
                 homeDir,
@@ -371,7 +394,7 @@ test("LanceDB native target resolution failure leaves no candidate runtime direc
                     return "";
                 }) as never,
             }),
-            /LanceDB managed runtime is unsupported on linux\/s390x\/gnu/,
+            /Potion offline installation supports Linux x64 and Linux arm64|LanceDB managed runtime is unsupported on linux\/s390x\/gnu/,
         );
         assert.equal(installCalls, 0);
         assert.equal(fs.existsSync(runtimeRoot), false);
@@ -387,13 +410,15 @@ function brokenRuntimePackageStub(
 ) {
     const install = installRuntimePackageStub("dist/broken-runtime.mjs", expectedSpecifier);
     return (command: string, args: string[]) => {
-        assert.equal(
-            args.some((argument) => argument.startsWith("@lancedb/lancedb-")),
-            false,
-        );
         const result = install(command, args);
         const prefix = args[args.indexOf("--prefix") + 1];
         installedPrefixes.push(prefix);
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+            const depPkgPath = path.join(prefix, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
+            fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
+            fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "");
+        }
         fs.writeFileSync(
             path.join(prefix, "node_modules", "@satori-code", "mcp", "dist", "broken-runtime.mjs"),
             [
@@ -430,7 +455,7 @@ async function installUpgradeSourceRuntime(
     await executeInstallCommand({
         kind: "install",
         client: "codex",
-        runtime: "voyage",
+        runtime: "offline", reranker: "none",
         dryRun: false,
     }, {
         homeDir,
@@ -812,7 +837,7 @@ test("install writes managed Codex config and the canonical Satori skill without
             kind: "install",
             skill: true,
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -828,7 +853,8 @@ test("install writes managed Codex config and the canonical Satori skill without
         assert.equal(content.includes("env_vars = ["), true);
         assert.equal(content.includes("\"VOYAGEAI_API_KEY\""), true);
         assert.equal(content.includes("\"EMBEDDING_OUTPUT_DIMENSION\""), true);
-        assert.equal(content.includes("\"MILVUS_ADDRESS\""), true);
+        assert.equal(content.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(content.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(content.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(content.includes("# [mcp_servers.satori.env]"), false);
         assert.equal(content.includes("voyage-code-3"), false);
@@ -862,7 +888,7 @@ test("install without --skill creates no skill or link but refreshes a skill Sat
         const fresh = await executeInstallCommand({
             kind: "install",
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         assert.equal(fresh.results[0]?.skillChanged, false);
@@ -874,7 +900,7 @@ test("install without --skill creates no skill or link but refreshes a skill Sat
         const refreshed = await executeInstallCommand({
             kind: "install",
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         assert.equal(refreshed.results[0]?.skillChanged, true);
@@ -891,7 +917,7 @@ test("install writes the actual installed runtime bin path into the stable launc
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -925,7 +951,7 @@ test("managed package installation completes before reading mutable client confi
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -944,7 +970,7 @@ test("failed runtime upgrade leaves the previous launcher target unchanged", asy
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -958,11 +984,12 @@ test("failed runtime upgrade leaves the previous launcher target unchanged", asy
             executeInstallCommandProduction({
                 kind: "install",
                 client: "codex",
-                runtime: "voyage",
+                runtime: "offline", reranker: "none",
                 dryRun: false,
             }, {
                 homeDir,
                 packageSpecifier: "@satori-code/mcp@2.0.0-test",
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub("dist/new-runtime.mjs", "@satori-code/mcp@2.0.0-test") as never,
                 preflightRunner: async () => {
                     throw new Error("staged runtime rejected");
@@ -975,19 +1002,18 @@ test("failed runtime upgrade leaves the previous launcher target unchanged", asy
     });
 });
 
-test("Milvus upgrade starts the candidate and preserves the old install when startup fails", async () => {
+test("candidate startup failure during upgrade preserves the old install", async () => {
     await withTempHome(async (homeDir) => {
         const oldSpecifier = "@satori-code/mcp@1.0.0-test";
         const newSpecifier = "@satori-code/mcp@2.0.0-test";
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
-            vectorStore: "Milvus",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
-            env: { VECTOR_STORE_PROVIDER: "Milvus", MILVUS_ADDRESS: "https://milvus.example.test" },
+            env: {},
             packageSpecifier: oldSpecifier,
             execFileSyncImpl: installRuntimePackageStub("dist/old-runtime.mjs", oldSpecifier) as never,
         });
@@ -1001,18 +1027,21 @@ test("Milvus upgrade starts the candidate and preserves the old install when sta
             executeInstallCommandProduction({
                 kind: "install",
                 client: "codex",
-                runtime: "voyage",
-                vectorStore: "Milvus",
+                runtime: "offline", reranker: "none",
                 dryRun: false,
             }, {
                 homeDir,
-                env: { VECTOR_STORE_PROVIDER: "Milvus", MILVUS_ADDRESS: "https://milvus.example.test" },
+                env: {},
                 packageSpecifier: newSpecifier,
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: brokenRuntimePackageStub(
                     newSpecifier,
                     startedMarkerPath,
                     installedPrefixes,
                 ) as never,
+                preflightRunner: async (input) => ({
+                    runtimeEnvironment: planInstallRuntimeEnvironment(input),
+                }),
             }),
             /Candidate runtime preflight failed/,
         );
@@ -1048,7 +1077,7 @@ test("runtime reuse requires the exact requested package identity", async () => 
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1085,7 +1114,7 @@ test("runtime reuse never treats a package tag as a resolved immutable version",
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1095,7 +1124,7 @@ test("runtime reuse never treats a package tag as a resolved immutable version",
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1133,7 +1162,7 @@ test("successful runtime upgrade switches the launcher only after candidate pref
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1145,7 +1174,7 @@ test("successful runtime upgrade switches the launcher only after candidate pref
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1175,7 +1204,7 @@ test("managed runtime upgrade replaces MCP and Core without rewriting client con
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1203,6 +1232,7 @@ test("managed runtime upgrade replaces MCP and Core without rewriting client con
             homeDir,
             env: { VECTOR_STORE_PROVIDER: "LanceDB" },
             packageSpecifier: newSpecifier,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
                 "dist/new-runtime.mjs",
                 newSpecifier,
@@ -1210,11 +1240,12 @@ test("managed runtime upgrade replaces MCP and Core without rewriting client con
                 "3.1.0",
             ) as never,
             preflightRunner: async (input) => {
-                assert.equal(input.runtime, "voyage");
+                assert.equal(input.runtime, "offline");
                 return {
                     runtimeEnvironment: Object.freeze({
-                        SATORI_RUNTIME_PROFILE: "connected",
+                        SATORI_RUNTIME_PROFILE: "offline",
                         VECTOR_STORE_PROVIDER: "LanceDB",
+                        EMBEDDING_PROVIDER: "Potion",
                     }),
                 };
             },
@@ -1257,9 +1288,9 @@ test("offline upgrade selection ignores an unreadable private env file", async (
 test("managed runtime upgrade reads a Voyage key from the private env file", async () => {
     await withTempHome(async (homeDir) => {
         const managedEnvironment = {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
-            EMBEDDING_PROVIDER: "VoyageAI",
+            EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
         };
@@ -1274,6 +1305,7 @@ test("managed runtime upgrade reads a Voyage key from the private env file", asy
             env: { VECTOR_STORE_PROVIDER: "LanceDB" },
             platform: "linux",
             architecture: "x64",
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
                 "dist/target-runtime.mjs",
                 UPGRADE_TARGET.mcpPackageSpecifier,
@@ -1299,19 +1331,18 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
     await withTempHome(async (homeDir) => {
         const sourceSpecifier = "@satori-code/mcp@6.1.0";
         const managedEnvironment = {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
             LANCEDB_PATH: path.join(homeDir, "lancedb"),
-            EMBEDDING_PROVIDER: "VoyageAI",
-            EMBEDDING_MODEL: "voyage-code-3",
-            EMBEDDING_OUTPUT_DIMENSION: "1024",
+            EMBEDDING_PROVIDER: "Potion",
+            EMBEDDING_OUTPUT_DIMENSION: "256",
             SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
         };
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1332,6 +1363,7 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
             env: { VOYAGEAI_API_KEY: "upgrade-test-api-key", VECTOR_STORE_PROVIDER: "LanceDB" },
             platform: "linux",
             architecture: "x64",
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             fetchImpl: (async () => {
                 fetchCalls += 1;
                 throw new Error("fetch must not be called during upgrade");
@@ -1344,6 +1376,7 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
             ) as never,
             preflightDependencies: {
                 probeLanceDb: async () => {},
+                verifyPotionRuntime: async () => {},
                 probeCandidateRuntime: async () => {},
             },
         });
@@ -1363,7 +1396,7 @@ test("failed managed runtime upgrade preserves the previous launcher and removes
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1393,6 +1426,7 @@ test("failed managed runtime upgrade preserves the previous launcher and removes
             }, {
                 homeDir,
                 env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub(
                     "dist/new-runtime.mjs",
                     newSpecifier,
@@ -1421,7 +1455,7 @@ test("managed runtime upgrade refuses to overwrite a launcher changed during pre
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1445,6 +1479,7 @@ test("managed runtime upgrade refuses to overwrite a launcher changed during pre
             }, {
                 homeDir,
                 env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub(
                     "dist/new-runtime.mjs",
                     newSpecifier,
@@ -1455,7 +1490,7 @@ test("managed runtime upgrade refuses to overwrite a launcher changed during pre
                     fs.writeFileSync(launcherPath(homeDir), concurrentLauncher, "utf8");
                     return {
                         runtimeEnvironment: Object.freeze({
-                            SATORI_RUNTIME_PROFILE: "connected",
+                            SATORI_RUNTIME_PROFILE: "offline",
                             VECTOR_STORE_PROVIDER: "LanceDB",
                         }),
                     };
@@ -1477,7 +1512,7 @@ test("managed runtime upgrade is a no-op when both MCP and Core are current", as
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1519,7 +1554,7 @@ test("managed runtime upgrade replaces a current legacy closure without the slim
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             homeDir,
@@ -1554,13 +1589,14 @@ test("managed runtime upgrade replaces a current legacy closure without the slim
             coreVersion: "3.1.0",
         }, {
             homeDir,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: ((command: string, args: string[]) => {
                 installedPrefixes.push(args[args.indexOf("--prefix") + 1]);
                 return install(command, args);
             }) as never,
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
-                    SATORI_RUNTIME_PROFILE: "connected",
+                    SATORI_RUNTIME_PROFILE: "offline",
                     VECTOR_STORE_PROVIDER: "LanceDB",
                 }),
             }),
@@ -1581,118 +1617,92 @@ test("managed runtime upgrade replaces a current legacy closure without the slim
     });
 });
 
-test("managed runtime upgrade preserves each supported runtime selection and rejects unknown profiles", async () => {
-    const cases = [
-        {
-            name: "offline Potion",
-            managedEnvironment: {
-                SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: "/managed/potion-lance",
-                EMBEDDING_PROVIDER: "Potion",
-            },
-            inheritedEnvironment: {},
-            expected: {
-                runtime: "offline",
-                vectorStore: "LanceDB",
-                lancedbPath: "/managed/potion-lance",
-            },
-        },
-        {
-            name: "connected Milvus",
-            managedEnvironment: {
-                SATORI_RUNTIME_PROFILE: "connected",
-                VECTOR_STORE_PROVIDER: "Milvus",
-                EMBEDDING_PROVIDER: "VoyageAI",
-            },
-            inheritedEnvironment: {
-                MILVUS_ADDRESS: "https://milvus.example.test",
-            },
-            expected: {
-                runtime: "voyage",
-                vectorStore: "Milvus",
-                lancedbPath: undefined,
-            },
-        },
-        {
-            name: "legacy connected launcher without a profile",
-            managedEnvironment: {
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: "/managed/legacy-lance",
-                EMBEDDING_PROVIDER: "VoyageAI",
-            },
-            inheritedEnvironment: {},
-            expected: {
-                runtime: "voyage",
-                vectorStore: "LanceDB",
-                lancedbPath: "/managed/legacy-lance",
-            },
-        },
-    ] as const;
-
-    for (const fixture of cases) {
-        await withTempHome(async (homeDir) => {
-            await installUpgradeSourceRuntime(homeDir, fixture.managedEnvironment);
-            writeLateOnModelDirectory(path.join(homeDir, "lateon-model"), LATEON_FIXTURE_ARTIFACTS);
-            let observedSelection: {
-                runtime: string;
-                vectorStore?: string;
-                lancedbPath?: string;
-            } | undefined;
-
-            await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
-                homeDir,
-                env: fixture.inheritedEnvironment,
-                lateOnModelPath: path.join(homeDir, "lateon-model"),
-                platform: "linux",
-                architecture: "x64",
-                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
-                lateOnAuthorityLoader: loadAcquisitionAuthority,
-                execFileSyncImpl: installRuntimePackageStub(
-                    "dist/target-runtime.mjs",
-                    UPGRADE_TARGET.mcpPackageSpecifier,
-                    UPGRADE_TARGET.mcpVersion,
-                    UPGRADE_TARGET.coreVersion,
-                ) as never,
-                preflightRunner: async (input) => {
-                    observedSelection = {
-                        runtime: input.runtime,
-                        vectorStore: input.vectorStore,
-                        lancedbPath: input.env.LANCEDB_PATH,
-                    };
-                    return {
-                        runtimeEnvironment: Object.freeze({
-                            SATORI_RUNTIME_PROFILE: input.runtime === "offline" ? "offline" : "connected",
-                            VECTOR_STORE_PROVIDER: input.vectorStore ?? "LanceDB",
-                        }),
-                    };
-                },
-                preflightDependencies: {
-                    probeCandidateRuntime: async () => {},
-                },
-            });
-
-            assert.deepEqual(observedSelection, fixture.expected, fixture.name);
-        });
-    }
-
+test("managed runtime upgrade preserves offline Potion selection and rejects retired or unknown profiles", async () => {
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "experimental",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
+            LANCEDB_PATH: "/managed/potion-lance",
+            EMBEDDING_PROVIDER: "Potion",
         });
-        const originalLauncher = readFile(launcherPath(homeDir));
-        await assert.rejects(
-            executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
-                homeDir,
-                execFileSyncImpl: (() => {
-                    throw new Error("unknown profile must fail before installation");
-                }) as never,
-            }),
-            /unsupported SATORI_RUNTIME_PROFILE=experimental/,
-        );
-        assert.equal(readFile(launcherPath(homeDir)), originalLauncher);
+        writeLateOnModelDirectory(path.join(homeDir, "lateon-model"), LATEON_FIXTURE_ARTIFACTS);
+        let observedSelection: {
+            runtime: string;
+            vectorStore?: string;
+            lancedbPath?: string;
+        } | undefined;
+
+        await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
+            homeDir,
+            env: {},
+            lateOnModelPath: path.join(homeDir, "lateon-model"),
+            platform: "linux",
+            architecture: "x64",
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
+            lateOnAuthorityLoader: loadAcquisitionAuthority,
+            execFileSyncImpl: installRuntimePackageStub(
+                "dist/target-runtime.mjs",
+                UPGRADE_TARGET.mcpPackageSpecifier,
+                UPGRADE_TARGET.mcpVersion,
+                UPGRADE_TARGET.coreVersion,
+            ) as never,
+            preflightRunner: async (input) => {
+                observedSelection = {
+                    runtime: input.runtime,
+                    vectorStore: input.vectorStore,
+                    lancedbPath: input.env.LANCEDB_PATH,
+                };
+                return {
+                    runtimeEnvironment: Object.freeze({
+                        SATORI_RUNTIME_PROFILE: "offline",
+                        VECTOR_STORE_PROVIDER: "LanceDB",
+                    }),
+                };
+            },
+            preflightDependencies: {
+                probeCandidateRuntime: async () => {},
+            },
+        });
+
+        assert.deepEqual(observedSelection, {
+            runtime: "offline",
+            vectorStore: "LanceDB",
+            lancedbPath: "/managed/potion-lance",
+        });
     });
+
+    for (const [label, managedEnv, expectedPattern] of [
+        [
+            "retired connected profile",
+            { SATORI_RUNTIME_PROFILE: "connected", VECTOR_STORE_PROVIDER: "Milvus", EMBEDDING_PROVIDER: "VoyageAI" },
+            /unsupported SATORI_RUNTIME_PROFILE=connected.*Reinstall/,
+        ],
+        [
+            "legacy launcher without profile",
+            { VECTOR_STORE_PROVIDER: "LanceDB", EMBEDDING_PROVIDER: "VoyageAI" },
+            /missing SATORI_RUNTIME_PROFILE.*Reinstall/,
+        ],
+        [
+            "unknown profile",
+            { SATORI_RUNTIME_PROFILE: "experimental", VECTOR_STORE_PROVIDER: "LanceDB" },
+            /unsupported SATORI_RUNTIME_PROFILE=experimental/,
+        ],
+    ] as const) {
+        await withTempHome(async (homeDir) => {
+            await installUpgradeSourceRuntime(homeDir, managedEnv);
+            const originalLauncher = readFile(launcherPath(homeDir));
+            await assert.rejects(
+                executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
+                    homeDir,
+                    execFileSyncImpl: (() => {
+                        throw new Error(`${label} must fail before installation`);
+                    }) as never,
+                }),
+                expectedPattern,
+            );
+            assert.equal(readFile(launcherPath(homeDir)), originalLauncher);
+        });
+    }
 });
 
 test("managed runtime upgrade acquisition failure leaves the managed installation byte-identical", async () => {
@@ -1821,8 +1831,10 @@ test("legacy no-provider upgrade defaults to LateOn D24", async () => {
 test("managed runtime upgrade rejects Core resolved outside the owned runtime", async () => {
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "none",
         });
         const descriptor = parseManagedLauncherDescriptor(readFile(launcherPath(homeDir)));
         const runtimeEntry = descriptor.args[0];
@@ -1856,8 +1868,10 @@ test("managed runtime upgrade rejects Core resolved outside the owned runtime", 
 
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "none",
         });
         const originalLauncher = readFile(launcherPath(homeDir));
         writeCorePackage(
@@ -1869,6 +1883,7 @@ test("managed runtime upgrade rejects Core resolved outside the owned runtime", 
         await assert.rejects(
             executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
                 homeDir,
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub(
                     "dist/target-runtime.mjs",
                     UPGRADE_TARGET.mcpPackageSpecifier,
@@ -1892,8 +1907,10 @@ test("managed runtime upgrade rejects Core resolved outside the owned runtime", 
 test("managed runtime upgrade repairs an older Core but refuses to downgrade a newer Core", async () => {
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "none",
         }, {
             mcpVersion: UPGRADE_TARGET.mcpVersion,
             coreVersion: "3.0.0",
@@ -1901,6 +1918,7 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
 
         const result = await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
             homeDir,
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
                 "dist/repaired-runtime.mjs",
                 UPGRADE_TARGET.mcpPackageSpecifier,
@@ -1909,8 +1927,10 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
             ) as never,
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
-                    SATORI_RUNTIME_PROFILE: "connected",
+                    SATORI_RUNTIME_PROFILE: "offline",
                     VECTOR_STORE_PROVIDER: "LanceDB",
+                    EMBEDDING_PROVIDER: "Potion",
+                    SATORI_RERANKER_PROVIDER: "none",
                 }),
             }),
             preflightDependencies: {
@@ -1926,8 +1946,10 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
 
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "none",
         }, {
             mcpVersion: UPGRADE_TARGET.mcpVersion,
             coreVersion: "3.2.0",
@@ -2488,7 +2510,7 @@ test("install launcher embeds shared SIGKILL grace path", async () => {
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         const launcher = readFile(launcherPath(homeDir));
@@ -2504,7 +2526,7 @@ test("install result includes packageSpecifier used for managed runtime", async 
         const result = await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, {
             homeDir,
@@ -2546,14 +2568,14 @@ test("install is idempotent for managed Codex config", async () => {
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
         const second = await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -2587,7 +2609,7 @@ test("install updates managed Codex launcher wiring and preserves user options",
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -2596,7 +2618,8 @@ test("install updates managed Codex launcher wiring and preserves user options",
         assert.equal(content.includes(launcherPath(homeDir).replace(/\\/g, "\\\\")), true);
         assert.equal(content.includes("env_vars = ["), true);
         assert.equal(content.includes("\"VOYAGEAI_API_KEY\""), true);
-        assert.equal(content.includes("\"MILVUS_ADDRESS\""), true);
+        assert.equal(content.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(content.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(content.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(content.includes("VoyageAI"), false);
         assert.equal(content.includes("node_modules"), false);
@@ -2630,7 +2653,7 @@ test("install preserves user-owned Codex env values outside the managed block", 
         await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -2693,7 +2716,7 @@ test("install refuses to overwrite unmanaged Codex Satori sections", async () =>
             () => executeInstallCommand({
                 kind: "install",
                 client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
             }, installOptions(homeDir)),
             /Refusing to overwrite unmanaged Satori config/
@@ -2726,7 +2749,7 @@ test("install links the Claude skill directory to the canonical skill", async ()
             kind: "install",
             skill: true,
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -2769,7 +2792,7 @@ test("Claude install adds one SessionStart hook beside user hooks and uninstall 
         fs.mkdirSync(path.dirname(settingsPath), { recursive: true });
         fs.writeFileSync(settingsPath, `${JSON.stringify({ model: "opus", hooks: { SessionStart: [userEntry], Stop: [] } }, null, 2)}\n`);
         const shimPath = path.join(path.dirname(fakeClientCommand(homeDir).args[0]), "satori-hook.js");
-        const install = { kind: "install", client: "claude", runtime: "voyage", dryRun: false } as const;
+        const install = { kind: "install", client: "claude", runtime: "offline", reranker: "none", dryRun: false } as const;
 
         await executeInstallCommand(install, installOptions(homeDir));
         const installed = JSON.parse(readFile(settingsPath));
@@ -2801,14 +2824,14 @@ test("Claude uninstall drops an emptied hooks object and install refuses an unma
     await withTempHome(async (homeDir) => {
         const settingsPath = path.join(homeDir, ".claude", "settings.json");
         const shimPath = path.join(path.dirname(fakeClientCommand(homeDir).args[0]), "satori-hook.js");
-        await executeInstallCommand({ kind: "install", client: "claude", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        await executeInstallCommand({ kind: "install", client: "claude", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         await executeInstallCommand({ kind: "uninstall", client: "claude", dryRun: false }, { homeDir });
         assert.deepEqual(JSON.parse(readFile(settingsPath)), {});
 
         fs.mkdirSync(path.dirname(shimPath), { recursive: true });
         fs.writeFileSync(shimPath, "// my own hook\n");
         await assert.rejects(
-            executeInstallCommand({ kind: "install", client: "claude", runtime: "voyage", dryRun: false }, installOptions(homeDir)),
+            executeInstallCommand({ kind: "install", client: "claude", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir)),
             /satori-hook\.js: it is not managed by Satori/,
         );
         await executeInstallCommand({ kind: "uninstall", client: "claude", dryRun: false }, { homeDir });
@@ -2825,7 +2848,7 @@ test("a real directory at a skill link path is unmanaged: install refuses and un
         fs.writeFileSync(skillFile, readFile(path.join(PACKAGE_ROOT, "assets", "skills", "satori", "SKILL.md")), "utf8");
 
         await assert.rejects(
-            executeInstallCommand({ kind: "install", skill: true, client: "claude", runtime: "voyage", dryRun: false }, installOptions(homeDir)),
+            executeInstallCommand({ kind: "install", skill: true, client: "claude", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir)),
             /not managed by Satori\. Remove it manually/,
         );
         await executeInstallCommand({ kind: "uninstall", client: "claude", dryRun: false }, { homeDir });
@@ -2840,13 +2863,13 @@ test("canonical skill is never overwritten unless Satori owns it and is removed 
         fs.writeFileSync(skillFile, "# my own satori notes\n", "utf8");
 
         await assert.rejects(
-            executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "voyage", dryRun: false }, installOptions(homeDir)),
+            executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir)),
             /Refusing to overwrite unmanaged skill/,
         );
         assert.equal(readFile(skillFile), "# my own satori notes\n");
 
         fs.rmSync(skillFile);
-        await executeInstallCommand({ kind: "install", skill: true, client: "all", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        await executeInstallCommand({ kind: "install", skill: true, client: "all", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         assert.equal(readFile(skillFile).includes("satori-managed-skill"), true);
 
         await executeInstallCommand({ kind: "uninstall", client: "all", dryRun: false }, { homeDir });
@@ -2872,13 +2895,13 @@ test("skill paths linked to one shared Satori-marked copy stay managed through i
             fs.symlinkSync(shared, link, "junction");
         }
 
-        await executeInstallCommand({ kind: "install", client: "all", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        await executeInstallCommand({ kind: "install", client: "all", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         assert.equal(readFile(sharedFile), source);
         for (const link of links) {
             assert.equal(fs.realpathSync(link), fs.realpathSync(shared));
         }
 
-        const again = await executeInstallCommand({ kind: "install", client: "all", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        const again = await executeInstallCommand({ kind: "install", client: "all", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         assert.equal(again.results.some((result) => result.status === "updated"), false);
 
         await executeInstallCommand({ kind: "uninstall", client: "all", dryRun: false }, { homeDir });
@@ -2911,7 +2934,7 @@ test("a linked canonical skill without the marker, a dangling link, or a linked 
             arrange(homeDir, canonical);
             let preflightCalls = 0;
             await assert.rejects(
-                executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "voyage", dryRun: false }, {
+                executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "offline", reranker: "none", dryRun: false }, {
                     ...installOptions(homeDir),
                     preflightRunner: async () => {
                         preflightCalls += 1;
@@ -2929,7 +2952,7 @@ test("a linked canonical skill without the marker, a dangling link, or a linked 
 
 test("uninstall --purge stops servers and deletes all Satori data; a dry run only lists it", async () => {
     await withTempHome(async (homeDir) => {
-        await executeInstallCommand({ kind: "install", client: "codex", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        await executeInstallCommand({ kind: "install", client: "codex", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         const satoriRoot = path.join(homeDir, ".satori");
         fs.mkdirSync(path.join(satoriRoot, "models", "potion"), { recursive: true });
 
@@ -2965,7 +2988,7 @@ test("install preserves direct Claude Satori env values on reinstall", async () 
                     timeout: 120000,
                     env: {
                         VOYAGEAI_API_KEY: "direct-key",
-                        MILVUS_TOKEN: "direct-token",
+                        READ_FILE_MAX_LINES: "250",
                     },
                 },
             },
@@ -2974,13 +2997,13 @@ test("install preserves direct Claude Satori env values on reinstall", async () 
         await executeInstallCommand({
             kind: "install",
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
         const installed = JSON.parse(readFile(configPath));
         assert.equal(installed.mcpServers.satori.env.VOYAGEAI_API_KEY, "direct-key");
-        assert.equal(installed.mcpServers.satori.env.MILVUS_TOKEN, "direct-token");
+        assert.equal(installed.mcpServers.satori.env.READ_FILE_MAX_LINES, "250");
         // Unset keys are omitted (not rewritten as empty-defaulting ${VAR:-}).
         assert.equal(Object.prototype.hasOwnProperty.call(installed.mcpServers.satori.env, "EMBEDDING_OUTPUT_DIMENSION"), false);
         assert.equal(Object.prototype.hasOwnProperty.call(installed.mcpServers.satori, "timeout"), false);
@@ -3008,7 +3031,7 @@ test("install strips empty-defaulting Claude env expansions on reinstall", async
         await executeInstallCommand({
             kind: "install",
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -3037,7 +3060,7 @@ test("install refuses to overwrite unmanaged Claude Satori entries", async () =>
             () => executeInstallCommand({
                 kind: "install",
                 client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
             }, installOptions(homeDir)),
             /Refusing to overwrite unmanaged Satori config/
@@ -3095,7 +3118,7 @@ test("install writes OpenCode JSONC config and the canonical skill", async () =>
             kind: "install",
             skill: true,
             client: "opencode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -3113,7 +3136,7 @@ test("install writes OpenCode JSONC config and the canonical skill", async () =>
         assert.equal(content.includes("\"SATORI_RUNTIME_PROFILE\""), false);
         assert.equal(content.includes("\"EMBEDDING_OUTPUT_DIMENSION\""), false);
         assert.equal(content.includes("\"SATORI_LATEON_PROFILE\""), false);
-        assert.equal(content.includes("\"MILVUS_ADDRESS\": \"{env:MILVUS_ADDRESS}\""), true);
+        assert.equal(content.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(content.includes("node_modules"), false);
 
         assert.equal(fs.existsSync(path.join(homeDir, ".config", "opencode", "AGENTS.md")), false);
@@ -3131,7 +3154,7 @@ test("install --client agy writes the managed entry, preserves other servers, an
         fs.mkdirSync(path.dirname(desktopConfigPath), { recursive: true });
         fs.writeFileSync(desktopConfigPath, "{}\n", "utf8");
 
-        const command = { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: false } as const;
+        const command = { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false } as const;
         const first = await executeInstallCommand(command, installOptions(homeDir));
         assert.equal(first.results.length, 1);
         assert.equal(first.results[0]?.client, "agy");
@@ -3171,7 +3194,7 @@ test("agy install accepts the hand-made managed entry and keeps ~/.gemini/skills
         fs.mkdirSync(canonicalRoot, { recursive: true });
         fs.symlinkSync(canonicalRoot, path.join(homeDir, ".gemini", "skills"));
 
-        const command = { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: false } as const;
+        const command = { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false } as const;
         await executeInstallCommand(command, installOptions(homeDir));
         const canonicalSkill = path.join(canonicalRoot, "satori");
         assert.equal(fs.lstatSync(canonicalSkill).isDirectory(), true);
@@ -3195,7 +3218,7 @@ test("uninstall --client agy removes only the Satori entry and a Satori-owned sk
         const other = { command: "other-server", args: [] };
         fs.writeFileSync(configPath, JSON.stringify({ keep: 1, mcpServers: { other } }), "utf8");
         await executeInstallCommand(
-            { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: false },
+            { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false },
             installOptions(homeDir),
         );
         const linkPath = path.join(homeDir, ".gemini", "skills", "satori");
@@ -3223,7 +3246,7 @@ test("agy install and uninstall refuse an unmanaged satori entry", async () => {
             await assert.rejects(
                 executeInstallCommand(
                     kind === "install"
-                        ? { kind, client: "agy", runtime: "voyage", dryRun: false }
+                        ? { kind, client: "agy", runtime: "offline", reranker: "none", dryRun: false }
                         : { kind, client: "agy", dryRun: false },
                     installOptions(homeDir),
                 ),
@@ -3238,7 +3261,7 @@ test("agy dry-run lists its config path and skill link for install and uninstall
     await withTempHome(async (homeDir) => {
         const configPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
         const preview = await executeInstallCommand(
-            { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: true },
+            { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: true },
             installOptions(homeDir),
         );
         assert.deepEqual(preview.plannedChanges, [
@@ -3250,7 +3273,7 @@ test("agy dry-run lists its config path and skill link for install and uninstall
         assert.deepEqual(snapshotTree(homeDir), []);
 
         await executeInstallCommand(
-            { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: false },
+            { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false },
             installOptions(homeDir),
         );
         const removal = await executeInstallCommand(
@@ -3280,7 +3303,7 @@ test("skill-link handling never replaces or removes a real directory it did not 
 
             await assert.rejects(
                 executeInstallCommand(
-                    { kind: "install", skill: true, client, runtime: "voyage", dryRun: false },
+                    { kind: "install", skill: true, client, runtime: "offline", reranker: "none", dryRun: false },
                     installOptions(homeDir),
                 ),
                 /not managed by Satori/,
@@ -3314,7 +3337,7 @@ test("skill-link handling leaves a user-authored SKILL.md, or a marked copy with
                 const label = `${client}: ${name}`;
 
                 await assert.rejects(
-                    executeInstallCommand({ kind: "install", skill: true, client, runtime: "voyage", dryRun: false }, installOptions(homeDir)),
+                    executeInstallCommand({ kind: "install", skill: true, client, runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir)),
                     /not managed by Satori/,
                     label,
                 );
@@ -3349,7 +3372,7 @@ test("a symlinked HOME spelling of this home's launcher stays Satori-managed", a
 
                 assert.equal(inspectManagedClientConfigurations(commandHome)[0]?.usesManagedLauncher, true, label);
                 await executeInstallCommand(
-                    { kind: "install", client, runtime: "voyage", dryRun: false },
+                    { kind: "install", client, runtime: "offline", reranker: "none", dryRun: false },
                     installOptions(commandHome),
                 );
                 await executeInstallCommand({ kind: "uninstall", client, dryRun: false }, installOptions(commandHome));
@@ -3377,7 +3400,7 @@ test("an entry pointing at another home's launcher is not Satori-managed for thi
             fs.writeFileSync(configPath, original, "utf8");
 
             await assert.rejects(
-                executeInstallCommand({ kind: "install", client, runtime: "voyage", dryRun: false }, installOptions(homeDir)),
+                executeInstallCommand({ kind: "install", client, runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir)),
                 /unmanaged Satori config/,
                 client,
             );
@@ -3398,7 +3421,7 @@ test("an entry pointing at another home's launcher is not Satori-managed for thi
 test("doctor inspection reports a disabled agy entry as not ok", async () => {
     await withTempHome(async (homeDir) => {
         await executeInstallCommand(
-            { kind: "install", client: "agy", runtime: "voyage", dryRun: false },
+            { kind: "install", client: "agy", runtime: "offline", reranker: "none", dryRun: false },
             installOptions(homeDir),
         );
         const configPath = path.join(homeDir, ".gemini", "config", "mcp_config.json");
@@ -3422,7 +3445,7 @@ test("agy install treats a symlink chain to a missing canonical skills dir like 
         fs.symlinkSync(path.join(gemini, "skills-hop"), path.join(gemini, "skills"));
 
         const result = await executeInstallCommand(
-            { kind: "install", skill: true, client: "agy", runtime: "voyage", dryRun: false },
+            { kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false },
             installOptions(homeDir),
         );
         assert.equal(result.results[0]?.status, "updated");
@@ -3435,7 +3458,7 @@ test("agy install treats a symlink chain to a missing canonical skills dir like 
 test("doctor inspection recognizes the agy entry and detects stale wiring", async () => {
     await withTempHome(async (homeDir) => {
         await executeInstallCommand(
-            { kind: "install", client: "agy", runtime: "voyage", dryRun: false },
+            { kind: "install", client: "agy", runtime: "offline", reranker: "none", dryRun: false },
             installOptions(homeDir),
         );
         const proofs = inspectManagedClientConfigurations(homeDir);
@@ -3477,7 +3500,7 @@ test("OpenCode install removes stale launcher-owned runtime identity while prese
         await executeInstallCommand({
             kind: "install",
             client: "opencode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -3497,7 +3520,7 @@ test("install all smoke writes launcher-backed config for every supported client
             kind: "install",
             skill: true,
             client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -3515,7 +3538,8 @@ test("install all smoke writes launcher-backed config for every supported client
         assert.equal(codexConfig.includes("env_vars = ["), true);
         assert.equal(codexConfig.includes("\"VOYAGEAI_API_KEY\""), true);
         assert.equal(codexConfig.includes("\"EMBEDDING_OUTPUT_DIMENSION\""), true);
-        assert.equal(codexConfig.includes("\"MILVUS_ADDRESS\""), true);
+        assert.equal(codexConfig.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(codexConfig.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(codexConfig.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(codexConfig.includes("# [mcp_servers.satori.env]"), false);
         assert.equal(codexConfig.includes('command = "npx"'), false);
@@ -3542,7 +3566,7 @@ test("install all smoke writes launcher-backed config for every supported client
         assert.deepEqual(opencodeConfig.mcp.satori.command, [process.execPath, launcherPath(homeDir)]);
         assert.equal(opencodeConfig.mcp.satori.environment.VOYAGEAI_API_KEY, "{env:VOYAGEAI_API_KEY}");
         assert.equal(opencodeConfig.mcp.satori.environment.EMBEDDING_OUTPUT_DIMENSION, undefined);
-        assert.equal(opencodeConfig.mcp.satori.environment.MILVUS_ADDRESS, "{env:MILVUS_ADDRESS}");
+        assert.equal(opencodeConfig.mcp.satori.environment.MILVUS_ADDRESS, undefined);
         assert.equal(JSON.stringify(opencodeConfig.mcp.satori).includes("node_modules"), false);
         assert.equal(fs.existsSync(path.join(homeDir, ".config", "opencode", "AGENTS.md")), false);
     });
@@ -3553,7 +3577,7 @@ test("install plan mutation records are frozen after planning", async () => {
         const plan = createInstallPlan({
             kind: "install",
             client: "claude",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, installOptions(homeDir));
 
@@ -3583,7 +3607,7 @@ test("auto client selection uses client markers and PATH executables", async () 
         const plan = (env: NodeJS.ProcessEnv) => createInstallPlan({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, {
             ...installOptions(homeDir),
@@ -3631,7 +3655,7 @@ test("auto client selection honors documented client config roots", async () => 
         const plan = createInstallPlan({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, {
             ...installOptions(homeDir),
@@ -3656,7 +3680,7 @@ test("auto client selection honors documented client config roots", async () => 
         const relativeConfigPlan = createInstallPlan({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, {
             ...installOptions(homeDir),
@@ -3680,7 +3704,7 @@ test("OpenCode custom configuration paths receive no instruction files", async (
         const result = await executeInstallCommand({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             ...installOptions(homeDir),
@@ -3701,7 +3725,7 @@ test("OpenCode custom configuration paths receive no instruction files", async (
         const result = await executeInstallCommand({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             ...installOptions(homeDir),
@@ -3726,7 +3750,7 @@ test("OpenCode custom configuration paths receive no instruction files", async (
         const result = await executeInstallCommand({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, {
             ...installOptions(homeDir),
@@ -3799,12 +3823,13 @@ test("auto install revalidates client detection after preflight and removes its 
             () => executeInstallCommandProduction({
                 kind: "install",
                 client: "auto",
-                runtime: "voyage",
+                runtime: "offline", reranker: "none",
                 vectorStore: "LanceDB",
                 dryRun: false,
             }, {
                 homeDir,
                 packageSpecifier: EXPECTED_PACKAGE_SPECIFIER,
+                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 env: { PATH: "" },
                 execFileSyncImpl: ((command: string, args: string[]) => {
                     const prefixIndex = args.indexOf("--prefix");
@@ -3818,7 +3843,7 @@ test("auto install revalidates client detection after preflight and removes its 
                     fs.rmSync(codexRoot, { recursive: true, force: true });
                     return {
                         runtimeEnvironment: Object.freeze({
-                            SATORI_RUNTIME_PROFILE: "connected",
+                            SATORI_RUNTIME_PROFILE: "offline",
                             VECTOR_STORE_PROVIDER: "LanceDB",
                         }),
                     };
@@ -3845,7 +3870,7 @@ test("managed client inspection reuses installer parsers and reports stale wirin
         await executeInstallCommand({
             kind: "install",
             client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -3898,7 +3923,7 @@ test("install --profile writes repo-local Satori config once for all clients", a
             const result = await executeInstallCommand({
                 kind: "install",
                 client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
                 profile: "minimal",
             }, {
@@ -3937,7 +3962,7 @@ test("install --profile updates existing repo config and preserves unrelated TOM
             const result = await executeInstallCommand({
                 kind: "install",
                 client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
                 profile: "minimal",
             }, {
@@ -3967,7 +3992,7 @@ test("uninstall removes managed OpenCode config and leaves AGENTS.md alone", asy
         await executeInstallCommand({
             kind: "install",
             client: "opencode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         const notes = "<!-- satori-mcp:start -->\n# Old Satori\n<!-- satori-mcp:end -->\n\n# User Notes\n";
@@ -4006,7 +4031,7 @@ test("install preserves direct OpenCode pass-through environment values on reins
         await executeInstallCommand({
             kind: "install",
             client: "opencode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -4029,7 +4054,7 @@ test("managed client reinstall preserves explicit CodeMode settings without addi
             fs.mkdirSync(path.dirname(configPath), { recursive: true });
             const env = { SATORI_CODEMODE: "0", SATORI_TOOL_PROFILE: "compact", SATORI_CODEMODE_MCP_CONFIG: "/private/config.json", VOYAGEAI_API_KEY: "secret" };
             fs.writeFileSync(configPath, JSON.stringify({ [container]: { satori: { command: process.execPath, args: [launcherPath(homeDir)], env } } }));
-            await executeInstallCommand({ kind: "install", client, runtime: "voyage", dryRun: false }, installOptions(homeDir));
+            await executeInstallCommand({ kind: "install", client, runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
             assert.deepEqual(JSON.parse(readFile(configPath))[container].satori.env, env, client);
             const proof = inspectManagedClientConfigurations(homeDir, {}).find((item) => item.client === client);
             assert.equal(proof?.runtimeEnvironment?.SATORI_CODEMODE, "0");
@@ -4038,7 +4063,7 @@ test("managed client reinstall preserves explicit CodeMode settings without addi
             const withoutSettings = JSON.parse(readFile(configPath));
             delete withoutSettings[container].satori.env;
             fs.writeFileSync(configPath, JSON.stringify(withoutSettings));
-            await executeInstallCommand({ kind: "install", client, runtime: "voyage", dryRun: false }, installOptions(homeDir));
+            await executeInstallCommand({ kind: "install", client, runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
             const installedEnv = JSON.parse(readFile(configPath))[container].satori.env ?? {};
             for (const key of ["SATORI_CODEMODE", "SATORI_TOOL_PROFILE", "SATORI_CODEMODE_MCP_CONFIG"]) {
                 assert.equal(installedEnv[key], undefined, `${client}: ${key}`);
@@ -4065,7 +4090,7 @@ test("install refuses to overwrite unmanaged OpenCode Satori entries", async () 
             () => executeInstallCommand({
                 kind: "install",
                 client: "opencode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
             }, installOptions(homeDir)),
             /Refusing to overwrite unmanaged Satori config/
@@ -4083,7 +4108,7 @@ test("install all preflights every target before mutating any config", async () 
             () => executeInstallCommand({
                 kind: "install",
                 client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
                 dryRun: false,
             }, installOptions(homeDir)),
             /Failed to parse JSON config/
@@ -4101,7 +4126,7 @@ test("Codex-only install ignores malformed unrelated Claude config", async () =>
         const result = await executeInstallCommand({
             kind: "install",
             client: "codex",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
 
@@ -4125,7 +4150,7 @@ test("reinstall rejects malformed installer-owned launcher identity", async () =
             executeInstallCommand({
                 kind: "install",
                 client: "codex",
-                runtime: "voyage",
+                runtime: "offline", reranker: "none",
                 dryRun: true,
             }, installOptions(homeDir)),
             (error: unknown) => {
@@ -4142,7 +4167,7 @@ test("dry-run reports install actions without writing files", async () => {
         const result = await executeInstallCommand({
             kind: "install",
             client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, installOptions(homeDir));
 
@@ -4170,7 +4195,7 @@ test("application failure reports completed and unattempted mutation paths", asy
                 kind: "install",
                 skill: true,
                 client: "codex",
-                runtime: "voyage",
+                runtime: "offline", reranker: "none",
                 dryRun: false,
                 profile: "minimal",
             }, {
@@ -4204,7 +4229,7 @@ function snapshotTree(root: string): string[] {
 
 test("install --dry-run lists the same paths a real install writes and changes nothing", async () => {
     await withTempHome(async (homeDir) => {
-        const command = { kind: "install", skill: true, client: "codex", runtime: "voyage" } as const;
+        const command = { kind: "install", skill: true, client: "codex", runtime: "offline", reranker: "none" } as const;
         const preview = await executeInstallCommand({ ...command, dryRun: true }, installOptions(homeDir));
         assert.deepEqual(snapshotTree(homeDir), []);
 
@@ -4232,7 +4257,7 @@ test("install --dry-run lists the same paths a real install writes and changes n
 test("install --dry-run includes the managed runtime package when it would be installed", async () => {
     await withTempHome(async (homeDir) => {
         const preview = await executeInstallCommand(
-            { kind: "install", client: "codex", runtime: "voyage", dryRun: true },
+            { kind: "install", client: "codex", runtime: "offline", reranker: "none", dryRun: true },
             { homeDir, packageSpecifier: EXPECTED_PACKAGE_SPECIFIER },
         );
         assert.equal(preview.plannedChanges?.[0]?.kind, "runtime");
@@ -4243,8 +4268,8 @@ test("install --dry-run includes the managed runtime package when it would be in
 
 test("install --dry-run omits the runtime and launcher steps a real install would reuse", async () => {
     await withTempHome(async (homeDir) => {
-        const command = { kind: "install", client: "codex", runtime: "voyage" } as const;
-        const options = { homeDir, packageSpecifier: EXPECTED_PACKAGE_SPECIFIER };
+        const command = { kind: "install", client: "codex", runtime: "offline", reranker: "none" } as const;
+        const options = { homeDir, packageSpecifier: EXPECTED_PACKAGE_SPECIFIER, potionModelPath: plannedPotionModelDirectory(homeDir) };
         await executeInstallCommand({ ...command, dryRun: false }, {
             ...options,
             execFileSyncImpl: installRuntimePackageStub("custom/server.mjs") as never,
@@ -4275,7 +4300,7 @@ test("install --dry-run omits the runtime and launcher steps a real install woul
 
 test("uninstall --dry-run says it would remove or modify the paths it lists", async () => {
     await withTempHome(async (homeDir) => {
-        await executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "voyage", dryRun: false }, installOptions(homeDir));
+        await executeInstallCommand({ kind: "install", skill: true, client: "codex", runtime: "offline", reranker: "none", dryRun: false }, installOptions(homeDir));
         const before = snapshotTree(homeDir);
 
         const preview = await executeInstallCommand({ kind: "uninstall", client: "all", dryRun: true }, { homeDir });
@@ -4294,48 +4319,44 @@ test("uninstall --dry-run says it would remove or modify the paths it lists", as
     });
 });
 
-test("managed runtime upgrades preserve Voyage reranker provider and model in both profiles", async () => {
-    for (const profile of ["offline", "connected"] as const) {
-        await withTempHome(async (homeDir) => {
-            await installUpgradeSourceRuntime(homeDir, {
-                SATORI_RUNTIME_PROFILE: profile,
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                ...(profile === "offline" ? {
-                    LANCEDB_PATH: path.join(homeDir, "lancedb"),
-                    EMBEDDING_PROVIDER: "Potion",
-                } : { EMBEDDING_PROVIDER: "VoyageAI" }),
-                SATORI_RERANKER_PROVIDER: "voyage",
-                VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
-            });
-
-            await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
-                homeDir,
-                env: { VOYAGEAI_API_KEY: "test-only-voyage-key" },
-                platform: "linux",
-                architecture: "x64",
-                potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
-                execFileSyncImpl: installRuntimePackageStub(
-                    "dist/target-runtime.mjs",
-                    UPGRADE_TARGET.mcpPackageSpecifier,
-                    UPGRADE_TARGET.mcpVersion,
-                    UPGRADE_TARGET.coreVersion,
-                ) as never,
-                preflightRunner: async (input) => ({
-                    runtimeEnvironment: planInstallRuntimeEnvironment(input),
-                }),
-                preflightDependencies: {
-                    probeCandidateRuntime: async () => {},
-                },
-            });
-
-            const launcher = readFile(launcherPath(homeDir));
-            const managedEnvironment = parseManagedLauncherDescriptor(launcher).managedEnv;
-            assert.equal(managedEnvironment.SATORI_RERANKER_PROVIDER, "voyage", profile);
-            assert.equal(managedEnvironment.VOYAGEAI_RERANKER_MODEL, "rerank-3-lite", profile);
-            assert.equal(managedEnvironment.VOYAGEAI_API_KEY, undefined, profile);
-            assert.doesNotMatch(launcher, /VOYAGEAI_API_KEY|test-only-voyage-key/);
+test("managed runtime upgrades preserve Voyage reranker provider and model", async () => {
+    await withTempHome(async (homeDir) => {
+        await installUpgradeSourceRuntime(homeDir, {
+            SATORI_RUNTIME_PROFILE: "offline",
+            VECTOR_STORE_PROVIDER: "LanceDB",
+            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "voyage",
+            VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
         });
-    }
+
+        await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
+            homeDir,
+            env: { VOYAGEAI_API_KEY: "test-only-voyage-key" },
+            platform: "linux",
+            architecture: "x64",
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
+            execFileSyncImpl: installRuntimePackageStub(
+                "dist/target-runtime.mjs",
+                UPGRADE_TARGET.mcpPackageSpecifier,
+                UPGRADE_TARGET.mcpVersion,
+                UPGRADE_TARGET.coreVersion,
+            ) as never,
+            preflightRunner: async (input) => ({
+                runtimeEnvironment: planInstallRuntimeEnvironment(input),
+            }),
+            preflightDependencies: {
+                probeCandidateRuntime: async () => {},
+            },
+        });
+
+        const launcher = readFile(launcherPath(homeDir));
+        const managedEnvironment = parseManagedLauncherDescriptor(launcher).managedEnv;
+        assert.equal(managedEnvironment.SATORI_RERANKER_PROVIDER, "voyage");
+        assert.equal(managedEnvironment.VOYAGEAI_RERANKER_MODEL, "rerank-3-lite");
+        assert.equal(managedEnvironment.VOYAGEAI_API_KEY, undefined);
+        assert.doesNotMatch(launcher, /VOYAGEAI_API_KEY|test-only-voyage-key/);
+    });
 });
 
 
@@ -4597,21 +4618,23 @@ test("client config mutations write through a symlinked config and keep the link
 test("managed runtime upgrade retains the active candidate when post-activation retirement fails", async () => {
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
-            SATORI_RUNTIME_PROFILE: "connected",
+            SATORI_RUNTIME_PROFILE: "offline",
             VECTOR_STORE_PROVIDER: "LanceDB",
-            EMBEDDING_PROVIDER: "VoyageAI",
+            EMBEDDING_PROVIDER: "Potion",
+            SATORI_RERANKER_PROVIDER: "none",
         });
         const originalLauncher = readFile(launcherPath(homeDir));
         let sweeps = 0;
         await assert.rejects(executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
             homeDir,
             env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+            potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
                 "dist/target-runtime.mjs", UPGRADE_TARGET.mcpPackageSpecifier,
                 UPGRADE_TARGET.mcpVersion, UPGRADE_TARGET.coreVersion,
             ) as never,
             preflightRunner: async () => ({ runtimeEnvironment: Object.freeze({
-                SATORI_RUNTIME_PROFILE: "connected", VECTOR_STORE_PROVIDER: "LanceDB",
+                SATORI_RUNTIME_PROFILE: "offline", VECTOR_STORE_PROVIDER: "LanceDB", EMBEDDING_PROVIDER: "Potion", SATORI_RERANKER_PROVIDER: "none",
             }) }),
             preflightDependencies: { probeCandidateRuntime: async () => {} },
             terminateRunner: async () => {
@@ -4646,7 +4669,7 @@ test("cursor, vscode, windsurf, and pi auto-detect, configure, inspect, and unin
         const installed = await executeInstallCommand({
             kind: "install",
             client: "all",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         assert.equal(installed.results.some((r) => r.client === "cursor" && r.status === "updated"), true);
@@ -4698,7 +4721,7 @@ test("pi honors PI_CODING_AGENT_DIR across auto-detect, install, inspection, and
         const installed = await executeInstallCommand({
             kind: "install",
             client: "auto",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, { ...installOptions(homeDir), env: { ...env, VOYAGEAI_API_KEY: "test-voyage-key" } });
         assert.deepEqual(installed.results.map((r) => [r.client, r.configPath, r.status]), [
@@ -4742,7 +4765,7 @@ test("vscode install, inspection, and uninstall support JSONC comments and trail
         const dryRun = await executeInstallCommand({
             kind: "install",
             client: "vscode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: true,
         }, installOptions(homeDir));
         const configPath = dryRun.results.find((r) => r.client === "vscode")!.configPath;
@@ -4752,7 +4775,7 @@ test("vscode install, inspection, and uninstall support JSONC comments and trail
         const installed = await executeInstallCommand({
             kind: "install",
             client: "vscode",
-            runtime: "voyage",
+            runtime: "offline", reranker: "none",
             dryRun: false,
         }, installOptions(homeDir));
         assert.equal(installed.results[0]?.status, "updated");

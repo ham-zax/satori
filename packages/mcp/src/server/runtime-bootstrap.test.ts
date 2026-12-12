@@ -53,7 +53,7 @@ test('retired reranker application mode fails clearly before MCP configuration i
     }
 });
 
-test('implicit MILVUS_ADDRESS provider selection fails with the single fix', () => {
+test('MILVUS_ADDRESS and retired providers fail with actionable local guidance', () => {
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
@@ -68,16 +68,16 @@ test('implicit MILVUS_ADDRESS provider selection fails with the single fix', () 
         Object.assign(process.env, {
             VECTOR_STORE_PROVIDER: 'LanceDB',
             LANCEDB_PATH: '/tmp/satori-removed-env',
-            EMBEDDING_MODEL: 'voyage-code-3',
         });
-        assert.equal(createMcpConfig().encoderModel, 'voyage-code-3');
+        assert.equal(createMcpConfig().encoderProvider, 'Potion');
 
         delete process.env.VECTOR_STORE_PROVIDER;
         process.env.MILVUS_ADDRESS = 'localhost:19530';
-        assert.throws(createMcpConfig, /MILVUS_ADDRESS no longer selects Milvus; set VECTOR_STORE_PROVIDER=Milvus/);
+        assert.throws(createMcpConfig, /MILVUS_ADDRESS is no longer supported/);
 
+        delete process.env.MILVUS_ADDRESS;
         process.env.VECTOR_STORE_PROVIDER = 'Milvus';
-        assert.equal(createMcpConfig().vectorStoreProvider, 'Milvus');
+        assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
     } finally {
         for (const key of keys) {
             const value = previous[key];
@@ -92,18 +92,18 @@ function config(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig {
         name: 'test',
         version: '1.0.0',
         stateRoot: path.join(os.tmpdir(), 'satori-test-state-root'),
-        executionProfile: 'connected',
-        networkPolicy: { kind: 'remote-allowed' },
-        encoderProvider: 'VoyageAI',
-        encoderModel: 'voyage-code-3',
-        encoderOutputDimension: 1024,
+        executionProfile: 'offline',
+        networkPolicy: { kind: 'local-only' },
+        encoderProvider: 'Potion',
+        encoderModel: POTION_MODEL_ID,
+        encoderOutputDimension: POTION_DIMENSION,
         vectorStoreProvider: 'LanceDB',
         lanceDbPath: '/tmp/satori-lancedb',
         ...overrides,
     };
 }
 
-test('connected cloud bootstrap resolves without local model I/O', async () => {
+test('offline Potion bootstrap resolves without local model I/O', async () => {
     const resolved = await resolveMcpRuntimeBootstrap(config());
 
     assert.equal(resolved.runtimeFingerprint.embeddingArtifactDigest, null);

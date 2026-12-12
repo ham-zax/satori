@@ -53,8 +53,6 @@ import {
     assertDefaultLateOnProfile,
     assertOfflinePotionSelection,
     configuredLateOnModelPath,
-    resolveConnectedReranker,
-    resolveConnectedVectorStoreForInstallOrThrow,
     resolveOfflineReranker,
     resolveRerankerModel,
     resolveVerifiedLateOnModel,
@@ -156,52 +154,50 @@ export async function executeInstallCommand(
             }
         }
         if (command.kind === "install") {
-            if (command.runtime === "offline" && command.vectorStore !== undefined && command.vectorStore !== "LanceDB") {
-                throw new CliError("E_USAGE", "Offline install requires --vector-store lancedb.", 2);
+            if (command.vectorStore !== undefined && command.vectorStore !== "LanceDB") {
+                throw new CliError("E_USAGE", "Satori only supports --vector-store lancedb.", 2);
             }
             if (!command.dryRun) {
                 releaseRuntimeMutationLock = acquireManagedRuntimeMutationLock({ homeDir });
             }
             const managedRuntimeEnvironment = readManagedRuntimeEnvironment(homeDir);
             const envWithStoredSecrets = withVoyageApiKeyFallback(homeDir, env);
-            const vectorStore = command.runtime === "voyage"
-                ? resolveConnectedVectorStoreForInstallOrThrow(command, homeDir, env, managedRuntimeEnvironment)
-                : "LanceDB";
+            const vectorStore = "LanceDB" as const;
             const effectiveEnv = runtimeEnvironmentWithManagedFallbacks(managedRuntimeEnvironment, envWithStoredSecrets);
-            if (command.runtime === "offline") {
-                assertOfflinePotionSelection(managedRuntimeEnvironment, env);
-            }
-            const reranker = command.runtime === "offline"
-                ? resolveOfflineReranker(
-                    command,
-                    managedRuntimeEnvironment,
-                    envWithStoredSecrets,
-                    options.platform,
-                    options.architecture,
-                )
-                : resolveConnectedReranker(command, managedRuntimeEnvironment, envWithStoredSecrets);
+            assertOfflinePotionSelection(managedRuntimeEnvironment, env);
+            const reranker = resolveOfflineReranker(
+                command,
+                managedRuntimeEnvironment,
+                envWithStoredSecrets,
+                options.platform,
+                options.architecture,
+            );
             const rerankerModel = resolveRerankerModel(
                 reranker,
                 command.rerankerModel,
                 managedRuntimeEnvironment,
                 env,
             );
-            const explicitRerankerSelection = command.runtime === "offline" && command.reranker !== undefined;
-            if (reranker) assertDefaultLateOnProfile(reranker, env, explicitRerankerSelection);
-            const requestedLateOnModelPath = command.runtime === "offline" && reranker === "lateon"
+            const explicitRerankerSelection = command.reranker !== undefined;
+            assertDefaultLateOnProfile(reranker, env, explicitRerankerSelection);
+            const requestedLateOnModelPath = reranker === "lateon"
                 ? options.lateOnModelPath
                     ?? configuredLateOnModelPath(reranker, managedRuntimeEnvironment, env)
                 : undefined;
             if (requestedLateOnModelPath && !path.isAbsolute(requestedLateOnModelPath)) {
                 throw new CliError("E_USAGE", "LateOn model path must be absolute.", 2);
             }
-            if (command.runtime === "offline") {
-                assertSupportedPotionPlatform({
-                    platform: options.platform,
-                    architecture: options.architecture,
-                    libc: options.libc,
-                });
-            }
+            assertSupportedPotionPlatform({
+                platform: options.platform,
+                architecture: options.architecture,
+                libc: options.libc,
+            });
+            const closure = {
+                vectorStore,
+                platform: options.platform,
+                architecture: options.architecture,
+                libc: options.libc,
+            };
             const packageSpecifier = options.packageSpecifier ?? resolveDefaultPackageSpecifier();
             let potionAssetsRoot = options.potionAssetsRoot
                 ?? resolvePotionAssetsRoot(resolveRuntimePackageRoot(homeDir, packageSpecifier), {
@@ -216,13 +212,7 @@ export async function executeInstallCommand(
                     homeDir,
                     packageSpecifier,
                     undefined,
-                    {
-                        vectorStore,
-                        lateOn: reranker === "lateon",
-                        platform: options.platform,
-                        architecture: options.architecture,
-                        libc: options.libc,
-                    },
+                    closure,
                 )?.command;
                 if (reranker === "lateon" && !lateOnModelPath) {
                     lateOnModelPath = resolveDefaultLateOnModelDirectory(homeDir);
@@ -256,13 +246,7 @@ export async function executeInstallCommand(
                         packageSpecifier,
                         options.execFileSyncImpl ?? execFileSync,
                         undefined,
-                        {
-                            vectorStore,
-                            lateOn: reranker === "lateon",
-                            platform: options.platform,
-                            architecture: options.architecture,
-                            libc: options.libc,
-                        },
+                        closure,
                         options.onRuntimeStep,
                     );
                     installedRuntimeCommand = managedRuntimeCandidate.command;
@@ -272,22 +256,20 @@ export async function executeInstallCommand(
                             architecture: options.architecture,
                         });
                 }
-                const potionModelPath = command.runtime === "offline"
-                    ? options.potionModelPath ?? await resolveVerifiedPotionModel(
-                        homeDir,
-                        potionAssetsRoot,
-                        options.fetchImpl,
-                        options.modelProgress,
-                        options.installRetryCommand,
-                        env,
-                        options.modelRetryDelaysMs,
-                        {
-                            platform: options.platform,
-                            architecture: options.architecture,
-                            libc: options.libc,
-                        },
-                    )
-                    : undefined;
+                const potionModelPath = options.potionModelPath ?? await resolveVerifiedPotionModel(
+                    homeDir,
+                    potionAssetsRoot,
+                    options.fetchImpl,
+                    options.modelProgress,
+                    options.installRetryCommand,
+                    env,
+                    options.modelRetryDelaysMs,
+                    {
+                        platform: options.platform,
+                        architecture: options.architecture,
+                        libc: options.libc,
+                    },
+                );
                 if (reranker === "lateon") {
                     const runtimePackageRoot = managedRuntimeCandidate?.packageRoot
                         ?? (installedRuntimeCommand.args.length === 1
@@ -355,6 +337,8 @@ export async function executeInstallCommand(
                                 inheritedEnvironment: effectiveEnv,
                                 homeDir,
                                 expectedVersion: managedRuntimeCandidate.identity.version,
+                                runtimeRoot: managedRuntimeCandidate.runtimeRoot,
+                                closure,
                             });
                         } catch (error) {
                             const message = error instanceof Error ? error.message : String(error);
@@ -370,16 +354,6 @@ export async function executeInstallCommand(
                     const message = error instanceof Error ? error.message : String(error);
                     throw new CliError("E_INSTALL_PREFLIGHT", `Runtime preflight failed: ${message}`, 1);
                 }
-            }
-            if (
-                command.runtime === "voyage"
-                && resolveConnectedVectorStoreForInstallOrThrow(command, homeDir, env) !== vectorStore
-            ) {
-                throw new CliError(
-                    "E_INSTALL_PLAN_STALE",
-                    "Connected vector-store selection changed while runtime preflight was running. Rerun install against the current configuration.",
-                    1,
-                );
             }
             const currentManagedRuntimeEnvironment = readManagedRuntimeEnvironment(homeDir);
             for (const key of [

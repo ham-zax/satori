@@ -171,7 +171,7 @@ test("packed LateOn native closure rejects a missing packed runtime", {
         const releaseSmoke = await releaseSmokeModule;
         assert.throws(
             () => releaseSmoke.assertPackedLateOnNativeRuntime(path.join(root, "missing-mcp")),
-            /Cannot find module|native closure/,
+            /Cannot find module|direct tokenizer/,
         );
     } finally {
         fs.rmSync(root, { recursive: true, force: true });

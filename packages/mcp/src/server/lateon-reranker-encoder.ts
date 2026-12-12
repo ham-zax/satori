@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { parentPort, type Transferable } from "node:worker_threads";
 import path from "node:path";
 import type * as onnxRuntime from "onnxruntime-node";
@@ -35,12 +36,14 @@ type QueryProjection = Readonly<{
     dimensions: number;
 }>;
 
+export type LateOnTokenizer = (
+    text: string,
+    options: { truncation: boolean; max_length: number },
+) => TokenizedInput;
+
 type RuntimeState = Readonly<{
     profile: LateOnRuntimeProfile;
-    tokenizer: (
-        text: string,
-        options: { truncation: boolean; max_length: number },
-    ) => TokenizedInput;
+    tokenizer: LateOnTokenizer;
     session: onnxRuntime.InferenceSession;
     // The tensor constructor travels with the runtime, so the native ONNX
     // Runtime module is only loaded once an encoder actually initializes.
@@ -232,23 +235,67 @@ async function encodeText(
     return { vectors, dimensions, tokenCount: sequenceLength };
 }
 
+/**
+ * Builds the production LateOn tokenizer directly from `@huggingface/tokenizers`
+ * and the verified local model directory, enforcing the smaller of the caller's
+ * requested `max_length` and `tokenizer_config.json`'s `model_max_length` (2047).
+ */
+export async function createLateOnTokenizer(
+    modelDirectory: string,
+): Promise<LateOnTokenizer> {
+    const tokenizersModule = await import("@huggingface/tokenizers");
+    const tokenizerJson = JSON.parse(
+        fs.readFileSync(path.join(modelDirectory, "tokenizer.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const tokenizerConfig = JSON.parse(
+        fs.readFileSync(path.join(modelDirectory, "tokenizer_config.json"), "utf8"),
+    ) as Record<string, unknown>;
+    const modelMaxLength = tokenizerConfig.model_max_length;
+    if (
+        typeof modelMaxLength !== "number"
+        || !Number.isSafeInteger(modelMaxLength)
+        || modelMaxLength <= 0
+    ) {
+        throw new Error(
+            "LateOn tokenizer_config.json must declare a positive integer model_max_length.",
+        );
+    }
+    const rawTokenizer = new tokenizersModule.Tokenizer(tokenizerJson, tokenizerConfig);
+    return (text, options) => {
+        const effectiveLimit = options.truncation
+            ? Math.min(options.max_length, modelMaxLength)
+            : Number.POSITIVE_INFINITY;
+        const { ids, attention_mask } = rawTokenizer.encode(text);
+        if (ids.length !== attention_mask.length) {
+            throw new Error(
+                "LateOn tokenizer returned mismatched input_ids and attention_mask lengths.",
+            );
+        }
+        const sequenceLength = Math.min(ids.length, effectiveLimit);
+        const inputIds = new BigInt64Array(sequenceLength);
+        const attentionMask = new BigInt64Array(sequenceLength);
+        for (let index = 0; index < sequenceLength; index++) {
+            inputIds[index] = BigInt(ids[index]);
+            attentionMask[index] = BigInt(attention_mask[index]);
+        }
+        return {
+            input_ids: { data: inputIds, dims: [1, sequenceLength] },
+            attention_mask: { data: attentionMask, dims: [1, sequenceLength] },
+        };
+    };
+}
+
 async function initialize(
     request: Extract<LateOnEncoderRequest, { type: "initialize" }>,
 ): Promise<void> {
     if (runtime) throw new Error("LateOn encoder is already initialized.");
-    // Transformers.js and ONNX Runtime are ~240 MB of native libraries. Loading
-    // them here rather than at module scope keeps the pure projection helpers
+    // ONNX Runtime is a large native library. Loading it and the tokenizer
+    // here rather than at module scope keeps the pure projection helpers
     // importable by unit tests without paying that cost.
-    const [transformersModule, onnxRuntimeModule] = await Promise.all([
-        import("@huggingface/transformers"),
+    const [tokenizer, onnxRuntimeModule] = await Promise.all([
+        createLateOnTokenizer(request.modelDirectory),
         import("onnxruntime-node"),
     ]);
-    transformersModule.env.allowRemoteModels = false;
-    transformersModule.env.allowLocalModels = true;
-    // An absolute directory is loaded as a local path; Transformers.js v4 rejects
-    // revision-pinned basenames (`name@sha`) as model ids.
-    const tokenizer = await transformersModule.AutoTokenizer.from_pretrained(request.modelDirectory);
-    (tokenizer as unknown as { truncation_side: "right" }).truncation_side = "right";
     const session = await onnxRuntimeModule.InferenceSession.create(
         path.join(request.modelDirectory, request.profile.inference.modelPath),
         {
@@ -261,7 +308,7 @@ async function initialize(
     );
     runtime = {
         profile: request.profile,
-        tokenizer: tokenizer as unknown as RuntimeState["tokenizer"],
+        tokenizer,
         session,
         Tensor: onnxRuntimeModule.Tensor,
         skippedTokens: new Set(request.profile.inference.documentSkipTokenIds),

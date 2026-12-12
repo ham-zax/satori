@@ -449,7 +449,7 @@ test('dry-run and apply match on orphan + existing repo budget eviction and hard
     assert.equal(dry.after.vectorCollectionCount, applied.after.vectorCollectionCount);
 });
 
-test('custom LANCEDB_PATH is accounted and swept while Milvus and unowned DBs are untouched', (t) => {
+test('custom LANCEDB_PATH is accounted and swept while disabled and unowned DBs are untouched', (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-storage-vectordb-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const stateRoot = path.join(tmp, 'state');
@@ -476,17 +476,17 @@ test('custom LANCEDB_PATH is accounted and swept while Milvus and unowned DBs ar
 
     const leasePort = leasePortForStateRoot(stateRoot);
     const nowMs = Date.parse('2026-11-20T00:00:00.000Z');
-    // Milvus mode must never sweep LanceDB.
-    const milvusRes = runPublicationStorageMaintenance({
+    // Disabled vectorDbPath must never sweep LanceDB.
+    const disabledRes = runPublicationStorageMaintenance({
         stateRoot,
         soleOwner: true,
-        vectorStoreProvider: 'Milvus',
-        vectorDbPath: customLance,
+        vectorStoreProvider: 'LanceDB',
+        vectorDbPath: null,
         dryRun: true,
         nowMs,
         ...leasePort,
     });
-    assert.equal(milvusRes.before.vectorCollectionCount, 0);
+    assert.equal(disabledRes.before.vectorCollectionCount, 0);
     assert.equal(fs.existsSync(stray), true);
 
     // Unowned external DB containing non-Satori entries must not be swept or budgeted.

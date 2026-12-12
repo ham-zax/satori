@@ -86,46 +86,6 @@ export function validateVectorFilter(value: unknown): VectorFilter {
     return validateVectorFilterNode(value, 1, { nodes: 0 });
 }
 
-export function escapeMilvusStringLiteral(value: string): string {
-    return JSON.stringify(value)
-        .slice(1, -1)
-        .replace(/[\u007f-\u009f]/g, (character) => (
-            `\\u${character.charCodeAt(0).toString(16).padStart(4, '0')}`
-        ))
-        .replace(/\u2028/g, '\\u2028')
-        .replace(/\u2029/g, '\\u2029');
-}
-
-export function buildMilvusIdInFilter(ids: readonly string[]): string {
-    if (ids.length === 0 || !ids.every((id) => typeof id === 'string' && id.length > 0)) {
-        throw new Error('Milvus ID filter requires at least one non-empty string ID.');
-    }
-    return `id in [${ids.map((id) => `"${escapeMilvusStringLiteral(id)}"`).join(', ')}]`;
-}
-
-function serializeMilvusFilterValue(value: VectorFilterValue): string {
-    return `"${escapeMilvusStringLiteral(value)}"`;
-}
-
-function serializeValidatedMilvusFilter(filter: VectorFilter): string {
-    switch (filter.kind) {
-        case 'comparison':
-            return `${filter.field} ${filter.operator === 'eq' ? '==' : '!='} ${serializeMilvusFilterValue(filter.value)}`;
-        case 'in':
-            return `${filter.field} in [${filter.values.map(serializeMilvusFilterValue).join(', ')}]`;
-        case 'and': {
-            const operands = filter.operands.map(serializeValidatedMilvusFilter);
-            return operands.length === 1
-                ? operands[0]
-                : operands.map((operand) => `(${operand})`).join(' and ');
-        }
-    }
-}
-
-export function serializeMilvusFilter(filter?: VectorFilter): string {
-    return filter ? serializeValidatedMilvusFilter(validateVectorFilter(filter)) : '';
-}
-
 /** Escape one DataFusion SQL string literal without accepting caller SQL. */
 export function escapeLanceDbStringLiteral(value: string): string {
     return value.replace(/'/g, "''");

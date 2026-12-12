@@ -6,7 +6,6 @@ import os from "node:os";
 import path from "node:path";
 import {
     DEFAULT_AUTO_INDEX_MAX_FILES_FUSE,
-    DEFAULT_CONNECTED_TOOL_DEMAND_MAX_BYTES,
     DEFAULT_OFFLINE_SESSION_OPEN_MAX_BYTES,
     DEFAULT_OFFLINE_TOOL_DEMAND_MAX_BYTES,
     evaluateAutoIndexPolicy,
@@ -47,28 +46,6 @@ test("evaluateAutoIndexPolicy gates by eligible bytes + 50k-file fuse so many ti
         }).allow,
         true,
     );
-    assert.equal(
-        evaluateAutoIndexPolicy({
-            rootPath: manyTinyFilesProbe.rootPath,
-            executionProfile: "connected",
-            autoIndexWorkspace: true,
-            trigger: "session_open",
-            scaleProbe: manyTinyFilesProbe,
-        }).allow,
-        false,
-        "Connected/paid APIs never auto-index on idle session open",
-    );
-    assert.equal(
-        evaluateAutoIndexPolicy({
-            rootPath: manyTinyFilesProbe.rootPath,
-            executionProfile: "connected",
-            autoIndexWorkspace: true,
-            trigger: "tool_demand",
-            scaleProbe: manyTinyFilesProbe,
-        }).allow,
-        true,
-        "Small-byte repo (~6.25 MB <= 8 MB) auto-indexes seamlessly on first Voyage tool call",
-    );
 
     const heavyOpen = evaluateAutoIndexPolicy({
         rootPath: heavyFixturesProbe.rootPath,
@@ -90,19 +67,6 @@ test("evaluateAutoIndexPolicy gates by eligible bytes + 50k-file fuse so many ti
         }).allow,
         true,
     );
-
-    const heavyConnected = evaluateAutoIndexPolicy({
-        rootPath: heavyFixturesProbe.rootPath,
-        executionProfile: "connected",
-        autoIndexWorkspace: true,
-        trigger: "tool_demand",
-        scaleProbe: heavyFixturesProbe,
-    });
-    assert.equal(heavyConnected.allow, false);
-    if (!heavyConnected.allow) {
-        assert.equal(heavyConnected.reason, "paid_runtime_budget_exceeded");
-        assert.ok(heavyConnected.byteLimit === DEFAULT_CONNECTED_TOOL_DEMAND_MAX_BYTES);
-    }
 
     const massiveDecision = evaluateAutoIndexPolicy({
         rootPath: massiveBytesProbe.rootPath,
@@ -149,22 +113,27 @@ test("probeRepositoryScale measures untracked and modified working-tree files an
     assert.equal(initial.eligibleFiles, 1); // a.ts only (.satoriignore is not a supported source/config extension)
     assert.equal(initial.eligibleBytes, Buffer.byteLength("export const a = 1;\n"));
 
-    // Add 10 untracked 1 MiB .ts files -> connected 8 MiB budget must immediately reject without git add.
+    // Add 10 untracked 1 MiB .ts files -> explicit 8 MiB demand budget must immediately reject without git add.
     const oneMiBChunk = "export const payload = '" + "a".repeat(1024 * 1024 - 32) + "';\n";
     for (let i = 0; i < 10; i += 1) {
         fs.writeFileSync(path.join(dir, `untracked-${i}.ts`), oneMiBChunk);
     }
+    const demandCapEnv = {
+        SATORI_AUTO_INDEX_SESSION_MAX_BYTES: String(4 * 1024 * 1024),
+        SATORI_AUTO_INDEX_DEMAND_MAX_BYTES: String(8 * 1024 * 1024),
+    };
     const withUntracked = evaluateAutoIndexPolicy({
         rootPath: dir,
-        executionProfile: "connected",
+        executionProfile: "offline",
         autoIndexWorkspace: true,
         trigger: "tool_demand",
+        env: demandCapEnv,
     });
     assert.equal(withUntracked.allow, false);
     if (!withUntracked.allow) {
-        assert.equal(withUntracked.reason, "paid_runtime_budget_exceeded");
+        assert.equal(withUntracked.reason, "repository_too_large");
         assert.equal(withUntracked.scale.status, "budget_exceeded");
-        assert.ok(withUntracked.scale.eligibleBytes > DEFAULT_CONNECTED_TOOL_DEMAND_MAX_BYTES);
+        assert.ok(withUntracked.scale.eligibleBytes > 8 * 1024 * 1024);
     }
 
     // Remove untracked files, then expand the already-tracked file in place to > 8 MiB.
@@ -177,13 +146,14 @@ test("probeRepositoryScale measures untracked and modified working-tree files an
     fs.writeFileSync(path.join(dir, "b.py"), "# " + "c".repeat(Math.floor(4.5 * 1024 * 1024)) + "\n");
     const withExpandedTracked = evaluateAutoIndexPolicy({
         rootPath: dir,
-        executionProfile: "connected",
+        executionProfile: "offline",
         autoIndexWorkspace: true,
         trigger: "tool_demand",
+        env: demandCapEnv,
     });
     assert.equal(withExpandedTracked.allow, false);
     if (!withExpandedTracked.allow) {
-        assert.equal(withExpandedTracked.reason, "paid_runtime_budget_exceeded");
+        assert.equal(withExpandedTracked.reason, "repository_too_large");
     }
 
     // satori.toml minimal profile excludes .json while keeping .ts/.py/.toml.
@@ -210,7 +180,7 @@ test("evaluateAutoIndexPolicy never fails open when measurement is incomplete or
     };
     const simulatedDecision = evaluateAutoIndexPolicy({
         rootPath: "/repo/test",
-        executionProfile: "connected",
+        executionProfile: "offline",
         autoIndexWorkspace: true,
         trigger: "tool_demand",
         scaleProbe: simulatedIncomplete,

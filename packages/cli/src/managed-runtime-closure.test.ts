@@ -9,9 +9,11 @@ import { CliError } from "./errors.js";
 import {
     managedRuntimeClosureMatches,
     resolveLanceDbNativePackage,
-    resolveLateOnNativePackages,
+    resolveManagedRuntimeDependencyClosure,
+    resolveManagedRuntimeInstallTargets,
     resolveOxcParserNativePackage,
     resolveTypeScriptNativePackage,
+    verifyManagedRuntimeDependencyClosure,
     writeManagedRuntimeClosureManifest,
 } from "./managed-runtime-closure.js";
 
@@ -131,69 +133,6 @@ test("mapped Oxc native packages match the upstream optional dependency metadata
     }
 });
 
-test("resolves the exact host-native Sharp closure required by LateOn", () => {
-    assert.deepEqual(
-        resolveLateOnNativePackages({
-            vectorStore: "LanceDB",
-            lateOn: true,
-            platform: "linux",
-            architecture: "x64",
-            libc: "gnu",
-        }),
-        [
-            "@img/sharp-linux-x64@0.35.5",
-            "@img/sharp-libvips-linux-x64@1.3.4",
-        ],
-    );
-    assert.deepEqual(resolveLateOnNativePackages({
-        vectorStore: "LanceDB",
-        lateOn: false,
-        platform: "linux",
-        architecture: "x64",
-        libc: "gnu",
-    }), []);
-});
-
-test("resolves the exact Linux arm64 GNU Sharp closure required by LateOn", () => {
-    assert.deepEqual(
-        resolveLateOnNativePackages({
-            vectorStore: "LanceDB",
-            lateOn: true,
-            platform: "linux",
-            architecture: "arm64",
-            libc: "gnu",
-        }),
-        [
-            "@img/sharp-linux-arm64@0.35.5",
-            "@img/sharp-libvips-linux-arm64@1.3.4",
-        ],
-    );
-    assert.deepEqual(resolveLateOnNativePackages({
-        vectorStore: "LanceDB",
-        lateOn: false,
-        platform: "linux",
-        architecture: "arm64",
-        libc: "gnu",
-    }), []);
-});
-
-test("rejects a Linux arm64 musl host without a published LateOn Sharp closure", () => {
-    assert.throws(
-        () => resolveLateOnNativePackages({
-            vectorStore: "LanceDB",
-            lateOn: true,
-            platform: "linux",
-            architecture: "arm64",
-            libc: "musl",
-        }),
-        (error: unknown) => (
-            error instanceof CliError
-            && error.token === "E_USAGE"
-            && /unsupported on linux\/arm64\/musl/.test(error.message)
-        ),
-    );
-});
-
 test("rejects a platform without a published oxc-parser native binding", () => {
     assert.throws(
         () => resolveOxcParserNativePackage({
@@ -274,7 +213,7 @@ test("rejects a host without a managed TypeScript compiler target", () => {
     );
 });
 
-test("runtime closure manifest distinguishes slim LanceDB and Milvus installs", () => {
+test("runtime closure manifest pins formatVersion 5, rejects Milvus and stale manifests, and drives install targets", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-"));
     try {
         const lanceDbClosure = {
@@ -284,43 +223,77 @@ test("runtime closure manifest distinguishes slim LanceDB and Milvus installs", 
             libc: "gnu" as const,
         };
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, lanceDbClosure), false);
+        assert.throws(
+            () => resolveManagedRuntimeDependencyClosure({
+                ...lanceDbClosure,
+                vectorStore: "Milvus" as unknown as "LanceDB",
+            }),
+            /Unsupported managed runtime vector store/,
+        );
+
+        const resolved = resolveManagedRuntimeDependencyClosure(lanceDbClosure);
+        assert.deepEqual(
+            resolveManagedRuntimeInstallTargets("@satori-code/mcp@0.18.0", lanceDbClosure),
+            ["@satori-code/mcp@0.18.0", ...resolved.nativeInstallTargets],
+        );
 
         writeManagedRuntimeClosureManifest(runtimeRoot, lanceDbClosure);
-
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, lanceDbClosure), true);
-        assert.equal(managedRuntimeClosureMatches(runtimeRoot, {
-            ...lanceDbClosure,
-            vectorStore: "Milvus",
-        }), false);
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }
 });
 
-test("closure identity pins the oxc-parser native binding", () => {
+test("closure identity pins the oxc-parser native binding and verifies candidate dependencies", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-oxc-"));
     try {
         const closure = {
             vectorStore: "LanceDB" as const,
-            lateOn: true,
             platform: "linux" as const,
             architecture: "x64",
             libc: "gnu" as const,
         };
         writeManagedRuntimeClosureManifest(runtimeRoot, closure);
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
-        assert.equal(manifest.formatVersion, 4);
+        assert.equal(manifest.formatVersion, 5);
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-x64-gnu@${oxcParserVersion}`);
         assert.equal(manifest.typeScriptNativePackage, `@typescript/typescript-linux-x64@${typeScriptVersion}`);
-        assert.deepEqual(manifest.lateOnNativePackages, [
-            "@img/sharp-linux-x64@0.35.5",
-            "@img/sharp-libvips-linux-x64@1.3.4",
-        ]);
+        assert.equal(manifest.tokenizersPackage, "@huggingface/tokenizers@0.2.0");
+        assert.equal(manifest.onnxruntimeNodePackage, "onnxruntime-node@1.30.0");
+        assert.equal("lateOnNativePackages" in manifest, false);
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, closure), true);
+
+        // Preflight dependency verification rejects incomplete, version-mismatched, and retired-SDK candidates.
+        const mcpEntry = path.join(runtimeRoot, "node_modules", "@satori-code", "mcp", "dist", "index.js");
+        fs.mkdirSync(path.dirname(mcpEntry), { recursive: true });
+        fs.writeFileSync(mcpEntry, "");
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /missing required dependency/,
+        );
+
+        const resolved = resolveManagedRuntimeDependencyClosure(closure);
+        for (const dep of resolved.expectedDependencies) {
+            const pkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(pkgPath), { recursive: true });
+            fs.writeFileSync(pkgPath, JSON.stringify({ name: dep.name, version: dep.version }));
+            fs.writeFileSync(path.join(path.dirname(pkgPath), "index.js"), "");
+        }
+        assert.doesNotThrow(() => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure));
+
+        // Retired SDK presence fails preflight.
+        const retiredPkg = path.join(runtimeRoot, "node_modules", "openai", "package.json");
+        fs.mkdirSync(path.dirname(retiredPkg), { recursive: true });
+        fs.writeFileSync(retiredPkg, JSON.stringify({ name: "openai", version: "7.0.0" }));
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /must not include retired dependency 'openai'/,
+        );
+        fs.rmSync(path.join(runtimeRoot, "node_modules", "openai"), { recursive: true, force: true });
 
         fs.writeFileSync(
             path.join(runtimeRoot, ".satori-runtime-closure.json"),
-            JSON.stringify({ ...manifest, formatVersion: 2 }),
+            JSON.stringify({ ...manifest, formatVersion: 4 }),
         );
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, closure), false);
 
@@ -334,12 +307,11 @@ test("closure identity pins the oxc-parser native binding", () => {
     }
 });
 
-test("closure identity pins the Linux arm64 GNU Sharp closure for LateOn", () => {
+test("closure identity pins Linux arm64 GNU native packages without Sharp", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-arm64-"));
     try {
         const closure = {
             vectorStore: "LanceDB" as const,
-            lateOn: true,
             platform: "linux" as const,
             architecture: "arm64",
             libc: "gnu" as const,
@@ -348,10 +320,9 @@ test("closure identity pins the Linux arm64 GNU Sharp closure for LateOn", () =>
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-arm64-gnu@${oxcParserVersion}`);
         assert.equal(manifest.typeScriptNativePackage, `@typescript/typescript-linux-arm64@${typeScriptVersion}`);
-        assert.deepEqual(manifest.lateOnNativePackages, [
-            "@img/sharp-linux-arm64@0.35.5",
-            "@img/sharp-libvips-linux-arm64@1.3.4",
-        ]);
+        assert.equal(manifest.tokenizersPackage, "@huggingface/tokenizers@0.2.0");
+        assert.equal(manifest.onnxruntimeNodePackage, "onnxruntime-node@1.30.0");
+        assert.equal("lateOnNativePackages" in manifest, false);
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, closure), true);
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, {
             ...closure,

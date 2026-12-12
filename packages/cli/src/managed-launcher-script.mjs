@@ -177,7 +177,7 @@ export function buildLauncherScript(options) {
     "}",
     'process.once("exit", releaseManagedRuntimeLease);',
     "",
-    'if (effectiveEnv.SATORI_RUNTIME_PROFILE !== "offline") {',
+    'if (effectiveEnv.SATORI_RUNTIME_PROFILE !== "offline" || effectiveEnv.SATORI_SHARED_RUNTIME_DISABLE === "1") {',
     "  startDirectRuntime();",
     "} else {",
     "if (!identityModule) {",

@@ -3,7 +3,42 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { createMcpConfig, logConfigurationSummary, type ContextMcpConfig } from "./config.js";
+import { POTION_DIMENSION, POTION_MODEL_ID } from "@satori-code/core";
+import { createMcpConfig, logConfigurationSummary } from "./config.js";
+
+function withEnv(vars: Record<string, string | undefined>, fn: () => void): void {
+    const keys = [
+        "SATORI_STATE_ROOT",
+        "SATORI_RUNTIME_PROFILE",
+        "EMBEDDING_PROVIDER",
+        "EMBEDDING_MODEL",
+        "EMBEDDING_OUTPUT_DIMENSION",
+        "VECTOR_STORE_PROVIDER",
+        "LANCEDB_PATH",
+        "MILVUS_ADDRESS",
+        "SATORI_RERANKER_PROVIDER",
+        "SATORI_LATEON_MODEL_PATH",
+        "VOYAGEAI_API_KEY",
+        "VOYAGEAI_RERANKER_MODEL",
+        ...Object.keys(vars),
+    ];
+    const previous = new Map<string, string | undefined>();
+    for (const key of keys) {
+        previous.set(key, process.env[key]);
+        delete process.env[key];
+    }
+    for (const [key, value] of Object.entries(vars)) {
+        if (value !== undefined) process.env[key] = value;
+    }
+    try {
+        fn();
+    } finally {
+        for (const [key, value] of previous.entries()) {
+            if (value === undefined) delete process.env[key];
+            else process.env[key] = value;
+        }
+    }
+}
 
 test("configuration exports the state root from the home env file for readers and children", (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-config-env-"));
@@ -23,74 +58,65 @@ test("configuration exports the state root from the home env file for readers an
 
     assert.equal(config.stateRoot, configuredRoot);
     assert.equal(process.env.SATORI_STATE_ROOT, config.stateRoot);
+    assert.equal(config.executionProfile, "offline");
+    assert.equal(config.encoderProvider, "Potion");
+    assert.equal(config.encoderModel, POTION_MODEL_ID);
+    assert.equal(config.encoderOutputDimension, POTION_DIMENSION);
+    assert.equal(config.vectorStoreProvider, "LanceDB");
 });
 
-test("configuration summary redacts OpenAI endpoint credentials and query", (t) => {
-    const messages: string[] = [];
-    t.mock.method(console, "log", (message: string) => messages.push(message));
-    const config = {
-        encoderProvider: "OpenAI",
-        vectorStoreProvider: "LanceDB",
-        networkPolicy: { kind: "local-only" },
-        rerankerProvider: "none",
-    } as ContextMcpConfig;
-    for (const endpoint of [
-        "https://fixture-user:fixture-password@example.test/v1?token=fixture-token#fixture-fragment",
-        "https://example.test/v1",
-    ]) {
-        messages.length = 0;
-        logConfigurationSummary({ ...config, openaiEndpoint: endpoint });
-        // Keep assertion failures free of the unredacted URL.
-        assert.equal(messages.includes("[MCP]   OpenAI Base URL: https://example.test/v1"), true);
-        assert.equal(messages.some((message) => /fixture-(user|password|token|fragment)/.test(message)), false);
+test("VOYAGEAI_API_KEY alone never implicitly enables remote reranking", (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-config-voyage-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.mock.method(os, "homedir", () => home);
+
+    withEnv({ VOYAGEAI_API_KEY: "pa-ambient-only" }, () => {
+        const config = createMcpConfig();
+        assert.equal(config.encoderProvider, "Potion");
+        assert.equal(config.rerankerProvider, "none");
+    });
+
+    withEnv({ VOYAGEAI_API_KEY: "pa-explicit", SATORI_RERANKER_PROVIDER: "voyage" }, () => {
+        const config = createMcpConfig();
+        assert.equal(config.encoderProvider, "Potion");
+        assert.equal(config.rerankerProvider, "voyage");
+    });
+});
+
+test("retired connected providers and vector stores fail with actionable guidance", (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-config-retired-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.mock.method(os, "homedir", () => home);
+
+    for (const provider of ["OpenAI", "VoyageAI", "Gemini"]) {
+        withEnv({ EMBEDDING_PROVIDER: provider }, () => {
+            assert.throws(createMcpConfig, /is no longer supported; Satori uses local Potion embeddings/);
+        });
     }
+    withEnv({ VECTOR_STORE_PROVIDER: "Milvus" }, () => {
+        assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
+    });
+    withEnv({ MILVUS_ADDRESS: "localhost:19530" }, () => {
+        assert.throws(createMcpConfig, /MILVUS_ADDRESS is no longer supported/);
+    });
+    withEnv({ SATORI_RUNTIME_PROFILE: "connected" }, () => {
+        assert.throws(createMcpConfig, /SATORI_RUNTIME_PROFILE='connected' is no longer supported/);
+    });
 });
 
-test("configuration summary does not expose malformed OpenAI endpoints", (t) => {
+test("configuration summary logs local Potion and LanceDB fields without leaking secrets", (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-config-summary-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    t.mock.method(os, "homedir", () => home);
     const messages: string[] = [];
     t.mock.method(console, "log", (message: string) => messages.push(message));
-    logConfigurationSummary({
-        encoderProvider: "OpenAI",
-        vectorStoreProvider: "LanceDB",
-        networkPolicy: { kind: "local-only" },
-        rerankerProvider: "none",
-        openaiEndpoint: "malformed?token=fixture-token",
-    } as ContextMcpConfig);
-    assert.equal(messages.includes("[MCP]   OpenAI Base URL: [Invalid URL]"), true);
-    assert.equal(messages.some((message) => message.includes("fixture-token")), false);
-});
 
-test("configuration summary redacts Gemini endpoint credentials and query", (t) => {
-    const messages: string[] = [];
-    t.mock.method(console, "log", (message: string) => messages.push(message));
-    logConfigurationSummary({
-        encoderProvider: "Gemini",
-        vectorStoreProvider: "LanceDB",
-        networkPolicy: { kind: "local-only" },
-        rerankerProvider: "none",
-        geminiEndpoint: "https://fixture-user:fixture-password@example.test/v1?key=fixture-token#fixture-fragment",
-    } as ContextMcpConfig);
-    assert.equal(messages.includes("[MCP]   Gemini Base URL: https://example.test/v1"), true);
-    assert.equal(messages.some((message) => /fixture-(user|password|token|fragment)/.test(message)), false);
-});
-
-test("configuration summary redacts Milvus address credentials", (t) => {
-    const messages: string[] = [];
-    t.mock.method(console, "log", (message: string) => messages.push(message));
-    for (const [address, expected] of [
-        ["https://fixture-user:fixture-password@example.test:19530?token=fixture-token", "https://example.test:19530/"],
-        ["fixture-user:fixture-password@localhost:19530", "localhost:19530"],
-        ["localhost:19530", "localhost:19530"],
-    ]) {
-        messages.length = 0;
-        logConfigurationSummary({
-            encoderProvider: "Potion",
-            vectorStoreProvider: "Milvus",
-            networkPolicy: { kind: "local-only" },
-            rerankerProvider: "none",
-            milvusEndpoint: address,
-        } as ContextMcpConfig);
-        assert.equal(messages.includes(`[MCP]   Milvus Address: ${expected}`), true);
-        assert.equal(messages.some((message) => /fixture-(user|password|token)/.test(message)), false);
-    }
+    withEnv({ VOYAGEAI_API_KEY: "pa-super-secret", SATORI_RERANKER_PROVIDER: "voyage" }, () => {
+        const config = createMcpConfig();
+        logConfigurationSummary(config);
+        assert.equal(messages.includes("[MCP]   Embedding Provider: Potion"), true);
+        assert.equal(messages.includes("[MCP]   Vector Store: LanceDB"), true);
+        assert.equal(messages.includes("[MCP]   Reranker Provider: voyage"), true);
+        assert.equal(messages.some((line) => line.includes("pa-super-secret")), false);
+    });
 });

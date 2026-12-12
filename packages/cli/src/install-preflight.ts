@@ -13,7 +13,11 @@ import {
 import { connectCliMcpSession } from "./client.js";
 import { CliError } from "./errors.js";
 import { RERANKER_PROVIDERS } from "./reranker-providers.js";
-import { detectLinuxLibc } from "./managed-runtime-closure.js";
+import {
+    detectLinuxLibc,
+    verifyManagedRuntimeDependencyClosure,
+    type ManagedRuntimeClosure,
+} from "./managed-runtime-closure.js";
 import { assertSafeModelArtifactPath, resolveModelDirectory, type ModelSpec } from "./model-store.js";
 import {
     createCandidateStderrCollector,
@@ -89,6 +93,8 @@ export interface ManagedRuntimeCandidateProbeInput {
     inheritedEnvironment: NodeJS.ProcessEnv;
     homeDir: string;
     expectedVersion: string;
+    runtimeRoot?: string;
+    closure?: ManagedRuntimeClosure;
 }
 
 type ProbeVectorDatabase = VectorDatabase & { close(): Promise<void> };
@@ -368,6 +374,13 @@ export function formatCandidatePreflightFailure(input: {
 export async function probeManagedRuntimeCandidate(
     input: ManagedRuntimeCandidateProbeInput,
 ): Promise<void> {
+    if (input.runtimeRoot && input.closure) {
+        verifyManagedRuntimeDependencyClosure(
+            input.runtimeRoot,
+            input.runtimeCommand.args[0],
+            input.closure,
+        );
+    }
     const stderrCollector = createCandidateStderrCollector();
     const workspaceRoot = path.dirname(input.runtimeCommand.args[0]);
     let session: Awaited<ReturnType<typeof connectCliMcpSession>> | null = null;
@@ -573,20 +586,6 @@ export async function probeLanceDbRuntime(
     }
 }
 
-export function selectedConnectedVectorStore(input: InstallPreflightInput): InstallVectorStore {
-    if (input.vectorStore) {
-        return input.vectorStore;
-    }
-    const configured = input.env.VECTOR_STORE_PROVIDER?.trim();
-    if (configured !== undefined && configured !== "Milvus" && configured !== "LanceDB") {
-        throw new Error("VECTOR_STORE_PROVIDER must be Milvus or LanceDB.");
-    }
-    if (!configured && input.env.MILVUS_ADDRESS?.trim()) {
-        throw new Error("MILVUS_ADDRESS no longer selects Milvus; pass --vector-store milvus or set VECTOR_STORE_PROVIDER=Milvus.");
-    }
-    return configured || "LanceDB";
-}
-
 export function planInstallRuntimeEnvironment(
     input: InstallPreflightInput,
 ): Readonly<Record<string, string>> {
@@ -603,25 +602,6 @@ export function planInstallRuntimeEnvironment(
 function planProviderRuntimeEnvironment(
     input: InstallPreflightInput,
 ): Readonly<Record<string, string>> {
-    if (input.runtime === "voyage") {
-        if (input.reranker === "lateon") {
-            throw new Error("LateOn reranking is only supported by the offline runtime.");
-        }
-        const vectorStore = selectedConnectedVectorStore(input);
-        const rerankerEnvironment = plannedRerankerEnvironment(input);
-        return Object.freeze({
-            SATORI_RUNTIME_PROFILE: "connected",
-            VECTOR_STORE_PROVIDER: vectorStore,
-            ...(vectorStore === "LanceDB"
-                ? { LANCEDB_PATH: resolveLanceDbPath(input.homeDir, input.env) }
-                : {}),
-            EMBEDDING_PROVIDER: "VoyageAI",
-            EMBEDDING_MODEL: "voyage-code-3",
-            EMBEDDING_OUTPUT_DIMENSION: "1024",
-            ...rerankerEnvironment,
-        });
-    }
-
     if (input.lateOnModelPath && !path.isAbsolute(input.lateOnModelPath)) {
         throw new Error("LateOn model path must be absolute.");
     }
@@ -751,17 +731,6 @@ export async function runInstallPreflight(
     dependencies: InstallPreflightDependencies = {},
 ): Promise<InstallPreflightResult> {
     const proposedEnvironment = planInstallRuntimeEnvironment(input);
-
-    if (input.runtime === "voyage") {
-        if (selectedConnectedVectorStore(input) === "LanceDB") {
-            const databasePath = resolveLanceDbPath(input.homeDir, input.env);
-            await (dependencies.probeLanceDb ?? probeLanceDbRuntime)(databasePath);
-        }
-        await verifyVoyageReranker(input, dependencies);
-        return {
-            runtimeEnvironment: proposedEnvironment,
-        };
-    }
 
     const databasePath = resolveLanceDbPath(input.homeDir, input.env);
     await (dependencies.probeLanceDb ?? probeLanceDbRuntime)(databasePath);

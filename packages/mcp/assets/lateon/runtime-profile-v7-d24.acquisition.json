@@ -1,6 +1,6 @@
 {
   "schemaVersion": "satori_lateon_acquisition_v1",
-  "runtimeProfileSha256": "17d73c3f00939b79e0c9f54944dc62045a796a4a3ff0e8be5b5f930a4f12f894",
+  "runtimeProfileSha256": "bba402fe9ab271366fe1708aa877a42c5da10bcd73d1f7b4421cc5fe00b9a589",
   "artifacts": [
     {
       "path": "model.onnx",

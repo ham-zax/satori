@@ -44,19 +44,6 @@ export type ParsedCommand =
         client: InstallClient;
         dryRun: boolean;
         profile?: InstallProfile;
-        runtime: "voyage";
-        vectorStore?: InstallVectorStore;
-        reranker?: Exclude<InstallReranker, "lateon">;
-        rerankerModel?: string;
-        noVerify?: boolean;
-        skill?: boolean;
-        index?: boolean;
-    }
-    | {
-        kind: "install";
-        client: InstallClient;
-        dryRun: boolean;
-        profile?: InstallProfile;
         runtime: "offline";
         vectorStore?: "LanceDB";
         reranker?: InstallReranker;
@@ -82,8 +69,8 @@ export interface ResolveRawArgsOptions {
 
 export type InstallClient = "auto" | "all" | "claude" | "codex" | "opencode" | "agy" | "cursor" | "vscode" | "windsurf" | "pi";
 export type InstallProfile = "default" | "minimal" | "all-text";
-export type InstallRuntime = "voyage" | "offline";
-export type InstallVectorStore = "LanceDB" | "Milvus";
+export type InstallRuntime = "offline";
+export type InstallVectorStore = "LanceDB";
 export type RerankerOperation = "enable" | "disable" | "status" | "use";
 
 export interface CommandOptionSpec {
@@ -107,9 +94,9 @@ const INSTALL_CLIENT_VALUES = "auto|all|claude|codex|opencode|agy|cursor|vscode|
 export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOptionSpec[]>> = {
     install: [
         { flag: "--client", value: INSTALL_CLIENT_VALUES, description: "Clients to configure (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, Windsurf, Pi; agy is opt-in)" },
-        { flag: "--runtime", value: "offline|voyage", description: "Offline Potion + LanceDB (default) or VoyageAI embeddings" },
-        { flag: "--vector-store", value: "lancedb|milvus", description: "Vector store; milvus requires --runtime voyage" },
-        { flag: "--reranker", value: Object.keys(RERANKER_PROVIDERS).join("|"), description: "Select the reranker provider (LateOn is offline only)" },
+        { flag: "--runtime", value: "offline", description: "Local Potion embeddings + LanceDB vector store (default)" },
+        { flag: "--vector-store", value: "lancedb", description: "Local LanceDB vector store (default)" },
+        { flag: "--reranker", value: Object.keys(RERANKER_PROVIDERS).join("|"), description: "Select the reranker provider (lateon default, optional voyage HTTP, or none)" },
         { flag: "--reranker-model", value: "model", description: "Select a Voyage reranker model (requires --reranker voyage)" },
         { flag: "--no-verify", description: "Skip the Voyage reranker test call (requires --reranker voyage)" },
         { flag: "--profile", value: "default|minimal|all-text", description: "Repository index profile" },
@@ -398,8 +385,15 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         }
         if (kind === "install" && token === "--runtime") {
             const next = args[i + 1];
-            if (next !== "voyage" && next !== "offline") {
-                throw new CliError("E_USAGE", "--runtime must be one of: voyage, offline.", 2);
+            if (next === "voyage") {
+                throw new CliError(
+                    "E_USAGE",
+                    "--runtime voyage is no longer supported; Satori uses local Potion embeddings with LanceDB. Use --reranker voyage for optional Voyage reranking.",
+                    2,
+                );
+            }
+            if (next !== "offline") {
+                throw new CliError("E_USAGE", "--runtime must be offline.", 2);
             }
             runtime = next;
             i += 1;
@@ -407,10 +401,17 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         }
         if (kind === "install" && token === "--vector-store") {
             const next = args[i + 1]?.trim().toLowerCase();
-            if (next !== "lancedb" && next !== "milvus") {
-                throw new CliError("E_USAGE", "--vector-store must be one of: lancedb, milvus.", 2);
+            if (next === "milvus") {
+                throw new CliError(
+                    "E_USAGE",
+                    "--vector-store milvus is no longer supported; Satori uses local LanceDB.",
+                    2,
+                );
             }
-            vectorStore = next === "lancedb" ? "LanceDB" : "Milvus";
+            if (next !== "lancedb") {
+                throw new CliError("E_USAGE", "--vector-store must be lancedb.", 2);
+            }
+            vectorStore = "LanceDB";
             i += 1;
             continue;
         }
@@ -456,17 +457,11 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
     }
 
     if (kind === "install") {
-        if (runtime !== "offline" && reranker === "lateon") {
-            throw new CliError("E_USAGE", "--reranker lateon is only valid with --runtime offline.", 2);
-        }
         if (rerankerModel !== undefined && reranker !== "voyage") {
             throw new CliError("E_USAGE", "--reranker-model is only valid with --reranker voyage.", 2);
         }
         if (noVerify && reranker !== "voyage") {
             throw new CliError("E_USAGE", "--no-verify is only valid with --reranker voyage.", 2);
-        }
-        if (runtime === "offline" && vectorStore === "Milvus") {
-            throw new CliError("E_USAGE", "--runtime offline requires --vector-store lancedb.", 2);
         }
     }
 
@@ -476,29 +471,14 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         }
         return { kind, client, dryRun, purge };
     }
-    if (runtime === "offline") {
-        return {
-            kind,
-            client,
-            dryRun,
-            profile,
-            runtime,
-            vectorStore: vectorStore === "LanceDB" ? "LanceDB" : undefined,
-            ...(reranker ? { reranker } : {}),
-            ...(rerankerModel ? { rerankerModel } : {}),
-            ...(noVerify ? { noVerify: true } : {}),
-            ...(skill ? { skill: true } : {}),
-            ...(indexRepo !== undefined ? { index: indexRepo } : {}),
-        };
-    }
     return {
         kind,
         client,
         dryRun,
         profile,
         runtime,
-        vectorStore,
-        ...(reranker && reranker !== "lateon" ? { reranker } : {}),
+        vectorStore: vectorStore === "LanceDB" ? "LanceDB" : undefined,
+        ...(reranker ? { reranker } : {}),
         ...(rerankerModel ? { rerankerModel } : {}),
         ...(noVerify ? { noVerify: true } : {}),
         ...(skill ? { skill: true } : {}),

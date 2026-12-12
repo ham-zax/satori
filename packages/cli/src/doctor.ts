@@ -75,14 +75,14 @@ export interface DoctorRuntimeConfiguration {
     client: ManagedClientConfigProof["client"];
     status: "configured" | "needs_repair" | "not_configured";
     source: "managed_launcher" | "client_configuration" | "unknown" | null;
-    profile: "connected" | "offline" | null;
-    embeddingProvider: "OpenAI" | "VoyageAI" | "Gemini" | "Potion" | null;
+    profile: "offline" | null;
+    embeddingProvider: "Potion" | null;
     embeddingModel: string | null;
     embeddingDimension: string | null;
     rerankerProvider: InstallReranker | null;
     rerankerModel?: string | null;
     rerankerProfile: string | null;
-    vectorStore: "Milvus" | "LanceDB" | null;
+    vectorStore: "LanceDB" | null;
     toolSettings?: DoctorToolSettings;
 }
 
@@ -178,17 +178,14 @@ const PACKAGE_VERSION_NOTE =
     "Satori ships independent package versions (cli, mcp, core). Doctor reports the installed set for support and debugging; versions need not match each other.";
 const MAX_DIAGNOSTIC_DETAILS = 10;
 const SUPPORTED_DOCTOR_CLIENTS = ["codex", "claude", "opencode", "agy", "cursor", "vscode", "windsurf", "pi"] as const satisfies readonly ManagedClientConfigProof["client"][];
-const DISPLAYED_RUNTIME_PROFILES = new Set<NonNullable<DoctorRuntimeConfiguration["profile"]>>(["connected", "offline"]);
+const DISPLAYED_RUNTIME_PROFILES = new Set<NonNullable<DoctorRuntimeConfiguration["profile"]>>(["offline"]);
 const DISPLAYED_EMBEDDING_PROVIDERS = new Set<NonNullable<DoctorRuntimeConfiguration["embeddingProvider"]>>([
-    "OpenAI",
-    "VoyageAI",
-    "Gemini",
     "Potion",
 ]);
 const DISPLAYED_RERANKER_PROVIDERS = new Set<NonNullable<DoctorRuntimeConfiguration["rerankerProvider"]>>(
     Object.keys(RERANKER_PROVIDERS) as InstallReranker[],
 );
-const DISPLAYED_VECTOR_STORES = new Set<NonNullable<DoctorRuntimeConfiguration["vectorStore"]>>(["Milvus", "LanceDB"]);
+const DISPLAYED_VECTOR_STORES = new Set<NonNullable<DoctorRuntimeConfiguration["vectorStore"]>>(["LanceDB"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -847,12 +844,12 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
             continue;
         }
         const checkSuffix = evaluatedRuntimeContexts.length === 1 || !context.client ? "" : `_${context.client}`;
-        if ((context.environment.SATORI_RUNTIME_PROFILE?.trim() || "connected") === "offline") {
+        if ((context.environment.SATORI_RUNTIME_PROFILE?.trim() || "offline") === "offline") {
             addCheck(
                 checks,
                 `offline_execution_invariant${checkSuffix}`,
                 "ok",
-                `${clientLabel(context.client)} offline profile selects LanceDB and Potion; remote inference and reranking construction is prohibited.`,
+                `${clientLabel(context.client)} offline profile selects LanceDB and Potion; embeddings stay local.`,
             );
         }
     }
@@ -956,20 +953,8 @@ function appendManagedClientChecks(
     );
     if (failures.length > 0) {
         for (const failure of failures) {
-            const provider = failure.runtimeEnvironment?.EMBEDDING_PROVIDER?.trim();
-            const runtime = failure.runtimeEnvironment?.SATORI_RUNTIME_PROFILE?.trim()
-                || (provider === "Potion"
-                    ? "offline"
-                    : provider
-                        ? "connected"
-                        : undefined);
-            const runtimeArgs = runtime === "offline"
-                ? " --runtime offline"
-                : runtime === "connected"
-                    ? ` --runtime voyage --vector-store ${selectedVectorStore(failure.runtimeEnvironment || {}) === "Milvus" ? "milvus" : "lancedb"}`
-                    : "";
             nextSteps.push(
-                `Run ${SATORI_CLI_NPX_COMMAND} install --client ${failure.client}${runtimeArgs}, then restart ${clientLabel(failure.client)}.`,
+                `Run ${SATORI_CLI_NPX_COMMAND} install --client ${failure.client}, then restart ${clientLabel(failure.client)}.`,
             );
         }
     }

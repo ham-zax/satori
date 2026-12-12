@@ -43,13 +43,15 @@ function config(): ContextMcpConfig {
         name: "satori-shared-runtime-test",
         version: "1.0.0",
         stateRoot: path.join(os.tmpdir(), "satori-test-state-root"),
-        executionProfile: "connected",
-        networkPolicy: { kind: "remote-allowed" },
-        vectorStoreProvider: "Milvus",
-        milvusEndpoint: "localhost:19530",
-        encoderProvider: "VoyageAI",
-        encoderModel: "voyage-code-3",
-        encoderOutputDimension: 1024,
+        executionProfile: "offline",
+        networkPolicy: { kind: "local-only" },
+        vectorStoreProvider: "LanceDB",
+        lanceDbPath: path.join(os.tmpdir(), "satori-test-lancedb"),
+        encoderProvider: "Potion",
+        encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+        encoderOutputDimension: 256,
+        potionHelperPath: process.execPath,
+        potionModelPath: os.tmpdir(),
         readFileMaxLines: 1000,
         watchSyncEnabled: false,
     };
@@ -332,12 +334,11 @@ test("disconnecting one session does not cancel shared provider bootstrap", asyn
     process.env.SATORI_STATE_ROOT = stateRoot;
     const runtimeConfig = {
         ...config(),
-        voyageKey: "test-key",
-        milvusEndpoint: "http://127.0.0.1:19530",
+        lanceDbPath: path.join(stateRoot, "vector", "lancedb"),
     };
     const host = new SharedRuntimeHost(
         runtimeConfig,
-        buildRuntimeIndexFingerprint(runtimeConfig, 1024),
+        buildRuntimeIndexFingerprint(runtimeConfig, 256),
         "cli",
     );
     const first = await connectClient(host, "bootstrap-first", stateRoot);
@@ -958,12 +959,11 @@ test("aborting a session waiting on shared provider bootstrap settles immediatel
     process.env.SATORI_STATE_ROOT = stateRoot;
     const runtimeConfig = {
         ...config(),
-        voyageKey: "test-key",
-        milvusEndpoint: "http://127.0.0.1:19530",
+        lanceDbPath: path.join(stateRoot, "vector", "lancedb"),
     };
     const host = new SharedRuntimeHost(
         runtimeConfig,
-        buildRuntimeIndexFingerprint(runtimeConfig, 1024),
+        buildRuntimeIndexFingerprint(runtimeConfig, 256),
         "cli",
     );
     const first = await connectClient(host, "waiter-aborted", stateRoot);

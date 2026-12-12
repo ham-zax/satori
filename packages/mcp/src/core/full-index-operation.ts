@@ -1,6 +1,5 @@
 import type { IndexingMemoryStatus, IndexingProgress } from '@satori-code/core';
 import {
-    COLLECTION_LIMIT_MESSAGE,
     Context,
     deleteCollectionWithVerification,
     type CustomIndexPolicyUpdate,
@@ -40,7 +39,6 @@ export interface FullIndexOperationHost {
     readonly mutationRuntime: RootMutationRuntime;
     readonly syncManager: SyncManager;
     readonly setIndexingStats: (stats: { indexedFiles: number; totalChunks: number } | null) => void;
-    readonly buildCollectionLimitMessage: (codebasePath: string) => Promise<string>;
 }
 
 function formatUnknownError(error: unknown): string {
@@ -51,16 +49,6 @@ function formatUnknownError(error: unknown): string {
         return error;
     }
     return String(error);
-}
-
-function isCollectionLimitError(error: unknown): boolean {
-    if (error === COLLECTION_LIMIT_MESSAGE) {
-        return true;
-    }
-    if (error instanceof Error && error.message.includes(COLLECTION_LIMIT_MESSAGE)) {
-        return true;
-    }
-    return false;
 }
 
 export class FullIndexOperation {
@@ -335,10 +323,7 @@ export class FullIndexOperation {
             }
 
             const cancelled = error instanceof RootMutationCancelledError;
-            let errorMessage = formatUnknownError(error);
-            if (isCollectionLimitError(error)) {
-                errorMessage = await this.host.buildCollectionLimitMessage(absolutePath);
-            }
+            const errorMessage = formatUnknownError(error);
 
             if (targetCollectionName) {
                 try {

@@ -5,10 +5,10 @@ import {
     resolveExecutionPolicy,
 } from './execution-profile';
 
-test('missing execution profile resolves to the connected policy', () => {
+test('missing execution profile resolves to the offline local-only policy', () => {
     assert.deepEqual(resolveExecutionPolicy(undefined), {
-        executionProfile: 'connected',
-        networkPolicy: { kind: 'remote-allowed' },
+        executionProfile: 'offline',
+        networkPolicy: { kind: 'local-only' },
     });
 });
 
@@ -19,7 +19,11 @@ test('offline profile derives the local-only network policy', () => {
     });
 });
 
-test('invalid and empty explicit execution profiles fail closed', () => {
+test('connected, invalid, and empty explicit execution profiles fail closed', () => {
+    assert.throws(
+        () => resolveExecutionPolicy('connected'),
+        /SATORI_RUNTIME_PROFILE='connected' is no longer supported/,
+    );
     assert.throws(
         () => resolveExecutionPolicy(''),
         /Invalid SATORI_RUNTIME_PROFILE ''/,

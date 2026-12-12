@@ -96,7 +96,7 @@ test("unindexed git repository reports background auto-indexing without asking t
     const output = buildSessionStartHookOutput({ cwd: path.join(repo, "pkg") }, { stateRoot: path.join(directory, "state") });
     assert.match(output!.hookSpecificOutput.additionalContext, /auto-indexes <=20 MiB offline Git workspaces on startup/);
     assert.match(output!.hookSpecificOutput.additionalContext, /do not ask the user whether to index or migrate/);
-    assert.match(output!.hookSpecificOutput.additionalContext, /paid\/connected API repos/);
+    assert.match(output!.hookSpecificOutput.additionalContext, />150 MiB \/ >50k-file monorepos/);
     assert.match(output!.hookSpecificOutput.additionalContext, /If run_script is available/);
     assert.equal(output!.systemMessage, undefined);
 });

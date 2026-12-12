@@ -2,14 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertExecutionPolicyAllowsRuntime } from '../config.js';
 
-test('connected profile preserves existing provider and backend combinations', () => {
-    assert.doesNotThrow(() => assertExecutionPolicyAllowsRuntime({
-        executionProfile: 'connected',
-        encoderProvider: 'Gemini',
-        vectorStoreProvider: 'Milvus',
-    }));
-});
-
 test('offline profile accepts only Potion with LanceDB', () => {
     assert.doesNotThrow(() => assertExecutionPolicyAllowsRuntime({
         executionProfile: 'offline',
@@ -20,26 +12,25 @@ test('offline profile accepts only Potion with LanceDB', () => {
     assert.throws(
         () => assertExecutionPolicyAllowsRuntime({
             executionProfile: 'offline',
-            encoderProvider: 'VoyageAI',
+            encoderProvider: 'VoyageAI' as unknown as 'Potion',
             vectorStoreProvider: 'LanceDB',
         }),
-        /offline requires EMBEDDING_PROVIDER=Potion/,
+        /Unsupported EMBEDDING_PROVIDER/,
     );
     assert.throws(
         () => assertExecutionPolicyAllowsRuntime({
             executionProfile: 'offline',
             encoderProvider: 'Potion',
-            vectorStoreProvider: 'Milvus',
+            vectorStoreProvider: 'Milvus' as unknown as 'LanceDB',
         }),
-        /offline requires VECTOR_STORE_PROVIDER=LanceDB/,
+        /Unsupported VECTOR_STORE_PROVIDER/,
     );
-
     assert.throws(
         () => assertExecutionPolicyAllowsRuntime({
-            executionProfile: 'connected',
+            executionProfile: 'connected' as unknown as 'offline',
             encoderProvider: 'Potion',
             vectorStoreProvider: 'LanceDB',
         }),
-        /Potion requires SATORI_RUNTIME_PROFILE=offline/,
+        /Unsupported SATORI_RUNTIME_PROFILE/,
     );
 });

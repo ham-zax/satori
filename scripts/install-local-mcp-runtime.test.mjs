@@ -55,14 +55,14 @@ test('parseArgs supports local install options', () => {
 
   assert.equal(parsed.noBuild, true);
   assert.equal(parsed.client, 'opencode');
-  assert.equal(parsed.runtime, 'offline');
   assert.equal(parsed.reranker, 'none');
-  assert.equal(parsed.vectorStore, 'LanceDB');
   assert.equal(parsed.homeDir, '/tmp/satori-home');
   assert.equal(parsed.nodePath, '/usr/bin/node');
   assert.equal(parsed.skill, true);
   assert.equal(parseArgs(['--no-skill']).skill, false);
   assert.equal(parseArgs(['--no-skill', '--skill']).skill, true);
+  assert.throws(() => parseArgs(['--runtime', 'voyage']), /only supports offline/);
+  assert.throws(() => parseArgs(['--vector-store', 'milvus']), /only supports lancedb/);
 
   for (const client of ['auto', 'all', 'claude', 'codex', 'opencode', 'cursor', 'vscode', 'windsurf', 'agy', 'pi']) {
     assert.equal(parseArgs(['--client', client]).client, client);
@@ -285,6 +285,7 @@ test('installLocalMcpRuntime delegates exact local selection and preflights befo
       kind: 'install',
       client: 'opencode',
       runtime: 'offline',
+      vectorStore: 'LanceDB',
       reranker: 'none',
       skill: true,
       dryRun: false,
@@ -307,14 +308,18 @@ test('installLocalMcpRuntime delegates exact local selection and preflights befo
   }
 });
 
-test('installLocalMcpRuntime preserves the managed runtime family when no runtime is explicit', async () => {
+test('installLocalMcpRuntime always targets offline LanceDB even when replacing a legacy connected launcher', async () => {
   const { repoRoot, homeDir } = createLocalRuntimeFixture();
   const managedEnv = {
     SATORI_RUNTIME_PROFILE: 'connected',
     VECTOR_STORE_PROVIDER: 'LanceDB',
     EMBEDDING_PROVIDER: 'VoyageAI',
   };
-  const activationOwner = createActivationOwner(managedEnv);
+  const activationOwner = createActivationOwner({
+    SATORI_RUNTIME_PROFILE: 'offline',
+    VECTOR_STORE_PROVIDER: 'LanceDB',
+    EMBEDDING_PROVIDER: 'Potion',
+  });
 
   try {
     const launcherPath = path.join(homeDir, '.satori', 'bin', 'satori-mcp.js');
@@ -334,7 +339,8 @@ test('installLocalMcpRuntime preserves the managed runtime family when no runtim
       logger: { log: () => {} },
     });
 
-    assert.equal(result.command.runtime, 'voyage');
+    assert.equal(result.command.runtime, 'offline');
+    assert.equal(result.command.vectorStore, 'LanceDB');
     assert.equal(result.command.client, 'opencode');
     assert.equal(result.command.skill, true);
 
@@ -375,26 +381,6 @@ test('installLocalMcpRuntime builds Core, MCP, and CLI before activation', async
       [pnpmCmd, ['--filter', '@satori-code/mcp', 'build:runtime']],
       [pnpmCmd, ['--filter', '@satori-code/cli', 'build']],
     ]);
-  } finally {
-    fs.rmSync(repoRoot, { recursive: true, force: true });
-    fs.rmSync(homeDir, { recursive: true, force: true });
-  }
-});
-
-test('installLocalMcpRuntime rejects reranker selection for voyage runtime', async () => {
-  const { repoRoot, homeDir } = createLocalRuntimeFixture();
-  try {
-    await assert.rejects(
-      installLocalMcpRuntime({
-        repoRoot,
-        homeDir,
-        noBuild: true,
-        runtime: 'voyage',
-        reranker: 'none',
-        activationOwner: createActivationOwner({}),
-      }),
-      /--reranker is supported only with --runtime offline/,
-    );
   } finally {
     fs.rmSync(repoRoot, { recursive: true, force: true });
     fs.rmSync(homeDir, { recursive: true, force: true });

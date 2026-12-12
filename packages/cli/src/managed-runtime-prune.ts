@@ -9,7 +9,6 @@ export interface ManagedRuntimePruneOptions {
     readonly platform?: NodeJS.Platform;
     readonly architecture?: string;
     readonly expectedOnnxRuntimeNodeVersion?: string;
-    readonly expectedTransformersVersion?: string;
 }
 
 function isPathWithin(rootPath: string, candidatePath: string): boolean {
@@ -132,80 +131,20 @@ function pruneOnnxRuntimeNode(
     }
 }
 
-function pruneOnnxRuntimeWeb(runtimeRoot: string, expectedTransformersVersion: string): void {
-    const mcpRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "mcp");
-    const transformersRoot = findPackageRoot(mcpRoot, "@huggingface/transformers");
-    if (!transformersRoot) return;
-    const webRoot = findPackageRoot(transformersRoot, "onnxruntime-web");
-    if (!webRoot) return;
-    try {
-        if (!fs.existsSync(transformersRoot) || isSymlink(transformersRoot) || !isPathWithin(runtimeRoot, transformersRoot) || !isDirectory(transformersRoot)) {
-            return;
-        }
-        if (!fs.existsSync(webRoot) || isSymlink(webRoot) || !isPathWithin(runtimeRoot, webRoot) || !isDirectory(webRoot)) {
-            return;
-        }
-    } catch {
-        return;
-    }
-    const transformersMeta = readPackageMeta(transformersRoot, runtimeRoot);
-    if (!transformersMeta || transformersMeta.name !== "@huggingface/transformers" || transformersMeta.version !== expectedTransformersVersion) {
-        return;
-    }
-    const expectedWebVersion = transformersMeta.dependencies?.["onnxruntime-web"];
-    if (typeof expectedWebVersion !== "string" || expectedWebVersion.length === 0) {
-        return;
-    }
-    const webMeta = readPackageMeta(webRoot, runtimeRoot);
-    if (!webMeta || webMeta.name !== "onnxruntime-web" || webMeta.version !== expectedWebVersion) {
-        return;
-    }
-    const distRoot = path.join(webRoot, "dist");
-    if (!fs.existsSync(distRoot) || isSymlink(distRoot) || !isPathWithin(runtimeRoot, distRoot) || !isDirectory(distRoot)) {
-        return;
-    }
-    let entries: string[];
-    try {
-        entries = fs.readdirSync(distRoot);
-    } catch {
-        return;
-    }
-    for (const entry of entries) {
-        if (!entry.endsWith(".wasm")) {
-            continue;
-        }
-        const wasmPath = path.join(distRoot, entry);
-        if (isSymlink(wasmPath) || !isPathWithin(runtimeRoot, wasmPath)) {
-            continue;
-        }
-        try {
-            if (!fs.lstatSync(wasmPath).isFile() || fs.lstatSync(wasmPath).isSymbolicLink()) {
-                continue;
-            }
-            fs.rmSync(wasmPath, { force: true });
-        } catch {
-            continue;
-        }
-    }
-}
-
 /**
  * Removes third-party binaries Node never loads on the host.
- * Keeps only the host-native ONNX Runtime N-API tree and deletes
- * onnxruntime-web WASM payloads. All deletions require the pinned
- * versions, stay inside the runtime root, and reject symlinks.
- * Missing or mismatched packages are left untouched.
+ * Keeps only the host-native ONNX Runtime N-API tree. All deletions
+ * require the pinned version, stay inside the runtime root, and reject
+ * symlinks. Missing or mismatched packages are left untouched.
  */
 export function pruneManagedRuntimeDeadWeight(
     runtimeRoot: string,
     options: ManagedRuntimePruneOptions = {},
 ): void {
     let expectedNodeVersion = options.expectedOnnxRuntimeNodeVersion;
-    let expectedTransformersVersion = options.expectedTransformersVersion;
-    if (expectedNodeVersion === undefined || expectedTransformersVersion === undefined) {
+    if (expectedNodeVersion === undefined) {
         const release = readManagedRuntimeRelease();
-        expectedNodeVersion ??= release.lateOn.onnxruntimeNode;
-        expectedTransformersVersion ??= release.lateOn.transformers;
+        expectedNodeVersion = release.lateOn.onnxruntimeNode;
     }
     const platform = options.platform ?? process.platform;
     const architecture = options.architecture ?? process.arch;
@@ -217,5 +156,4 @@ export function pruneManagedRuntimeDeadWeight(
         return;
     }
     pruneOnnxRuntimeNode(runtimeRoot, platform, architecture, expectedNodeVersion);
-    pruneOnnxRuntimeWeb(runtimeRoot, expectedTransformersVersion);
 }

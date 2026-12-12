@@ -1281,6 +1281,9 @@ export class SyncManager {
         };
         if (
             options.fullSourceComparison !== true
+            // A navigation-only manager records a gap on first touch. Before
+            // watcher startup no scan can close it or prove live continuity.
+            && this.watcherModeStarted
             && !getCurrentDifferingComparison()
             && this.hasPendingWatcherObservation(codebasePath)
         ) {

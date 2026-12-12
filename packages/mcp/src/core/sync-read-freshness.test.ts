@@ -279,6 +279,37 @@ test("read freshness reports an index snapshot, not unverified, until live track
     assert.deepEqual(buildFreshnessWarningCodes(inactive), []);
 });
 
+test("navigation before watcher startup preserves the snapshot warning without rescanning each touched file", async t => {
+    const root = "/repo";
+    const publication = { id: "pub", publication: { status: "complete", canonicalRoot: root, policy: {} } };
+    const compare = t.mock.fn(async () => ({ status: "matches", changedFiles: [] }));
+    const manager = new SyncManager({
+        listCurrentPublications: () => [],
+        getCurrentPublication: () => publication,
+        inspectSourceFreshnessCheckpoint: async () => ({
+            status: "valid", observationToken: "token", publicationId: publication.id,
+        }),
+        compareSourceObservationToFreshnessCheckpoint: compare,
+    } as never, {
+        watchEnabled: true,
+        mutationRuntime: { getCurrentOperation: () => undefined } as never,
+    });
+    t.after(() => manager.stopAndDrainLifecycle());
+    const initial = await manager.assessReadFreshness(root, 0);
+    assert.deepEqual(initial.sourceFreshness, { state: "index_snapshot", reason: "watcher_manager_not_started" });
+    for (let i = 0; i < 2; i++) {
+        await manager.touchWatchedCodebase(root);
+        const decision = await manager.assessReadFreshness(root, 0);
+        assert.deepEqual(decision.sourceFreshness, initial.sourceFreshness);
+        assert.deepEqual(buildFreshnessWarningCodes(decision), [WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT]);
+    }
+    assert.equal(compare.mock.callCount(), 0);
+    const full = await manager.assessReadFreshness(root, 0, { fullSourceComparison: true });
+    assert.equal(compare.mock.callCount(), 1);
+    assert.deepEqual(full.sourceFreshness, initial.sourceFreshness);
+    assert.equal(manager.getWatcherObservation(root).pending, true);
+});
+
 test("periodic freshness skips a root whose full-index handoff just completed", async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "satori-handoff-fresh-"));
     t.after(() => rm(root, { recursive: true, force: true }));

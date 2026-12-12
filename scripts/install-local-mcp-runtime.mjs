@@ -15,22 +15,19 @@ export { buildLauncherScript, DEFAULT_LAUNCHER_SHUTDOWN_GRACE_MS };
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const INSTALL_CLIENTS = new Set(['auto', 'all', 'claude', 'codex', 'opencode', 'cursor', 'vscode', 'windsurf', 'agy', 'pi']);
-const INSTALL_RUNTIMES = new Set(['offline', 'voyage']);
 const OFFLINE_RERANKERS = new Set(['lateon', 'voyage', 'none']);
 
 function usage() {
   return [
     'Usage: pnpm run dev:install-local-mcp [-- [options]]',
     '',
-    'Builds, preflights, and activates the local MCP runtime through the',
-    'same installer owner used by the CLI. Managed client configs are updated',
-    'without installing or replacing the globally published Satori CLI.',
+    'Builds, preflights, and activates the local Potion + LanceDB MCP runtime',
+    'through the same installer owner used by the CLI. Managed client configs',
+    'are updated without installing or replacing the globally published Satori CLI.',
     '',
     'Options:',
     '  --client <name>       auto, all, claude, codex, opencode, cursor, vscode, windsurf, agy, or pi (default: opencode).',
-    '  --runtime <name>      offline or voyage (default: preserve managed selection).',
-    '  --reranker <name>     lateon, voyage, or none for an offline runtime.',
-    '  --vector-store <name> lancedb or milvus (milvus requires voyage runtime).',
+    '  --reranker <name>     lateon, voyage, or none.',
     '  --skill               Install the satori agent skill (default).',
     '  --no-skill            Skip installing the satori agent skill.',
     '  --no-build            Reuse existing Core, MCP, and CLI build output.',
@@ -54,9 +51,7 @@ export function parseArgs(argv) {
     homeDir: os.homedir(),
     nodePath: process.execPath,
     client: 'opencode',
-    runtime: undefined,
     reranker: undefined,
-    vectorStore: undefined,
     skill: true,
     help: false,
   };
@@ -93,10 +88,9 @@ export function parseArgs(argv) {
     }
     if (arg === '--runtime') {
       const value = readOptionValue(argv, i, arg);
-      if (!INSTALL_RUNTIMES.has(value)) {
-        throw new Error('--runtime must be one of: offline, voyage.');
+      if (value !== 'offline') {
+        throw new Error('--runtime only supports offline (local Potion embeddings + LanceDB). Use --reranker voyage for optional Voyage reranking.');
       }
-      options.runtime = value;
       i += 1;
       continue;
     }
@@ -111,10 +105,9 @@ export function parseArgs(argv) {
     }
     if (arg === '--vector-store') {
       const value = readOptionValue(argv, i, arg).toLowerCase();
-      if (value !== 'lancedb' && value !== 'milvus') {
-        throw new Error('--vector-store must be one of: lancedb, milvus.');
+      if (value !== 'lancedb') {
+        throw new Error('--vector-store only supports lancedb.');
       }
-      options.vectorStore = value === 'lancedb' ? 'LanceDB' : 'Milvus';
       i += 1;
       continue;
     }
@@ -156,35 +149,13 @@ function runBuild(repoRoot, execFileSyncImpl) {
   });
 }
 
-function resolveInstallRuntime(options, managedEnv) {
-  if (options.runtime) return options.runtime;
-  return managedEnv.SATORI_RUNTIME_PROFILE === 'connected' ? 'voyage' : 'offline';
-}
-
-function createLocalInstallCommand(options, managedEnv) {
-  const runtime = resolveInstallRuntime(options, managedEnv);
+function createLocalInstallCommand(options) {
   const skill = options.skill !== false ? { skill: true } : {};
-  if (runtime === 'voyage') {
-    if (options.reranker !== undefined) {
-      throw new Error('--reranker is supported only with --runtime offline.');
-    }
-    return {
-      kind: 'install',
-      client: options.client,
-      runtime,
-      ...(options.vectorStore ? { vectorStore: options.vectorStore } : {}),
-      ...skill,
-      dryRun: false,
-    };
-  }
-  if (options.vectorStore === 'Milvus') {
-    throw new Error('--runtime offline requires --vector-store lancedb.');
-  }
   return {
     kind: 'install',
     client: options.client,
-    runtime,
-    ...(options.vectorStore ? { vectorStore: options.vectorStore } : {}),
+    runtime: 'offline',
+    vectorStore: 'LanceDB',
     ...(options.reranker ? { reranker: options.reranker } : {}),
     ...skill,
     dryRun: false,
@@ -246,16 +217,15 @@ export async function installLocalMcpRuntime(options = {}) {
     throw new Error(`Local MCP runtime entry does not exist: ${runtimeEntry}. Run without --no-build first.`);
   }
 
-  const managedEnv = fs.existsSync(launcherPath)
-    ? parseManagedLauncherEnvironment(fs.readFileSync(launcherPath, 'utf8'))
-    : {};
+  // Validate any existing launcher before replacing it.
+  if (fs.existsSync(launcherPath)) {
+    parseManagedLauncherEnvironment(fs.readFileSync(launcherPath, 'utf8'));
+  }
   const command = createLocalInstallCommand({
     client: options.client || 'opencode',
-    runtime: options.runtime,
     reranker: options.reranker,
-    vectorStore: options.vectorStore,
     skill: options.skill,
-  }, managedEnv);
+  });
   const activationOwner = options.activationOwner || await loadActivationOwner(repoRoot);
   assertActivationOwner(activationOwner);
 

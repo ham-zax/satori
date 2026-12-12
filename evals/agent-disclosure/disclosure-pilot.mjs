@@ -2,10 +2,11 @@
 
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import process from "node:process";
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
     JsonRpcStdioSession,
@@ -230,6 +231,18 @@ export function summarizeOperations(events) {
     };
 }
 
+function stripInvocationRequestId(serializedText) {
+    const parsed = JSON.parse(serializedText);
+    if (isRecord(parsed) && isRecord(parsed.meta) && typeof parsed.meta.request_id === "string") {
+        const { request_id: _ignored, ...otherMeta } = parsed.meta;
+        const { meta: _meta, ...rest } = parsed;
+        return JSON.stringify(
+            Object.keys(otherMeta).length > 0 ? { meta: otherMeta, ...rest } : rest,
+        );
+    }
+    return serializedText;
+}
+
 export async function collectDisclosureVariant(input) {
     const beforeSearch = traceSnapshot(input.traceFile);
     const searchResult = await input.session.callTool("search_codebase", input.searchArgs);
@@ -268,7 +281,11 @@ export async function collectDisclosureVariant(input) {
             const retryResult = await input.session.callTool("continue_search", request);
             const retryText = responseText(retryResult);
             const retryAfter = traceSnapshot(input.traceFile);
-            if (retryText !== pageText) throw new Error("Exact continuation retry changed serialized bytes.");
+            const normalizedPageText = stripInvocationRequestId(pageText);
+            const normalizedRetryText = stripInvocationRequestId(retryText);
+            if (normalizedRetryText !== normalizedPageText) {
+                throw new Error("Exact continuation retry changed serialized bytes.");
+            }
             const retryOperations = traceDelta(retryBefore, retryAfter);
             if (retryOperations.some((event) => [
                 "query_embedding",
@@ -283,7 +300,7 @@ export async function collectDisclosureVariant(input) {
             exactRetry = {
                 identicalSerializedPage: true,
                 expectedOffset: request.expectedOffset,
-                responseSha256: sha256(pageText),
+                responseSha256: sha256(normalizedPageText),
                 operations: summarizeOperations(retryOperations),
             };
         }
@@ -356,30 +373,50 @@ export function compareVariants(current, smaller) {
     };
 }
 
-function publicationAuthority(payload, expectedRoot) {
-    const operation = payload?.operation;
-    const publication = payload?.publication;
-    if (!isRecord(operation)
-        || operation.phase !== "completed"
-        || operation.canonicalRoot !== expectedRoot
-        || !Number.isSafeInteger(operation.generation)
-        || !isRecord(operation.runtimeFingerprint)
-        || !isRecord(publication)
-        || typeof publication.collectionName !== "string"
-        || typeof publication.markerRunId !== "string"
-        || typeof publication.indexPolicyHash !== "string"
-        || typeof publication.policyDocumentDigest !== "string") {
-        throw new Error("Compatible completed publication proof is unavailable.");
+function readPublishedDescriptor(stateRoot, canonicalRoot, publicationId) {
+    const rootKey = crypto.createHash("sha256").update(canonicalRoot, "utf8").digest("hex");
+    const descriptorPath = path.join(stateRoot, "publications", rootKey, "generations", publicationId, "publication.json");
+    if (!fs.existsSync(descriptorPath)) {
+        throw new Error(`Published descriptor is missing at '${descriptorPath}'.`);
+    }
+    const parsed = JSON.parse(fs.readFileSync(descriptorPath, "utf8"));
+    const indexFormat = typeof parsed?.format?.indexFormatVersion === "string"
+        ? JSON.parse(parsed.format.indexFormatVersion)
+        : null;
+    const embeddingIdentity = typeof parsed?.format?.embeddingIdentity === "string"
+        ? JSON.parse(parsed.format.embeddingIdentity)
+        : null;
+    if (!isRecord(indexFormat) || !isRecord(embeddingIdentity)) {
+        throw new Error(`Published descriptor at '${descriptorPath}' has incomplete format identity.`);
     }
     return {
-        canonicalRoot: operation.canonicalRoot,
-        generation: operation.generation,
-        runtimeFingerprint: structuredClone(operation.runtimeFingerprint),
+        vectorStoreProvider: indexFormat.vectorStoreProvider,
+        embeddingProvider: embeddingIdentity.provider,
+        embeddingModel: embeddingIdentity.model,
+        embeddingDimension: embeddingIdentity.dimension,
+    };
+}
+
+function publicationAuthority(payload, expectedRoot, stateRoot) {
+    const publication = payload?.publication;
+    if (payload?.status !== "ok"
+        || payload?.path !== expectedRoot
+        || !isRecord(publication)
+        || typeof publication.publicationId !== "string"
+        || typeof publication.collectionName !== "string"
+        || typeof publication.policyHash !== "string") {
+        throw new Error(`Compatible completed publication proof is unavailable: ${JSON.stringify({ status: payload?.status, reason: payload?.reason, path: payload?.path, publication })}`);
+    }
+    const runtimeFingerprint = isRecord(payload?.operation?.runtimeFingerprint)
+        ? structuredClone(payload.operation.runtimeFingerprint)
+        : readPublishedDescriptor(stateRoot, expectedRoot, publication.publicationId);
+    return {
+        canonicalRoot: expectedRoot,
+        runtimeFingerprint,
         publication: {
+            publicationId: publication.publicationId,
             collectionName: publication.collectionName,
-            markerRunId: publication.markerRunId,
-            indexPolicyHash: publication.indexPolicyHash,
-            policyDocumentDigest: publication.policyDocumentDigest,
+            policyHash: publication.policyHash,
         },
     };
 }
@@ -420,22 +457,66 @@ export async function runPilot(options) {
         safeWriteNew(taskEvidenceFile, fs.readFileSync(options.taskFile, "utf8"));
     }
 
+    const requireFromRuntime = createRequire(runtimeEntry);
+    const runtimeContract = await import(
+        pathToFileURL(requireFromRuntime.resolve("@satori-code/core/runtime-contract")).href
+    );
+    const potionModelId = runtimeContract.POTION_MODEL_ID;
+    const potionDimension = runtimeContract.POTION_DIMENSION;
+    const lateOnProfileId = runtimeContract.LATEON_PROFILE_ID;
+    const lateOnActivationPolicy = runtimeContract.LATEON_ACTIVATION_POLICY;
+    const potionTargetDir = process.platform === "linux" && process.arch === "arm64" ? "linux-arm64" : "linux-x64";
+    const potionHelperPath = process.env.SATORI_DISCLOSURE_PILOT_POTION_HELPER_PATH
+        || path.join(options.runtimeRoot, "packages", "mcp", "assets", "potion", potionTargetDir, "satori-potion");
+    const potionModelPath = process.env.SATORI_DISCLOSURE_PILOT_POTION_MODEL_PATH;
+    const lateOnModelPath = process.env.SATORI_DISCLOSURE_PILOT_LATEON_MODEL_PATH;
+    const rerankerProvider = process.env.SATORI_DISCLOSURE_PILOT_RERANKER_PROVIDER
+        || (lateOnModelPath ? "lateon" : "none");
+    if (!["lateon", "voyage", "none"].includes(rerankerProvider)) {
+        throw new Error(`Unsupported SATORI_DISCLOSURE_PILOT_RERANKER_PROVIDER '${rerankerProvider}'. Expected lateon, voyage, or none.`);
+    }
+
     const childEnv = {
         ...process.env,
         HOME: process.env.SATORI_DISCLOSURE_PILOT_HOME,
-        SATORI_RUNTIME_PROFILE: "connected",
+        SATORI_RUNTIME_PROFILE: "offline",
         VECTOR_STORE_PROVIDER: "LanceDB",
         LANCEDB_PATH: process.env.SATORI_DISCLOSURE_PILOT_LANCEDB_PATH,
-        EMBEDDING_PROVIDER: "VoyageAI",
-        EMBEDDING_MODEL: "voyage-code-3",
-        EMBEDDING_OUTPUT_DIMENSION: "1024",
+        EMBEDDING_PROVIDER: "Potion",
+        EMBEDDING_MODEL: potionModelId,
+        EMBEDDING_OUTPUT_DIMENSION: String(potionDimension),
+        POTION_HELPER_PATH: potionHelperPath,
+        POTION_MODEL_PATH: potionModelPath,
+        SATORI_RERANKER_PROVIDER: rerankerProvider,
+        ...(rerankerProvider === "lateon" ? {
+            SATORI_LATEON_MODEL_PATH: lateOnModelPath,
+            SATORI_LATEON_PROFILE: lateOnProfileId,
+            SATORI_LATEON_ACTIVATION_POLICY: lateOnActivationPolicy,
+        } : {}),
         MCP_ENABLE_WATCHER: "false",
+        SATORI_AUTO_INDEX_WORKSPACE: "false",
+        SATORI_CODEMODE: "0",
+        SATORI_SHARED_RUNTIME_DISABLE: "1",
+        SATORI_SESSION_ROOTS_JSON: JSON.stringify([sourceBefore.canonicalRoot]),
         SATORI_DISCLOSURE_PILOT_TRACE: traceFile,
     };
     delete childEnv.MILVUS_ADDRESS;
     delete childEnv.MILVUS_TOKEN;
-    if (!childEnv.HOME || !childEnv.LANCEDB_PATH || !childEnv.VOYAGEAI_API_KEY) {
-        throw new Error("Pilot requires HOME, LANCEDB_PATH, and Voyage credentials through the bounded pilot environment.");
+    delete childEnv.OPENAI_API_KEY;
+    delete childEnv.GEMINI_API_KEY;
+    if (rerankerProvider !== "voyage") {
+        delete childEnv.VOYAGEAI_API_KEY;
+    }
+    if (!childEnv.HOME || !childEnv.LANCEDB_PATH || !childEnv.POTION_HELPER_PATH || !childEnv.POTION_MODEL_PATH) {
+        throw new Error(
+            "Pilot requires SATORI_DISCLOSURE_PILOT_HOME, SATORI_DISCLOSURE_PILOT_LANCEDB_PATH, and Potion helper/model paths through the bounded pilot environment.",
+        );
+    }
+    if (rerankerProvider === "lateon" && !childEnv.SATORI_LATEON_MODEL_PATH) {
+        throw new Error("Pilot with LateOn reranking requires SATORI_DISCLOSURE_PILOT_LATEON_MODEL_PATH.");
+    }
+    if (rerankerProvider === "voyage" && !childEnv.VOYAGEAI_API_KEY) {
+        throw new Error("Pilot with Voyage reranking requires VOYAGEAI_API_KEY.");
     }
 
     const session = new JsonRpcStdioSession({
@@ -450,18 +531,20 @@ export async function runPilot(options) {
 
     try {
         await session.start();
+        const stateRoot = path.join(childEnv.HOME, ".satori");
         const statusBeforeResult = await session.callTool("manage_index", {
             action: "status",
             path: sourceBefore.canonicalRoot,
             detail: "full",
         });
         const statusBefore = decodeSerializedToolResponse(statusBeforeResult);
-        const publicationBefore = publicationAuthority(statusBefore, sourceBefore.canonicalRoot);
+        const publicationBefore = publicationAuthority(statusBefore, sourceBefore.canonicalRoot, stateRoot);
+        const fingerprintModel = publicationBefore.runtimeFingerprint.embeddingModel;
         if (publicationBefore.runtimeFingerprint.vectorStoreProvider !== "LanceDB"
-            || publicationBefore.runtimeFingerprint.embeddingProvider !== "VoyageAI"
-            || publicationBefore.runtimeFingerprint.embeddingModel !== "voyage-code-3"
-            || publicationBefore.runtimeFingerprint.embeddingDimension !== 1024) {
-            throw new Error("Existing publication is not the required LanceDB/Voyage 1024-dimensional runtime.");
+            || publicationBefore.runtimeFingerprint.embeddingProvider !== "Potion"
+            || (fingerprintModel !== potionModelId && !String(fingerprintModel).startsWith(`${potionModelId}+`))
+            || publicationBefore.runtimeFingerprint.embeddingDimension !== potionDimension) {
+            throw new Error(`Existing publication is not the required LanceDB/Potion ${potionDimension}-dimensional runtime.`);
         }
 
         const commonSearch = {
@@ -505,6 +588,7 @@ export async function runPilot(options) {
         const publicationAfter = publicationAuthority(
             decodeSerializedToolResponse(statusAfterResult),
             sourceBefore.canonicalRoot,
+            stateRoot,
         );
         if (canonicalJson(publicationBefore) !== canonicalJson(publicationAfter)) {
             throw new Error("Publication receipt changed during disclosure pilot.");
@@ -555,6 +639,8 @@ export async function runPilot(options) {
                 embeddingProvider: publicationBefore.runtimeFingerprint.embeddingProvider,
                 embeddingModel: publicationBefore.runtimeFingerprint.embeddingModel,
                 embeddingDimension: publicationBefore.runtimeFingerprint.embeddingDimension,
+                rerankerProvider,
+                historicalBaselineComparability: "potion_256d_requires_distinct_baseline_from_historical_voyage_1024d",
             },
             publicationReceipt: { before: publicationBefore, after: publicationAfter },
             policy: {

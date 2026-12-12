@@ -32,12 +32,10 @@ import { assertRemovedRuntimeEnvUnset } from "./removed-runtime-env.js";
 
 export { assertRemovedRuntimeEnvUnset };
 
-export type EmbeddingProvider = 'OpenAI' | 'VoyageAI' | 'Gemini' | 'Potion';
-export type VectorStoreProvider = 'Milvus' | 'LanceDB';
+export type EmbeddingProvider = 'Potion';
+export type VectorStoreProvider = 'LanceDB';
 export type RerankerProvider = 'none' | 'voyage' | 'lateon';
-export type ResolvedVectorStoreConfig =
-    | { vectorStoreProvider: 'Milvus' }
-    | { vectorStoreProvider: 'LanceDB'; lanceDbPath: string };
+export type ResolvedVectorStoreConfig = { vectorStoreProvider: 'LanceDB'; lanceDbPath: string };
 /**
  * Distinct freshness / sync timing knobs. Values may coincide numerically but
  * must not be treated as one concept.
@@ -61,10 +59,14 @@ export function resolveVectorStoreConfig(input: {
     homeDir: string;
 }): ResolvedVectorStoreConfig {
     const provider = input.provider || 'LanceDB';
-    if (provider !== 'Milvus' && provider !== 'LanceDB') {
-        throw new Error(`Invalid VECTOR_STORE_PROVIDER '${provider}'. Expected Milvus or LanceDB.`);
+    if (provider === 'Milvus') {
+        throw new Error(
+            "VECTOR_STORE_PROVIDER='Milvus' is no longer supported; Satori uses local LanceDB. Reinstall with `satori install` and reindex.",
+        );
     }
-    if (provider === 'Milvus') return { vectorStoreProvider: 'Milvus' };
+    if (provider !== 'LanceDB') {
+        throw new Error(`Invalid VECTOR_STORE_PROVIDER '${provider}'. Expected LanceDB.`);
+    }
 
     const databasePath = input.lanceDbPath || path.join(input.homeDir, '.satori', 'vector', 'lancedb');
     if (!path.isAbsolute(databasePath)) {
@@ -137,22 +139,16 @@ export interface ContextMcpConfig {
     // Embedding provider configuration
     encoderProvider: EmbeddingProvider;
     encoderModel: string;
-    encoderOutputDimension?: number;  // For VoyageAI: 256, 512, 1024, 2048
+    encoderOutputDimension?: number;
     embeddingArtifactDigest?: string;
-    // Provider-specific API keys
-    openaiKey?: string;
-    openaiEndpoint?: string;
+    // Optional Voyage reranker API key (used only when SATORI_RERANKER_PROVIDER=voyage)
     voyageKey?: string;
-    geminiKey?: string;
-    geminiEndpoint?: string;
     // Installer-managed Potion configuration.
     potionHelperPath?: string;
     potionModelPath?: string;
     potionRequestTimeoutMs?: number;
     // Vector database configuration
     vectorStoreProvider: VectorStoreProvider;
-    milvusEndpoint?: string; // Required for provider-backed tool calls
-    milvusApiToken?: string;
     lanceDbPath?: string;
     // Reranker configuration
     rerankerProvider?: RerankerProvider;
@@ -172,7 +168,6 @@ export interface ContextMcpConfig {
 export function resolveRerankerProvider(config: ContextMcpConfig): RerankerProvider {
     if (config.rerankerProvider) return config.rerankerProvider;
     if (config.lateOnModelPath) return 'lateon';
-    if (config.networkPolicy.kind === 'remote-allowed' && config.voyageKey) return 'voyage';
     return 'none';
 }
 
@@ -181,55 +176,31 @@ export function assertExecutionPolicyAllowsRuntime(input: {
     encoderProvider: EmbeddingProvider;
     vectorStoreProvider: VectorStoreProvider;
 }): void {
-    if (input.encoderProvider === 'Potion' && input.executionProfile !== 'offline') {
+    if (input.executionProfile !== 'offline') {
         throw new Error(
-            'EMBEDDING_PROVIDER=Potion requires SATORI_RUNTIME_PROFILE=offline.',
+            `Unsupported SATORI_RUNTIME_PROFILE '${String(input.executionProfile)}'; expected offline.`,
         );
     }
-    if (input.executionProfile !== 'offline') return;
-
     if (input.encoderProvider !== 'Potion') {
         throw new Error(
-            'SATORI_RUNTIME_PROFILE=offline requires EMBEDDING_PROVIDER=Potion.',
+            `Unsupported EMBEDDING_PROVIDER '${String(input.encoderProvider)}'; Satori uses local Potion embeddings.`,
         );
     }
     if (input.vectorStoreProvider !== 'LanceDB') {
         throw new Error(
-            'SATORI_RUNTIME_PROFILE=offline requires VECTOR_STORE_PROVIDER=LanceDB.',
+            `Unsupported VECTOR_STORE_PROVIDER '${String(input.vectorStoreProvider)}'; Satori uses local LanceDB.`,
         );
     }
 }
 
 // Helper function to get default model for each provider
-export function getDefaultModelForProvider(provider: string): string {
-    switch (provider) {
-        case 'OpenAI':
-            return 'text-embedding-3-small';
-        case 'VoyageAI':
-            return 'voyage-code-3';
-        case 'Gemini':
-            return 'gemini-embedding-001';
-        case 'Potion':
-            return POTION_MODEL_ID;
-        default:
-            return 'text-embedding-3-small';
-    }
+export function getDefaultModelForProvider(_provider: string): string {
+    return POTION_MODEL_ID;
 }
 
 // Helper function to get the configured embedding model for a provider
-export function getEmbeddingModelForProvider(provider: string): string {
-    switch (provider) {
-        case 'Potion':
-            return POTION_MODEL_ID;
-        case 'OpenAI':
-        case 'VoyageAI':
-        case 'Gemini':
-        default: {
-            // EMBEDDING_MODEL is the single model variable for every provider.
-            const selectedModel = envManager.get('EMBEDDING_MODEL') || getDefaultModelForProvider(provider);
-            return selectedModel;
-        }
-    }
+export function getEmbeddingModelForProvider(_provider: string): string {
+    return POTION_MODEL_ID;
 }
 
 function getSchemaVersionFromEnv(): 'dense_v3' | 'hybrid_v3' {
@@ -240,18 +211,8 @@ function getSchemaVersionFromEnv(): 'dense_v3' | 'hybrid_v3' {
     return hybridModeRaw.toLowerCase() === 'true' ? 'hybrid_v3' : 'dense_v3';
 }
 
-export function resolveConfiguredEmbeddingDimension(config: ContextMcpConfig): number {
-    switch (config.encoderProvider) {
-        case 'OpenAI':
-            return config.encoderModel === 'text-embedding-3-large' ? 3072 : 1536;
-        case 'Gemini':
-            return 3072;
-        case 'Potion':
-            return POTION_DIMENSION;
-        case 'VoyageAI':
-        default:
-            return config.encoderOutputDimension || 1024;
-    }
+export function resolveConfiguredEmbeddingDimension(_config: ContextMcpConfig): number {
+    return POTION_DIMENSION;
 }
 
 export function buildRuntimeIndexFingerprint(config: ContextMcpConfig, embeddingDimension: number): IndexFingerprint {
@@ -321,14 +282,27 @@ export async function resolveMcpRuntimeBootstrap(
 export function createMcpConfig(): ContextMcpConfig {
     assertRemovedRuntimeEnvUnset((name) => envManager.get(name));
     const executionPolicy = resolveExecutionPolicy(envManager.get('SATORI_RUNTIME_PROFILE'));
-    const defaultProvider = (envManager.get('EMBEDDING_PROVIDER') as EmbeddingProvider) || 'VoyageAI';
+    const configuredProvider = envManager.get('EMBEDDING_PROVIDER')?.trim();
+    if (configuredProvider && configuredProvider !== 'Potion') {
+        if (['OpenAI', 'VoyageAI', 'Gemini'].includes(configuredProvider)) {
+            throw new Error(
+                `EMBEDDING_PROVIDER='${configuredProvider}' is no longer supported; Satori uses local Potion embeddings. Reinstall with \`satori install\` and reindex.`,
+            );
+        }
+        throw new Error(
+            `Invalid EMBEDDING_PROVIDER '${configuredProvider}'. Expected Potion.`,
+        );
+    }
+    const defaultProvider: EmbeddingProvider = 'Potion';
     const defaultReadFileMaxLines = 1000;
     const defaultReadFileMaxBytes = 8 * 1024 * 1024;
     const readFileMaxBytesMin = 65_536;
     const readFileMaxBytesMax = 67_108_864;
-    const configuredVectorStoreProvider = envManager.get('VECTOR_STORE_PROVIDER');
-    if (!configuredVectorStoreProvider && envManager.get('MILVUS_ADDRESS')) {
-        throw new Error('MILVUS_ADDRESS no longer selects Milvus; set VECTOR_STORE_PROVIDER=Milvus explicitly.');
+    const configuredVectorStoreProvider = envManager.get('VECTOR_STORE_PROVIDER')?.trim();
+    if (!configuredVectorStoreProvider && envManager.get('MILVUS_ADDRESS')?.trim()) {
+        throw new Error(
+            "MILVUS_ADDRESS is no longer supported; Satori uses local LanceDB. Unset MILVUS_ADDRESS or reinstall with `satori install` and reindex.",
+        );
     }
     const vectorStore = resolveVectorStoreConfig({
         provider: configuredVectorStoreProvider || 'LanceDB',
@@ -346,52 +320,34 @@ export function createMcpConfig(): ContextMcpConfig {
     let encoderOutputDimension: number | undefined;
     if (outputDimensionStr) {
         const parsed = Number(outputDimensionStr);
-        if (
-            (defaultProvider === 'VoyageAI' && [256, 512, 1024, 2048].includes(parsed))
-            || (defaultProvider === 'Potion' && parsed === POTION_DIMENSION)
-        ) {
+        if (parsed === POTION_DIMENSION) {
             encoderOutputDimension = parsed;
         } else {
-            const expected = defaultProvider === 'VoyageAI'
-                ? '256, 512, 1024, or 2048'
-                : defaultProvider === 'Potion'
-                    ? String(POTION_DIMENSION)
-                    : `unset because ${defaultProvider} ignores this setting`;
-            console.warn(`[WARN] Invalid EMBEDDING_OUTPUT_DIMENSION value for ${defaultProvider}: ${outputDimensionStr}. Expected ${expected}.`);
+            console.warn(`[WARN] Invalid EMBEDDING_OUTPUT_DIMENSION value for Potion: ${outputDimensionStr}. Expected ${POTION_DIMENSION}.`);
         }
-    } else if (defaultProvider === 'VoyageAI') {
-        // Default to 1024 for VoyageAI to balance quality/cost.
-        encoderOutputDimension = 1024;
-    } else if (defaultProvider === 'Potion') {
+    } else {
         encoderOutputDimension = POTION_DIMENSION;
     }
 
     const configuredModel = envManager.get('EMBEDDING_MODEL');
-    if (
-        defaultProvider === 'Potion'
-        && configuredModel
-        && configuredModel !== POTION_MODEL_ID
-    ) {
+    if (configuredModel && configuredModel !== POTION_MODEL_ID) {
         throw new Error(`Potion requires EMBEDDING_MODEL=${POTION_MODEL_ID} when EMBEDDING_MODEL is set.`);
     }
 
     const potionRequestTimeoutRaw = envManager.get('POTION_REQUEST_TIMEOUT_MS');
-    let potionRequestTimeoutMs: number | undefined;
-    if (defaultProvider === 'Potion') {
-        potionRequestTimeoutMs = 5_000;
-        if (potionRequestTimeoutRaw) {
-            const parsed = Number(potionRequestTimeoutRaw);
-            if (
-                !Number.isSafeInteger(parsed)
-                || parsed <= 0
-                || parsed > POTION_MAX_TIMEOUT_MS
-            ) {
-                throw new Error(
-                    `POTION_REQUEST_TIMEOUT_MS must be between 1 and ${POTION_MAX_TIMEOUT_MS}.`,
-                );
-            }
-            potionRequestTimeoutMs = parsed;
+    let potionRequestTimeoutMs: number = 5_000;
+    if (potionRequestTimeoutRaw) {
+        const parsed = Number(potionRequestTimeoutRaw);
+        if (
+            !Number.isSafeInteger(parsed)
+            || parsed <= 0
+            || parsed > POTION_MAX_TIMEOUT_MS
+        ) {
+            throw new Error(
+                `POTION_REQUEST_TIMEOUT_MS must be between 1 and ${POTION_MAX_TIMEOUT_MS}.`,
+            );
         }
+        potionRequestTimeoutMs = parsed;
     }
 
     const configuredRerankerProvider = envManager.get('SATORI_RERANKER_PROVIDER');
@@ -411,14 +367,13 @@ export function createMcpConfig(): ContextMcpConfig {
     const lateOnModelPath = lateOnModelPathRaw
         ? path.resolve(lateOnModelPathRaw)
         : undefined;
+    // VOYAGEAI_API_KEY never implicitly enables remote inference; Voyage
+    // reranking activates only when SATORI_RERANKER_PROVIDER=voyage is set.
     const rerankerProvider: RerankerProvider = configuredRerankerProvider
         ? configuredRerankerProvider as RerankerProvider
         : lateOnModelPath
             ? 'lateon'
-            : executionPolicy.networkPolicy.kind === 'remote-allowed'
-                && Boolean(envManager.get('VOYAGEAI_API_KEY'))
-                ? 'voyage'
-                : 'none';
+            : 'none';
     if (rerankerProvider === 'lateon' && !lateOnModelPath) {
         throw new Error(
             'SATORI_RERANKER_PROVIDER=lateon requires SATORI_LATEON_MODEL_PATH.',
@@ -505,23 +460,15 @@ export function createMcpConfig(): ContextMcpConfig {
         encoderProvider: defaultProvider,
         encoderModel: getEmbeddingModelForProvider(defaultProvider),
         encoderOutputDimension,
-        // Provider-specific API keys
-        openaiKey: envManager.get('OPENAI_API_KEY'),
-        openaiEndpoint: envManager.get('OPENAI_BASE_URL'),
+        // Optional Voyage reranker API key
         voyageKey: envManager.get('VOYAGEAI_API_KEY'),
-        geminiKey: envManager.get('GEMINI_API_KEY'),
-        geminiEndpoint: envManager.get('GEMINI_BASE_URL'),
         // The installer pins these paths to its integrity- and capability-verified runtime bundle.
         potionHelperPath: envManager.get('POTION_HELPER_PATH'),
         potionModelPath: envManager.get('POTION_MODEL_PATH'),
         potionRequestTimeoutMs,
         // Vector database configuration
         vectorStoreProvider: vectorStore.vectorStoreProvider,
-        milvusEndpoint: envManager.get('MILVUS_ADDRESS'),
-        milvusApiToken: envManager.get('MILVUS_TOKEN'),
-        ...(vectorStore.vectorStoreProvider === 'LanceDB'
-            ? { lanceDbPath: vectorStore.lanceDbPath }
-            : {}),
+        lanceDbPath: vectorStore.lanceDbPath,
         // Reranker configuration
         rerankerProvider,
         rankerModel,
@@ -550,29 +497,6 @@ export function createMcpConfig(): ContextMcpConfig {
     return config;
 }
 
-// Endpoints may carry credentials in userinfo, query or fragment; log only the location.
-function redactEndpoint(endpoint: string, allowBareHost = false): string {
-    try {
-        const url = new URL(endpoint);
-        if (url.host !== '') {
-            return `${url.protocol}//${url.host}${url.pathname}`;
-        }
-    } catch {
-        // Fall through: Milvus also accepts a bare host:port.
-    }
-    if (!allowBareHost) {
-        // Malformed endpoints may also contain credentials.
-        return '[Invalid URL]';
-    }
-    try {
-        const url = new URL(`http://${endpoint}`);
-        return url.host + (url.pathname === '/' ? '' : url.pathname);
-    } catch {
-        // Malformed endpoints may also contain credentials.
-        return '[Invalid URL]';
-    }
-}
-
 export function logConfigurationSummary(config: ContextMcpConfig): void {
     // Log configuration summary before starting server
     console.log(`[MCP] 🚀 Starting Satori MCP Server`);
@@ -583,36 +507,10 @@ export function logConfigurationSummary(config: ContextMcpConfig): void {
     console.log(`[MCP]   Reranker Provider: ${resolveRerankerProvider(config)}`);
     console.log(`[MCP]   Embedding Model: ${config.encoderModel}`);
     console.log(`[MCP]   Vector Store: ${config.vectorStoreProvider}`);
-    if (config.vectorStoreProvider === 'LanceDB') {
-        console.log(`[MCP]   LanceDB Path: ${config.lanceDbPath}`);
-    } else {
-        console.log(`[MCP]   Milvus Address: ${config.milvusEndpoint ? redactEndpoint(config.milvusEndpoint, true) : '[Not configured]'}`);
-    }
+    console.log(`[MCP]   LanceDB Path: ${config.lanceDbPath}`);
     console.log(`[MCP]   Filesystem Watcher: ${config.watchSyncEnabled ? 'enabled (observation only)' : 'disabled'}`);
-
-    // Log provider-specific configuration without exposing sensitive data
-    switch (config.encoderProvider) {
-        case 'OpenAI':
-            console.log(`[MCP]   OpenAI API Key: ${config.openaiKey ? '✅ Configured' : '❌ Missing'}`);
-            if (config.openaiEndpoint) {
-                console.log(`[MCP]   OpenAI Base URL: ${redactEndpoint(config.openaiEndpoint)}`);
-            }
-            break;
-        case 'VoyageAI':
-            console.log(`[MCP]   VoyageAI API Key: ${config.voyageKey ? '✅ Configured' : '❌ Missing'}`);
-            break;
-        case 'Gemini':
-            console.log(`[MCP]   Gemini API Key: ${config.geminiKey ? '✅ Configured' : '❌ Missing'}`);
-            if (config.geminiEndpoint) {
-                console.log(`[MCP]   Gemini Base URL: ${redactEndpoint(config.geminiEndpoint)}`);
-            }
-            break;
-        case 'Potion':
-            console.log(`[MCP]   Potion Helper: ${config.potionHelperPath ? '✅ Configured' : '❌ Missing'}`);
-            console.log(`[MCP]   Potion Model Artifacts: ${config.potionModelPath ? '✅ Configured' : '❌ Missing'}`);
-            break;
-    }
-
+    console.log(`[MCP]   Potion Helper: ${config.potionHelperPath ? '✅ Configured' : '❌ Missing'}`);
+    console.log(`[MCP]   Potion Model Artifacts: ${config.potionModelPath ? '✅ Configured' : '❌ Missing'}`);
     console.log(`[MCP] 🔧 Initializing server components...`);
 }
 
@@ -631,21 +529,17 @@ Environment Variables:
   MCP_SERVER_NAME         Server name
   MCP_SERVER_VERSION      Server version
 
-  Embedding Provider Configuration:
-  EMBEDDING_PROVIDER      Embedding provider: OpenAI, VoyageAI, Gemini, Potion (default: VoyageAI)
-  EMBEDDING_MODEL         Embedding model name (works for connected providers)
-
-  Provider-specific API Keys:
-  OPENAI_API_KEY          OpenAI API key (required for OpenAI provider)
-  OPENAI_BASE_URL         OpenAI API base URL (optional, for custom endpoints)
-  VOYAGEAI_API_KEY        VoyageAI API key (required for VoyageAI provider)
-  GEMINI_API_KEY          Google AI API key (required for Gemini provider)
-  GEMINI_BASE_URL         Gemini API base URL (optional, for custom endpoints)
+  Local Inference Configuration:
+  EMBEDDING_PROVIDER      Embedding provider: Potion (default: Potion)
+  POTION_HELPER_PATH      Absolute path to verified satori-potion helper binary
+  POTION_MODEL_PATH       Absolute path to verified Potion model directory
+  SATORI_RERANKER_PROVIDER Reranker provider: lateon, voyage, or none (default: lateon when SATORI_LATEON_MODEL_PATH is set, else none)
+  SATORI_LATEON_MODEL_PATH Absolute path to verified LateOn model directory
+  VOYAGEAI_API_KEY        VoyageAI API key (used only when SATORI_RERANKER_PROVIDER=voyage)
+  VOYAGEAI_RERANKER_MODEL Voyage reranker model (default: rerank-3-lite)
 
   Vector Database Configuration:
-  VECTOR_STORE_PROVIDER   Vector store: LanceDB or Milvus (default: LanceDB; MILVUS_ADDRESS requires VECTOR_STORE_PROVIDER=Milvus)
-  MILVUS_ADDRESS          Milvus address (required for index/search/clear tool calls)
-  MILVUS_TOKEN            Milvus token (optional, used for authenticated endpoints)
+  VECTOR_STORE_PROVIDER   Vector store: LanceDB (default: LanceDB)
   LANCEDB_PATH            Absolute LanceDB directory (default: ~/.satori/vector/lancedb)
 
   Read File Configuration:
@@ -669,14 +563,11 @@ Examples:
   # Install resident MCP config without package-manager startup on every client launch
   npx -y @satori-code/cli@latest install --client all
 
-  # Start MCP server with OpenAI and explicit Milvus address
-  OPENAI_API_KEY=sk-xxx VECTOR_STORE_PROVIDER=Milvus MILVUS_ADDRESS=localhost:19530 satori
-
-  # Start MCP server with VoyageAI and specific model
-  EMBEDDING_PROVIDER=VoyageAI VOYAGEAI_API_KEY=pa-xxx EMBEDDING_MODEL=voyage-code-3 VECTOR_STORE_PROVIDER=Milvus MILVUS_ADDRESS=https://your-zilliz-endpoint MILVUS_TOKEN=your-token satori
-
-  # Start MCP server with Gemini and specific model
-  EMBEDDING_PROVIDER=Gemini GEMINI_API_KEY=xxx EMBEDDING_MODEL=gemini-embedding-001 VECTOR_STORE_PROVIDER=Milvus MILVUS_ADDRESS=https://your-zilliz-endpoint MILVUS_TOKEN=your-token satori
+  # Switch reranker on an installed managed runtime
+  satori reranker status
+  satori reranker use lateon
+  satori reranker use voyage
+  satori reranker use none
 
         `);
 }

@@ -30,7 +30,7 @@ function sourceMcpManifest(version = '6.8.0') {
     version,
     dependencies: {
       '@satori-code/core': 'workspace:*',
-      '@huggingface/transformers': '3.0.2',
+      '@huggingface/tokenizers': '0.2.0',
       'onnxruntime-node': '1.19.2',
     },
   };
@@ -46,7 +46,7 @@ function sourceCliManifest(version = '1.9.0', core = '3.6.0', mcp = '6.8.0') {
       core,
       lanceDb: '0.31.0',
       oxcParser: '0.139.0',
-      lateOn: { transformers: '3.0.2', onnxruntimeNode: '1.19.2' },
+      lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
     },
   };
 }
@@ -63,7 +63,7 @@ function standardWorkspace() {
       version: '6.8.0',
       dependencies: {
         '@satori-code/core': 'workspace:*',
-        '@huggingface/transformers': '3.0.2',
+        '@huggingface/tokenizers': '0.2.0',
         'onnxruntime-node': '1.19.2',
       },
     },
@@ -76,7 +76,7 @@ function standardWorkspace() {
         core: '3.6.0',
         lanceDb: '0.31.0',
         oxcParser: '0.139.0',
-        lateOn: { transformers: '3.0.2', onnxruntimeNode: '1.19.2' },
+        lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
       },
     },
     'server.json': { version: '6.8.0' },

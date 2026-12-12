@@ -63,7 +63,11 @@ test("mechanical disclosure comparison reconstructs one ranked set and retries e
             assert.equal(args.handle, "a".repeat(48));
             assert.equal(args.expectedOffset, 1);
             continuationCalls += 1;
-            return toolResult({ status: "ok", results: ranked.slice(1) });
+            return toolResult({
+                meta: { request_id: `req-${continuationCalls}` },
+                status: "ok",
+                results: ranked.slice(1),
+            });
         },
     };
     const common = {

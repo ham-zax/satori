@@ -3,7 +3,6 @@ import type {
     InstallClient,
     InstallProfile,
     InstallRuntime,
-    InstallVectorStore,
     RerankerOperation,
 } from "./args.js";
 import type { InstallReranker } from "./reranker-providers.js";
@@ -30,22 +29,16 @@ export const SATORI_RUNTIME_ENV_VARS = [
     "EMBEDDING_PROVIDER",
     "EMBEDDING_MODEL",
     "EMBEDDING_OUTPUT_DIMENSION",
-    "OPENAI_API_KEY",
-    "OPENAI_BASE_URL",
     "VOYAGEAI_API_KEY",
     "VOYAGEAI_RERANKER_MODEL",
     "SATORI_RERANKER_PROVIDER",
     "SATORI_LATEON_MODEL_PATH",
     "SATORI_LATEON_PROFILE",
     "SATORI_LATEON_ACTIVATION_POLICY",
-    "GEMINI_API_KEY",
-    "GEMINI_BASE_URL",
     "POTION_HELPER_PATH",
     "POTION_MODEL_PATH",
     "POTION_REQUEST_TIMEOUT_MS",
     "SATORI_CBM_EXTENDED_DIR",
-    "MILVUS_ADDRESS",
-    "MILVUS_TOKEN",
     "READ_FILE_MAX_LINES",
     "MCP_ENABLE_WATCHER",
 ] as const;
@@ -105,12 +98,6 @@ type InstallCommandBase = {
 };
 
 export type InstallCommandInput =
-    | (InstallCommandBase & {
-        runtime: "voyage";
-        vectorStore?: InstallVectorStore;
-        reranker?: Exclude<InstallReranker, "lateon">;
-        rerankerModel?: string;
-    })
     | (InstallCommandBase & {
         runtime: "offline";
         vectorStore?: "LanceDB";

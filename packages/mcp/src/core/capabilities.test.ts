@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
+import { POTION_DIMENSION, POTION_MODEL_ID } from '@satori-code/core';
 import { CapabilityResolver } from './capabilities.js';
 import { ContextMcpConfig } from '../config.js';
 import { SearchQuerySupport, type SearchQuerySupportHost } from './search-query-support.js';
@@ -12,68 +13,31 @@ function baseConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig
         name: 'test',
         version: '1.0.0',
         stateRoot: path.join(os.tmpdir(), 'satori-test-state-root'),
-        executionProfile: 'connected',
-        networkPolicy: { kind: 'remote-allowed' },
-        vectorStoreProvider: 'Milvus',
-        encoderProvider: 'VoyageAI',
-        encoderModel: 'voyage-4-large',
-        encoderOutputDimension: 1024,
-        milvusEndpoint: 'https://example.zilliz.com',
-        milvusApiToken: 'token',
-        voyageKey: 'voyage-key',
-        rankerModel: 'rerank-2.5',
+        executionProfile: 'offline',
+        networkPolicy: { kind: 'local-only' },
+        vectorStoreProvider: 'LanceDB',
+        lanceDbPath: '/tmp/satori-lancedb',
+        encoderProvider: 'Potion',
+        encoderModel: POTION_MODEL_ID,
+        encoderOutputDimension: POTION_DIMENSION,
+        rankerModel: 'rerank-3-lite',
         ...overrides,
     };
 }
 
-test('capability resolver reports a cloud reranker and the frozen result default', () => {
-    const resolver = new CapabilityResolver(baseConfig());
-
-    assert.equal(resolver.hasReranker(), true);
-    assert.equal(resolver.getDefaultSearchLimit(), 200);
-    assert.equal(resolver.getDefaultSearchLimit("raw"), 8);
-});
-
-test('capability resolver reports no reranker without a Voyage key', () => {
-    const resolver = new CapabilityResolver(baseConfig({ voyageKey: undefined }));
-
-    assert.equal(resolver.hasReranker(), false);
-});
-
-test('local embeddings retain the full frozen result pool and use the resolved reranker', () => {
+test('offline policy disables cloud reranking even when Voyage credentials remain configured', () => {
     const resolver = new CapabilityResolver(baseConfig({
-        encoderProvider: 'Potion',
-        voyageKey: 'voyage-key'
-    }));
-
-    assert.equal(resolver.getEmbeddingLocality(), 'local');
-    assert.equal(resolver.hasReranker(), true);
-    assert.equal(resolver.getDefaultSearchLimit(), 200);
-    assert.equal(resolver.getDefaultSearchLimit("raw"), 8);
-});
-
-test('offline policy disables cloud reranking even when credentials remain configured', () => {
-    const resolver = new CapabilityResolver(baseConfig({
-        executionProfile: 'offline',
-        networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        encoderProvider: 'Potion',
-        encoderModel: 'pinned-potion',
         voyageKey: 'retained-cloud-key',
     }));
 
+    assert.equal(resolver.getEmbeddingLocality(), 'local');
     assert.equal(resolver.hasReranker(), false);
+    assert.equal(resolver.getDefaultSearchLimit(), 200);
+    assert.equal(resolver.getDefaultSearchLimit('raw'), 8);
 });
 
 test('capability resolver recognizes explicit Voyage reranking under local-only policy', () => {
     const resolver = new CapabilityResolver(baseConfig({
-        executionProfile: 'offline',
-        networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        encoderProvider: 'Potion',
-        encoderModel: 'pinned-potion',
         rerankerProvider: 'voyage',
         voyageKey: 'explicit-voyage-key',
     }));
@@ -81,14 +45,17 @@ test('capability resolver recognizes explicit Voyage reranking under local-only 
     assert.equal(resolver.hasReranker(), true);
 });
 
+test('capability resolver reports no reranker when Voyage is selected without an API key', () => {
+    const resolver = new CapabilityResolver(baseConfig({
+        rerankerProvider: 'voyage',
+        voyageKey: undefined,
+    }));
+
+    assert.equal(resolver.hasReranker(), false);
+});
+
 test('a search reranks when Voyage is explicitly selected with Potion embeddings', () => {
     const capabilities = new CapabilityResolver(baseConfig({
-        executionProfile: 'offline',
-        networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        encoderProvider: 'Potion',
-        encoderModel: 'pinned-potion',
         rerankerProvider: 'voyage',
         voyageKey: 'explicit-voyage-key',
     }));
@@ -102,14 +69,8 @@ test('a search reranks when Voyage is explicitly selected with Potion embeddings
     assert.equal(decision.enabled, true);
 });
 
-test('Potion is a local embedding capability without cloud reranking', () => {
+test('Potion retains the full frozen result pool without cloud reranking', () => {
     const resolver = new CapabilityResolver(baseConfig({
-        executionProfile: 'offline',
-        networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        encoderProvider: 'Potion',
-        encoderModel: 'pinned-potion',
         voyageKey: 'retained-cloud-key',
     }));
 
@@ -123,12 +84,6 @@ test('Potion is a local embedding capability without cloud reranking', () => {
 
 test('qualified LateOn enables local reranking without cloud credentials', () => {
     const resolver = new CapabilityResolver(baseConfig({
-        executionProfile: 'offline',
-        networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        encoderProvider: 'Potion',
-        encoderModel: 'pinned-potion',
         voyageKey: undefined,
         rerankerProvider: 'lateon',
         lateOnModelPath: '/opt/satori/models/lateon-code-edge',
@@ -137,22 +92,7 @@ test('qualified LateOn enables local reranking without cloud credentials', () =>
     assert.equal(resolver.hasReranker(), true);
 });
 
-test('capability resolver does not treat token-only Milvus config as vector-ready', () => {
-    const resolver = new CapabilityResolver(baseConfig({
-        milvusEndpoint: undefined,
-        milvusApiToken: 'token-only',
-    }));
-
-    assert.equal(resolver.hasVectorStore(), false);
-});
-
-test('capability resolver treats a resolved LanceDB path as vector-ready without Milvus', () => {
-    const resolver = new CapabilityResolver(baseConfig({
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
-        milvusEndpoint: undefined,
-        milvusApiToken: undefined,
-    }));
-
-    assert.equal(resolver.hasVectorStore(), true);
+test('capability resolver requires a resolved LanceDB path to be vector-ready', () => {
+    assert.equal(new CapabilityResolver(baseConfig({ lanceDbPath: undefined })).hasVectorStore(), false);
+    assert.equal(new CapabilityResolver(baseConfig({ lanceDbPath: '/tmp/satori-lancedb' })).hasVectorStore(), true);
 });

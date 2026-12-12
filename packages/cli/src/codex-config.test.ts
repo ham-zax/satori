@@ -8,7 +8,6 @@ import { parseCodexConfig, updateCodexConfig } from "./codex-config.js";
 import { SATORI_RUNTIME_ENV_VARS } from "./install-contracts.js";
 import { prepareConfigMutation } from "./client-config-mutations.js";
 import { hasSatoriClientEntry, readCodexRuntimeEnvironment, readCodexVectorStore, verifyManagedClientTarget } from "./client-config-inspection.js";
-import { readConfiguredClientVectorStore } from "./runtime-selection.js";
 
 const runtime = { command: process.execPath, args: ["/test-home/.satori/bin/satori-mcp.js"] };
 const start = "# >>> satori-cli managed satori start >>>";
@@ -96,8 +95,8 @@ test("new Codex wiring formats env vars and uninstall removes installer comments
 
 test("install and uninstall preserve user options, environment, and custom forwarding", () => {
     const options = 'enabled = false\nstartup_timeout_sec = 120\ntool_timeout_sec = 60\nenabled_tools = ["search"]\n';
-    const environment = '\n[mcp_servers.satori.env]\nOPENAI_API_KEY = "keep-key"\nVECTOR_STORE_PROVIDER = "LanceDB"\n';
-    const content = `[mcp_servers.satori]\n${wiring}env_vars = ["MY_CUSTOM_ENV", "OPENAI_API_KEY"]\n${options}${environment}`;
+    const environment = '\n[mcp_servers.satori.env]\nVOYAGEAI_API_KEY = "keep-key"\nVECTOR_STORE_PROVIDER = "LanceDB"\n';
+    const content = `[mcp_servers.satori]\n${wiring}env_vars = ["MY_CUSTOM_ENV", "VOYAGEAI_API_KEY"]\n${options}${environment}`;
     const updated = install(content);
     assert.ok(updated.includes(options));
     assert.ok(updated.includes(environment));
@@ -178,11 +177,15 @@ test("diagnostics distinguish disabled and incomplete forwarding without text ma
 });
 
 test("environment and vector-store inspection resolve quoted and inline TOML paths", () => {
-    const content = `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'Milvus', OPENAI_API_KEY = "from-config" }\n`;
-    assert.equal(readCodexRuntimeEnvironment(content, {}).OPENAI_API_KEY, "from-config");
+    const content = `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'LanceDB', VOYAGEAI_API_KEY = "from-config" }\n`;
+    assert.equal(readCodexRuntimeEnvironment(content, {}).VOYAGEAI_API_KEY, "from-config");
     withConfig((configPath) => {
         fs.writeFileSync(configPath, content);
-        assert.equal(readCodexVectorStore(configPath), "Milvus");
+        assert.equal(readCodexVectorStore(configPath), "LanceDB");
+    });
+    withConfig((configPath) => {
+        fs.writeFileSync(configPath, `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'Milvus' }\n`);
+        assert.throws(() => readCodexVectorStore(configPath), /VECTOR_STORE_PROVIDER=Milvus is no longer supported/);
     });
 });
 
@@ -193,11 +196,10 @@ test("an unusable unrelated Codex config cannot masquerade as Satori in another 
         fs.mkdirSync(path.dirname(codexPath));
         fs.writeFileSync(codexPath, 'provider="satori"\nbroken=[\n');
         fs.writeFileSync(path.join(homeDir, ".claude.json"), JSON.stringify({
-            mcpServers: { satori: { command: "node", args: ["/custom.js"], env: { VECTOR_STORE_PROVIDER: "Milvus" } } },
+            mcpServers: { satori: { command: "node", args: ["/custom.js"], env: { VECTOR_STORE_PROVIDER: "LanceDB" } } },
         }));
         const target = { client: "codex" as const, configPath: codexPath, companions: [] };
         assert.equal(hasSatoriClientEntry(target), false);
-        assert.equal(readConfiguredClientVectorStore(homeDir, {}), "Milvus");
         assert.equal(verifyManagedClientTarget(target, runtime).status, "error");
         assert.throws(() => readCodexVectorStore(codexPath), /Invalid TOML/);
     });
@@ -207,7 +209,7 @@ test("prepared Codex writes reject a concurrent config edit", () => {
     withConfig((configPath) => {
         fs.writeFileSync(configPath, '[mcp_servers.satori]\n' + wiring);
         const mutation = prepareConfigMutation({ client: "codex", configPath, companions: [] }, {
-            kind: "install", client: "codex", runtime: "voyage", dryRun: false,
+            kind: "install", client: "codex", runtime: "offline", dryRun: false,
         }, runtime);
         const changed = fs.readFileSync(configPath, "utf8") + '\nmodel = "changed"\n';
         fs.writeFileSync(configPath, changed);

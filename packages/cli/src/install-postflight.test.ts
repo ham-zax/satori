@@ -33,16 +33,24 @@ async function installFixture(homeDir: string) {
         kind: "install",
         client: "all",
         dryRun: false,
-        runtime: "voyage",
+        runtime: "offline",
+        reranker: "none",
     }, {
         homeDir,
         packageSpecifier: "@satori-code/mcp@4.11.17",
         runtimeCommand: { command: process.execPath, args: [path.join(homeDir, "runtime.js")] },
+        potionAssetsRoot: path.join(homeDir, ".satori", "potion"),
+        potionModelPath: path.join(homeDir, ".satori", "potion", "model"),
         preflightRunner: async () => ({
             runtimeEnvironment: Object.freeze({
-                SATORI_RUNTIME_PROFILE: "connected",
+                SATORI_RUNTIME_PROFILE: "offline",
                 VECTOR_STORE_PROVIDER: "LanceDB",
                 LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
+                EMBEDDING_PROVIDER: "Potion",
+                EMBEDDING_MODEL: POTION_MODEL_ID,
+                EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
+                POTION_HELPER_PATH: path.join(homeDir, ".satori", "potion", "satori-potion"),
+                POTION_MODEL_PATH: path.join(homeDir, ".satori", "potion", "model"),
             }),
         }),
     });
@@ -71,9 +79,6 @@ test("install postflight verifies launcher, clients, tools, owner, config, and t
             installResult,
             homeDir,
             env: {
-                EMBEDDING_PROVIDER: "VoyageAI",
-                VOYAGEAI_API_KEY: "test-key",
-                MILVUS_ADDRESS: "localhost:19530",
                 SATORI_SESSION_ROOTS_JSON: JSON.stringify([homeDir]),
                 SATORI_CODEMODE: "1",
                 SATORI_TOOL_PROFILE: "compact",
@@ -159,7 +164,7 @@ test("install postflight reports exact tool-list drift and still closes the sess
         const result = await runInstallPostflight({
             installResult,
             homeDir,
-            env: { EMBEDDING_PROVIDER: "VoyageAI", VOYAGEAI_API_KEY: "test-key", MILVUS_ADDRESS: "localhost:19530" },
+            env: {},
             startupTimeoutMs: 1_000,
             callTimeoutMs: 1_000,
             writeStderr: () => {},
@@ -188,7 +193,7 @@ test("install postflight preserves tool timeout code and proves owner cleanup", 
         const result = await runInstallPostflight({
             installResult: await installFixture(homeDir),
             homeDir,
-            env: { EMBEDDING_PROVIDER: "VoyageAI", VOYAGEAI_API_KEY: "test-key", MILVUS_ADDRESS: "localhost:19530" },
+            env: {},
             startupTimeoutMs: 1_000,
             callTimeoutMs: 1_000,
             writeStderr: () => {},
@@ -220,7 +225,7 @@ test("install postflight preserves startup timeout code and verifies launcher ex
         const result = await runInstallPostflight({
             installResult: await installFixture(homeDir),
             homeDir,
-            env: { EMBEDDING_PROVIDER: "VoyageAI", VOYAGEAI_API_KEY: "test-key", MILVUS_ADDRESS: "localhost:19530" },
+            env: {},
             startupTimeoutMs: 1_000,
             callTimeoutMs: 1_000,
             writeStderr: () => {},
@@ -244,8 +249,16 @@ test("install postflight preserves startup timeout code and verifies launcher ex
 test("install postflight reports incomplete static config as a warning without provider calls", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-postflight-config-"));
     try {
+        const baseInstallResult = await installFixture(homeDir);
         const result = await runInstallPostflight({
-            installResult: await installFixture(homeDir),
+            installResult: {
+                ...baseInstallResult,
+                runtimeEnvironment: Object.freeze({
+                    SATORI_RUNTIME_PROFILE: "offline",
+                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    EMBEDDING_PROVIDER: "Potion",
+                }),
+            },
             homeDir,
             env: {},
             startupTimeoutMs: 1_000,
@@ -270,7 +283,7 @@ test("install postflight identifies owner when launcher is direct node process (
         const result = await runInstallPostflight({
             installResult,
             homeDir,
-            env: { EMBEDDING_PROVIDER: "VoyageAI", VOYAGEAI_API_KEY: "test-key", MILVUS_ADDRESS: "localhost:19530" },
+            env: {},
             startupTimeoutMs: 1_000,
             callTimeoutMs: 1_000,
             writeStderr: () => {},

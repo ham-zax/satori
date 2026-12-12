@@ -1,6 +1,5 @@
 import * as fs from "fs";
 import {
-    COLLECTION_LIMIT_MESSAGE,
     RemoteCollectionDeletePendingError,
     computeSymbolQualitySummaryFromSidecarRead,
     formatSymbolQualityMarker,
@@ -188,9 +187,6 @@ function collectErrorFragments(
 }
 
 function formatUnknownError(error: unknown): string {
-    if (error === COLLECTION_LIMIT_MESSAGE) {
-        return COLLECTION_LIMIT_MESSAGE;
-    }
     const fragments: string[] = [];
     collectErrorFragments(error, fragments, new Set());
     const deduped = Array.from(new Set(fragments.map((fragment) => fragment.trim()).filter(Boolean)));
@@ -326,9 +322,6 @@ export class ManageMaintenanceHandlers {
                     const errorMsg = publicationAuthorityCleared
                         ? `Publication authority has already been cleared for ${absolutePath}, but post-clear physical/runtime cleanup failed before completion. Residual cleanup can be retried with manage_index clear. Details: ${detail}`
                         : `Failed to clear ${absolutePath} before Publication authority removal completed: ${detail}`;
-                    if (detail === COLLECTION_LIMIT_MESSAGE || detail.includes(COLLECTION_LIMIT_MESSAGE)) {
-                        return this.host.manageResponse("clear", absolutePath, "error", COLLECTION_LIMIT_MESSAGE, lastOperation ? { operation: lastOperation } : undefined);
-                    }
                     return this.host.manageResponse(
                         "clear",
                         absolutePath,

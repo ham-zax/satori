@@ -186,7 +186,6 @@ function checkTitle(check: DoctorCheck): string {
         lancedb_path: "LanceDB storage",
         managed_client_configuration: "MCP client configuration",
         managed_launcher: "Managed runtime",
-        milvus_address: "Milvus address",
         mutation_leases: "Indexing operation",
         node_version: "Node.js version",
         npm_package_access: "npm package access",

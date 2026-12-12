@@ -65,12 +65,6 @@ export type {
     EmbeddingVector,
 } from './embedding/base-embedding';
 export {
-    GeminiEmbedding,
-} from './embedding/gemini-embedding';
-export {
-    OpenAIEmbedding,
-} from './embedding/openai-embedding';
-export {
     POTION_DIMENSION,
     POTION_MAX_TIMEOUT_MS,
     POTION_MODEL_ID,
@@ -79,9 +73,6 @@ export {
     restoreVerifiedOwnerExecutableBit,
 } from './embedding/potion-embedding';
 export { PotionEmbeddingPool, defaultPotionHelperCount } from './embedding/potion-embedding-pool';
-export {
-    VoyageAIEmbedding,
-} from './embedding/voyageai-embedding';
 export type {
     CustomIndexPolicyUpdate,
     IndexCodebaseResult,
@@ -310,15 +301,9 @@ export {
 } from './utils/env-manager';
 export { isPerfTraceEnabled, perfSpan, perfTrace } from './utils/perf-trace';
 export {
-    MilvusVectorDatabase,
-} from './vectordb/milvus-vectordb';
-export {
     RemoteCollectionDeletePendingError,
     deleteCollectionWithVerification,
 } from './vectordb/remote-delete';
-export {
-    COLLECTION_LIMIT_MESSAGE,
-} from './vectordb/types';
 export type {
     VectorDatabase,
 } from './vectordb/types';

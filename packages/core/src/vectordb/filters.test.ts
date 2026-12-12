@@ -1,30 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    buildMilvusIdInFilter,
     serializeLanceDbFilter,
-    serializeMilvusFilter,
     validateVectorFilter,
 } from './filters';
-
-test('buildMilvusIdInFilter escapes Milvus string literals', () => {
-    assert.equal(
-        buildMilvusIdInFilter(['plain', 'quote"break', 'slash\\break']),
-        'id in ["plain", "quote\\"break", "slash\\\\break"]'
-    );
-});
-
-test('Milvus filter strings escape every permitted line and control character', () => {
-    assert.equal(
-        serializeMilvusFilter({
-            kind: 'comparison',
-            field: 'relativePath',
-            operator: 'eq',
-            value: 'src/line\nbreak\r\ttab\u007f.ts',
-        }),
-        'relativePath == "src/line\\nbreak\\r\\ttab\\u007f.ts"',
-    );
-});
 
 test('LanceDB filter serialization escapes SQL literals and keeps the field allowlist', () => {
     assert.equal(
@@ -60,7 +39,6 @@ test('vector filter validation rejects unsupported runtime shapes', () => {
     for (const filter of invalidFilters) {
         assert.throws(() => validateVectorFilter(filter), /Vector|Unsupported/);
     }
-    assert.throws(() => buildMilvusIdInFilter([]), /at least one/);
 });
 
 test('vector filter validation bounds recursive input', () => {

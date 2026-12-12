@@ -374,12 +374,12 @@ test("direct stdio disables both advertisement and dispatch of run_script even w
     }, "mcp");
 });
 
-test("configured provider env does not instantiate embedding or Milvus during startup or tools/list", async () => {
+test("configured provider env does not instantiate Potion or LanceDB during startup or tools/list", async () => {
     await withProviderEnvSession({
-        EMBEDDING_PROVIDER: "VoyageAI",
-        VOYAGEAI_API_KEY: "pa-test",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "localhost:19530",
+        EMBEDDING_PROVIDER: "Potion",
+        POTION_HELPER_PATH: "/tmp/satori-potion",
+        POTION_MODEL_PATH: "/tmp/satori-model",
+        VECTOR_STORE_PROVIDER: "LanceDB",
     }, async ({ session, logs }) => {
         const response = await session.request("tools/list");
         assert.equal(response.error, undefined);
@@ -388,7 +388,6 @@ test("configured provider env does not instantiate embedding or Milvus during st
 
         const joinedLogs = logs.join("\n");
         assert.doesNotMatch(joinedLogs, /\[EMBEDDING\] Creating/);
-        assert.doesNotMatch(joinedLogs, /Connecting to Milvus/i);
     });
 });
 
@@ -483,7 +482,7 @@ test("manage_index create returns MISSING_PROVIDER_CONFIG with empty provider en
         assert.equal(payload.status, "error");
         assert.equal(payload.reason, "missing_provider_config");
         assert.equal(payload.code, "MISSING_PROVIDER_CONFIG");
-        assert.deepEqual(payload.hints?.setup?.missingEnv, ["VOYAGEAI_API_KEY"]);
+        assert.deepEqual(payload.hints?.setup?.missingEnv, ["POTION_HELPER_PATH", "POTION_MODEL_PATH"]);
 
         const toolsAfterError = await session.request("tools/list");
         assert.deepEqual(toolNames(toolsAfterError), [...EXPECTED_TOOLS].sort());
@@ -508,7 +507,7 @@ test("search_codebase returns MISSING_PROVIDER_CONFIG with empty provider env", 
         assert.equal(payload.reason, "missing_provider_config");
         assert.equal(payload.code, "MISSING_PROVIDER_CONFIG");
         assert.deepEqual(payload.results, []);
-        assert.deepEqual(payload.hints?.setup?.missingEnv, ["VOYAGEAI_API_KEY"]);
+        assert.deepEqual(payload.hints?.setup?.missingEnv, ["POTION_HELPER_PATH", "POTION_MODEL_PATH"]);
     });
 });
 

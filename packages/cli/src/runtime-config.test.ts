@@ -13,34 +13,45 @@ test("retired reranker application mode fails clearly during CLI configuration c
     }]);
 });
 
-test("static runtime config rejects implicit Milvus selection", () => {
-    assert.deepEqual(
-        evaluateStaticRuntimeConfig({ VOYAGEAI_API_KEY: "pa-test", MILVUS_ADDRESS: "localhost:19530" }).map((check) => [check.name, check.status, check.nextStep]),
-        [["vector_store_provider", "error", "Set VECTOR_STORE_PROVIDER=Milvus."]],
-    );
+test("static runtime config rejects retired Milvus and connected providers", () => {
+    const milvusImplicit = evaluateStaticRuntimeConfig({ VOYAGEAI_API_KEY: "pa-test", MILVUS_ADDRESS: "localhost:19530" });
+    assert.equal(milvusImplicit[0]?.name, "vector_store_provider");
+    assert.equal(milvusImplicit[0]?.status, "error");
+    assert.match(milvusImplicit[0]?.message || "", /MILVUS_ADDRESS is no longer supported/);
+
+    const connectedProfile = evaluateStaticRuntimeConfig({ SATORI_RUNTIME_PROFILE: "connected" });
+    assert.equal(connectedProfile[0]?.name, "runtime_profile");
+    assert.equal(connectedProfile[0]?.status, "error");
+    assert.match(connectedProfile[0]?.message || "", /SATORI_RUNTIME_PROFILE=connected is no longer supported/);
+
+    for (const provider of ["OpenAI", "VoyageAI", "Gemini"]) {
+        const checks = evaluateStaticRuntimeConfig({ EMBEDDING_PROVIDER: provider });
+        assert.equal(checks[0]?.name, "embedding_provider");
+        assert.equal(checks[0]?.status, "error");
+        assert.match(checks[0]?.message || "", /is no longer supported; Satori uses local Potion embeddings/);
+    }
 });
 
-test("static runtime config rejects removed providers through the unsupported-provider path", () => {
+test("static runtime config rejects unknown providers through the unsupported-provider path", () => {
     const checks = evaluateStaticRuntimeConfig({ EMBEDDING_PROVIDER: "Ollama" });
 
     assert.deepEqual(checks.map((check) => check.name), ["embedding_provider"]);
     assert.equal(checks[0]?.status, "error");
-    assert.equal(checks[0]?.message, "Unsupported embedding provider: Ollama. Use OpenAI, VoyageAI, Gemini, or Potion.");
+    assert.equal(checks[0]?.message, "Unsupported embedding provider: Ollama. Use Potion.");
     assert.doesNotMatch(checks[0]?.message || "", /VOYAGEAI_API_KEY/);
 });
 
-test("static runtime config rejects dimensions the runtime would ignore", () => {
+test("static runtime config rejects invalid Potion output dimensions", () => {
     const checks = evaluateStaticRuntimeConfig({
-        EMBEDDING_PROVIDER: "OpenAI",
+        EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_OUTPUT_DIMENSION: "1024",
-        OPENAI_API_KEY: "sk-test",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "localhost:19530",
+        POTION_HELPER_PATH: "/opt/satori/potion/satori-potion",
+        POTION_MODEL_PATH: "/opt/satori/potion/model",
     });
 
     const dimension = checks.find((check) => check.name === "embedding_dimension");
     assert.equal(dimension?.status, "error");
-    assert.match(dimension?.message || "", /OpenAI ignores this setting/);
+    assert.match(dimension?.message || "", /Invalid embedding output dimension for Potion: 1024\. Use 256/);
 });
 
 test("static runtime config accepts the installer-owned Potion offline identity", () => {
@@ -80,9 +91,8 @@ test("static runtime config rejects an unbound LateOn selection", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RERANKER_PROVIDER: "lateon",
         SATORI_LATEON_MODEL_PATH: "relative/model",
-        VOYAGEAI_API_KEY: "test",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "localhost:19530",
+        POTION_HELPER_PATH: "/opt/satori/potion/satori-potion",
+        POTION_MODEL_PATH: "/opt/satori/potion/model",
     });
 
     const reranker = checks.find((check) => check.name === "reranker_provider");
@@ -228,19 +238,7 @@ test("static runtime config rejects a changed Potion model identity", () => {
     assert.match(model?.message || "", /requires the pinned model identity/);
 });
 
-test("static runtime config reports a complete VoyageAI and local Milvus setup", () => {
-    const checks = evaluateStaticRuntimeConfig({
-        EMBEDDING_PROVIDER: "VoyageAI",
-        VOYAGEAI_API_KEY: "pa-test",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "localhost:19530",
-    });
-
-    assert.equal(checks.some((check) => check.status === "error"), false);
-    assert.equal(checks.find((check) => check.name === "embedding_provider_env")?.message, "VOYAGEAI_API_KEY is present.");
-});
-
-test("static runtime config enforces the explicit offline Potion policy", () => {
+test("static runtime config enforces the local Potion + LanceDB policy", () => {
     const complete = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
         VECTOR_STORE_PROVIDER: "LanceDB",
@@ -253,15 +251,23 @@ test("static runtime config enforces the explicit offline Potion policy", () => 
     });
     assert.equal(complete.some((check) => check.status === "error"), false);
 
-    const invalid = evaluateStaticRuntimeConfig({
+    const invalidEmbedding = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "Milvus",
+        VECTOR_STORE_PROVIDER: "LanceDB",
         EMBEDDING_PROVIDER: "VoyageAI",
         VOYAGEAI_API_KEY: "pa-test",
+    });
+    assert.equal(invalidEmbedding[0]?.name, "embedding_provider");
+    assert.equal(invalidEmbedding[0]?.status, "error");
+
+    const invalidVector = evaluateStaticRuntimeConfig({
+        SATORI_RUNTIME_PROFILE: "offline",
+        VECTOR_STORE_PROVIDER: "Milvus",
+        EMBEDDING_PROVIDER: "Potion",
         MILVUS_ADDRESS: "localhost:19530",
     });
-    assert.equal(invalid.find((check) => check.name === "offline_embedding_policy")?.status, "error");
-    assert.equal(invalid.find((check) => check.name === "offline_vector_policy")?.status, "error");
+    assert.equal(invalidVector[0]?.name, "vector_store_provider");
+    assert.equal(invalidVector[0]?.status, "error");
 });
 
 test("static runtime config accepts offline Voyage reranking and reports a missing key", () => {

@@ -15,9 +15,8 @@ export interface ManagedRuntimeRelease {
     oxcParser: string;
     typescript: string;
     lateOn: {
-        transformers: string;
+        tokenizers: string;
         onnxruntimeNode: string;
-        sharpNativePackages: Readonly<Record<string, readonly string[]>>;
     };
 }
 
@@ -70,17 +69,6 @@ export function readManagedRuntimeRelease(): ManagedRuntimeRelease {
         throw new CliError("E_USAGE", "CLI managed-runtime metadata has no LateOn runtime contract.", 2);
     }
     const lateOn = lateOnRaw as Record<string, unknown>;
-    const sharpRaw = lateOn.sharpNativePackages;
-    if (!sharpRaw || typeof sharpRaw !== "object" || Array.isArray(sharpRaw)) {
-        throw new CliError("E_USAGE", "CLI managed-runtime metadata has no LateOn Sharp native package map.", 2);
-    }
-    const sharpNativePackages: Record<string, readonly string[]> = {};
-    for (const [platformKey, value] of Object.entries(sharpRaw as Record<string, unknown>)) {
-        if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.includes("@"))) {
-            throw new CliError("E_USAGE", `CLI managed-runtime Sharp closure for ${platformKey} is invalid.`, 2);
-        }
-        sharpNativePackages[platformKey] = Object.freeze([...value] as string[]);
-    }
     return Object.freeze({
         mcp: exactVersion(release.mcp, "mcp"),
         core: exactVersion(release.core, "core"),
@@ -88,9 +76,8 @@ export function readManagedRuntimeRelease(): ManagedRuntimeRelease {
         oxcParser: exactVersion(release.oxcParser, "oxcParser"),
         typescript: exactVersionWithPrerelease(release.typescript, "typescript"),
         lateOn: Object.freeze({
-            transformers: exactVersion(lateOn.transformers, "lateOn.transformers"),
+            tokenizers: exactVersion(lateOn.tokenizers, "lateOn.tokenizers"),
             onnxruntimeNode: exactVersion(lateOn.onnxruntimeNode, "lateOn.onnxruntimeNode"),
-            sharpNativePackages: Object.freeze(sharpNativePackages),
         }),
     });
 }

@@ -31,7 +31,7 @@ const COLLECTION_FAMILY_PREFIXES = ['code_chunks_', 'hybrid_code_chunks_'] as co
 const ROOT_KEY_RE = /^[a-f0-9]{64}$/;
 
 export interface StorageInspectionOptions {
-    vectorStoreProvider?: 'LanceDB' | 'Milvus';
+    vectorStoreProvider?: 'LanceDB';
     /** Resolved LanceDB directory path; `null` disables LanceDB inspection/sweeping. */
     vectorDbPath?: string | null;
 }
@@ -86,8 +86,8 @@ export interface StorageMaintenanceOptions {
     soleOwner?: boolean;
     /** Re-verified before destructive sole-owner actions so stale snapshots cannot race. */
     verifySoleOwner?: () => boolean;
-    /** Active vector store provider; Milvus never sweeps local LanceDB state. */
-    vectorStoreProvider?: 'LanceDB' | 'Milvus';
+    /** Active vector store provider. */
+    vectorStoreProvider?: 'LanceDB';
     /** Resolved LanceDB directory path; `null` disables LanceDB sweeping/budgeting. */
     vectorDbPath?: string | null;
     /** Evict idle Git worktree publications older than this many days (default: 3; 0 disables). */
@@ -281,7 +281,7 @@ function resolveVectorDbState(
     stateRoot: string,
     options: StorageInspectionOptions | undefined,
 ): VectorDbResolution {
-    if (options?.vectorStoreProvider === 'Milvus' || options?.vectorDbPath === null) {
+    if (options?.vectorDbPath === null) {
         return { kind: 'disabled' };
     }
     const dbPath = path.resolve(options?.vectorDbPath ?? path.join(stateRoot, 'vector', 'lancedb'));

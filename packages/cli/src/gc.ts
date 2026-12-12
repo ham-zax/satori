@@ -11,7 +11,6 @@ import { resolveSatoriStateRoot } from "./local-runtime-contract.js";
 import { parseManagedLauncherDescriptor } from "./managed-launcher-script.mjs";
 import { resolveLauncherPath } from "./managed-runtime-paths.js";
 import { pruneManagedRuntimeStore } from "./managed-runtime-store.js";
-import { selectedVectorStore } from "./runtime-config.js";
 import { discoverRuntimeOwnerRegistryPaths } from "./runtime-owner-path.js";
 import {
     DEFAULT_MAX_STORAGE_GIB,
@@ -299,13 +298,11 @@ export async function runGcCommand(options: GcCommandOptions = {}): Promise<GcRe
             : {}),
         ...runtimeEnvironmentWithManagedFallbacks(managedEnv, env),
     };
-    const vectorStoreProvider = selectedVectorStore(effectiveVectorEnv) === "Milvus" ? "Milvus" : "LanceDB";
+    const vectorStoreProvider = "LanceDB" as const;
     const hasExplicitLanceDbPath = Boolean(env.LANCEDB_PATH?.trim());
-    const vectorDbPath = vectorStoreProvider === "Milvus"
-        ? null
-        : (usesDefaultStateRoot || hasExplicitLanceDbPath)
-            ? resolveLanceDbPath(homeDir, effectiveVectorEnv)
-            : null;
+    const vectorDbPath = (usesDefaultStateRoot || hasExplicitLanceDbPath)
+        ? resolveLanceDbPath(homeDir, effectiveVectorEnv)
+        : null;
 
     let ownerCheck = inspectRuntimeOwners(homeDir, env, stateRoot);
     const maxSizeGib = options.maxSizeGib === undefined ? DEFAULT_MAX_STORAGE_GIB : options.maxSizeGib;
@@ -328,7 +325,7 @@ export async function runGcCommand(options: GcCommandOptions = {}): Promise<GcRe
 
     let maintenance: StorageMaintenanceResult | undefined;
     let admissionWarning: string | undefined;
-    if (!dryRun && authority && vectorStoreProvider === "LanceDB" && ownerCheck.soleOwner) {
+    if (!dryRun && authority && ownerCheck.soleOwner) {
         const ownerDir = path.join(stateRoot, "runtime-owner");
         let acquired = false;
         try {

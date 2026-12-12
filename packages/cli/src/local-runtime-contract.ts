@@ -1,4 +1,3 @@
-import crypto from "node:crypto";
 import path from "node:path";
 
 export {
@@ -31,21 +30,9 @@ export function resolveSatoriStateRoot(input: {
 
 export function resolveRuntimeOwnerStateDir(input: {
     stateRoot: string;
-    vectorStoreProvider: "LanceDB" | "Milvus";
-    milvusEndpoint?: string;
-    homeDir: string;
+    vectorStoreProvider?: "LanceDB";
+    homeDir?: string;
 }): string {
-    if (input.vectorStoreProvider === "Milvus") {
-        if (!input.milvusEndpoint || input.milvusEndpoint.trim() === "") {
-            throw new Error(
-                "Milvus vector-store requires MILVUS_ADDRESS for the runtime-owner registry.",
-            );
-        }
-        const endpointHash = crypto.createHash("sha256")
-            .update(input.milvusEndpoint.trim().toLowerCase())
-            .digest("hex");
-        return path.join(input.homeDir, ".satori", "runtime-owner", "milvus", endpointHash);
-    }
     return path.join(input.stateRoot, "runtime-owner");
 }
 

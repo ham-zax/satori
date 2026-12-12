@@ -84,9 +84,11 @@ function assertManagedRuntimeSelectionUnavailable(
 
 function healthyEnv(): NodeJS.ProcessEnv {
     return {
-        VOYAGEAI_API_KEY: "pa-test",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        MILVUS_ADDRESS: "localhost:19530",
+        SATORI_RUNTIME_PROFILE: "offline",
+        EMBEDDING_PROVIDER: "Potion",
+        VECTOR_STORE_PROVIDER: "LanceDB",
+        POTION_HELPER_PATH: "/tmp/satori-potion",
+        POTION_MODEL_PATH: "/tmp/satori-model",
     };
 }
 
@@ -105,31 +107,34 @@ function runtimeOwner(overrides: Record<string, unknown>): Record<string, unknow
     };
 }
 
-test("runDoctor reports missing default VoyageAI credentials with LanceDB selected", async () => {
+test("runDoctor reports local Potion + LanceDB defaults and missing Potion artifact paths", async () => {
     const result = await runDoctor(baseDoctorOptions({
         nodeVersion: "v22.22.0",
         env: {},
     }));
 
     assert.equal(result.status, "error");
-    assert.equal(result.checks.find((check) => check.name === "embedding_provider")?.message, "Codex: Embedding provider: VoyageAI.");
-    assert.equal(result.checks.find((check) => check.name === "embedding_model")?.message, "Codex: Embedding model: voyage-code-3.");
-    assert.equal(result.checks.find((check) => check.name === "embedding_dimension")?.message, "Codex: Embedding output dimension: 1024.");
-    assert.equal(result.checks.some((check) => check.name === "embedding_provider_env" && check.status === "error"), true);
+    assert.equal(result.checks.find((check) => check.name === "embedding_provider")?.message, "Codex: Embedding provider: Potion.");
+    assert.equal(result.checks.find((check) => check.name === "embedding_dimension")?.message, "Codex: Embedding output dimension: 256.");
+    assert.equal(result.checks.find((check) => check.name === "embedding_provider_env")?.status, "ok");
     assert.equal(result.checks.find((check) => check.name === "vector_store_provider")?.message, "Codex: Vector store provider: LanceDB.");
     assert.equal(result.checks.find((check) => check.name === "lancedb_path")?.status, "ok");
-    assert.deepEqual(result.nextSteps, [
-        "Codex: Set VOYAGEAI_API_KEY from the Voyage AI dashboard API keys page.",
-        "Restart your MCP client after changing Satori environment variables.",
-    ]);
+    assert.equal(result.checks.find((check) => check.name === "potion_artifacts")?.status, "error");
 });
 
-test("runDoctor reports a missing key when the private env file cannot be read", async () => {
+test("runDoctor reports a missing Voyage key when Voyage reranking is selected and the private env file cannot be read", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-unreadable-env-"));
     try {
         fs.mkdirSync(path.join(tempDir, ".satori", ".env"), { recursive: true });
-        const result = await runDoctor(baseDoctorOptions({ env: { HOME: tempDir } }));
-        assert.equal(result.checks.find((check) => check.name === "embedding_provider_env")?.status, "error");
+        const result = await runDoctor(baseDoctorOptions({
+            env: {
+                HOME: tempDir,
+                SATORI_RERANKER_PROVIDER: "voyage",
+                POTION_HELPER_PATH: "/tmp/satori-potion",
+                POTION_MODEL_PATH: "/tmp/satori-model",
+            },
+        }));
+        assert.equal(result.checks.find((check) => check.name === "reranker_api_key")?.status, "error");
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -182,12 +187,15 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 message: "opencode config uses a direct runtime",
                 usesManagedLauncher: false,
                 runtimeEnvironment: {
-                    VECTOR_STORE_PROVIDER: "Milvus",
-                    EMBEDDING_PROVIDER: "VoyageAI",
-                    EMBEDDING_MODEL: "voyage-code-3",
-                    EMBEDDING_OUTPUT_DIMENSION: "1024",
+                    SATORI_RUNTIME_PROFILE: "offline",
+                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    EMBEDDING_PROVIDER: "Potion",
+                    EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+                    EMBEDDING_OUTPUT_DIMENSION: "256",
+                    POTION_HELPER_PATH: "/tmp/potion-helper",
+                    POTION_MODEL_PATH: "/tmp/potion-model",
+                    SATORI_RERANKER_PROVIDER: "voyage",
                     VOYAGEAI_API_KEY: "pa-client-owned",
-                    MILVUS_ADDRESS: "localhost:19530",
                 },
             },
         ],
@@ -199,7 +207,7 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
     );
     assert.match(
         result.checks.find((check) => check.name === "client_runtime_opencode")?.message || "",
-        /OpenCode: connected · VoyageAI/,
+        /OpenCode: offline · Potion/,
     );
     assert.deepEqual(
         result.runtimeConfigurations?.map((configuration) => ({
@@ -240,12 +248,12 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 client: "opencode",
                 status: "needs_repair",
                 source: "client_configuration",
-                profile: "connected",
-                provider: "VoyageAI",
-                model: "voyage-code-3",
-                dimension: "1024",
-                reranker: "none",
-                store: "Milvus",
+                profile: "offline",
+                provider: "Potion",
+                model: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+                dimension: "256",
+                reranker: "voyage",
+                store: "LanceDB",
             },
             {
                 client: "agy",
@@ -306,11 +314,8 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
     );
     assert.equal(result.checks.find((check) => check.name === "embedding_provider_env")?.status, "ok");
     assert.equal(result.nextSteps.some((step) => step.includes("VOYAGEAI_API_KEY")), false);
-    assert.equal(result.nextSteps.some((step) => step.includes("--client codex --runtime offline")), true);
-    assert.equal(
-        result.nextSteps.some((step) => step.includes("--client opencode --runtime voyage --vector-store milvus")),
-        true,
-    );
+    assert.equal(result.nextSteps.some((step) => step.includes("install --client codex")), true);
+    assert.equal(result.nextSteps.some((step) => step.includes("install --client opencode")), true);
     assert.equal(result.checks.some((check) => (
         check.name === "offline_execution_invariant_codex" && check.status === "ok"
     )), true);
@@ -457,24 +462,24 @@ test("runDoctor includes a privacy-safe summary of local CLI diagnostics", async
     }
 });
 
-test("runDoctor treats whitespace-only provider env as incomplete", async () => {
+test("runDoctor treats whitespace-only Voyage reranker key as incomplete", async () => {
     const result = await runDoctor(baseDoctorOptions({
         nodeVersion: "v22.22.0",
         env: {
+            SATORI_RUNTIME_PROFILE: "offline",
+            EMBEDDING_PROVIDER: "Potion",
+            VECTOR_STORE_PROVIDER: "LanceDB",
+            POTION_HELPER_PATH: "/tmp/satori-potion",
+            POTION_MODEL_PATH: "/tmp/satori-model",
+            SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_API_KEY: "   ",
-            VECTOR_STORE_PROVIDER: "Milvus",
-            MILVUS_ADDRESS: "",
         },
     }));
 
     assert.equal(result.status, "error");
     assert.match(
-        result.checks.find((check) => check.name === "embedding_provider_env")?.message || "",
-        /non-empty VOYAGEAI_API_KEY/i,
-    );
-    assert.match(
-        result.checks.find((check) => check.name === "milvus_address")?.message || "",
-        /non-empty/i,
+        result.checks.find((check) => check.name === "reranker_api_key")?.message || "",
+        /VOYAGEAI_API_KEY/i,
     );
 });
 
@@ -800,24 +805,18 @@ test("runDoctor rejects unsupported embedding providers", async () => {
         env: {
             EMBEDDING_PROVIDER: "Typo",
             VOYAGEAI_API_KEY: "pa-test",
-            VECTOR_STORE_PROVIDER: "Milvus",
-            MILVUS_ADDRESS: "localhost:19530",
+            VECTOR_STORE_PROVIDER: "LanceDB",
         },
     }));
 
     assert.equal(result.status, "error");
     const providerCheck = result.checks.find((check) => check.name === "embedding_provider");
     assert.equal(providerCheck?.status, "error");
-    assert.match(providerCheck?.message || "", /OpenAI, VoyageAI, Gemini, or Potion/);
-    // Model/dimension/key checks are skipped so doctor does not emit contradictory "ok" or VoyageAI key guidance.
+    assert.match(providerCheck?.message || "", /Use Potion/);
     assert.equal(result.checks.find((check) => check.name === "embedding_model"), undefined);
     assert.equal(result.checks.find((check) => check.name === "embedding_dimension"), undefined);
     assert.equal(result.checks.find((check) => check.name === "embedding_provider_env"), undefined);
     assert.equal(result.nextSteps.some((step) => step.includes("VOYAGEAI_API_KEY")), false);
-    assert.equal(
-        result.nextSteps.some((step) => step.includes("Set EMBEDDING_PROVIDER to OpenAI, VoyageAI, Gemini, or Potion.")),
-        true,
-    );
 });
 
 test("runDoctor enforces the CLI package's minimum Node version", async () => {
@@ -865,11 +864,7 @@ test("runDoctor reports Satori package version set and independent-version polic
 test("runDoctor warns when a package version cannot be resolved", async () => {
     const result = await runDoctor(baseDoctorOptions({
         nodeVersion: "v22.22.0",
-        env: {
-            VOYAGEAI_API_KEY: "pa-test",
-            VECTOR_STORE_PROVIDER: "Milvus",
-            MILVUS_ADDRESS: "localhost:19530",
-        },
+        env: healthyEnv(),
         resolvePackageVersions: () => [
             { name: "@satori-code/cli", version: "0.4.15", source: "test" },
             { name: "@satori-code/mcp", version: null, source: "unresolved" },
@@ -996,13 +991,11 @@ test("runDoctor errors on same-version runtime identity conflicts", async () => 
     }
 });
 
-test("runDoctor keeps independent runtime-owner registries out of one conflict domain", async () => {
+test("runDoctor inspects the LanceDB runtime-owner registry cleanly", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-owner-domains-"));
     const lanceOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
-    const milvusOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "milvus", "endpoint-a", "owners.json");
     try {
         fs.mkdirSync(path.dirname(lanceOwnersPath), { recursive: true });
-        fs.mkdirSync(path.dirname(milvusOwnersPath), { recursive: true });
         fs.writeFileSync(lanceOwnersPath, JSON.stringify({
             formatVersion: "v1",
             owners: [runtimeOwner({
@@ -1013,16 +1006,6 @@ test("runDoctor keeps independent runtime-owner registries out of one conflict d
                 runtimeOwnerIdentityHash: "lance-hash",
             })],
         }));
-        fs.writeFileSync(milvusOwnersPath, JSON.stringify({
-            formatVersion: "v1",
-            owners: [runtimeOwner({
-                ownerId: "milvus",
-                pid: 222,
-                processStartTime: "start-222",
-                runtimeFingerprint: { schemaVersion: "hybrid_v3", vectorStoreProvider: "Milvus" },
-                runtimeOwnerIdentityHash: "milvus-hash",
-            })],
-        }));
 
         const result = await runDoctor(baseDoctorOptions({
             env: { ...healthyEnv(), HOME: tempDir },
@@ -1031,33 +1014,20 @@ test("runDoctor keeps independent runtime-owner registries out of one conflict d
         }));
 
         const ownerChecks = result.checks.filter((entry) => entry.name === "runtime_owners");
-        assert.equal(ownerChecks.length, 3);
-        assert.equal(ownerChecks.every((check) => check.status === "ok"), true);
-        assert.equal(ownerChecks.some((check) => /runtime_owner_conflict/.test(check.message)), false);
-        assert.equal(ownerChecks.some((check) => /Active runtime owner registry has not been created yet/.test(check.message)), true);
-        assert.equal(ownerChecks.some((check) => check.message.includes(lanceOwnersPath)), true);
-        assert.equal(ownerChecks.some((check) => check.message.includes(milvusOwnersPath)), true);
+        assert.equal(ownerChecks.length, 1);
+        assert.equal(ownerChecks[0]?.status, "ok");
+        assert.equal(ownerChecks[0]?.message.includes(lanceOwnersPath), true);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
 });
 
-test("runDoctor reports a corrupt runtime-owner registry without suppressing healthy domains", async () => {
+test("runDoctor reports a corrupt runtime-owner registry", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-owner-corrupt-domain-"));
     const lanceOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
-    const milvusOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "milvus", "endpoint-a", "owners.json");
     try {
         fs.mkdirSync(path.dirname(lanceOwnersPath), { recursive: true });
-        fs.mkdirSync(path.dirname(milvusOwnersPath), { recursive: true });
         fs.writeFileSync(lanceOwnersPath, "{not-json", "utf8");
-        fs.writeFileSync(milvusOwnersPath, JSON.stringify({
-            formatVersion: "v1",
-            owners: [runtimeOwner({
-                ownerId: "milvus",
-                pid: 222,
-                processStartTime: "start-222",
-            })],
-        }));
 
         const result = await runDoctor(baseDoctorOptions({
             env: { ...healthyEnv(), HOME: tempDir },
@@ -1066,13 +1036,9 @@ test("runDoctor reports a corrupt runtime-owner registry without suppressing hea
         }));
 
         const ownerChecks = result.checks.filter((entry) => entry.name === "runtime_owners");
-        assert.equal(ownerChecks.length, 3);
-        const warning = ownerChecks.find((check) => check.status === "warning");
-        const healthyDomain = ownerChecks.find((check) => check.message.includes(milvusOwnersPath));
-        assert.match(warning?.message || "", /Could not parse inactive\/historical runtime owner registry/);
-        assert.match(warning?.message || "", new RegExp(lanceOwnersPath.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-        assert.equal(healthyDomain?.status, "ok");
-        assert.match(healthyDomain?.message || "", /pid=222/);
+        assert.equal(ownerChecks.length, 1);
+        assert.equal(ownerChecks[0]?.status, "warning");
+        assert.match(ownerChecks[0]?.message || "", /Could not parse.*runtime owner registry/);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -1272,12 +1238,11 @@ test("runDoctor reports an exact-runtime LanceDB native load failure independent
             command: process.execPath,
             args: [target],
             managedEnv: {
-                SATORI_RUNTIME_PROFILE: "connected",
+                SATORI_RUNTIME_PROFILE: "offline",
                 VECTOR_STORE_PROVIDER: "LanceDB",
                 LANCEDB_PATH: path.join(tempDir, "vector"),
-                EMBEDDING_PROVIDER: "VoyageAI",
-                EMBEDDING_MODEL: "voyage-code-3",
-                EMBEDDING_OUTPUT_DIMENSION: "1024",
+                EMBEDDING_PROVIDER: "Potion",
+                EMBEDDING_OUTPUT_DIMENSION: "256",
             },
         }), "utf8");
 
@@ -1290,7 +1255,7 @@ test("runDoctor reports an exact-runtime LanceDB native load failure independent
         const check = result.checks.find((entry) => entry.name === "lancedb_native_load");
         assert.equal(check?.status, "error");
         assert.match(check?.message || "", /blocked exact-runtime LanceDB native binding/);
-        assert.equal(result.checks.find((entry) => entry.name === "embedding_provider_env")?.status, "error");
+        assert.equal(result.checks.find((entry) => entry.name === "potion_artifacts")?.status, "error");
         assert.equal(fs.existsSync(path.join(tempDir, "vector")), false);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
@@ -1495,8 +1460,12 @@ test("doctor reports the effective environment from a repository-backed managed 
             command: process.execPath,
             args: [target],
             managedEnv: {
-                VECTOR_STORE_PROVIDER: "Milvus",
-                MILVUS_ADDRESS: "milvus.example:19530",
+                SATORI_RUNTIME_PROFILE: "offline",
+                VECTOR_STORE_PROVIDER: "LanceDB",
+                LANCEDB_PATH: path.join(tempDir, "custom-lancedb"),
+                EMBEDDING_PROVIDER: "Potion",
+                POTION_HELPER_PATH: "/tmp/satori-potion",
+                POTION_MODEL_PATH: "/tmp/satori-model",
             },
         }));
         const result = await runDoctor(baseDoctorOptions({
@@ -1512,11 +1481,11 @@ test("doctor reports the effective environment from a repository-backed managed 
             }],
         }));
         assert.equal(result.managedRuntime?.status, "outside_store");
-        const storeCheck = result.checks.find((entry) => entry.name === "vector_store_provider");
-        assert.match(storeCheck?.message || "", /Milvus/);
+        const storeCheck = result.checks.find((entry) => entry.name === "lancedb_path");
+        assert.match(storeCheck?.message || "", /custom-lancedb/);
         assert.equal(
             result.runtimeConfigurations?.find((configuration) => configuration.client === "opencode")?.vectorStore,
-            "Milvus",
+            "LanceDB",
         );
         assert.equal(
             result.runtimeConfigurations?.find((configuration) => configuration.client === "opencode")?.source,

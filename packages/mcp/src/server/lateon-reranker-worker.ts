@@ -266,8 +266,8 @@ async function initialize(
     if (!isPositiveInteger(request.encoderSessions) || !isPositiveInteger(request.intraOpThreads)) {
         throw new Error("LateOn execution plan is malformed.");
     }
-    if (request.profile.runtime.transformersJs !== resolvePackageVersion("@huggingface/transformers")) {
-        throw new Error("Transformers.js version does not match the LateOn profile.");
+    if (request.profile.runtime.tokenizers !== resolvePackageVersion("@huggingface/tokenizers")) {
+        throw new Error("Tokenizers version does not match the LateOn profile.");
     }
     if (request.profile.runtime.onnxruntimeNode !== resolvePackageVersion("onnxruntime-node")) {
         throw new Error("ONNX Runtime version does not match the LateOn profile.");

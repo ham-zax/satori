@@ -33,7 +33,7 @@ type LateOnRuntimeProfileBase = Readonly<{
     }>;
     artifacts: readonly LateOnArtifactContract[];
     runtime: Readonly<{
-        transformersJs: string;
+        tokenizers: string;
         onnxruntimeNode: string;
         executionProvider: "cpu";
     }>;

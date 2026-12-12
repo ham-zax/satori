@@ -17,6 +17,7 @@ import {
 } from "./local-runtime-contract.js";
 import { runCli } from "./index.js";
 import { promptHiddenApiKey, resolveVoyageApiKey } from "./voyage-api-key.js";
+import { resolveManagedRuntimeDependencyClosure } from "./managed-runtime-closure.js";
 
 const VERSION = "1.0.0";
 const API_KEY = "test-voyage-secret";
@@ -42,6 +43,12 @@ function writeRuntimePackages(runtimeRoot: string): string {
         name: "@satori-code/core",
         version: VERSION,
     }), "utf8");
+    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB", platform: "linux", architecture: "x64", libc: "gnu" }).expectedDependencies) {
+        const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+        fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
+        fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
+        fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "");
+    }
     return path.join(packageRoot, "dist", "index.js");
 }
 

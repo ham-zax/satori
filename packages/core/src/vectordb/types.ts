@@ -39,7 +39,7 @@ export interface IndexedVectorDocument {
 }
 
 export type RetrievalMode = 'dense' | 'lexical' | 'hybrid';
-export type VectorStoreProviderIdentity = 'Milvus' | 'LanceDB';
+export type VectorStoreProviderIdentity = 'LanceDB';
 
 export type ScorePolicy =
     | { kind: 'dense_similarity_min'; min: number }
@@ -117,32 +117,13 @@ export interface CollectionDetails {
     createdAt?: string;
 }
 
-export type VectorStoreBackendInfo =
-    | {
-        provider: 'milvus' | 'zilliz';
-        transport: 'grpc' | 'rest';
-        address?: string;
-        /**
-         * Declared standardized lexical match-mode capabilities.
-         *
-         * Backends without standardized modes declare an empty array.
-         * Explicit requests for undeclared modes are rejected instead of
-         * silently degraded.
-         */
-        lexicalMatchModes: readonly ('all_terms' | 'any_terms')[];
-        /**
-         * The mode the backend actually applies when `matchMode` is omitted.
-         * `provider_sparse` means provider-defined sparse semantics.
-         */
-        defaultLexicalMatchMode: 'all_terms' | 'any_terms' | 'provider_sparse';
-    }
-    | {
-        provider: 'lancedb';
-        transport: 'embedded';
-        address: string;
-        lexicalMatchModes: readonly ('all_terms' | 'any_terms')[];
-        defaultLexicalMatchMode: 'all_terms' | 'any_terms' | 'provider_sparse';
-    };
+export type VectorStoreBackendInfo = {
+    provider: 'lancedb';
+    transport: 'embedded';
+    address: string;
+    lexicalMatchModes: readonly ('all_terms' | 'any_terms')[];
+    defaultLexicalMatchMode: 'all_terms' | 'any_terms' | 'provider_sparse';
+};
 
 export type CollectionCreateOptions = {
     deferIndexBuild?: boolean;
@@ -259,7 +240,7 @@ export interface VectorDatabase {
     listCollectionDetails?(): Promise<CollectionDetails[]>;
 
     /**
-     * Backend metadata for provider-specific behaviors (e.g. Zilliz guidance)
+     * Backend metadata for vector store capability discovery.
      */
     getBackendInfo?(): VectorStoreBackendInfo;
     getPublicationCapabilities?(): VectorPublicationCapabilities;
@@ -302,9 +283,3 @@ export interface VectorDatabase {
      */
     checkCollectionLimit(): Promise<boolean>;
 }
-
-/**
- * Special error message for collection limit exceeded
- * This allows us to distinguish it from other errors across all Milvus implementations
- */
-export const COLLECTION_LIMIT_MESSAGE = "[Error]: Your Zilliz Cloud account has hit its collection limit. To continue creating collections, you'll need to expand your capacity. We recommend visiting https://zilliz.com/pricing to explore options for dedicated or serverless clusters."; 

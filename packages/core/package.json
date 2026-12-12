@@ -64,15 +64,11 @@
     "test:integration": "pnpm run build && HOME=/tmp node --test --test-concurrency=1 ../../tests/integration/*.test.mjs"
   },
   "dependencies": {
-    "@google/genai": "^2.31.0",
     "@lancedb/lancedb": "0.40.0",
     "@vscode/tree-sitter-wasm": "0.3.1",
-    "@zilliz/milvus2-sdk-node": "^3.0.6",
     "apache-arrow": "21.2.0",
     "ignore": "^7.0.14",
-    "openai": "^7.43.0",
     "oxc-parser": "0.155.0",
-    "voyageai": "^0.4.0",
     "web-tree-sitter": "0.27.1",
     "typescript": "7.1.0-beta"
   },

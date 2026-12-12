@@ -32,13 +32,9 @@ export class CapabilityResolver {
     }
 
     private buildMatrix(): CapabilityMatrix {
-        const embeddingLocality: EmbeddingLocality = this.config.encoderProvider === 'Potion'
-            ? 'local'
-            : 'cloud';
+        const embeddingLocality: EmbeddingLocality = 'local';
 
-        const hasVectorStore = this.config.vectorStoreProvider === 'LanceDB'
-            ? Boolean(this.config.lanceDbPath)
-            : Boolean(this.config.milvusEndpoint);
+        const hasVectorStore = Boolean(this.config.lanceDbPath);
         const rerankerProvider = resolveRerankerProvider(this.config);
         // Config owns the reranker choice; a resolved reranker with its requirement
         // met is always used. Under local-only, Voyage resolves only after explicit selection.

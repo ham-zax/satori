@@ -84,13 +84,13 @@ test("Doctor renders effective configuration for every supported client as a tab
                 client: "opencode" as const,
                 status: "needs_repair" as const,
                 source: "client_configuration" as const,
-                profile: "connected",
-                embeddingProvider: "VoyageAI",
-                embeddingModel: "voyage-code-3",
-                embeddingDimension: "1024",
+                profile: "offline",
+                embeddingProvider: "Potion",
+                embeddingModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+                embeddingDimension: "256",
                 rerankerProvider: "none",
                 rerankerProfile: null,
-                vectorStore: "Milvus",
+                vectorStore: "LanceDB",
             },
             {
                 client: "agy" as const,
@@ -113,7 +113,7 @@ test("Doctor renders effective configuration for every supported client as a tab
     assert.match(text, /Client\s+\| Status\s+\| Profile\s+\| Embedding\s+\| Dim\s+\| Reranker\s+\| Storage\s+\| Source/);
     assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code\s+\| 256\s+\| LateOn · Code-edge D24\s+\| LanceDB\s+\| Managed launcher/);
     assert.match(text, /Claude Code\s+\| Not configured\s+\| —/);
-    assert.match(text, /OpenCode\s+\| Needs repair\s+\| connected\s+\| VoyageAI \/ voyage-code-3\s+\| 1024\s+\| none\s+\| Milvus\s+\| Client config/);
+    assert.match(text, /OpenCode\s+\| Needs repair\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| none\s+\| LanceDB\s+\| Client config/);
     assert.doesNotMatch(text, /Online: search queries and code excerpts are sent to Voyage\./);
     assert.doesNotMatch(text, /Selected runtime:|Configured runtimes:/);
 });
@@ -125,19 +125,19 @@ test("Doctor table reports the Voyage reranker model and online disclosure", () 
             client: "codex",
             status: "configured",
             source: "managed_launcher",
-            profile: "connected",
-            embeddingProvider: "VoyageAI",
-            embeddingModel: "voyage-code-3",
-            embeddingDimension: "1024",
+            profile: "offline",
+            embeddingProvider: "Potion",
+            embeddingModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+            embeddingDimension: "256",
             rerankerProvider: "voyage",
             rerankerModel: "rerank-3-lite",
             rerankerProfile: null,
-            vectorStore: "Milvus",
+            vectorStore: "LanceDB",
         }],
     };
 
     const text = formatDoctorText(result, { verbose: false });
-    assert.match(text, /Codex\s+\| Configured\s+\| connected\s+\| VoyageAI \/ voyage-code-3\s+\| 1024\s+\| Voyage \/ rerank-3-lite\s+\| Milvus\s+\| Managed launcher/);
+    assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| Voyage \/ rerank-3-lite\s+\| LanceDB\s+\| Managed launcher/);
     assert.match(text, /Online: search queries and code excerpts are sent to Voyage\./);
 });
 

@@ -6,8 +6,6 @@ import test from "node:test";
 import { pruneManagedRuntimeDeadWeight } from "./managed-runtime-prune.js";
 
 const NODE_VERSION = "1.30.0";
-const TRANSFORMERS_VERSION = "4.3.1";
-const WEB_VERSION = "1.31.0-dev.20260914-8d85527a0";
 
 function makeRuntimeRoot(): string {
     return fs.mkdtempSync(path.join(os.tmpdir(), "satori-prune-"));
@@ -38,29 +36,6 @@ function writeOnnxNodeTree(runtimeRoot: string, version: string = NODE_VERSION):
     return nodeRoot;
 }
 
-function writeWebTree(runtimeRoot: string, webVersion: string = WEB_VERSION): string {
-    const webRoot = path.join(runtimeRoot, "node_modules", "onnxruntime-web");
-    writeJson(path.join(webRoot, "package.json"), {
-        name: "onnxruntime-web",
-        version: webVersion,
-    });
-    const distRoot = path.join(webRoot, "dist");
-    fs.mkdirSync(distRoot, { recursive: true });
-    fs.writeFileSync(path.join(distRoot, "ort.webgpu.bundle.min.mjs"), "bundle", "utf8");
-    fs.writeFileSync(path.join(distRoot, "ort.wasm.min.mjs"), "wasm-wrapper", "utf8");
-    fs.writeFileSync(path.join(distRoot, "ort-wasm-simd-threaded.wasm"), "wasm", "utf8");
-    fs.writeFileSync(path.join(distRoot, "ort-wasm-simd-threaded.jsep.wasm"), "wasm", "utf8");
-    const transformersRoot = path.join(runtimeRoot, "node_modules", "@huggingface", "transformers");
-    writeJson(path.join(transformersRoot, "package.json"), {
-        name: "@huggingface/transformers",
-        version: TRANSFORMERS_VERSION,
-        dependencies: {
-            "onnxruntime-web": webVersion,
-        },
-    });
-    return webRoot;
-}
-
 test("prune keeps host N-API arch and deletes other platforms", () => {
     const runtimeRoot = makeRuntimeRoot();
     try {
@@ -69,7 +44,6 @@ test("prune keeps host N-API arch and deletes other platforms", () => {
             platform: "linux",
             architecture: "x64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         });
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "x64", "libonnxruntime.so.1")), true);
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "arm64")), false);
@@ -88,30 +62,10 @@ test("prune keeps simulated arm64 host and deletes x64 binaries", () => {
             platform: "linux",
             architecture: "arm64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         });
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "arm64", "libonnxruntime.so.1")), true);
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "x64")), false);
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "win32", "x64")), false);
-    } finally {
-        fs.rmSync(runtimeRoot, { recursive: true, force: true });
-    }
-});
-
-test("prune deletes only wasm files and keeps web bundles", () => {
-    const runtimeRoot = makeRuntimeRoot();
-    try {
-        const webRoot = writeWebTree(runtimeRoot);
-        pruneManagedRuntimeDeadWeight(runtimeRoot, {
-            platform: "linux",
-            architecture: "x64",
-            expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
-        });
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort.webgpu.bundle.min.mjs")), true);
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort.wasm.min.mjs")), true);
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort-wasm-simd-threaded.wasm")), false);
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort-wasm-simd-threaded.jsep.wasm")), false);
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }
@@ -125,7 +79,6 @@ test("prune skips on version mismatch", () => {
             platform: "linux",
             architecture: "x64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         });
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "win32", "x64")), true);
     } finally {
@@ -151,7 +104,6 @@ test("prune skips symlinked trees", () => {
             platform: "linux",
             architecture: "x64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         });
         assert.equal(fs.existsSync(path.join(win32, "onnxruntime.dll")), true);
     } finally {
@@ -167,7 +119,6 @@ test("prune ignores missing packages", () => {
             platform: "linux",
             architecture: "x64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         }));
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
@@ -179,17 +130,13 @@ test("prune finds dependencies nested under the installed MCP package", () => {
     try {
         const mcpRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "mcp");
         const nodeRoot = writeOnnxNodeTree(mcpRoot);
-        const webRoot = writeWebTree(mcpRoot);
         pruneManagedRuntimeDeadWeight(runtimeRoot, {
             platform: "linux",
             architecture: "arm64",
             expectedOnnxRuntimeNodeVersion: NODE_VERSION,
-            expectedTransformersVersion: TRANSFORMERS_VERSION,
         });
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "arm64", "libonnxruntime.so.1")), true);
         assert.equal(fs.existsSync(path.join(nodeRoot, "bin", "napi-v6", "linux", "x64")), false);
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort-wasm-simd-threaded.wasm")), false);
-        assert.equal(fs.existsSync(path.join(webRoot, "dist", "ort.webgpu.bundle.min.mjs")), true);
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }

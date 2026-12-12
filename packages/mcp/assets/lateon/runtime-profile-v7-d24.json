@@ -33,7 +33,7 @@
     }
   ],
   "runtime": {
-    "transformersJs": "4.3.1",
+    "tokenizers": "0.2.0",
     "onnxruntimeNode": "1.30.0",
     "executionProvider": "cpu"
   },

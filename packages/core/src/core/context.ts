@@ -2,7 +2,6 @@ import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingProgre
 import { createProcessLanguageAnalysisService } from '../language-analysis/process-service';
 import {
     Embedding,
-    OpenAIEmbedding,
     resolveValidatedEmbeddingIdentity,
     type EmbeddingIdentity,
     type EmbeddingOperationMetricsSnapshot,
@@ -370,19 +369,10 @@ export class Context {
         this.navigationStore = config.navigationStore ?? new JsonNavigationStore();
 
         // Initialize services
-        if (config.embedding) {
-            this.embedding = config.embedding;
-        } else {
-            const openAiApiKey = envManager.get('OPENAI_API_KEY');
-            if (!openAiApiKey) {
-                throw new Error('OPENAI_API_KEY is required when no embedding implementation is provided.');
-            }
-            this.embedding = new OpenAIEmbedding({
-                apiKey: openAiApiKey,
-                model: 'text-embedding-3-small',
-                ...(envManager.get('OPENAI_BASE_URL') && { baseURL: envManager.get('OPENAI_BASE_URL') })
-            });
+        if (!config.embedding) {
+            throw new Error('Embedding is required. Please provide an embedding instance in the config.');
         }
+        this.embedding = config.embedding;
         this.embeddingIdentity = resolveValidatedEmbeddingIdentity(this.embedding);
 
         if (!config.vectorDatabase) {
@@ -390,17 +380,17 @@ export class Context {
         }
         this.vectorDatabase = config.vectorDatabase;
         const backendInfo = config.vectorDatabase.getBackendInfo?.();
-        const inferredVectorStoreProvider = backendInfo?.provider === 'lancedb' ? 'LanceDB' : 'Milvus';
-        if (
-            config.vectorStoreProvider !== undefined
-            && backendInfo !== undefined
-            && config.vectorStoreProvider !== inferredVectorStoreProvider
-        ) {
+        if (backendInfo !== undefined && backendInfo.provider !== 'lancedb') {
             throw new Error(
-                `Configured vector-store provider '${config.vectorStoreProvider}' does not match adapter provider '${inferredVectorStoreProvider}'.`,
+                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'lancedb'.`,
             );
         }
-        this.vectorStoreProvider = config.vectorStoreProvider ?? inferredVectorStoreProvider;
+        if (config.vectorStoreProvider !== undefined && config.vectorStoreProvider !== 'LanceDB') {
+            throw new Error(
+                `Unsupported vector-store provider '${String(config.vectorStoreProvider)}'. Expected 'LanceDB'.`,
+            );
+        }
+        this.vectorStoreProvider = config.vectorStoreProvider ?? 'LanceDB';
         this.rootMutationRuntime = config.rootMutationRuntime ?? new RootMutationRuntime();
         this.publicationStore = config.publicationRuntime
             ? getSharedPublicationStore(config.publicationRuntime, this.rootMutationRuntime)
@@ -1603,11 +1593,15 @@ export class Context {
      * @param vectorDatabase New vector database instance
      */
     updateVectorDatabase(vectorDatabase: VectorDatabase): void {
+        const backendInfo = vectorDatabase.getBackendInfo?.();
+        if (backendInfo !== undefined && backendInfo.provider !== 'lancedb') {
+            throw new Error(
+                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'lancedb'.`,
+            );
+        }
         this.vectorDatabase = vectorDatabase;
         this.indexGenerationWorkflow.refreshVectorDatabase(vectorDatabase);
-        this.vectorStoreProvider = vectorDatabase.getBackendInfo?.().provider === 'lancedb'
-            ? 'LanceDB'
-            : 'Milvus';
+        this.vectorStoreProvider = 'LanceDB';
         console.log(`[Context] 🔄 Updated vector database`);
     }
 

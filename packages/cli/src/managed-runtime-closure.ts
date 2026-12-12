@@ -1,4 +1,6 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { CliError } from "./errors.js";
 import type { InstallVectorStore } from "./args.js";
@@ -39,26 +41,60 @@ const TYPESCRIPT_NATIVE_PACKAGES = new Map<string, string>([
 ]);
 const MANAGED_RUNTIME_CLOSURE_FILE = ".satori-runtime-closure.json";
 
+export const RETIRED_MANAGED_RUNTIME_PACKAGES = Object.freeze([
+    "@huggingface/transformers",
+    "sharp",
+    "onnxruntime-web",
+    "openai",
+    "@google/genai",
+    "voyageai",
+    "@zilliz/milvus2-sdk-node",
+] as const);
+
 export interface ManagedRuntimeClosure {
-    readonly vectorStore: InstallVectorStore;
-    readonly lateOn?: boolean;
+    readonly vectorStore?: InstallVectorStore;
     readonly platform?: NodeJS.Platform;
     readonly architecture?: string;
     readonly libc?: "gnu" | "musl";
 }
 
-type ManagedRuntimeClosureIdentity = Readonly<{
-    // Format 4 adds the host-native TypeScript compiler package required by
-    // semantic analysis. Older manifests intentionally fail closed and trigger
-    // a fresh generation.
-    formatVersion: 4;
+export type ManagedRuntimeClosureIdentity = Readonly<{
+    // Format 5 retires Transformers.js/Sharp native package entries and pins
+    // the direct @huggingface/tokenizers + onnxruntime-node runtime identity.
+    // Older manifests intentionally fail closed and trigger a fresh generation.
+    formatVersion: 5;
     omitOptional: true;
-    vectorStore: InstallVectorStore;
-    lanceDbNativePackage: string | null;
+    vectorStore: "LanceDB";
+    lanceDbNativePackage: string;
     oxcParserNativePackage: string;
     typeScriptNativePackage: string;
-    lateOnNativePackages: readonly string[];
+    tokenizersPackage: string;
+    onnxruntimeNodePackage: string;
 }>;
+
+export type ManagedRuntimePackageRequirement = Readonly<{
+    name: string;
+    version: string;
+    specifier: string;
+}>;
+
+export type ResolvedManagedRuntimeDependencyClosure = Readonly<{
+    identity: ManagedRuntimeClosureIdentity;
+    nativeInstallTargets: readonly string[];
+    expectedDependencies: readonly ManagedRuntimePackageRequirement[];
+}>;
+
+function parsePinnedPackageSpecifier(specifier: string): ManagedRuntimePackageRequirement {
+    const atIndex = specifier.lastIndexOf("@");
+    if (atIndex <= 0 || atIndex === specifier.length - 1) {
+        throw new CliError("E_USAGE", `Invalid pinned package specifier: ${specifier}.`, 2);
+    }
+    return Object.freeze({
+        name: specifier.slice(0, atIndex),
+        version: specifier.slice(atIndex + 1),
+        specifier,
+    });
+}
 
 function readManagedLanceDbVersion(): string {
     return readManagedRuntimeRelease().lanceDb;
@@ -87,7 +123,7 @@ export function detectLinuxLibc(): "gnu" | "musl" {
 }
 
 export function resolveLanceDbNativePackage(
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): string {
     const platform = closure.platform ?? process.platform;
     const architecture = closure.architecture ?? process.arch;
@@ -105,7 +141,7 @@ export function resolveLanceDbNativePackage(
 }
 
 export function resolveOxcParserNativePackage(
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): string {
     const platform = closure.platform ?? process.platform;
     const architecture = closure.architecture ?? process.arch;
@@ -123,7 +159,7 @@ export function resolveOxcParserNativePackage(
 }
 
 export function resolveTypeScriptNativePackage(
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): string {
     const platform = closure.platform ?? process.platform;
     const architecture = closure.architecture ?? process.arch;
@@ -138,41 +174,66 @@ export function resolveTypeScriptNativePackage(
     return `${packageName}@${readManagedTypeScriptVersion()}`;
 }
 
-export function resolveLateOnNativePackages(
-    closure: ManagedRuntimeClosure,
-): readonly string[] {
-    if (closure.lateOn !== true) {
-        return [];
-    }
-    const platform = closure.platform ?? process.platform;
-    const architecture = closure.architecture ?? process.arch;
-    const libc = closure.libc ?? detectLinuxLibc();
-    const platformKey = `${platform}-${architecture}-${platform === "linux" ? libc : ""}`;
-    const packages = readManagedRuntimeRelease().lateOn.sharpNativePackages[platformKey];
-    if (!packages) {
+/**
+ * Authoritative managed dependency selection for install, upgrade, reuse, and preflight.
+ */
+export function resolveManagedRuntimeDependencyClosure(
+    closure: ManagedRuntimeClosure = {},
+): ResolvedManagedRuntimeDependencyClosure {
+    if (closure.vectorStore !== undefined && closure.vectorStore !== "LanceDB") {
         throw new CliError(
             "E_USAGE",
-            `LateOn managed runtime is unsupported on ${platform}/${architecture}${platform === "linux" ? `/${libc}` : ""}.`,
+            `Unsupported managed runtime vector store '${String(closure.vectorStore)}'. Expected LanceDB.`,
             2,
         );
     }
-    return packages;
+    const release = readManagedRuntimeRelease();
+    const lanceDbNativePackage = resolveLanceDbNativePackage(closure);
+    const oxcParserNativePackage = resolveOxcParserNativePackage(closure);
+    const typeScriptNativePackage = resolveTypeScriptNativePackage(closure);
+    const tokenizersPackage = `@huggingface/tokenizers@${release.lateOn.tokenizers}`;
+    const onnxruntimeNodePackage = `onnxruntime-node@${release.lateOn.onnxruntimeNode}`;
+    const nativeInstallTargets = Object.freeze([
+        lanceDbNativePackage,
+        oxcParserNativePackage,
+        typeScriptNativePackage,
+    ]);
+    const identity: ManagedRuntimeClosureIdentity = Object.freeze({
+        formatVersion: 5,
+        omitOptional: true,
+        vectorStore: "LanceDB",
+        lanceDbNativePackage,
+        oxcParserNativePackage,
+        typeScriptNativePackage,
+        tokenizersPackage,
+        onnxruntimeNodePackage,
+    });
+    const expectedDependencies = Object.freeze([
+        parsePinnedPackageSpecifier(lanceDbNativePackage),
+        parsePinnedPackageSpecifier(oxcParserNativePackage),
+        parsePinnedPackageSpecifier(typeScriptNativePackage),
+        parsePinnedPackageSpecifier(tokenizersPackage),
+        parsePinnedPackageSpecifier(onnxruntimeNodePackage),
+    ]);
+    return Object.freeze({
+        identity,
+        nativeInstallTargets,
+        expectedDependencies,
+    });
+}
+
+export function resolveManagedRuntimeInstallTargets(
+    packageSpecifier: string,
+    closure: ManagedRuntimeClosure = {},
+): readonly string[] {
+    const resolved = resolveManagedRuntimeDependencyClosure(closure);
+    return Object.freeze([packageSpecifier, ...resolved.nativeInstallTargets]);
 }
 
 export function resolveManagedRuntimeClosureIdentity(
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): ManagedRuntimeClosureIdentity {
-    return {
-        formatVersion: 4,
-        omitOptional: true,
-        vectorStore: closure.vectorStore,
-        lanceDbNativePackage: closure.vectorStore === "LanceDB"
-            ? resolveLanceDbNativePackage(closure)
-            : null,
-        oxcParserNativePackage: resolveOxcParserNativePackage(closure),
-        typeScriptNativePackage: resolveTypeScriptNativePackage(closure),
-        lateOnNativePackages: resolveLateOnNativePackages(closure),
-    };
+    return resolveManagedRuntimeDependencyClosure(closure).identity;
 }
 
 function closureManifestPath(runtimeRoot: string): string {
@@ -181,7 +242,7 @@ function closureManifestPath(runtimeRoot: string): string {
 
 export function managedRuntimeClosureMatches(
     runtimeRoot: string,
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): boolean {
     try {
         const actual = JSON.parse(
@@ -200,9 +261,10 @@ export function managedRuntimeClosureMatches(
                 === expected.oxcParserNativePackage
             && (actual as Record<string, unknown>).typeScriptNativePackage
                 === expected.typeScriptNativePackage
-            && Array.isArray((actual as Record<string, unknown>).lateOnNativePackages)
-            && JSON.stringify((actual as Record<string, unknown>).lateOnNativePackages)
-                === JSON.stringify(expected.lateOnNativePackages);
+            && (actual as Record<string, unknown>).tokenizersPackage
+                === expected.tokenizersPackage
+            && (actual as Record<string, unknown>).onnxruntimeNodePackage
+                === expected.onnxruntimeNodePackage;
     } catch {
         return false;
     }
@@ -210,7 +272,7 @@ export function managedRuntimeClosureMatches(
 
 export function writeManagedRuntimeClosureManifest(
     runtimeRoot: string,
-    closure: ManagedRuntimeClosure,
+    closure: ManagedRuntimeClosure = {},
 ): void {
     const manifestPath = closureManifestPath(runtimeRoot);
     const temporaryPath = `${manifestPath}.${process.pid}.tmp`;
@@ -220,4 +282,189 @@ export function writeManagedRuntimeClosureManifest(
         { encoding: "utf8", mode: 0o600 },
     );
     fs.renameSync(temporaryPath, manifestPath);
+}
+
+function isPathInsideRoot(rootPath: string, candidatePath: string): boolean {
+    try {
+        const realRoot = fs.realpathSync(rootPath);
+        const realCandidate = fs.realpathSync(candidatePath);
+        const relative = path.relative(realRoot, realCandidate);
+        return relative.length > 0
+            && relative !== ".."
+            && !relative.startsWith(`..${path.sep}`)
+            && !path.isAbsolute(relative);
+    } catch {
+        return false;
+    }
+}
+
+function collectCandidateNodeModulesDirs(
+    runtimeRoot: string,
+    fromEntry: string,
+    packageName: string,
+): string[] {
+    const seen = new Set<string>();
+    const dirs: string[] = [];
+    const addDir = (dir: string): void => {
+        const resolved = path.resolve(dir);
+        if (!seen.has(resolved)) {
+            seen.add(resolved);
+            dirs.push(resolved);
+        }
+    };
+
+    try {
+        const requireFromEntry = createRequire(fromEntry);
+        for (const lookupDir of requireFromEntry.resolve.paths(packageName) ?? []) {
+            addDir(lookupDir);
+        }
+        try {
+            const corePkgPath = requireFromEntry.resolve("@satori-code/core/package.json");
+            if (isPathInsideRoot(runtimeRoot, corePkgPath)) {
+                const requireFromCore = createRequire(corePkgPath);
+                for (const lookupDir of requireFromCore.resolve.paths(packageName) ?? []) {
+                    addDir(lookupDir);
+                }
+            }
+        } catch {
+            // Core may live at the standard runtimeRoot/node_modules location below.
+        }
+    } catch {
+        // Fall through to standard runtimeRoot/node_modules lookups.
+    }
+
+    addDir(path.join(runtimeRoot, "node_modules"));
+    addDir(path.join(runtimeRoot, "node_modules", "@satori-code", "mcp", "node_modules"));
+    addDir(path.join(runtimeRoot, "node_modules", "@satori-code", "core", "node_modules"));
+    return dirs;
+}
+
+function findInstalledPackageJson(
+    runtimeRoot: string,
+    fromEntry: string,
+    packageName: string,
+): { version: string; packageJsonPath: string } | null {
+    try {
+        const requireFromEntry = createRequire(fromEntry);
+        const packageJsonPath = requireFromEntry.resolve(`${packageName}/package.json`);
+        if (isPathInsideRoot(runtimeRoot, packageJsonPath)) {
+            const parsed = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
+                name?: unknown;
+                version?: unknown;
+            };
+            if (parsed.name === packageName && typeof parsed.version === "string") {
+                return { version: parsed.version, packageJsonPath: fs.realpathSync(packageJsonPath) };
+            }
+        }
+    } catch {
+        // Fallback for packages whose exports map does not expose ./package.json
+        // or that are nested under a workspace package's node_modules.
+    }
+    const packageSegments = packageName.split("/");
+    for (const nodeModulesDir of collectCandidateNodeModulesDirs(runtimeRoot, fromEntry, packageName)) {
+        const packageJsonPath = path.join(nodeModulesDir, ...packageSegments, "package.json");
+        if (!fs.existsSync(packageJsonPath) || !isPathInsideRoot(runtimeRoot, packageJsonPath)) {
+            continue;
+        }
+        try {
+            const parsed = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
+                name?: unknown;
+                version?: unknown;
+            };
+            if (parsed.name === packageName && typeof parsed.version === "string") {
+                return { version: parsed.version, packageJsonPath: fs.realpathSync(packageJsonPath) };
+            }
+        } catch {
+            continue;
+        }
+    }
+    return null;
+}
+
+// LateOn imports both packages as ESM. A require() target or a copy nested
+// under Core cannot establish that MCP can load the import target. Resolve
+// both in one fresh Node process without executing candidate code.
+function verifyEncoderImports(runtimeEntry: string, packages: Map<string, string>): void {
+    const entries: string[] = JSON.parse(execFileSync(process.execPath, [
+        "--input-type=module",
+        "--eval",
+        `import { fileURLToPath } from "node:url";
+         console.log(JSON.stringify(process.argv.slice(1).map(name => fileURLToPath(import.meta.resolve(name)))));`,
+        ...packages.keys(),
+    ], {
+        cwd: path.dirname(runtimeEntry),
+        encoding: "utf8",
+        env: { ...process.env, NODE_OPTIONS: undefined },
+        stdio: "pipe",
+    }));
+    let index = 0;
+    for (const [name, root] of packages) {
+        // import.meta.resolve can return a URL even for a missing file.
+        const entry = entries[index++];
+        if (!entry || !isPathInsideRoot(root, entry) || !fs.statSync(entry).isFile()) {
+            throw new Error(`Managed runtime cannot resolve the MCP import for '${name}' inside '${root}'.`);
+        }
+    }
+}
+
+/**
+ * Preflight dependency verification driven by the single managed runtime closure.
+ * Rejects incomplete, mismatched, or retired-SDK candidates before activation.
+ */
+export function verifyManagedRuntimeDependencyClosure(
+    runtimeRoot: string,
+    runtimeEntry: string,
+    closure: ManagedRuntimeClosure = {},
+): void {
+    const resolved = resolveManagedRuntimeDependencyClosure(closure);
+    if (!managedRuntimeClosureMatches(runtimeRoot, closure)) {
+        throw new Error(
+            `Managed runtime closure manifest at '${runtimeRoot}' is missing or does not match the host target.`,
+        );
+    }
+    const encoderPackages = new Map<string, string>();
+    for (const dependency of resolved.expectedDependencies) {
+        const installed = findInstalledPackageJson(runtimeRoot, runtimeEntry, dependency.name);
+        if (!installed) {
+            throw new Error(
+                `Managed runtime candidate at '${runtimeRoot}' is missing required dependency '${dependency.specifier}'.`,
+            );
+        }
+        if (installed.version !== dependency.version) {
+            throw new Error(
+                `Managed runtime candidate dependency '${dependency.name}' resolved version '${installed.version}'; expected '${dependency.version}'.`,
+            );
+        }
+        if (dependency.specifier === resolved.identity.tokenizersPackage
+            || dependency.specifier === resolved.identity.onnxruntimeNodePackage) {
+            encoderPackages.set(dependency.name, path.dirname(installed.packageJsonPath));
+        }
+    }
+    for (const retiredPackage of RETIRED_MANAGED_RUNTIME_PACKAGES) {
+        const installed = findInstalledPackageJson(runtimeRoot, runtimeEntry, retiredPackage);
+        if (installed) {
+            throw new Error(
+                `Managed runtime candidate at '${runtimeRoot}' must not include retired dependency '${retiredPackage}' (${installed.packageJsonPath}).`,
+            );
+        }
+    }
+    verifyEncoderImports(runtimeEntry, encoderPackages);
+}
+
+/**
+ * Single authoritative boolean predicate for reuse, upgrade up-to-date checks,
+ * and unchanged reranker checks. Delegates directly to
+ * `verifyManagedRuntimeDependencyClosure` so all lifecycle owners agree.
+ */
+export function isManagedRuntimeDependencyClosureValid(
+    runtimeRoot: string,
+    runtimeEntry: string,
+    closure: ManagedRuntimeClosure = {},
+): boolean {
+    try {
+        verifyManagedRuntimeDependencyClosure(runtimeRoot, runtimeEntry, closure);
+        return true;
+    } catch {
+        return false;
+    }
 }

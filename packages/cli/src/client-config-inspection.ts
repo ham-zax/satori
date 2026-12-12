@@ -184,15 +184,22 @@ export function parseVectorStoreLiteral(value: unknown, source: string): Install
         return undefined;
     }
     if (typeof value !== "string") {
-        throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be Milvus or LanceDB.`, 2);
+        throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be LanceDB.`, 2);
     }
     if (/^\$\{|^\{env:/.test(value.trim())) {
         return undefined;
     }
-    if (value === "Milvus" || value === "LanceDB") {
+    if (value === "LanceDB") {
         return value;
     }
-    throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be Milvus or LanceDB.`, 2);
+    if (value === "Milvus") {
+        throw new CliError(
+            "E_USAGE",
+            `${source} VECTOR_STORE_PROVIDER=Milvus is no longer supported; Satori uses local LanceDB. Reinstall and reindex.`,
+            2,
+        );
+    }
+    throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be LanceDB.`, 2);
 }
 
 export function readCodexVectorStore(filePath: string): InstallVectorStore | undefined {

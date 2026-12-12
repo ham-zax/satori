@@ -32,7 +32,6 @@ const manageIndexInputSchema = z.object({
     allowUnnecessaryReindex: z.boolean().optional().describe("Only for action='reindex'. Override preflight block when reindex is detected as unnecessary ignore-only churn."),
     customExtensions: z.array(z.string()).optional().describe("Only for action='create'. Additional file extensions to include."),
     ignorePatterns: z.array(z.string()).optional().describe("Only for action='create'. Additional ignore patterns to apply."),
-    zillizDropCollection: z.string().min(1).optional().describe("Only for action='create'. Zilliz-only: drop this Satori-managed collection before creating the new index."),
     detail: z.enum(MANAGE_INDEX_STATUS_DETAILS).optional().describe("Only for action='status'. Response projection: summary, capabilities, diagnostics, or full. Defaults to summary."),
     operationId: z.string().min(1).optional().describe("Required only for action='cancel'. Exact live operation ID returned by sync/status."),
 }).superRefine((value, ctx) => {

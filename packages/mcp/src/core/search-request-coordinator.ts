@@ -9,7 +9,6 @@ import { resolveSearchFlags } from './search-flags.js';
 import { resolveBehaviorSearchTerms } from './search-behavior-aliases.js';
 import { allowsRepositoryVocabulary, buildRepositoryVocabularyFilter, resolveRepositorySearchTerms } from './search-repository-vocabulary.js';
 import {
-    COLLECTION_LIMIT_MESSAGE,
     getLanguageIdFromFilename,
     type PublicationLease,
     type PublicationRef,
@@ -2415,33 +2414,6 @@ export class SearchRequestCoordinator {
                 };
             }
             const errorMessage = typeof error === 'string' ? error : (error instanceof Error ? error.message : String(error));
-
-            if (errorMessage === COLLECTION_LIMIT_MESSAGE || errorMessage.includes(COLLECTION_LIMIT_MESSAGE)) {
-                const payload = this.buildInvalidSearchRequestPayload({
-                    path: typeof input.path === 'string' ? absolutePathOrRaw(input.path) : '',
-                    query: typeof input.query === 'string' ? input.query : '',
-                    scope: input.scope,
-                    groupBy: input.groupBy,
-                    resultMode: input.resultMode,
-                    limit: input.limit
-                }, COLLECTION_LIMIT_MESSAGE, 'not_ready', 'vector_backend_unavailable');
-                payload.hints = {
-                    ...(payload.hints || {}),
-                    backend: {
-                        provider: 'zilliz',
-                        retryable: false,
-                        nextSteps: [
-                            'List current Satori-managed collections with manage_index status or retry create to get full collection-limit guidance.',
-                            'Ask the user which collection to delete.',
-                            'Retry manage_index create with zillizDropCollection set to the exact chosen collection name.',
-                        ],
-                    },
-                };
-                return {
-                    content: [{ type: "text", text: this.hints.stringifyToolJson(payload) }],
-                    isError: true
-                };
-            }
 
             const payload = this.buildInvalidSearchRequestPayload({
                 path: typeof input.path === 'string' ? absolutePathOrRaw(input.path) : '',

@@ -2,7 +2,6 @@ import * as path from "path";
 import crypto from "node:crypto";
 import {
     Context,
-    COLLECTION_LIMIT_MESSAGE,
     type PublicationLease,
     type PublicationRef,
     JsonNavigationStore,
@@ -197,7 +196,6 @@ type IndexCodebaseArgs = {
     force?: boolean;
     customExtensions?: unknown;
     ignorePatterns?: unknown;
-    zillizDropCollection?: unknown;
     __reindexPreflight?: ReindexPreflightResult;
 };
 
@@ -205,7 +203,6 @@ type ReindexCodebaseArgs = {
     path: string;
     customExtensions?: unknown;
     ignorePatterns?: unknown;
-    zillizDropCollection?: unknown;
     allowUnnecessaryReindex?: boolean;
 };
 
@@ -318,10 +315,6 @@ function collectErrorFragments(
 }
 
 function formatUnknownError(error: unknown): string {
-    if (error === COLLECTION_LIMIT_MESSAGE) {
-        return COLLECTION_LIMIT_MESSAGE;
-    }
-
     const fragments: string[] = [];
     collectErrorFragments(error, fragments, new Set());
     const deduped = Array.from(new Set(fragments.map((fragment) => fragment.trim()).filter(Boolean)));
@@ -603,9 +596,6 @@ export class ToolHandlers {
             buildManageRequiresReindexHints: this.buildManageRequiresReindexHints.bind(this),
             validateCompletionProof: (codebasePath: string) => this.validateCompletionProof(codebasePath),
             probeLocalSearchCollectionState: (codebasePath: string) => this.probeLocalSearchCollectionState(codebasePath),
-            isZillizBackend: this.isZillizBackend.bind(this),
-            dropZillizCollectionForCreate: this.dropZillizCollectionForCreate.bind(this),
-            buildCollectionLimitMessage: this.buildCollectionLimitMessage.bind(this),
             recoverStaleIndexCandidates: this.recoverStaleIndexCandidates.bind(this),
             manageVectorBackendResponse: this.toolResponseBuilders.manageVectorBackendResponse.bind(this.toolResponseBuilders),
             touchWatchedCodebase: this.touchWatchedCodebase.bind(this),
@@ -2047,20 +2037,8 @@ export class ToolHandlers {
         return this.relationshipBackedCallGraph.build(input);
     }
 
-    private isZillizBackend(): boolean {
-        return this.vectorBackendMaintenance.isZillizBackend();
-    }
-
-    private async buildCollectionLimitMessage(targetCodebasePath: string): Promise<string> {
-        return this.vectorBackendMaintenance.buildCollectionLimitMessage(targetCodebasePath);
-    }
-
     private async recoverStaleIndexCandidates(codebasePath: string) {
         return this.vectorBackendMaintenance.recoverStaleIndexCandidates(codebasePath);
-    }
-
-    private async dropZillizCollectionForCreate(collectionName: string) {
-        return this.vectorBackendMaintenance.dropZillizCollectionForCreate(collectionName);
     }
 
     public async handleIndexCodebase(args: IndexCodebaseArgs) {

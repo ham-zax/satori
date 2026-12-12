@@ -6,7 +6,6 @@ import {
     EmbeddingVector,
     type EmbeddingIdentity,
     JsonNavigationStore,
-    MilvusVectorDatabase,
     type Reranker,
     VectorDatabase,
     type VoyageAIReranker,
@@ -105,17 +104,10 @@ type ResolvedProviderRuntimeBootstrap = Readonly<{
             artifactDigest: string | null;
         }
     >;
-    vectorBackend: Readonly<
-        | {
-            kind: 'milvus';
-            address: string;
-            token?: string;
-        }
-        | {
-            kind: 'lancedb';
-            databasePath: string;
-        }
-    >;
+    vectorBackend: Readonly<{
+        kind: 'lancedb';
+        databasePath: string;
+    }>;
     reranker: Readonly<
         | {
             kind: 'voyage';
@@ -197,7 +189,7 @@ class MetadataOnlyEmbedding extends Embedding {
 
 class UnconfiguredVectorDatabase implements VectorDatabase {
     private throwMissing(): never {
-        throw new Error("MISSING_PROVIDER_CONFIG MILVUS_ADDRESS is not configured");
+        throw new Error("MISSING_PROVIDER_CONFIG LANCEDB_PATH is not configured");
     }
 
     async createCollection(): Promise<void> { this.throwMissing(); }
@@ -457,33 +449,18 @@ export class ProviderRuntime {
     public validate(operation: ProviderBackedOperation): MissingProviderConfigIssue | null {
         const missing: string[] = [];
         if (operation === "embedding_vector") {
-            switch (this.config.encoderProvider) {
-                case "OpenAI":
-                    if (!this.config.openaiKey) missing.push("OPENAI_API_KEY");
-                    break;
-                case "VoyageAI":
-                    if (!this.config.voyageKey) missing.push("VOYAGEAI_API_KEY");
-                    break;
-                case "Gemini":
-                    if (!this.config.geminiKey) missing.push("GEMINI_API_KEY");
-                    break;
-                case "Potion":
-                    if (!this.config.potionHelperPath) missing.push("POTION_HELPER_PATH");
-                    if (!this.config.potionModelPath) missing.push("POTION_MODEL_PATH");
-                    break;
-            }
-            if (
-                resolveRerankerProvider(this.config) === "lateon"
-                && !this.config.lateOnModelPath
-            ) {
+            if (!this.config.potionHelperPath) missing.push("POTION_HELPER_PATH");
+            if (!this.config.potionModelPath) missing.push("POTION_MODEL_PATH");
+            const rerankerProvider = resolveRerankerProvider(this.config);
+            if (rerankerProvider === "lateon" && !this.config.lateOnModelPath) {
                 missing.push("SATORI_LATEON_MODEL_PATH");
+            }
+            if (rerankerProvider === "voyage" && !this.config.voyageKey) {
+                missing.push("VOYAGEAI_API_KEY");
             }
         }
 
-        if (this.config.vectorStoreProvider === 'Milvus' && !this.config.milvusEndpoint) {
-            missing.push("MILVUS_ADDRESS");
-        }
-        if (this.config.vectorStoreProvider === 'LanceDB' && !this.config.lanceDbPath) {
+        if (!this.config.lanceDbPath) {
             missing.push("LANCEDB_PATH");
         }
 
@@ -765,23 +742,14 @@ export class ProviderRuntime {
     private async resolveRuntimeBootstrap(
         requireEmbedding: boolean,
     ): Promise<ResolvedProviderRuntimeBootstrap> {
-        const vectorBackend = this.config.vectorStoreProvider === 'LanceDB'
-            ? this.config.lanceDbPath
-                ? Object.freeze({
-                    kind: 'lancedb' as const,
-                    databasePath: this.config.lanceDbPath,
-                })
-                : null
-            : this.config.milvusEndpoint
-                ? Object.freeze({
-                    kind: 'milvus' as const,
-                    address: this.config.milvusEndpoint,
-                    ...(this.config.milvusApiToken ? { token: this.config.milvusApiToken } : {}),
-                })
-                : null;
+        const vectorBackend = this.config.lanceDbPath
+            ? Object.freeze({
+                kind: 'lancedb' as const,
+                databasePath: this.config.lanceDbPath,
+            })
+            : null;
         if (!vectorBackend) {
-            const missing = this.config.vectorStoreProvider === 'LanceDB' ? 'LANCEDB_PATH' : 'MILVUS_ADDRESS';
-            throw new Error(`MISSING_PROVIDER_CONFIG ${missing} is not configured`);
+            throw new Error('MISSING_PROVIDER_CONFIG LANCEDB_PATH is not configured');
         }
         const rerankerProvider = resolveRerankerProvider(this.config);
         const reranker = !requireEmbedding || !this.capabilities.hasReranker()
@@ -856,43 +824,34 @@ export class ProviderRuntime {
     private async createVectorBackend(
         bootstrap: ResolvedProviderRuntimeBootstrap,
     ): Promise<VectorDatabase> {
-        switch (bootstrap.vectorBackend.kind) {
-            case 'lancedb': {
-                const moduleSpecifier = '@satori-code/core/lancedb';
-                // Core deliberately publishes this native boundary as CommonJS.
-                // Requiring it lazily avoids Node's synthetic ESM named-export
-                // module namespace object, which can observe getter-backed exports as undefined
-                // in a detached compiled host.
-                let LanceDbVectorDatabase: new (
+        const moduleSpecifier = '@satori-code/core/lancedb';
+        // Core deliberately publishes this native boundary as CommonJS.
+        // Requiring it lazily avoids Node's synthetic ESM named-export
+        // module namespace object, which can observe getter-backed exports as undefined
+        // in a detached compiled host.
+        let LanceDbVectorDatabase: new (
+            config: { databasePath: string },
+        ) => VectorDatabase;
+        try {
+            const resolvedModule = fs.realpathSync(
+                requireFromProviderRuntime.resolve(moduleSpecifier),
+            );
+            const requireFromResolvedModule = createRequire(resolvedModule);
+            ({ LanceDbVectorDatabase } = requireFromResolvedModule(resolvedModule) as {
+                LanceDbVectorDatabase: new (
                     config: { databasePath: string },
                 ) => VectorDatabase;
-                try {
-                    const resolvedModule = fs.realpathSync(
-                        requireFromProviderRuntime.resolve(moduleSpecifier),
-                    );
-                    const requireFromResolvedModule = createRequire(resolvedModule);
-                    ({ LanceDbVectorDatabase } = requireFromResolvedModule(resolvedModule) as {
-                        LanceDbVectorDatabase: new (
-                            config: { databasePath: string },
-                        ) => VectorDatabase;
-                    });
-                } catch (error) {
-                    throw new Error(
-                        `${error instanceof Error ? error.message : String(error)} `
-                        + `(resolved through ${moduleSpecifier})`,
-                        { cause: error },
-                    );
-                }
-                return new LanceDbVectorDatabase({
-                    databasePath: bootstrap.vectorBackend.databasePath,
-                });
-            }
-            case 'milvus':
-                return new MilvusVectorDatabase({
-                    address: bootstrap.vectorBackend.address,
-                    ...(bootstrap.vectorBackend.token ? { token: bootstrap.vectorBackend.token } : {}),
-                });
+            });
+        } catch (error) {
+            throw new Error(
+                `${error instanceof Error ? error.message : String(error)} `
+                + `(resolved through ${moduleSpecifier})`,
+                { cause: error },
+            );
         }
+        return new LanceDbVectorDatabase({
+            databasePath: bootstrap.vectorBackend.databasePath,
+        });
     }
 
     private async createReranker(

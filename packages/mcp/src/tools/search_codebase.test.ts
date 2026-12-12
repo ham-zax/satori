@@ -119,16 +119,14 @@ function buildConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfi
         name: 'test',
         version: '1.0.0',
         stateRoot: path.join(os.tmpdir(), 'satori-test-state-root'),
-        executionProfile: 'connected',
-        networkPolicy: { kind: 'remote-allowed' },
-        vectorStoreProvider: 'Milvus',
-        encoderProvider: 'VoyageAI',
-        encoderModel: 'voyage-4-large',
-        encoderOutputDimension: 1024,
-        voyageKey: 'voyage-key',
-        milvusEndpoint: 'https://example.zilliz.com',
-        milvusApiToken: 'token',
-        rankerModel: 'rerank-2.5',
+        executionProfile: 'offline',
+        networkPolicy: { kind: 'local-only' },
+        vectorStoreProvider: 'LanceDB',
+        lanceDbPath: '/tmp/satori-lancedb',
+        encoderProvider: 'Potion',
+        encoderModel: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
+        encoderOutputDimension: 256,
+        rankerModel: 'rerank-3-lite',
         ...overrides,
     };
 }
@@ -463,7 +461,7 @@ test('search_codebase accepts an optional compact result index only for grouped 
 });
 
 test('search_codebase keeps a default continuation pool and accepts custom totals and pages', async () => {
-    for (const encoderProvider of ['Potion', 'VoyageAI'] as const) {
+    for (const encoderProvider of ['Potion'] as const) {
         const calls: Array<Record<string, unknown>> = [];
         const ctx = {
             capabilities: new CapabilityResolver(buildConfig({ encoderProvider })),

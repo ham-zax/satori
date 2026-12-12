@@ -9,6 +9,7 @@ import type { CallToolResult, ListToolsResult } from "./client.js";
 import type { DoctorResult, RuntimeVersionState } from "./doctor.js";
 import { CliError } from "./errors.js";
 import { isExecutedDirectlyForPaths, runCli } from "./index.js";
+import { resolveManagedRuntimeDependencyClosure } from "./managed-runtime-closure.js";
 import { installManagedRuntimeCandidate } from "./install-application.js";
 import { CliUpgradeDelegationStartError } from "./upgrade.js";
 import {
@@ -199,6 +200,12 @@ function writeFakeManagedRuntimePackage(runtimeRoot: string): void {
         bin: { satori: "dist/index.js" },
     }), "utf8");
     fs.writeFileSync(path.join(packageRoot, "dist", "index.js"), "", "utf8");
+    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+        const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+        fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
+        fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
+        fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "");
+    }
 }
 
 function fakeManagedRuntimeInstaller(onNpmInstall?: () => void) {
@@ -218,7 +225,7 @@ function prepareReusableManagedRuntime(homeDir: string): void {
         FAKE_MANAGED_RUNTIME_SPECIFIER,
         fakeManagedRuntimeInstaller(),
         undefined,
-        { vectorStore: "LanceDB", lateOn: false },
+        { vectorStore: "LanceDB" },
     );
 }
 
@@ -693,7 +700,7 @@ test("managed runtime install reports npm and prune progress before each step", 
             FAKE_MANAGED_RUNTIME_SPECIFIER,
             fakeManagedRuntimeInstaller(() => events.push("ran:npm")),
             undefined,
-            { vectorStore: "LanceDB", lateOn: false },
+            { vectorStore: "LanceDB" },
             (step) => events.push(`step:${step}`),
         );
 
@@ -1024,7 +1031,6 @@ test("runCli install preserves the structured receipt when JSON is requested", a
 test("runCli install dry-run performs no package, LanceDB, Potion model, or filesystem work", async () => {
     for (const commandArgv of [
         ["install", "--client", "all", "--dry-run"],
-        ["install", "--client", "all", "--runtime", "voyage", "--dry-run"],
         ["install", "--runtime", "offline", "--dry-run"],
     ]) {
         const argv = ["--format", "json", ...commandArgv];
@@ -1066,12 +1072,12 @@ test("runCli install dry-run performs no package, LanceDB, Potion model, or file
     }
 });
 
-test("runCli connected dry-run rejects an invalid static vector-store selection", async () => {
+test("runCli offline dry-run rejects an invalid static vector-store selection", async () => {
     const homeDir = fs.mkdtempSync(path.join(PACKAGE_ROOT, ".tmp-install-dry-run-invalid-home-"));
     const io = captureIo();
     let preflightCalls = 0;
     try {
-        const exitCode = await runCli(["install", "--runtime", "voyage", "--dry-run"], {
+        const exitCode = await runCli(["install", "--dry-run"], {
             writeStdout: io.writeStdout,
             writeStderr: io.writeStderr,
             env: { HOME: homeDir, VECTOR_STORE_PROVIDER: "Typo" },
@@ -1085,7 +1091,7 @@ test("runCli connected dry-run rejects an invalid static vector-store selection"
         assert.equal(exitCode, 2);
         assert.equal(preflightCalls, 0);
         const output = io.read();
-        assert.match(`${output.stdout}\n${output.stderr}`, /VECTOR_STORE_PROVIDER must be Milvus or LanceDB/);
+        assert.match(`${output.stdout}\n${output.stderr}`, /VECTOR_STORE_PROVIDER=Typo is no longer supported; Satori uses local LanceDB/);
         assert.deepEqual(fs.readdirSync(homeDir), []);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
@@ -2024,7 +2030,7 @@ test("runCli install --index indexes the target repository after postflight", as
     const stdout: string[] = [];
     const stderr: string[] = [];
     try {
-        const code = await runCli(["install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const code = await runCli(["install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2082,7 +2088,7 @@ test("runCli install --index detects Git root from a subdirectory and errors out
     const stdout: string[] = [];
     const stderr: string[] = [];
     try {
-        const code = await runCli(["install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const code = await runCli(["install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2120,7 +2126,7 @@ test("runCli install --index detects Git root from a subdirectory and errors out
         fs.mkdirSync(path.join(freshHome, ".codex"), { recursive: true });
         const outsideStdout: string[] = [];
         const outsideStderr: string[] = [];
-        const outsideCode = await runCli(["install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const outsideCode = await runCli(["install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: freshHome, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(freshHome),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2159,7 +2165,7 @@ test("runCli --format json install --index executes manage_index silently and em
     const stdout: string[] = [];
     const stderr: string[] = [];
     try {
-        const code = await runCli(["--format", "json", "install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const code = await runCli(["--format", "json", "install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2199,7 +2205,7 @@ test("runCli --format json install --index executes manage_index silently and em
 
         const failStdout: string[] = [];
         const failStderr: string[] = [];
-        const failCode = await runCli(["--format", "json", "install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const failCode = await runCli(["--format", "json", "install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2239,7 +2245,7 @@ test("runCli interactive install never prompts for index confirmation and prints
     let sessionConnects = 0;
     try {
         const fakeStdin = { isTTY: true } as unknown as NodeJS.ReadStream;
-        const code = await runCli(["install", "--client", "codex", "--runtime", "voyage"], {
+        const code = await runCli(["install", "--client", "codex", "--reranker", "none"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2282,7 +2288,7 @@ test("runCli --format json install --index emits valid JSON error envelope when 
     const stdout: string[] = [];
     const stderr: string[] = [];
     try {
-        const code = await runCli(["--format", "json", "install", "--client", "codex", "--runtime", "voyage", "--index"], {
+        const code = await runCli(["--format", "json", "install", "--client", "codex", "--reranker", "none", "--index"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2327,7 +2333,7 @@ test("runCli install --profile writes satori.toml at the enclosing Git root when
     const stdout: string[] = [];
     const stderr: string[] = [];
     try {
-        const code = await runCli(["install", "--client", "codex", "--runtime", "voyage", "--profile", "minimal"], {
+        const code = await runCli(["install", "--client", "codex", "--reranker", "none", "--profile", "minimal"], {
             env: { ...process.env, HOME: homeDir, VOYAGEAI_API_KEY: "pa-test" },
             installRuntimeCommand: fakeInstallRuntimeCommand(homeDir),
             installPotionModelPath: "/tmp/satori-test-potion-model",
@@ -2338,7 +2344,7 @@ test("runCli install --profile writes satori.toml at the enclosing Git root when
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "connected", EMBEDDING_PROVIDER: "VoyageAI", VECTOR_STORE_PROVIDER: "LanceDB" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",

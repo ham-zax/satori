@@ -43,12 +43,12 @@ function baseConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig
         name: "test",
         version: "1.0.0",
         stateRoot: path.join(os.tmpdir(), "satori-test-state-root"),
-        executionProfile: "connected",
-        networkPolicy: { kind: "remote-allowed" },
-        vectorStoreProvider: "Milvus",
-        encoderProvider: "VoyageAI",
-        encoderModel: "voyage-4-large",
-        encoderOutputDimension: 1024,
+        executionProfile: "offline",
+        networkPolicy: { kind: "local-only" },
+        vectorStoreProvider: "LanceDB",
+        encoderProvider: "Potion",
+        encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
+        encoderOutputDimension: 256,
         readFileMaxLines: 1000,
         watchSyncEnabled: false,
         ...overrides,
@@ -81,17 +81,21 @@ class StartupTestEmbedding extends Embedding {
     async detectDimension() { return this.getDimension(); }
     async embedQuery(): Promise<never> { throw new Error("unexpected embedding I/O"); }
     async embedDocuments(): Promise<never> { throw new Error("unexpected embedding I/O"); }
-    getDimension() { return 1024; }
-    getProvider() { return "VoyageAI"; }
-    getIdentity() { return this.buildIdentity("voyage-4-large"); }
+    getDimension() { return 256; }
+    getProvider() { return "Potion"; }
+    getIdentity() { return this.buildIdentity("minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b"); }
 }
 
 function startupFixture(t: TestContext, injectCoordinator = true) {
-    const config = baseConfig({ voyageKey: "test", milvusEndpoint: "test" });
+    const config = baseConfig({
+        potionHelperPath: process.execPath,
+        potionModelPath: os.tmpdir(),
+        lanceDbPath: "/tmp/satori-lancedb",
+    });
     const coordinator = new SearchContinuationCoordinator();
     const runtime = new ProviderRuntime({
         config,
-        runtimeFingerprint: buildRuntimeIndexFingerprint(config, 1024),
+        runtimeFingerprint: buildRuntimeIndexFingerprint(config, 256),
         capabilities: new CapabilityResolver(config),
         readFileMaxLines: 1000,
         watchSyncEnabled: true,
@@ -259,7 +263,13 @@ test("sync-only context preserves provider and artifact validation", async () =>
     try {
         for (const config of [
             baseConfig(),
-            baseConfig({ voyageKey: "test", milvusEndpoint: "test", rerankerProvider: "lateon", lateOnModelPath: path.join(root, "missing-lateon") }),
+            baseConfig({
+                potionHelperPath: process.execPath,
+                potionModelPath: os.tmpdir(),
+                lanceDbPath: "/tmp/satori-lancedb",
+                rerankerProvider: "lateon",
+                lateOnModelPath: path.join(root, "missing-lateon"),
+            }),
         ]) {
             const runtime = createRuntime(config);
             const expected = await runtime.requireToolContext("embedding_vector");
@@ -422,13 +432,12 @@ test("earlier provider construction failures unwind only successfully acquired r
     }
 });
 
-test("embedding/vector operations require provider key and MILVUS_ADDRESS", () => {
+test("embedding/vector operations require Potion paths, LANCEDB_PATH, and explicit reranker requirements", () => {
     const cases: Array<{ config: ContextMcpConfig; expected: string[] }> = [
-        { config: baseConfig({ encoderProvider: "VoyageAI", voyageKey: undefined }), expected: ["VOYAGEAI_API_KEY", "MILVUS_ADDRESS"] },
-        { config: baseConfig({ encoderProvider: "OpenAI", encoderModel: "text-embedding-3-small", openaiKey: undefined }), expected: ["OPENAI_API_KEY", "MILVUS_ADDRESS"] },
-        { config: baseConfig({ encoderProvider: "Gemini", encoderModel: "gemini-embedding-001", geminiKey: undefined }), expected: ["GEMINI_API_KEY", "MILVUS_ADDRESS"] },
-        { config: baseConfig({ encoderProvider: "Potion", encoderModel: "pinned-potion", potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model" }), expected: ["MILVUS_ADDRESS"] },
-        { config: baseConfig({ encoderProvider: "Potion", encoderModel: "pinned-potion" }), expected: ["POTION_HELPER_PATH", "POTION_MODEL_PATH", "MILVUS_ADDRESS"] },
+        { config: baseConfig(), expected: ["POTION_HELPER_PATH", "POTION_MODEL_PATH", "LANCEDB_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model" }), expected: ["LANCEDB_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", lanceDbPath: "/tmp/satori-lancedb", rerankerProvider: "lateon" }), expected: ["SATORI_LATEON_MODEL_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", lanceDbPath: "/tmp/satori-lancedb", rerankerProvider: "voyage" }), expected: ["VOYAGEAI_API_KEY"] },
     ];
 
     for (const item of cases) {
@@ -476,15 +485,15 @@ test("runtime fingerprint invalidates indexes built before Flow and callback ext
     assert.notEqual(summarizeIndexFingerprint(current), summarizeIndexFingerprint(previous));
 });
 
-test("vector-store configuration defaults to LanceDB while preserving explicit Milvus", () => {
+test("vector-store configuration defaults to LanceDB and rejects retired Milvus", () => {
     assert.deepEqual(resolveVectorStoreConfig({ homeDir: "/home/test" }), {
         vectorStoreProvider: "LanceDB",
         lanceDbPath: path.resolve("/home/test/.satori/vector/lancedb"),
     });
-    assert.deepEqual(resolveVectorStoreConfig({
+    assert.throws(() => resolveVectorStoreConfig({
         provider: "Milvus",
         homeDir: "/home/test",
-    }), { vectorStoreProvider: "Milvus" });
+    }), /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
     assert.deepEqual(resolveVectorStoreConfig({
         provider: "LanceDB",
         homeDir: "/home/test",
@@ -503,14 +512,12 @@ test("vector-store configuration defaults to LanceDB while preserving explicit M
     }), /Invalid VECTOR_STORE_PROVIDER/);
 });
 
-test("LanceDB runtime selection seals backend identity without requiring Milvus", async (t) => {
+test("LanceDB runtime selection seals backend identity", async (t) => {
     const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), "satori-provider-lancedb-"));
     t.after(() => fs.rmSync(databasePath, { recursive: true, force: true }));
     const config = baseConfig({
         vectorStoreProvider: "LanceDB",
         lanceDbPath: databasePath,
-        milvusEndpoint: undefined,
-        milvusApiToken: undefined,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const fingerprint = buildRuntimeIndexFingerprint(config, 1024);
@@ -567,8 +574,6 @@ test("raw provider contexts carry the deny-all workspace policy", async (t) => {
     const config = baseConfig({
         vectorStoreProvider: "LanceDB",
         lanceDbPath: databasePath,
-        milvusEndpoint: undefined,
-        milvusApiToken: undefined,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const runtime = createRuntime(config);
@@ -599,8 +604,6 @@ test("local-only context derives the LanceDB provider's Publication format", asy
     const config = baseConfig({
         vectorStoreProvider: "LanceDB",
         lanceDbPath: databasePath,
-        milvusEndpoint: undefined,
-        milvusApiToken: undefined,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const runtime = createRuntime(config);
@@ -619,31 +622,20 @@ test("local-only context derives the LanceDB provider's Publication format", asy
 
 test("vector-only context preserves the configured embedding identity", () => {
     const config = baseConfig({
-        encoderProvider: "VoyageAI",
-        encoderModel: "voyage-code-3",
+        encoderProvider: "Potion",
+        encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         embeddingArtifactDigest: "b".repeat(64),
     });
     const context = createLocalOnlyContext(config);
     const identity = context.getEmbeddingEngine().getIdentity();
 
-    assert.equal(identity.model, "voyage-code-3");
+    assert.equal(identity.model, "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b");
     assert.equal(identity.artifactDigest, "b".repeat(64));
 });
 
-test("MILVUS_TOKEN is not a substitute for MILVUS_ADDRESS", () => {
+test("clear only requires LANCEDB_PATH, not Potion paths", () => {
     const issue = createRuntime(baseConfig({
-        voyageKey: "pa-test",
-        milvusEndpoint: undefined,
-        milvusApiToken: "token-only",
-    })).validate("embedding_vector");
-
-    assert.deepEqual(issue?.missingEnv, ["MILVUS_ADDRESS"]);
-});
-
-test("clear only requires vector address, not embedding provider credentials", () => {
-    const issue = createRuntime(baseConfig({
-        voyageKey: undefined,
-        milvusEndpoint: "localhost:19530",
+        lanceDbPath: "/tmp/satori-lancedb",
     })).validate("vector_only");
 
     assert.equal(issue, null);
@@ -651,8 +643,9 @@ test("clear only requires vector address, not embedding provider credentials", (
 
 test("vector-only operations reuse an existing embedding-capable context", async () => {
     const runtime = createRuntime(baseConfig({
-        voyageKey: "pa-test",
-        milvusEndpoint: "localhost:19530",
+        potionHelperPath: process.execPath,
+        potionModelPath: os.tmpdir(),
+        lanceDbPath: "/tmp/satori-lancedb",
     }));
     const embeddingContext = {} as ToolContext;
     const vectorContext = {} as ToolContext;
@@ -995,7 +988,11 @@ test("ProviderRuntime.shutdown waits for an in-flight bootstrap and cleans up ac
     assert.equal(events.includes("embedding"), true, "in-flight embedding provider must be closed");
 });
 test("vector-only reads finish while an embedding bootstrap is unresolved", { timeout: 5000 }, async () => {
-    const runtime = createRuntime(baseConfig({ voyageKey: "pa-test", milvusEndpoint: "localhost:19530" }));
+    const runtime = createRuntime(baseConfig({
+        potionHelperPath: process.execPath,
+        potionModelPath: os.tmpdir(),
+        lanceDbPath: "/tmp/satori-lancedb",
+    }));
     const gate = deferred();
     const started = deferred();
     const embeddingContext = {} as ToolContext;

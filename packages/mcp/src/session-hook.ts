@@ -105,7 +105,7 @@ function contextFor(probe: PublicationPathProbe, cwd: string): SessionStartHookO
         return {
             hookSpecificOutput: {
                 hookEventName: "SessionStart",
-                additionalContext: `[satori] ${safeRoot} has an older Satori index format; Satori rebuilds repositories within its automatic byte budgets in the background (check manage_index status for indexing.mode="auto_indexing"). Use native read/grep tools while not_ready; only ask the user before action="reindex" if status stays requires_reindex on >8 MiB paid/connected API repos or >150 MiB / >50k-file monorepos.`,
+                additionalContext: `[satori] ${safeRoot} has an older Satori index format; Satori rebuilds repositories within its automatic byte budgets in the background (check manage_index status for indexing.mode="auto_indexing"). Use native read/grep tools while not_ready; only ask the user before action="reindex" if status stays requires_reindex on >150 MiB / >50k-file monorepos.`,
             },
         };
     }
@@ -115,7 +115,7 @@ function contextFor(probe: PublicationPathProbe, cwd: string): SessionStartHookO
     return {
         hookSpecificOutput: {
             hookEventName: "SessionStart",
-            additionalContext: `[satori] ${safeRepoRoot} is not indexed yet. Satori auto-indexes <=20 MiB offline Git workspaces on startup and <=150 MiB offline (or <=8 MiB connected/Voyage) workspaces on first search_codebase call (indexing.mode="auto_indexing")—do not ask the user whether to index or migrate. Use native read/grep tools while not_ready; only ask the user before manage_index action="create" on >8 MiB paid/connected API repos or >150 MiB / >50k-file monorepos.`,
+            additionalContext: `[satori] ${safeRepoRoot} is not indexed yet. Satori auto-indexes <=20 MiB offline Git workspaces on startup and <=150 MiB offline workspaces on first search_codebase call (indexing.mode="auto_indexing")—do not ask the user whether to index or migrate. Use native read/grep tools while not_ready; only ask the user before manage_index action="create" on >150 MiB / >50k-file monorepos.`,
         },
     };
 }

@@ -54,20 +54,24 @@ const coreEntry = requireFromRuntime.resolve("@satori-code/core");
 const lanceEntry = requireFromRuntime.resolve("@satori-code/core/lancedb");
 const syncEntry = path.join(path.dirname(entryPath), "core", "sync.js");
 const resultSetCacheEntry = path.join(path.dirname(entryPath), "core", "search-result-set-cache.js");
+const lateOnRerankerEntry = path.join(path.dirname(entryPath), "server", "lateon-reranker.js");
 const [
-    { Context, VoyageAIEmbedding, VoyageAIReranker },
+    { Context, PotionEmbedding, VoyageAIReranker },
     { LanceDbVectorDatabase },
     { SyncManager },
     { SearchResultSetCache },
+    { LateOnReranker },
 ] = await Promise.all([
     import(pathToFileURL(coreEntry).href),
     import(pathToFileURL(lanceEntry).href),
     import(pathToFileURL(syncEntry).href),
     import(pathToFileURL(resultSetCacheEntry).href),
+    import(pathToFileURL(lateOnRerankerEntry).href),
 ]);
 
 const originalStore = SearchResultSetCache.prototype.store;
 const originalLookup = SearchResultSetCache.prototype.lookup;
+const originalLookupForInspection = SearchResultSetCache.prototype.lookupForInspection;
 SearchResultSetCache.prototype.store = function instrumentedStore(input) {
     const result = originalStore.call(this, input);
     record("result_set_store", {
@@ -76,39 +80,53 @@ SearchResultSetCache.prototype.store = function instrumentedStore(input) {
     });
     return result;
 };
-SearchResultSetCache.prototype.lookup = function instrumentedLookup(handle, nowMs) {
-    const result = originalLookup.call(this, handle, nowMs);
+SearchResultSetCache.prototype.lookup = function instrumentedLookup(handle, nowMs, accepts) {
+    const result = originalLookup.call(this, handle, nowMs, accepts);
     record("result_set_lookup", {
         handleSha256: crypto.createHash("sha256").update(handle, "utf8").digest("hex"),
         status: result.status,
     });
     return result;
 };
+if (typeof originalLookupForInspection === "function") {
+    SearchResultSetCache.prototype.lookupForInspection = function instrumentedLookupForInspection(handle, nowMs, accepts) {
+        const result = originalLookupForInspection.call(this, handle, nowMs, accepts);
+        record("result_set_lookup", {
+            handleSha256: crypto.createHash("sha256").update(handle, "utf8").digest("hex"),
+            status: result.status,
+        });
+        return result;
+    };
+}
 
-wrapAsync(VoyageAIEmbedding.prototype, "embedQuery", "query_embedding");
-wrapAsync(VoyageAIEmbedding.prototype, "embedDocuments", "document_embedding", ([texts]) => ({
+// PotionEmbeddingPool delegates every query and document batch to its member
+// PotionEmbedding instances, so wrapping PotionEmbedding observes all calls once.
+wrapAsync(PotionEmbedding.prototype, "embedQuery", "query_embedding");
+wrapAsync(PotionEmbedding.prototype, "embedDocuments", "document_embedding", ([texts]) => ({
     itemCount: Array.isArray(texts) ? texts.length : 0,
 }));
-wrapAsync(VoyageAIReranker.prototype, "rerank", "reranker", ([, documents]) => ({
+
+const rerankerDetails = ([, documents]) => ({
     candidateCount: Array.isArray(documents) ? documents.length : 0,
     documentUtf8Bytes: Array.isArray(documents)
         ? documents.reduce((total, document) => total + Buffer.byteLength(String(document), "utf8"), 0)
         : 0,
-}));
+});
+wrapAsync(LateOnReranker.prototype, "rerank", "reranker", rerankerDetails);
+wrapAsync(VoyageAIReranker.prototype, "rerank", "reranker", rerankerDetails);
 
 wrapAsync(LanceDbVectorDatabase.prototype, "retrieveDense", "dense_retrieval");
 wrapAsync(LanceDbVectorDatabase.prototype, "retrieveLexical", "lexical_retrieval");
-for (const method of ["hasCollection", "listCollections", "listCollectionDetails", "getControl", "queryDocuments"]) {
+for (const method of ["hasCollection", "listCollections", "listCollectionDetails", "countDocuments", "queryDocuments"]) {
     wrapAsync(LanceDbVectorDatabase.prototype, method, `storage_read:${method}`);
 }
 for (const method of [
     "createCollection",
     "createHybridCollection",
     "finalizeCollectionForSearch",
+    "forkCollection",
     "dropCollection",
     "writeDocuments",
-    "insertControl",
-    "deleteControl",
     "deleteDocuments",
 ]) {
     blockAsync(LanceDbVectorDatabase.prototype, method, `storage_mutation:${method}`);

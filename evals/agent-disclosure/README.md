@@ -21,3 +21,11 @@ qualification authority.
 Each output directory includes the exact external pilot task alongside the
 result and operation trace so `OUTPUT-CHECKSUMS.sha256` is self-verifying after
 the evidence directory is moved or archived.
+
+## Local-first runtime configuration
+
+The pilot runs against the local Potion (256-dimensional) + LanceDB runtime
+with explicit reranker selection (`lateon`, `voyage`, or `none`). Because
+Potion embeddings produce a different vector space than the retired 1024-dim
+Voyage embedding model, results from Potion runs require their own baseline and
+are not numerically comparable to historical Voyage-embedded pilot traces.

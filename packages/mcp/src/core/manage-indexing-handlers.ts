@@ -1,10 +1,8 @@
 import * as fs from "fs";
 import { fileURLToPath } from "node:url";
 import {
-    COLLECTION_LIMIT_MESSAGE,
     Context,
     IndexingResourcePlanner,
-    RemoteCollectionDeletePendingError,
     type CustomIndexPolicyUpdate,
 } from "@satori-code/core";
 import type { SyncManager } from "./sync.js";
@@ -18,7 +16,6 @@ import {
 import { absolutePathOrRaw, requireAbsoluteFilesystemPath, trackCodebasePath } from "../utils.js";
 import type { ReindexPreflightResult } from "./working-tree-state.js";
 import type { RuntimeOwnerMutationAction } from "./runtime-owner.js";
-import type { ZillizCollectionDropResult } from "./vector-backend-maintenance.js";
 import {
     RootMutationInProgressError,
     RootMutationRuntime,
@@ -46,7 +43,6 @@ type IndexCodebaseArgs = {
     force?: boolean;
     customExtensions?: unknown;
     ignorePatterns?: unknown;
-    zillizDropCollection?: unknown;
     __reindexPreflight?: ReindexPreflightResult;
 };
 
@@ -54,7 +50,6 @@ type ReindexCodebaseArgs = {
     path: string;
     customExtensions?: unknown;
     ignorePatterns?: unknown;
-    zillizDropCollection?: unknown;
     allowUnnecessaryReindex?: boolean;
 };
 
@@ -94,9 +89,6 @@ type ManageIndexingHandlersHost = {
         state: "ready" | "missing" | "unknown";
         collectionName?: string;
     }>;
-    isZillizBackend(): boolean;
-    dropZillizCollectionForCreate(collectionName: string): Promise<ZillizCollectionDropResult>;
-    buildCollectionLimitMessage(codebasePath: string): Promise<string>;
     recoverStaleIndexCandidates(codebasePath: string): Promise<Readonly<{
         recoveredCollections: readonly string[];
         clearedReceipts: readonly string[];
@@ -179,9 +171,6 @@ function collectErrorFragments(
 }
 
 function formatUnknownError(error: unknown): string {
-    if (error === COLLECTION_LIMIT_MESSAGE) {
-        return COLLECTION_LIMIT_MESSAGE;
-    }
     const fragments: string[] = [];
     collectErrorFragments(error, fragments, new Set());
     const deduped = Array.from(new Set(fragments.map((fragment) => fragment.trim()).filter(Boolean)));
@@ -377,7 +366,7 @@ export class ManageIndexingHandlers {
         onMutationStarted: ((mutation: RootMutationStart<ToolTextResponse>) => void) | undefined,
         trigger: MutationTrigger,
     ): Promise<ToolTextResponse> {
-        const { path: codebasePath, force, customExtensions, ignorePatterns, zillizDropCollection } = args;
+        const { path: codebasePath, force, customExtensions, ignorePatterns } = args;
         const forceReindex = force || false;
         const mutationAction: "create" | "reindex" = forceReindex ? "reindex" : "create";
         const manageAction: ManageIndexAction = mutationAction;
@@ -395,7 +384,6 @@ export class ManageIndexingHandlers {
             ...(Array.isArray(customExtensions) ? { customExtensions: customFileExtensions } : {}),
             ...(Array.isArray(ignorePatterns) ? { customIgnorePatterns } : {}),
         };
-        const requestedDropCollection = typeof zillizDropCollection === "string" ? zillizDropCollection.trim() : undefined;
         let canonicalRoot = preparedCanonicalRoot;
 
         try {
@@ -491,81 +479,6 @@ export class ManageIndexingHandlers {
                             `Codebase '${absolutePath}' is already indexed.\n\nTo update incrementally with recent changes: call manage_index with {"action":"sync","path":"${absolutePath}"}.\nTo force rebuild from scratch: call manage_index with {"action":"create","path":"${absolutePath}","force":true}.`,
                             operationOptions("blocked", preflightOptions),
                         );
-                    }
-
-                    if (requestedDropCollection) {
-                        if (!this.host.isZillizBackend()) {
-                            return this.host.manageResponse(
-                                manageAction,
-                                absolutePath,
-                                "error",
-                                "Error: zillizDropCollection is only supported when connected to a Zilliz Cloud backend.",
-                                operationOptions("failed", preflightOptions),
-                            );
-                        }
-                        const currentCollectionName = existingPublication?.publication.vector.collectionName;
-                        if (requestedDropCollection === currentCollectionName) {
-                            return this.host.manageResponse(
-                                manageAction,
-                                absolutePath,
-                                "error",
-                                `Error: zillizDropCollection cannot target the current Publication collection '${currentCollectionName}' for this codebase. Use {"action":"create","path":"${absolutePath}","force":true} to build the replacement before historical GC retires the prior Publication.`,
-                                operationOptions("failed", preflightOptions),
-                            );
-                        }
-
-                        let dropResult: ZillizCollectionDropResult;
-                        try {
-                            dropResult = await this.host.dropZillizCollectionForCreate(requestedDropCollection);
-                        } catch (error) {
-                            if (error instanceof RemoteCollectionDeletePendingError) {
-                                return this.host.manageResponse(
-                                    manageAction,
-                                    absolutePath,
-                                    "error",
-                                    `Zilliz collection '${requestedDropCollection}' remote deletion is still pending. Local index state was not changed. Retry after the backend has converged. Details: ${formatUnknownError(error)}`,
-                                    operationOptions("failed", {
-                                        ...preflightOptions,
-                                        reason: "remote_delete_pending",
-                                        hints: {
-                                            retry: {
-                                                tool: "manage_index",
-                                                args: { action: manageAction, path: absolutePath, zillizDropCollection: requestedDropCollection },
-                                            },
-                                        },
-                                    }),
-                                );
-                            }
-                            throw error;
-                        }
-                        if (dropResult.status === "blocked") {
-                            return this.host.manageResponse(
-                                manageAction,
-                                absolutePath,
-                                "blocked",
-                                formatRootMutationBlockedMessage(dropResult.activeMutation),
-                                operationOptions("blocked", {
-                                    ...preflightOptions,
-                                    reason: "mutation_in_progress",
-                                    hints: {
-                                        status: this.host.buildStatusHint(dropResult.activeMutation.canonicalRoot),
-                                        activeMutation: dropResult.activeMutation,
-                                    },
-                                }),
-                            );
-                        }
-                        if (dropResult.status === "unmapped") {
-                            return this.host.manageResponse(
-                                manageAction,
-                                absolutePath,
-                                "error",
-                                `Refused to drop Zilliz collection '${requestedDropCollection}' because its owning codebase root could not be proven from a current Publication or remote collection metadata. No remote or local index state was changed.`,
-                                operationOptions("blocked", preflightOptions),
-                            );
-                        }
-                        dropSummaryLine += dropResult.droppedCodebasePath
-                            ? `\nDropped Zilliz collection '${requestedDropCollection}' (mapped codebase: '${dropResult.droppedCodebasePath}').`
-                            : `\nDropped Zilliz collection '${requestedDropCollection}'.`;
                     }
 
                     this.host.mutationRuntime.assertCurrent(absolutePath);
@@ -746,7 +659,7 @@ export class ManageIndexingHandlers {
     }
 
     public async handleReindexCodebase(args: ReindexCodebaseArgs): Promise<ToolTextResponse> {
-        const { path: codebasePath, customExtensions, ignorePatterns, zillizDropCollection, allowUnnecessaryReindex } = args;
+        const { path: codebasePath, customExtensions, ignorePatterns, allowUnnecessaryReindex } = args;
         const absolutePathResult = requireAbsoluteFilesystemPath(codebasePath, "path");
         if (!absolutePathResult.ok) {
             return this.host.manageResponse("reindex", codebasePath, "error", absolutePathResult.message);
@@ -811,7 +724,6 @@ export class ManageIndexingHandlers {
             force: true,
             customExtensions,
             ignorePatterns,
-            zillizDropCollection,
             __reindexPreflight: forwardedPreflight,
         }, absolutePath, undefined, "manage_index");
     }

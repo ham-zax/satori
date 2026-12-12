@@ -94,41 +94,40 @@ Individual searchable files are capped at 8 MiB. Structural analysis has separat
 
 ## Runtime choices
 
-| Runtime | Embedding and storage | Requirements |
+Satori runs a single local-first runtime: **Potion Code 16M v2** embeddings and **LanceDB** storage, with **LateOn** local reranking enabled by default on qualified Linux hosts (`x64` and `arm64` glibc).
+
+| Capability | Default | Alternatives |
 | --- | --- | --- |
-| Offline, default | Potion Code 16M v2 and LanceDB, with local LateOn reranking | Qualified Linux environment. Models are downloaded during setup. |
-| Connected | Voyage Code 3 and local LanceDB | `VOYAGEAI_API_KEY`. |
-| Connected with remote storage | Voyage Code 3 and Milvus or Zilliz Cloud | `VOYAGEAI_API_KEY`, `MILVUS_ADDRESS`, and `MILVUS_TOKEN` where required. |
+| Embeddings | Potion Code 16M v2 (local) | None |
+| Vector storage | LanceDB (local) | None |
+| Reranking | LateOn (local) | `voyage` (explicit HTTP API), `none` |
+| Network inference | Disabled | Explicit `satori reranker use voyage` |
 
-Use `install --runtime voyage` to select connected embeddings. Add `--vector-store milvus` for Milvus or Zilliz Cloud.
-
-Changing the embedding provider, model, dimension, or vector backend can make existing indexes incompatible. Restart clients after an upgrade or runtime change so they connect with the same runtime before attempting index mutations.
-
-Offline embeddings, reranking, and storage run locally after setup. Connected providers receive the source-derived inputs needed for embedding or reranking. Remote storage is an explicit option. Satori’s diagnostics stay local.
+Embeddings, LateOn reranking, and storage run locally after model acquisition. Setting `VOYAGEAI_API_KEY` alone never enables remote inference; remote reranking runs only when `voyage` is explicitly selected. Satori’s diagnostics stay local.
 
 ### Configuration
 
-For a managed install, use the CLI to select the runtime and reranker. The installer records non-secret settings in the launcher. Set provider credentials in the MCP client’s environment. Run `satori doctor --verbose` to see the effective configuration and its sources.
+For a managed install, use the CLI to install and switch rerankers. The installer records non-secret settings in the launcher. Run `satori doctor --verbose` to see the effective configuration and its sources.
 
 For a standalone MCP process, set runtime options in its environment.
 
 | Settings | Environment variables |
 | --- | --- |
-| Runtime and embeddings | `SATORI_RUNTIME_PROFILE`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_OUTPUT_DIMENSION`, `VOYAGEAI_API_KEY` |
-| Vector storage | `VECTOR_STORE_PROVIDER`, `LANCEDB_PATH`, `MILVUS_ADDRESS`, `MILVUS_TOKEN` |
-| Reranking | `SATORI_RERANKER_PROVIDER`, `VOYAGEAI_RERANKER_MODEL`, `SATORI_LATEON_MODEL_PATH`, `SATORI_LATEON_PROFILE`, `SATORI_LATEON_ACTIVATION_POLICY` |
+| Runtime and embeddings | `SATORI_RUNTIME_PROFILE`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_OUTPUT_DIMENSION`, `POTION_HELPER_PATH`, `POTION_MODEL_PATH` |
+| Vector storage | `VECTOR_STORE_PROVIDER`, `LANCEDB_PATH` |
+| Reranking | `SATORI_RERANKER_PROVIDER`, `VOYAGEAI_API_KEY`, `VOYAGEAI_RERANKER_MODEL`, `SATORI_LATEON_MODEL_PATH`, `SATORI_LATEON_PROFILE`, `SATORI_LATEON_ACTIVATION_POLICY` |
 
 ### Choosing a reranker
 
 | Option | When to use it |
 | --- | --- |
-| `lateon` | The offline default. Runs locally and reranks a bounded set of search candidates. |
-| `voyage` | An explicit network option for either runtime. It sends queries and projected code excerpts to Voyage AI and requires `VOYAGEAI_API_KEY`. Its default model is `rerank-3-lite`. |
+| `lateon` | The default on qualified Linux hosts. Runs locally and reranks a bounded set of search candidates. |
+| `voyage` | An explicit remote HTTP option. It sends queries and projected code excerpts to Voyage AI and requires `VOYAGEAI_API_KEY`. Its default model is `rerank-3-lite`. |
 | `none` | Omit reranking and keep the exact, lexical, and embedding-based retrieval order. |
 
 Use `satori reranker status` to inspect the active selection and `satori reranker use lateon|voyage|none` to change it. To choose another Voyage model, use `satori reranker use voyage --model <name>`. The CLI tests the Voyage key and model before switching unless you pass `--no-verify`. See [reranking benchmarks](BENCHMARKS.md#reranking) for measured differences.
 
-The installer verifies and caches the pinned model files under `~/.satori/models/`. Interrupted downloads can resume. Set `HF_ENDPOINT` when you need a Hugging Face mirror. If the installer reports an unsupported older LateOn profile, reinstall with `install --runtime offline --reranker lateon`.
+The installer verifies and caches the pinned model files under `~/.satori/models/`. Interrupted downloads can resume. Set `HF_ENDPOINT` when you need a Hugging Face mirror. If the installer reports an unsupported older LateOn profile, reinstall with `install --reranker lateon`.
 
 ## CLI commands
 
@@ -147,7 +146,7 @@ Without the global command, replace `satori` with `npx -y @satori-code/cli@lates
 | `satori tools list` | Inspect the active runtime’s tool names and schemas. |
 | `satori tool call <tool> --args-json '<json>'` | Call an MCP tool directly. Use `--args-file` to supply arguments from a file. |
 
-`satori upgrade` preserves client settings and index locations. The installed Claude hook loads the upgraded runtime on its next run. Refresh the static managed skill by rerunning `satori install --client <configured-client> --no-index` with your current `--runtime`, `--vector-store`, `--reranker` and, if selected, `--reranker-model`. Check `satori doctor --verbose` for the current settings and use `--dry-run` to review the reinstall. A bare install defaults to offline and may change runtime choices. Restart the client after upgrading or reinstalling. Use `satori <command> --help` to see supported arguments and flags.
+`satori upgrade` preserves client settings, reranker selection, and index locations. The installed Claude hook loads the upgraded runtime on its next run. Refresh the static managed skill by rerunning `satori install --client <configured-client> --no-index`. Check `satori doctor --verbose` for the current settings and use `--dry-run` to review the reinstall. Restart the client after upgrading or reinstalling. Use `satori <command> --help` to see supported arguments and flags.
 
 By default `gc` can evict idle worktree indexes and enforce an index storage budget. To restrict cleanup to retired or orphaned data, use:
 

@@ -19,10 +19,10 @@ import {
 import { resolveRuntimeOwnerStateDir } from '@satori-code/core/integration';
 
 const FINGERPRINT: IndexFingerprint = {
-    embeddingProvider: 'VoyageAI',
+    embeddingProvider: 'Potion',
     embeddingModel: 'voyage-4-large',
     embeddingDimension: 1024,
-    vectorStoreProvider: 'Milvus',
+    vectorStoreProvider: 'LanceDB',
     schemaVersion: 'hybrid_v3',
     embeddingNormalizationPolicy: 'test_normalization_v1',
     parserVersion: 'test_parser_v1',
@@ -74,12 +74,11 @@ function ownerRecord(
         runtimeFingerprint: FINGERPRINT,
         configSource: 'env',
         configSummary: {
-            embeddingProvider: 'VoyageAI',
+            embeddingProvider: 'Potion',
             embeddingModel: 'voyage-4-large',
             embeddingDimension: 1024,
-            vectorStoreProvider: 'Milvus',
+            vectorStoreProvider: 'LanceDB',
             schemaVersion: 'hybrid_v3',
-            milvusEndpoint: 'http://milvus.local',
             rankerModel: 'rerank-2.5',
         }
     }),
@@ -114,12 +113,11 @@ test('runtime owner startup registers current owner and prunes dead owner', asyn
                 runtimeFingerprint: FINGERPRINT,
                 configSource: 'env',
                 configSummary: {
-                    embeddingProvider: 'VoyageAI',
+                    embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'Milvus',
+                    vectorStoreProvider: 'LanceDB',
                     schemaVersion: 'hybrid_v3',
-                    milvusEndpoint: 'http://milvus.local',
                     rankerModel: 'rerank-2.5',
                 }
             }),
@@ -145,12 +143,11 @@ test('same runtime owner identity does not block mutation', async () => {
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -179,12 +176,11 @@ test('current owner startedAt stays stable while lastSeenAt updates', async () =
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -220,12 +216,11 @@ test('different runtime fingerprint blocks create reindex sync and clear', async
             runtimeFingerprint: otherFingerprint,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-code-3',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -234,12 +229,11 @@ test('different runtime fingerprint blocks create reindex sync and clear', async
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -277,12 +271,11 @@ test('getLiveOwnersSummary prunes dead and reports multi-version', async () => {
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             },
         });
@@ -291,12 +284,11 @@ test('getLiveOwnersSummary prunes dead and reports multi-version', async () => {
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             },
         });
@@ -349,12 +341,11 @@ test('getLiveOwnersSummary returns null when owners registry cannot be locked', 
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             },
         });
@@ -420,12 +411,11 @@ test('different Satori version blocks mutation', async () => {
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -434,12 +424,11 @@ test('different Satori version blocks mutation', async () => {
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -469,12 +458,12 @@ test('different config identity blocks mutation even with matching fingerprint',
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
+                lanceDbPath: '/tmp/satori-db-a',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'https://cluster-a.example',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -483,12 +472,12 @@ test('different config identity blocks mutation even with matching fingerprint',
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
+                lanceDbPath: '/tmp/satori-db-b',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'https://cluster-b.example',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -519,7 +508,7 @@ test('LanceDB runtime-owner identity binds the resolved local database path', ()
         runtimeFingerprint: lanceFingerprint,
         configSource: 'env',
         configSummary: {
-            embeddingProvider: 'VoyageAI',
+            embeddingProvider: 'Potion',
             embeddingModel: 'voyage-4-large',
             embeddingDimension: 1024,
             vectorStoreProvider: 'LanceDB',
@@ -555,12 +544,11 @@ test('PID reuse is pruned instead of treated as a live Satori owner', async () =
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -595,12 +583,11 @@ test('PID existence alone is not enough fallback identity evidence', async () =>
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -609,12 +596,11 @@ test('PID existence alone is not enough fallback identity evidence', async () =>
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -653,12 +639,11 @@ test('matching fallback command evidence keeps live owner when processStartTime 
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -667,12 +652,11 @@ test('matching fallback command evidence keeps live owner when processStartTime 
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -713,12 +697,11 @@ test('matching processStartTime keeps live owner despite cmd formatting drift', 
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -727,12 +710,11 @@ test('matching processStartTime keeps live owner despite cmd formatting drift', 
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -766,12 +748,11 @@ test('stale owner records are pruned and do not block mutation', async () => {
             runtimeFingerprint: otherFingerprint,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-code-3',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -786,12 +767,11 @@ test('stale owner records are pruned and do not block mutation', async () => {
                 runtimeFingerprint: FINGERPRINT,
                 configSource: 'env',
                 configSummary: {
-                    embeddingProvider: 'VoyageAI',
+                    embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'Milvus',
+                    vectorStoreProvider: 'LanceDB',
                     schemaVersion: 'hybrid_v3',
-                    milvusEndpoint: 'http://milvus.local',
                     rankerModel: 'rerank-2.5',
                 }
             }),
@@ -819,12 +799,11 @@ test('corrupt owners file is quarantined during startup registration', async () 
                 runtimeFingerprint: FINGERPRINT,
                 configSource: 'env',
                 configSummary: {
-                    embeddingProvider: 'VoyageAI',
+                    embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'Milvus',
+                    vectorStoreProvider: 'LanceDB',
                     schemaVersion: 'hybrid_v3',
-                    milvusEndpoint: 'http://milvus.local',
                     rankerModel: 'rerank-2.5',
                 }
             }),
@@ -853,12 +832,11 @@ test('corrupt owners file fails closed during mutation check', async () => {
                 runtimeFingerprint: FINGERPRINT,
                 configSource: 'env',
                 configSummary: {
-                    embeddingProvider: 'VoyageAI',
+                    embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'Milvus',
+                    vectorStoreProvider: 'LanceDB',
                     schemaVersion: 'hybrid_v3',
-                    milvusEndpoint: 'http://milvus.local',
                     rankerModel: 'rerank-2.5',
                 }
             }),
@@ -891,12 +869,11 @@ test('metadata-less stale lock is not broken at the normal stale threshold', asy
                 runtimeFingerprint: FINGERPRINT,
                 configSource: 'env',
                 configSummary: {
-                    embeddingProvider: 'VoyageAI',
+                    embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'Milvus',
+                    vectorStoreProvider: 'LanceDB',
                     schemaVersion: 'hybrid_v3',
-                    milvusEndpoint: 'http://milvus.local',
                     rankerModel: 'rerank-2.5',
                 }
             }),
@@ -919,12 +896,11 @@ test('two startup simulations keep owners.json valid and preserve both live owne
             runtimeFingerprint: FINGERPRINT,
             configSource: 'env',
             configSummary: {
-                embeddingProvider: 'VoyageAI',
+                embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'Milvus',
+                vectorStoreProvider: 'LanceDB',
                 schemaVersion: 'hybrid_v3',
-                milvusEndpoint: 'http://milvus.local',
                 rankerModel: 'rerank-2.5',
             }
         });
@@ -960,12 +936,11 @@ function scopedIdentity(embeddingModel: string) {
         runtimeFingerprint: { ...FINGERPRINT, embeddingModel },
         configSource: 'env',
         configSummary: {
-            embeddingProvider: 'VoyageAI',
+            embeddingProvider: 'Potion',
             embeddingModel,
             embeddingDimension: 1024,
-            vectorStoreProvider: 'Milvus',
+            vectorStoreProvider: 'LanceDB',
             schemaVersion: 'hybrid_v3',
-            milvusEndpoint: 'http://milvus.local',
             rankerModel: 'rerank-2.5',
         },
     });
@@ -1045,50 +1020,6 @@ test('separate LanceDB state roots isolate registries from each other', async ()
         assert.equal(beta.checkMutation('reindex', '/repo').blocked, false);
         assert.deepEqual(alpha.readOwnersForDebug().map((owner) => owner.pid), [101]);
         assert.deepEqual(beta.readOwnersForDebug().map((owner) => owner.pid), [202]);
-    });
-});
-
-test('different state roots sharing one Milvus endpoint still conflict', async () => {
-    await withTempState((stateDir) => {
-        const homeDir = path.join(stateDir, 'home');
-        const endpoint = 'http://milvus.local:19530';
-        const alphaDir = resolveRuntimeOwnerStateDir({
-            stateRoot: path.join(stateDir, 'alpha'),
-            vectorStoreProvider: 'Milvus',
-            milvusEndpoint: endpoint,
-            homeDir,
-        });
-        const betaDir = resolveRuntimeOwnerStateDir({
-            stateRoot: path.join(stateDir, 'beta'),
-            vectorStoreProvider: 'Milvus',
-            milvusEndpoint: endpoint,
-            homeDir,
-        });
-        assert.equal(alphaDir, betaDir);
-
-        const first = snapshot(101);
-        const second = snapshot(202);
-        const processes = new Map([[101, first], [202, second]]);
-
-        new RuntimeOwnerRegistry({
-            stateDir: alphaDir,
-            identity: scopedIdentity('voyage-4-large'),
-            processInspector: inspector(processes),
-            currentProcess: first,
-            now: () => 2_000,
-        }).registerCurrentOwner();
-
-        const result = new RuntimeOwnerRegistry({
-            stateDir: betaDir,
-            identity: scopedIdentity('voyage-code-3'),
-            processInspector: inspector(processes),
-            currentProcess: second,
-            now: () => 2_100,
-        }).checkMutation('sync', '/repo');
-
-        assert.equal(result.blocked, true);
-        assert.equal(result.reason, 'runtime_owner_conflict');
-        assert.equal(result.conflictingOwners?.[0]?.pid, 101);
     });
 });
 

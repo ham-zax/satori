@@ -1,6 +1,6 @@
 {
   "name": "@satori-code/cli",
-  "version": "0.14.3",
+  "version": "0.15.0",
   "description": "Install, configure, diagnose, and upgrade Satori's local-first MCP runtime for Claude Code, Codex, OpenCode, Cursor, VS Code, and Windsurf.",
   "keywords": [
     "satori",
@@ -43,8 +43,8 @@
     "toml-eslint-parser": "^1.0.3"
   },
   "satoriManagedRuntime": {
-    "mcp": "0.17.3",
-    "core": "0.16.2",
+    "mcp": "0.18.0",
+    "core": "0.17.0",
     "lanceDb": "0.40.0",
     "oxcParser": "0.155.0",
     "typescript": "7.1.0-beta",

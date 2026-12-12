@@ -21,7 +21,6 @@ const DEFAULT_ALL_TEXT_MAX_BYTES = 1_048_576;
 const TEXT_PROBE_BYTES = 8192;
 const GENERATED_SINGLE_LINE_WEB_ASSET_MIN_BYTES = 128 * 1024;
 const GENERATED_SINGLE_LINE_WEB_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.css']);
-const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
 
 export function normalizeSupportedExtension(extension: string): string {
     const value = extension.trim();
@@ -70,7 +69,9 @@ function isUtf8TextBufferUnderLimit(size: number, view: Buffer): boolean {
         if (view.includes(0)) {
             return false;
         }
-        utf8Decoder.decode(view);
+        // Only EOF must finish the final code point. A streaming decoder retains
+        // an unfinished sequence, so each file needs its own decoder.
+        new TextDecoder('utf-8', { fatal: true }).decode(view, { stream: view.length < size });
         return true;
     } catch {
         return false;

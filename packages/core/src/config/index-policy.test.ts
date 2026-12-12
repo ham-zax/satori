@@ -13,6 +13,7 @@ import {
     isIndexableFileByPolicySync,
     isIndexableFileObservationByPolicy,
     isIndexableFileObservationByPolicySync,
+    isObservableFileByPolicy,
 } from './index-policy';
 import { ALL_TEXT_INDEX_MARKER, DEFAULT_SUPPORTED_EXTENSIONS } from './defaults';
 
@@ -49,6 +50,31 @@ test('extensionless scripts with a recognized shebang are admitted by every prof
     assert.equal(await isIndexableFileObservationByPolicy('cgi/report.cgi', script.length, ['.ts'], async () => script), true);
     const binary = Buffer.concat([Buffer.from('#!/bin/sh\n'), Buffer.from([0, 1, 2, 0xff])]);
     assert.equal(await isIndexableFileObservationByPolicy('bin/installer', binary.length, ['.ts'], async () => binary), false);
+});
+
+test('UTF-8 probes distinguish a split code point from invalid bytes and a truncated file', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-utf8-probe-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const [file, header, extensions] of [
+        ['script', '#!/usr/bin/env python3\n#', ['.ts']],
+        ['notes.unknown', '', [ALL_TEXT_INDEX_MARKER]],
+    ] as const) {
+        const absolute = path.join(root, file);
+        const check = async (bytes: Buffer, expected: boolean) => {
+            fs.writeFileSync(absolute, bytes);
+            const args = [file, absolute, bytes.length, extensions] as const;
+            assert.equal(isIndexableFileByPolicySync(...args), expected, file);
+            assert.equal(await isIndexableFileByPolicy(...args), expected, file);
+            assert.equal(await isObservableFileByPolicy(...args), expected, file);
+        };
+        for (const start of [8190, 8191, 8192]) {
+            await check(Buffer.from((header.padEnd(start, 'a') + 'é').padEnd(8252, 'b')), true);
+        }
+        const prefix = Buffer.from(header.padEnd(8191, 'a'));
+        await check(Buffer.concat([prefix, Buffer.from([0xc3])]), false);
+        await check(Buffer.concat([prefix, Buffer.from([0xff, 0x61])]), false);
+        await check(Buffer.concat([prefix, Buffer.from([0, 0x61])]), false);
+    }
 });
 
 test('path-only policy rejects only files whose observation cannot admit them', async () => {

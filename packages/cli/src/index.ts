@@ -208,6 +208,10 @@ function shouldAwaitManagedIndex(toolName: string, args: Record<string, unknown>
 }
 
 function isManageIndexTerminal(result: unknown): boolean {
+    if (isRecord(result) && result.isError === true) return true;
+    const envelope = parseStructuredEnvelope(result);
+    if (envelope && envelope.status !== "ok"
+        && !(envelope.status === "not_ready" && envelope.reason === "indexing")) return true;
     const phase = operationPhase(result);
     const state = inferManageStatusState(result);
     if (phase === "failed" || phase === "blocked" || phase === "cancelled") {
@@ -595,8 +599,9 @@ async function invokeTool(
 
     const awaitedManageIndex = initialErrorExit === null && shouldAwaitManagedIndex(toolName, args);
     const finalErrorExit = initialErrorExit
-        ?? (awaitedManageIndex ? manageIndexOperationFailureExit(result, writers) : null)
-        ?? evaluateToolResultForError(result, writers, errorFormat);
+        ?? (awaitedManageIndex
+            ? evaluateToolResultForError(result, writers, errorFormat) ?? manageIndexOperationFailureExit(result, writers)
+            : null);
 
     if (format === "text") {
         // The error state is decided first: stdout carries only successful output.

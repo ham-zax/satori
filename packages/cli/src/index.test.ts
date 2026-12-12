@@ -1687,6 +1687,53 @@ test("runCli --format text prints nothing to stdout when an awaited manage_index
     assert.match(text.stderr, /E_TOOL_ERROR manage_index operation phase=failed/);
 });
 
+test("runCli create and reindex stop polling when observation of index status fails", async () => {
+    for (const { action, status, diagnostic, isError, operation } of [
+        { action: "create", status: "error", diagnostic: "Error getting indexing status: permission denied" },
+        { action: "reindex", status: "error", diagnostic: "Vector backend timed out" },
+        { action: "reindex", status: "error", diagnostic: "Status unavailable", operation: { phase: "failed" } },
+        { action: "create", status: "not_ready", diagnostic: "Provider configuration is missing" },
+        { action: "reindex", status: "error", diagnostic: "Workspace access denied", isError: true },
+    ]) {
+        const reason = status === "not_ready" ? "missing_provider_config" : "backend_timeout";
+        const calls: unknown[] = [];
+        let closed = false;
+        const session: MockCliSession = {
+            ...createMockSession(),
+            async callTool(name, args) {
+                calls.push({ name, args });
+                // Fail the regression promptly if the CLI tries another poll.
+                assert.ok(calls.length <= 2, "a failed observation must end polling");
+                return args.action === "status" ? {
+                    isError,
+                    content: [{
+                        type: "text",
+                        text: JSON.stringify({ status, reason, humanText: diagnostic, operation }),
+                    }],
+                } : {
+                    content: [{ type: "text", text: '{"status":"ok","operation":{"phase":"accepted"}}' }],
+                };
+            },
+            async close() { closed = true; },
+        };
+        const result = await runWithSession([
+            "--format", "text", "--call-timeout-ms", "200",
+            "manage_index", "--action", action, "--path", "/repo",
+        ], session);
+
+        assert.deepEqual(calls, [
+            { name: "manage_index", args: { action, path: "/repo" } },
+            { name: "manage_index", args: { action: "status", path: "/repo" } },
+        ]);
+        assert.equal(closed, true);
+        assert.equal(result.exitCode, 1);
+        assert.equal(result.stdout, "");
+        assert.equal(result.stderr, isError
+            ? `E_TOOL_ERROR ${diagnostic}\n`
+            : `E_TOOL_ERROR status=${status} reason=${reason}\n${diagnostic}\n`);
+    }
+});
+
 test("runCli passes a wrapper tool's own --format and --debug flags to the tool, not the CLI", async () => {
     const recorded: Array<{ name: string; args: Record<string, unknown> }> = [];
     const base = createMockSession("normal");

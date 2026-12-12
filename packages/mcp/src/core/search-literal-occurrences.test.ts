@@ -257,6 +257,13 @@ test("a match read in a batch is rebound even after a different file is processe
     assert.equal(result.coverage.inspectionStatus, "partial");
 });
 
+const navigationHelpers = {
+    now: () => 0,
+    isCallGraphLanguageSupported: (language: string) => language === "typescript",
+    sanitizeIndexedRelativeFilePath: (file: string) => file,
+    getOutlineStatusForLanguage: () => "ok" as const,
+};
+
 test("file grouping and response trimming preserve exact occurrence evidence and honest omissions", async t => {
     const f = fixture(t);
     f.publish("a.ts",diagnostic+"\n"+diagnostic);
@@ -267,6 +274,7 @@ test("file grouping and response trimming preserve exact occurrence evidence and
     assert.equal(scan.coverage.omittedOccurrences,1);
     const common = {
         scan, codebaseRoot:f.root, absolutePath:f.root, query:diagnostic,
+        navigationHelpers, navigationState: { relationshipReady: true },
         scope:"runtime" as const, groupBy:"file" as const, limit:10, debugMode:"none" as const,
         freshnessDecision:{mode:"skipped_recent" as const,checkedAt:"2026-11-30",thresholdMs:100},
         freshnessSummary:{syncMode:"skipped_recent" as const,lastSyncAt:null,changedFileCount:0,
@@ -389,18 +397,29 @@ test("grouped literal responses require a verified enclosing published span", as
         ]),
     } as unknown as SymbolRegistry;
     const scan = await f.scan({ registry, groupBy: "symbol" });
-    const response = buildLiteralSearchResponse({
+    const render = (relationshipReady: boolean, warnings: string[] = []) => buildLiteralSearchResponse({
         scan, codebaseRoot: f.root, absolutePath: f.root, query: '"' + diagnostic + '"',
+        navigationHelpers, navigationState: { relationshipReady },
         scope: "runtime", groupBy: "symbol", limit: 10, resultMode: "grouped", debugMode: "none",
         freshnessDecision: { mode: "skipped_recent", checkedAt: "2026-11-30", thresholdMs: 100 },
         freshnessSummary: { syncMode: "skipped_recent", lastSyncAt: null, changedFileCount: 0,
             gitDirtyFilesConsidered: true, changedFilesBoostApplied: false, changedFilesBoostSkippedForLargeChangeSet: false },
-        warnings: [], includeResultIndex: false, maxResponseBytes: 48 * 1024,
+        warnings, includeResultIndex: false, maxResponseBytes: 48 * 1024,
     });
+    for (const [page, graph] of [
+        [render(false), "missing_relationship_navigation"],
+        [render(true, ["SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE"]), "partial_index_navigation_unavailable"],
+    ] as const) {
+        assert.equal(page.resultMode, "grouped");
+        assert.equal(page.results.find(hit => hit.target.file === "clean.ts")?.navigation.graph, graph);
+    }
+    const response = render(true);
     assert.equal(response.resultMode, "grouped");
     const cleanHit = response.results.find(r => r.target.file === "clean.ts")!;
     const dirtyHit = response.results.find(r => r.target.file === "dirty.ts")!;
     assert.equal(cleanHit.target.symbolId, "sym-clean");
+    assert.deepEqual(cleanHit.navigation, { graph: "ready", inbound: "verify", callerSearchTerm: "emitClean" });
+    assert.deepEqual(dirtyHit.navigation, { graph: "missing_symbol" });
     assert.deepEqual(cleanHit.target.span, { startLine: 1, endLine: 3 });
     assert.deepEqual(cleanHit.evidenceSpan, { startLine: 2, endLine: 2 });
     assert.equal(cleanHit.displayLabel, "function emitClean()");

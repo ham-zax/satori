@@ -1,3 +1,5 @@
+import { buildRegistrySymbolCallGraphHint, type SearchNavigationHelpers, type SearchNavigationState } from "./search-navigation.js";
+import { buildSearchGraphNavigation } from "./search-response-helpers.js";
 import { buildGroupedSearchEnvelope, buildRawSearchEnvelope } from "./search-response-envelopes.js";
 import { literalCoverageForDelivery, type LiteralScan } from "./search-literal-occurrences.js";
 import type { SearchChunkResult, SearchGroupResult, SearchResponseEnvelope } from "./search-types.js";
@@ -6,6 +8,8 @@ import { WARNING_CODES } from "./warnings.js";
 
 export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
     scan: LiteralScan;
+    navigationState: SearchNavigationState;
+    navigationHelpers: SearchNavigationHelpers;
     resultMode: "grouped" | "raw";
     includeResultIndex: boolean;
     maxResponseBytes: number;
@@ -32,7 +36,12 @@ export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
                     language: hit.language,
                     quality: { owner: owner ? "high" : "low", semantic: "unavailable" },
                     preview: hit.preview, evidenceSpan: hit.span,
-                    navigation: { graph: "missing_symbol" },
+                    navigation: owner
+                        ? buildSearchGraphNavigation(buildRegistrySymbolCallGraphHint(
+                            owner, hit.file, input.navigationState, input.navigationHelpers,
+                        ), owner.name, input.warnings.includes("SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE")
+                            ? "partial_index_navigation_unavailable" : undefined)
+                        : { graph: "missing_symbol" },
                     literalEvidence: hit.literalEvidence,
                     __groupId: input.groupBy === "file" ? hit.file : owner?.symbolInstanceId
                         ?? `${hit.file}:${hit.literalEvidence.startByte}:${hit.literalEvidence.endByte}`,

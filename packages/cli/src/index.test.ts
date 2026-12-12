@@ -1645,6 +1645,65 @@ test("runCli tool call output is byte-identical JSON by default and readable tex
     assert.equal(parsed.stdout, '{\n  "status": "ok",\n  "n": 1\n}\n');
 });
 
+test("runCli preserves source that looks like JSON or a tool envelope", async () => {
+    const repo = path.resolve(PACKAGE_ROOT, "../..");
+    const server = path.join(repo, "server.json");
+    const line = fs.readFileSync(server, "utf8").split("\n")[14]!;
+    const checkpoint = path.join(repo, "fixtures/search-quality/v1/fixtures/checkpoint.json");
+    const source = fs.readFileSync(checkpoint, "utf8").trimEnd();
+
+    for (const { args, text } of [
+        { args: { path: server, start_line: 15, end_line: 15 }, text: line },
+        { args: { path: checkpoint, mode: "plain", presentation: "full" }, text: source },
+        { args: { path: server, open_symbol: { startLine: 15, endLine: 15 } }, text: line },
+    ]) {
+        const result: CallToolResult = { content: [{ type: "text", text }] };
+        const argv = ["tool", "call", "read_file", "--args-json", JSON.stringify(args)];
+        const session = sessionWithToolResult(result);
+
+        assert.deepEqual(await runWithSession([...argv, "--format", "text"], session), {
+            exitCode: 0,
+            stdout: `${text}\n`,
+            stderr: "",
+        });
+        assert.deepEqual(await runWithSession(argv, session), {
+            exitCode: 0,
+            stdout: `${JSON.stringify(result, null, 2)}\n`,
+            stderr: "",
+        });
+    }
+});
+
+test("runCli preserves structured and marked errors for read_file", async () => {
+    const structuredContent = { status: "not_ready", reason: "indexing", humanText: "Indexing is in progress." };
+    const content = [{ type: "text" as const, text: JSON.stringify(structuredContent) }];
+    const argv = ["tool", "call", "read_file", "--args-json", '{"path":"/repo/file.json"}', "--format", "text"];
+
+    assert.deepEqual(await runWithSession(
+        ["--format", "text", "read_file", "--path", "/repo/file.json"], {
+            ...sessionWithToolResult({ content }),
+            async listTools(): Promise<ListToolsResult> {
+                return { tools: [{ name: "read_file", inputSchema: { type: "object", properties: { path: { type: "string" } } } }] };
+            },
+        },
+    ), { exitCode: 0, stdout: content[0]!.text + "\n", stderr: "" });
+    assert.deepEqual(await runWithSession(argv, sessionWithToolResult({ content })), {
+        exitCode: 0,
+        stdout: `${content[0]!.text}\n`,
+        stderr: "",
+    });
+    assert.deepEqual(await runWithSession(argv, sessionWithToolResult({ content, structuredContent })), {
+        exitCode: 1,
+        stdout: "",
+        stderr: "E_TOOL_ERROR status=not_ready reason=indexing\nIndexing is in progress.\n",
+    });
+    assert.deepEqual(await runWithSession(argv, sessionWithToolResult({ content, isError: true })), {
+        exitCode: 1,
+        stdout: "",
+        stderr: "E_TOOL_ERROR Indexing is in progress.\n",
+    });
+});
+
 test("runCli --format text sends a tool error to stderr with a non-zero exit and empty stdout", async () => {
     const result: CallToolResult = {
         isError: true,

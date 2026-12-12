@@ -714,34 +714,33 @@ export const readFileTool: McpTool = {
                         message: "Current navigation authority is unavailable; wait for indexing to complete and retry.",
                     });
                 }
-                return {
-                    content: [{
-                        type: "text",
-                        text: JSON.stringify({
-                            status: "not_ready",
-                            reason: "indexing",
-                            path: absolutePath,
-                            codebaseRoot: indexingBlock.codebaseRoot,
-                            message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
-                            hints: {
-                                status: {
-                                    tool: "manage_index",
-                                    args: {
-                                        action: "status",
-                                        path: indexingBlock.codebaseRoot
-                                    }
-                                },
-                                debugIndexing: {
-                                    completionProof: "current_publication"
-                                }
-                            },
-                            indexing: {
-                                progressPct: indexingBlock.progressPct,
-                                lastUpdated: indexingBlock.lastUpdated,
-                                phase: null
+                const payload = {
+                    status: "not_ready",
+                    reason: "indexing",
+                    path: absolutePath,
+                    codebaseRoot: indexingBlock.codebaseRoot,
+                    message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
+                    hints: {
+                        status: {
+                            tool: "manage_index",
+                            args: {
+                                action: "status",
+                                path: indexingBlock.codebaseRoot
                             }
-                        }, null, 2)
-                    }]
+                        },
+                        debugIndexing: {
+                            completionProof: "current_publication"
+                        }
+                    },
+                    indexing: {
+                        progressPct: indexingBlock.progressPct,
+                        ...(indexingBlock.lastUpdated !== undefined ? { lastUpdated: indexingBlock.lastUpdated } : {}),
+                        phase: null
+                    }
+                };
+                return {
+                    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+                    structuredContent: payload,
                 };
             }
 

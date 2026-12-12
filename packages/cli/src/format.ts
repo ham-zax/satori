@@ -64,8 +64,9 @@ export function formatToolsListText(result: unknown, width: number = DEFAULT_TEX
  * Text view of a tool result: the payload's humanText when it has one, else the parsed JSON
  * pretty-printed, else the text as-is. Results without text content fall back to JSON.
  */
-export function formatToolResultText(result: unknown): string {
+export function formatToolResultText(result: unknown, rawSource = false): string {
     const text = firstTextContent(result);
+    if (rawSource && text !== null) return text.endsWith("\n") ? text : text + "\n";
     if (text === null) {
         return `${JSON.stringify(result, null, 2)}\n`;
     }

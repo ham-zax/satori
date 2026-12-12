@@ -571,11 +571,21 @@ async function invokeTool(
     const startedAt = diagnostics?.nowMs() ?? 0;
     let result: CallToolResult;
     let initialErrorExit: number | null;
+    let rawSource: boolean;
+    let displayResult: CallToolResult;
     try {
         result = await session.callTool(toolName, args);
-        initialErrorExit = evaluateToolResultForError(result, writers, errorFormat);
+        const symbol = args.open_symbol;
+        rawSource = toolName === "read_file" && !result.isError && result.structuredContent === undefined
+            && args.mode !== "annotated" && args.presentation !== "compact"
+            && !(isRecord(symbol) && ("symbolId" in symbol || "symbolLabel" in symbol));
+        displayResult = toolName === "read_file" && !result.isError && result.structuredContent !== undefined
+            ? { ...result, content: [{ type: "text", text: JSON.stringify(result.structuredContent) }] }
+            : result;
+        initialErrorExit = rawSource ? null : evaluateToolResultForError(displayResult, writers, errorFormat);
         if (initialErrorExit === null && shouldAwaitManagedIndex(toolName, args)) {
             result = await waitForManageIndex(session, args.path as string, manageIndexPollIntervalMs);
+            displayResult = result;
         }
     } catch (error) {
         if (diagnostics) {
@@ -606,10 +616,10 @@ async function invokeTool(
     if (format === "text") {
         // The error state is decided first: stdout carries only successful output.
         if (finalErrorExit === null) {
-            writers.writeStdout(formatToolResultText(result));
+            writers.writeStdout(formatToolResultText(displayResult, rawSource));
         } else if (!(isRecord(result) && result.isError === true)) {
             // Summarizers print only status lines; keep the readable result on stderr.
-            writers.writeStderr(formatToolResultText(result));
+            writers.writeStderr(formatToolResultText(displayResult));
         }
     } else if (format === "json") {
         emitJson(writers, result);

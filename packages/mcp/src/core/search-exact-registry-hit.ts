@@ -1,4 +1,3 @@
-import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import type { SearchActionIntent } from "./search-response-helpers.js";
 import type { SymbolRecord } from "@satori-code/core";
 import {
@@ -32,12 +31,9 @@ import { appendGroupedCandidateStage } from "./search-candidate-survival.js";
 import type { SearchCandidateSurvivalDebug } from "./search-types.js";
 import {
     projectGroupedDisclosure,
+    paginateSearchEnvelope,
     resolveSearchGroupedResultCounts,
 } from "./search-disclosure.js";
-import {
-    SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-    SEARCH_RESULT_SET_HANDLE_PLACEHOLDER,
-} from "./search-constants.js";
 import type { FinalizedSearchResults } from "./search-result-finalization.js";
 
 export const EXACT_HYDRATION_MAX_SOURCE_BYTES = 12_288;
@@ -341,15 +337,7 @@ export function buildExactRegistryHitEnvelope(
             ...(disclosure ? { disclosure } : {}),
             results: [...results],
         }) as SearchGroupedResponseEnvelope;
-        return resultCounts.remainingGroupCount > 0
-            ? {
-                ...envelope,
-                rankedSetDigest: SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-                continuation: buildSearchContinuation(
-                    SEARCH_RESULT_SET_HANDLE_PLACEHOLDER, results.length, resultCounts.remainingGroupCount,
-                ),
-            }
-            : envelope;
+        return paginateSearchEnvelope(envelope, resultCounts);
     };
     const projection = projectGroupedDisclosure({
         orderedResults: visibleGroupedResults,
@@ -363,6 +351,7 @@ export function buildExactRegistryHitEnvelope(
     if (projection.status === "page_too_large") {
         const authorityEnvelope = { ...projection.envelope };
         delete authorityEnvelope.continuation;
+        delete authorityEnvelope.pagination;
         return {
             kind: "page_too_large",
             envelope: {
@@ -379,7 +368,7 @@ export function buildExactRegistryHitEnvelope(
         ? {
             orderedResults: eligibleResults.map(projectGroupedResultV2),
             recommendedActions: eligibleResults.map((result) => (
-                buildSearchGroupRecommendedAction(input.codebaseRoot, result, undefined, input.actionIntent) ?? null
+                buildSearchGroupRecommendedAction(input.codebaseRoot, result, 0, input.actionIntent) ?? null
             )),
             initialReturnedCount: projection.results.length,
         }

@@ -671,6 +671,12 @@ test('coordinator characterization: five parallel stale reads stay pinned across
         assert.equal(JSON.parse(page.content[0]!.text).status, 'ok');
         const replay = await coordinator.continueOwned(args);
         assert.equal(replay.content[0]!.text, page.content[0]!.text);
+        const middle = JSON.parse(page.content[0]!.text);
+        assert.deepEqual(middle.pagination, { totalGroupCount: 3, returnedGroupCount: 1, continuation: "attached" });
+        const last = await coordinator.continueOwned({ handle: args.handle, expectedOffset: middle.continuation.nextOffset });
+        assert.deepEqual(JSON.parse(last.content[0]!.text).pagination, {
+            totalGroupCount: 3, returnedGroupCount: 1, continuation: "complete",
+        });
 
         admissionChecks = 0;
         rejectFinalAdmission = true;

@@ -1,5 +1,4 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
-import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import { summarizePublishedStructuralAnalysis } from "@satori-code/core";
 import type { SymbolRegistry } from "@satori-code/core";
 import {
@@ -12,8 +11,6 @@ import {
     SEARCH_RERANK_INPUT_MAX_UTF8_BYTES,
     SEARCH_RERANK_MAX_SUPPLEMENTAL_CHUNKS_PER_FAMILY,
     SEARCH_RERANK_TOP_K,
-    SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-    SEARCH_RESULT_SET_HANDLE_PLACEHOLDER,
     SEARCH_RRF_K,
     type SearchGroupBy,
     type SearchResultMode,
@@ -63,6 +60,7 @@ import {
 } from "./search-candidate-survival.js";
 import {
     projectGroupedDisclosure,
+    paginateSearchEnvelope,
     resolveSearchGroupedResultCounts,
 } from "./search-disclosure.js";
 import { WARNING_CODES } from "./warnings.js";
@@ -767,30 +765,13 @@ export async function finalizeSearchResults(
                 ...(disclosure ? { disclosure } : {}),
                 results: [...results],
             }) as SearchGroupedResponseEnvelope;
-            return resultCounts.remainingGroupCount > 0
-                ? {
-                    ...envelope,
-                    rankedSetDigest: SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
-                    continuation: buildSearchContinuation(
-                        SEARCH_RESULT_SET_HANDLE_PLACEHOLDER, results.length, resultCounts.remainingGroupCount,
-                    ),
-                }
-                : {
-                    ...envelope,
-                    pagination: {
-                        // `totalGroupCount` is the bounded frozen set in every
-                        // branch (complete, attached, not_admissible); the
-                        // larger available count stays in the disclosure object.
-                        totalGroupCount: resultCounts.effectiveFrozenTotal,
-                        returnedGroupCount: resultCounts.returnedGroupCount,
-                        continuation: "complete" as const,
-                    },
-                };
+            return paginateSearchEnvelope(envelope, resultCounts);
         },
     });
     if (disclosureProjection.status === "page_too_large") {
         const authorityEnvelope = { ...disclosureProjection.envelope };
         delete authorityEnvelope.continuation;
+        delete authorityEnvelope.pagination;
         return {
             kind: "page_too_large",
             envelope: {
@@ -806,7 +787,7 @@ export async function finalizeSearchResults(
         ? {
             orderedResults: eligibleResults.map(projectGroupedResultV2),
             recommendedActions: eligibleResults.map((result) => (
-                buildSearchGroupRecommendedAction(input.effectiveRoot, result, undefined, actionIntent) ?? null
+                buildSearchGroupRecommendedAction(input.effectiveRoot, result, 0, actionIntent) ?? null
             )),
             initialReturnedCount: disclosureProjection.results.length,
         }

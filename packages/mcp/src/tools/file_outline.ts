@@ -19,6 +19,7 @@ const fileOutlineInputSchema = z.object({
     file: navigationBoundaryFilePathSchema('Repo-relative file path inside the codebase root, or an absolute file path inside that root.'),
     start_line: z.number().int().positive().optional().describe('Optional start line filter (1-based, inclusive).'),
     end_line: z.number().int().positive().optional().describe('Optional end line filter (1-based, inclusive).'),
+    symbolOffset: z.number().int().nonnegative().optional().describe('Continuation offset within start_line. Use the value from hints.nextPage.args.'),
     limitSymbols: z.number().int().positive().optional().meta({ default: 500 }).describe('Maximum number of returned symbols that start inside the line window; enclosing symbols that start before start_line repeat on every page and are not counted.'),
     resolveMode: z.enum(['outline', 'exact']).optional().meta({ default: 'outline' }).describe('Outline mode returns all symbols (windowed/limited). Exact mode resolves deterministic symbol matches in this file.'),
     symbolIdExact: z.string().min(1).optional().describe('Used with resolveMode=\"exact\": exact symbol identifier match in the target file. On symbol-owned flows, pass the symbol\'s symbolInstanceId.'),

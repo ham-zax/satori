@@ -1048,6 +1048,7 @@ export interface FileOutlineInput {
     file: string;
     start_line?: number;
     end_line?: number;
+    symbolOffset?: number;
     limitSymbols?: number;
     resolveMode?: "outline" | "exact";
     symbolIdExact?: string;

@@ -58,6 +58,7 @@ import {
     WorkspaceAuthorizationError,
     type SessionWorkspacePolicy,
 } from "./session-workspace-policy.js";
+import { recordOutlineWindow } from "./navigation-revision.js";
 import {
     buildRegistryFileOutlinePayload,
     FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES,
@@ -3094,6 +3095,7 @@ export class NavigationHandlers {
         const continuationArgs = {
             path: effectiveRoot,
             file: normalizedFile,
+            ...(args.symbolOffset !== undefined ? { symbolOffset: args.symbolOffset } : {}),
             detail,
             resolveMode,
             limitSymbols,
@@ -3294,6 +3296,7 @@ export class NavigationHandlers {
             } },
             trackedRootState.freshnessDecision,
         );
+        recordOutlineWindow(continuationArgs, windowStart);
         const budgetedPayload = fitFileOutlineResponseBudget({
             payload: this.host.withProofDebugHint(freshnessProjectedPayload, proofDebugHint),
             maxResponseBytes: FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES,

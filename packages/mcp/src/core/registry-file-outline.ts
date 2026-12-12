@@ -291,11 +291,19 @@ export async function buildRegistryFileOutlinePayload(input: {
     const enclosingCount = windowStart === undefined
         ? 0
         : mappedSymbols.findIndex((symbol) => (symbol.span?.startLine ?? windowStart) >= windowStart);
+    // Only skip already delivered symbols on the continuation line. Enclosing
+    // symbols still repeat, and a stale offset cannot skip a later line.
+    const offset = input.continuationArgs?.symbolOffset;
+    if (typeof offset === "number" && windowStart !== undefined && enclosingCount >= 0) {
+        let skipped = 0;
+        while (skipped < offset && mappedSymbols[enclosingCount + skipped]?.span?.startLine === windowStart) skipped++;
+        mappedSymbols.splice(enclosingCount, skipped);
+    }
     const pageSize = (enclosingCount < 0 ? mappedSymbols.length : enclosingCount) + input.limitSymbols;
     const hasMore = mappedSymbols.length > pageSize;
     const warnings = collectWarnings(mappedSymbols);
     const nextPage = hasMore
-        ? outlineNextPageHint(input.continuationArgs, mappedSymbols[pageSize]?.span?.startLine, input.windowStart)
+        ? outlineNextPageHint(input.continuationArgs, mappedSymbols, pageSize, input.windowStart)
         : undefined;
     return {
         status: "ok",
@@ -310,18 +318,21 @@ export async function buildRegistryFileOutlinePayload(input: {
     };
 }
 
-/**
- * Continuation for an outline cut short. Omitted when it would not advance
- * past the requested start line, so paging cannot repeat the same page.
- */
 function outlineNextPageHint(
     continuationArgs: Record<string, unknown> | undefined,
-    nextStartLine: number | undefined,
+    symbols: FileOutlineSymbolResult[],
+    count: number,
     requestedStartLine: number | undefined,
 ): { tool: "file_outline"; args: Record<string, unknown> } | undefined {
+    const nextStartLine = symbols[count]?.span?.startLine;
     if (!continuationArgs || nextStartLine === undefined) return undefined;
-    if (requestedStartLine !== undefined && nextStartLine <= requestedStartLine) return undefined;
-    return { tool: "file_outline", args: { ...continuationArgs, start_line: nextStartLine } };
+    if (requestedStartLine !== undefined && nextStartLine < requestedStartLine) return undefined;
+    const { symbolOffset, ...args } = continuationArgs;
+    let first = count;
+    while (first > 0 && symbols[first - 1].span?.startLine === nextStartLine) first--;
+    if (nextStartLine === requestedStartLine && first === count) return undefined;
+    const offset = count - first + (nextStartLine === requestedStartLine && typeof symbolOffset === "number" ? symbolOffset : 0);
+    return { tool: "file_outline", args: { ...args, start_line: nextStartLine, ...(offset ? { symbolOffset: offset } : {}) } };
 }
 
 /**
@@ -351,19 +362,19 @@ export function fitFileOutlineResponseBudget<T extends FileOutlineResponseEnvelo
     const remainingHints = { ...input.payload.hints };
     delete remainingHints.nextPage;
     const otherHints = Object.keys(remainingHints).length > 0 ? remainingHints : undefined;
-    const truncate = (count: number): T => {
+    const truncate = (count: number, warnings = input.payload.warnings ?? []): T => {
         const nextPage = outlineNextPageHint(
             input.continuationArgs,
-            symbols[count]?.span?.startLine,
+            symbols, count,
             input.requestedStartLine,
         );
         return {
             ...input.payload,
             outline: { symbols: symbols.slice(0, count) },
             hasMore: true,
-            warnings: [...new Set([...(input.payload.warnings ?? []), "OUTLINE_RESPONSE_BYTE_LIMIT"])]
+            warnings: [...new Set([...warnings, "OUTLINE_RESPONSE_BYTE_LIMIT"])]
                 .sort(compareContractStrings),
-            ...(nextPage || otherHints ? { hints: { ...otherHints, ...(nextPage ? { nextPage } : {}) } } : {}),
+            hints: nextPage ? { ...otherHints, nextPage } : otherHints,
         };
     };
 
@@ -373,6 +384,17 @@ export function fitFileOutlineResponseBudget<T extends FileOutlineResponseEnvelo
         const mid = Math.ceil((low + high) / 2);
         if (fits(truncate(mid))) low = mid;
         else high = mid - 1;
+    }
+    if (low === 0) {
+        // Do not let a duplicate summary crowd out the only symbol that
+        // carries the same unavailability reason and allows paging to advance.
+        const hint = symbols[0].callGraphHint;
+        if (hint && !hint.supported) {
+            const summary = `OUTLINE_CALL_GRAPH_UNAVAILABLE:${hint.reason}`;
+            const warnings = input.payload.warnings?.filter(warning => warning !== summary);
+            const first = symbols.length === 1 ? { ...input.payload, warnings } : truncate(1, warnings);
+            if (fits(first)) return first;
+        }
     }
     return truncate(low);
 }

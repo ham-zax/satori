@@ -12,15 +12,16 @@ const MAX_OUTLINE_PAGES = 40;
  * member symbol, or hunks inside a big class map only to the enclosing class.
  */
 export async function readCompleteFileOutline(
-    fetchPage: (startLine: number | undefined) => Promise<FileOutlineResponseEnvelope>,
+    fetchPage: (startLine: number | undefined, symbolOffset?: number) => Promise<FileOutlineResponseEnvelope>,
     signal?: AbortSignal,
 ): Promise<FileOutlineResponseEnvelope> {
     let startLine: number | undefined;
+    let symbolOffset: number | undefined;
     let merged: FileOutlineResponseEnvelope | undefined;
     const seen = new Set<string>();
     for (let page = 0; page < MAX_OUTLINE_PAGES; page += 1) {
         signal?.throwIfAborted();
-        const envelope = await fetchPage(startLine);
+        const envelope = await fetchPage(startLine, symbolOffset);
         signal?.throwIfAborted();
         if (envelope.status !== "ok" || !envelope.outline) return merged ?? envelope;
         // Pages repeat enclosing symbols that overlap their window.
@@ -30,9 +31,10 @@ export async function readCompleteFileOutline(
             ? { ...merged, hasMore: envelope.hasMore,
                 outline: { ...merged.outline!, symbols: [...merged.outline!.symbols, ...symbols] } }
             : envelope;
-        const next = (envelope.hints as { nextPage?: { args?: { start_line?: number } } } | undefined)?.nextPage?.args?.start_line;
-        if (next === undefined) return merged;
-        startLine = next;
+        const next = (envelope.hints as { nextPage?: { args?: { start_line?: number; symbolOffset?: number } } } | undefined)?.nextPage?.args;
+        if (next?.start_line === undefined) return merged;
+        startLine = next.start_line;
+        symbolOffset = next.symbolOffset;
     }
     return merged!;
 }
@@ -63,8 +65,9 @@ export const detectChangesTool: McpTool = {
             const publication = resolved.context.context?.getCurrentPublication?.(input.codebaseRoot);
             if (publication) await bindNavigationRevision(publication);
             const result = await detectChangeImpact(input, {
-                outline: (file, publishedSource) => readCompleteFileOutline(async startLine => {
+                outline: (file, publishedSource) => readCompleteFileOutline(async (startLine, symbolOffset) => {
                     const response = await handlers.handleFileOutline({ path: input.path, file, limitSymbols: 500,
+                        ...(symbolOffset === undefined ? {} : { symbolOffset }),
                         ...(startLine === undefined ? {} : { start_line: startLine }) }, ctx.workspacePolicy, {
                         requireCurrentSource: true,
                         signal: ctx.requestSignal,

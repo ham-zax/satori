@@ -337,6 +337,7 @@ function resolveSymbolRefInFile(input: {
 }
 
 export type NavigationSourceOptions = {
+    impactReferences?: typeof findExactPublishedSourceReferences;
     publishedSource?: Buffer;
     requireCurrentSource?: boolean;
     signal?: AbortSignal;
@@ -2531,8 +2532,9 @@ export class NavigationHandlers {
                     throw error;
                 }
             };
+            const searchReferences = sourceOptions?.impactReferences ?? findExactPublishedSourceReferences;
             const findExactSourceReferences = (target: SymbolRecord) => (
-                findExactPublishedSourceReferences({
+                searchReferences({
                     registry: registryState.registry,
                     target,
                     ...(callGraphPathScope ? { scope: callGraphPathScope } : {}),

@@ -1,6 +1,6 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { hasFaithfulUtf8, selectVerifiedSymbolExcerpt } from "./search-evidence-composer.js";
-import { perfSpan, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
+import { perfSpan, summarizePublishedStructuralAnalysis, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
 import {
     SEARCH_CHANGED_FIRST_MAX_CHANGED_FILES,
     SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES,
@@ -628,6 +628,8 @@ export async function runExactRegistryFastPath(
 
     const finalized = await perfSpan('search.exact_envelope', () => buildExactRegistryHitEnvelope({
         actionIntent: input.queryPlan,
+        structuralAnalysis: registryState.registry.manifest.files
+            ? summarizePublishedStructuralAnalysis(registryState.registry.manifest.files) : undefined,
         codebaseRoot: input.effectiveRoot,
         absolutePath: input.absolutePath,
         query: input.query,

@@ -198,7 +198,20 @@ export function attachSearchEvidence(input: {
         ? { ...envelope, results: [{ ...top, sourceExcerpt: excerpt }, ...envelope.results.slice(1)] }
         : { ...envelope };
     const action = candidate.recommendedNextAction;
-    if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
+    const context = (action?.args.open_symbol as { context?: { preset?: string; query?: string } } | undefined)?.context;
+    if (source.truncated && !source.completeSymbolReturned && !input.referenceSeeking
+        && action?.tool === "read_file" && action.resultIndex === 0
+        && (context?.preset === "definition" || (context?.preset === "implementation" && !context.query))
+        && source.returnedSpan.startLine === source.span.startLine && source.returnedSpan.endLine < source.span.endLine) {
+        const start = source.returnedSpan.endLine + 1;
+        const args = { ...action.args };
+        delete args.open_symbol;
+        candidate.recommendedNextAction = {
+            ...action,
+            args: { ...args, start_line: start, end_line: Math.min(source.span.endLine, start + source.returnedSpan.endLine - source.returnedSpan.startLine) },
+            reason: "Continue reading the symbol after the source already shown.",
+        };
+    } else if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
         if (!input.referenceSeeking) {
             delete candidate.recommendedNextAction;
         } else if (top.navigation?.graph === "ready") {

@@ -319,3 +319,18 @@ test('fixed process-role matching emits no raw argument content', () => {
   assert.equal(classifyProcessCommand('/a/satori-potion\0secret'), 'potion');
   assert.equal(classifyProcessCommand('node\0/a/not-a-worker.js\0--secret=token'), 'other');
 });
+
+test('classifyProcessCommand classifies workers even when diagnostic execArgv flags shift entry past argv[3]', () => {
+  assert.equal(
+    classifyProcessCommand('node\0--expose-gc\0--require\0/tmp/measure.cjs\0/a/lateon-reranker-worker.js'),
+    'lateon',
+  );
+  assert.equal(
+    classifyProcessCommand('node\0--expose-gc\0--require\0/tmp/measure.cjs\0/a/mutation-sync-worker.js'),
+    'sync',
+  );
+  assert.equal(
+    classifyProcessCommand('node\0/a/not-a-worker.js\0/a/lateon-reranker-worker.js'),
+    'other',
+  );
+});

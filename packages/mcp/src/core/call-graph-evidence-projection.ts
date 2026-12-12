@@ -285,6 +285,34 @@ function withCandidateConflictHint(
     };
 }
 
+// Join verified call sites to their endpoint names so a reader need not
+// re-discover a caller just to translate opaque graph IDs into a citation.
+function withDirectCallEvidence(payload: CallGraphResponseEnvelope): CallGraphResponseEnvelope {
+    const target = payload.symbolRef.symbolId;
+    if (!target || !payload.navigationAuthority) return payload;
+    const nodes = new Map(payload.nodes.map(node => [node.symbolId, node]));
+    const sites: string[] = [];
+    for (const edge of payload.edges) {
+        if (edge.kind !== "call" || edge.resolutionAuthority !== "direct_binding"
+            || (edge.srcSymbolId !== target && edge.dstSymbolId !== target)) continue;
+        const caller = nodes.get(edge.srcSymbolId);
+        const callee = nodes.get(edge.dstSymbolId);
+        if (!caller?.symbolLabel || !callee?.symbolLabel || caller.file !== edge.site.file
+            || caller.freshness?.sourceState !== "fresh" || callee.freshness?.sourceState !== "fresh") continue;
+        const site = `${caller.symbolLabel} → ${callee.symbolLabel} (${edge.site.file}:${edge.site.startLine})`;
+        if (Buffer.byteLength(site, "utf8") <= 256) sites.push(site);
+        if (sites.length === 4) break;
+    }
+    if (!sites.length) return payload;
+    return {
+        ...payload,
+        hints: {
+            ...payload.hints,
+            directCalls: `These verified call sites can be cited directly. Other callers may be missing. ${sites.join(". ")}`,
+        },
+    };
+}
+
 export function projectCallGraphEvidence(
     payload: CallGraphResponseEnvelope,
     request?: CallGraphEvidenceRequest,
@@ -293,7 +321,8 @@ export function projectCallGraphEvidence(
 
     const summary = evidenceSummary(payload);
     const projected = summarizePayload(payload, summary);
-    if (!request) return withCandidateConflictHint(projected, summary);
+    if (!request) return summary.candidateConflictCount > 0
+        ? withCandidateConflictHint(projected, summary) : withDirectCallEvidence(projected);
 
     const pageSize = Math.max(1, Math.min(50, Math.floor(request.limit)));
     const publicationId = payload.navigationAuthority?.publicationId;

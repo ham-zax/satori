@@ -35,9 +35,10 @@ quoted strings/diagnostics across the repository are needed.
    identifiers or code terms in `alt_terms` (e.g. `["destroy", "unmount"]` for
    "cleanup of useEffect"). Keep them grounded in the question; unrelated terms
    can rank worse than none.
-3. Read inline `sourceExcerpt` first when present; if `recommendedNextAction`
-   is returned (usually a canonical `read_file` or `call_graph` request),
-   follow it instead of inventing spans.
+3. Check the inline source against the question. If a fact is missing,
+   follow the relevant `recommendedNextAction` and inspect all returned
+   excerpts. A complete symbol can still be the wrong owner. Stop looking
+   up a fact once the source or a verified call site establishes it.
 4. Use `continue_search` only with a returned `cursor` (legacy `handle` and
    `nextOffset` also supported); it pages the same frozen ranking and never
    searches again.
@@ -66,9 +67,10 @@ to discover indexed repositories. Keep index mutations in direct `manage_index` 
 - `find_references`: exact textual occurrences, independent of ranking.
 - `detect_changes`: symbols and bounded callers affected by a Git diff.
 
-These are navigation evidence, not proof of complete blast radius. Empty or
-short results do not prove there are no callers; confirm important inbound
-impact with `find_references`, tests, or direct reads.
+You can cite a fresh `direct_binding` call site with no candidate conflict
+directly from `call_graph`. The `hints.directCalls` summary lists examples.
+Check missing or disputed relationships and wider impact with
+`find_references`, tests, or direct reads. Empty results cannot rule out callers.
 
 Parse-error and conditional-preprocessing regions are excluded from structure
 and calls. `CALL_GRAPH_INBOUND_PARTIAL_FILES:n` and

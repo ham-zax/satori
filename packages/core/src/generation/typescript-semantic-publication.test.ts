@@ -1038,3 +1038,76 @@ export function run() {
         await fixture.close();
     }
 });
+
+test('linked workspace exports publish imports and calls through a referenced declaration barrel', async () => {
+    const options = { composite: true, declaration: true, declarationMap: true, rootDir: 'src', outDir: 'dist' };
+    const fixture = await createFixture({
+        '.gitignore': 'core/dist/\nnode_modules/\n',
+        'core/package.json': JSON.stringify({ name: '@fixture/core', exports: {
+            '.': { types: './dist/index.d.ts', default: './dist/index.js' },
+            './direct': './src/direct.ts',
+        } }),
+        'core/tsconfig.json': tsconfig(options),
+        'core/src/index.ts': 'export { answer } from "./answer";\n',
+        'core/src/answer.ts': 'export function answer() { return 42; }\n',
+        'core/src/direct.ts': 'export function direct() { return 1; }\n',
+        'other/tsconfig.json': tsconfig(),
+        'other/src/unrelated.ts': 'export function run() { return 3; }\n',
+        'app/tsconfig.json': JSON.stringify({ ...JSON.parse(tsconfig(options)), references: [{ path: '../core' }] }),
+        'app/src/main.ts': [
+            'import { answer as run } from "@fixture/core";',
+            'import { direct } from "@fixture/core/direct";',
+            'import { unknown } from "@fixture/core/private";',
+            'export function caller() { return run() + direct() + unknown(); }',
+        ].join('\n'),
+    }, new CapturingTypeScriptSemanticProjectAnalyzer());
+    try {
+        fs.mkdirSync(path.join(fixture.root, 'node_modules/@fixture'), { recursive: true });
+        fs.symlinkSync('../../core', path.join(fixture.root, 'node_modules/@fixture/core'), 'dir');
+        emitConfiguredProject(path.join(fixture.root, 'core/tsconfig.json'));
+        await fixture.context.indexCodebase(fixture.root);
+        const { relationships, registry } = await readNavigation(fixture.context, fixture.root);
+        const records = relationships.records.filter(record => record.file === 'app/src/main.ts');
+        assert.deepEqual(records.filter(record => record.type === 'IMPORTS').map(record => record.targetPath).sort(),
+            ['core/src/direct.ts', 'core/src/index.ts']);
+        assert.deepEqual(callTargets(records, registry.symbolsByInstanceId).map(({ target }) => target.file).sort(),
+            ['core/src/answer.ts', 'core/src/direct.ts']);
+        fs.writeFileSync(path.join(fixture.root, 'other/src/unrelated.ts'), 'export function run() { return 4; }\n');
+        await fixture.context.reindexByChange(fixture.root);
+        const unrelated = await readNavigation(fixture.context, fixture.root);
+        assert.deepEqual(unrelated.relationships.records.filter(record => record.file === 'app/src/main.ts'), records);
+        fs.writeFileSync(path.join(fixture.root, 'core/src/answer.ts'), 'export function answer(value: number) { return value; }\n');
+        await fixture.context.reindexByChange(fixture.root);
+        const stale = await readNavigation(fixture.context, fixture.root);
+        assert.deepEqual(stale.relationships.records.filter(record => record.file === 'app/src/main.ts' && record.type === 'IMPORTS')
+            .map(record => record.targetPath).sort(), ['core/src/direct.ts', 'core/src/index.ts']);
+        assert.deepEqual(callTargets(stale.relationships.records, stale.registry.symbolsByInstanceId)
+            .filter(({ source }) => source.file === 'app/src/main.ts').map(({ target }) => target.file), ['core/src/direct.ts']);
+    } finally {
+        await fixture.close();
+    }
+});
+
+test('linked workspace source imports resolve only the compiler-selected implementation', async () => {
+    const fixture = await createFixture({
+        '.gitignore': 'node_modules/\n',
+        'lib/package.json': JSON.stringify({ name: '@fixture/lib', exports: './src/index.ts' }),
+        'lib/tsconfig.json': tsconfig(),
+        'lib/src/index.ts': 'export { chosen } from "./impl";\n',
+        'lib/src/impl.ts': 'export function chosen() { return 1; }\n',
+        'lib/src/other.ts': 'export function chosen() { return 2; }\n',
+        'app/tsconfig.json': tsconfig(),
+        'app/src/main.ts': 'import { chosen } from "@fixture/lib"; export function caller() { return chosen(); }\n',
+    }, new CapturingTypeScriptSemanticProjectAnalyzer());
+    try {
+        fs.mkdirSync(path.join(fixture.root, 'node_modules/@fixture'), { recursive: true });
+        fs.symlinkSync('../../lib', path.join(fixture.root, 'node_modules/@fixture/lib'), 'dir');
+        await fixture.context.indexCodebase(fixture.root);
+        const { relationships, registry } = await readNavigation(fixture.context, fixture.root);
+        const records = relationships.records.filter(record => record.file === 'app/src/main.ts');
+        assert.deepEqual(records.filter(record => record.type === 'IMPORTS').map(record => record.targetPath), ['lib/src/index.ts']);
+        assert.deepEqual(callTargets(records, registry.symbolsByInstanceId).map(({ target }) => target.file), ['lib/src/impl.ts']);
+    } finally {
+        await fixture.close();
+    }
+});

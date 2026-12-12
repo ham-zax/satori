@@ -5,7 +5,7 @@ import path from 'node:path';
 import * as ts from '../semantic/typescript-api';
 import { TypeScriptFsBoundary } from '../semantic/typescript-fs-boundary';
 import { TypeScriptProgramSession } from '../semantic/typescript-program-session';
-import { TypeScriptReferenceDeclarationCache, REFERENCE_DECLARATION_FORMAT, DEFAULT_REFERENCE_CACHE_ENTRIES, DEFAULT_REFERENCE_CACHE_BYTES, type TypeScriptReferenceDeclarationState } from '../semantic/typescript-reference-cache';
+import { TypeScriptReferenceDeclarationCache, REFERENCE_DECLARATION_FORMAT, DEFAULT_REFERENCE_CACHE_ENTRIES, DEFAULT_REFERENCE_CACHE_BYTES, type TypeScriptReferenceDeclarationState, type DeclarationOrigin } from '../semantic/typescript-reference-cache';
 import { TypeScriptFsObservationRecorder, verifyTypeScriptFsObservation } from '../semantic/typescript-fs-observation';
 
 import {
@@ -13,6 +13,7 @@ import {
     TYPESCRIPT_COMPILER_PROVIDER_VERSION,
     analyzeTypeScriptProgram,
     type TypeScriptProjectEvidence,
+    type TypeScriptSemanticTarget,
     type TypeScriptProgramSourceFile,
 } from '../semantic/typescript-compiler-provider';
 import {
@@ -361,11 +362,24 @@ function referenceDeclarationState(
         const program = session.getProgram();
         let resourceFailure = session.getResourceLimitFailure();
         if (resourceFailure) return { outputs: [], references, unproven: true, resourceFailure };
-        const outputs = [...program.getDeclarationEmit(project.fileNames).outputFiles.keys()]
-            .filter(file => /\.d\.[cm]?ts$/.test(file)).map(normalizeAbsolute).sort();
+        const emit = program.getDeclarationEmit(project.fileNames);
+        const outputs: string[] = [];
+        const origins: DeclarationOrigin[] = [];
+        for (const [file, emitted] of emit.outputFiles) {
+            if (!/\.d\.[cm]?ts$/.test(file)) continue;
+            const output = normalizeAbsolute(file);
+            outputs.push(output);
+            if (emit.emitSkipped || !emitted.sourceFileName) continue;
+            const source = program.getSourceFile(emitted.sourceFileName);
+            if (!source || source.isDeclarationFile) continue;
+            const functions = source.statements.flatMap(statement =>
+                ts.isFunctionDeclaration(statement) && statement.name && statement.body ? [statement.name.text] : []);
+            origins.push({ output, source: normalizeAbsolute(source.fileName), hash: stableHash(emitted.text), functions });
+        }
+        outputs.sort();
         resourceFailure = session.getResourceLimitFailure();
         if (resourceFailure) return { outputs: [], references, unproven: true, resourceFailure };
-        const state = { outputs, references, unproven: false };
+        const state = { outputs, origins, references, unproven: false };
         const captured = observation.capture();
         // Inputs may change while the compiler runs. Never retain a successful
         // computation unless its recorded answers still match the filesystem.
@@ -609,17 +623,28 @@ function buildReverseDependencies(
     plan: ProjectPlan,
     manifestPaths: ReadonlySet<string>,
     session: ProgramSession,
+    origins: ReadonlyMap<string, DeclarationOrigin>,
+    moduleTargets: Map<string, Map<string, string | undefined>>,
 ): { reverse: Map<string, Set<string>>; unresolvedImports: boolean } {
     const relativeByAbsolute = new Map(
         plan.absoluteFiles.map((absolute, index) => [normalizeAbsolute(absolute), plan.relativeFiles[index]]),
     );
     const targetOf = (absolute: string): string | undefined => {
-        const normalized = normalizeAbsolute(absolute);
+        const output = normalizeAbsolute(absolute);
+        const normalized = origins.get(output)?.source ?? output;
         const own = relativeByAbsolute.get(normalized);
         if (own) return own;
         const relative = relativeInsideRoot(plan.rootPath, normalized);
         return relative && manifestPaths.has(relative) ? relative : undefined;
     };
+    // Follow indexed dependencies through workspace barrels as well as the
+    // caller's own files. Only this plan's owners publish module evidence.
+    const owners = new Set(plan.relativeFiles);
+    for (const file of program.getSourceFileNames()) {
+        const absolute = normalizeAbsolute(file);
+        const relative = targetOf(absolute);
+        if (relative && !owners.has(relative)) relativeByAbsolute.set(absolute, relative);
+    }
     const reverse = new Map<string, Set<string>>();
     const addEdge = (targetRelative: string, sourceRelative: string) => {
         const dependents = reverse.get(targetRelative) ?? new Set<string>();
@@ -646,13 +671,20 @@ function buildReverseDependencies(
         const resolved = api.batch(...pendingImports.map(({ fileName, specifier }) =>
             program.getResolvedModuleFromModuleSpecifier.gen(specifier, fileName)));
         for (let index = 0; index < pendingImports.length; index += 1) {
-            addImport(pendingImports[index].sourceRelative, resolved[index]?.resolvedFileName);
+            const { sourceRelative, specifier } = pendingImports[index];
+            const file = resolved[index]?.resolvedFileName;
+            addImport(sourceRelative, file);
+            if (!owners.has(sourceRelative) || specifier.text.startsWith('.')) continue;
+            const targets = moduleTargets.get(sourceRelative) ?? new Map<string, string | undefined>();
+            const target = file && targetOf(file);
+            // One specifier can resolve differently in import and require modes.
+            targets.set(specifier.text, targets.has(specifier.text) && targets.get(specifier.text) !== target
+                ? undefined : target);
+            moduleTargets.set(sourceRelative, targets);
         }
         pendingImports.length = 0;
     };
-    for (let index = 0; index < plan.absoluteFiles.length; index += 1) {
-        const sourceAbsolute = normalizeAbsolute(plan.absoluteFiles[index]);
-        const sourceRelative = plan.relativeFiles[index];
+    for (const [sourceAbsolute, sourceRelative] of relativeByAbsolute) {
         const sourceFile = sourceFileForProgram(program, sourceAbsolute);
         if (!sourceFile) continue;
         const required = requireCallSpecifiers(sourceFile);
@@ -1002,6 +1034,8 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         const currentSnapshots = new Map<string, ProjectSnapshot>();
         const projectReferenceAuthorityReady = new Map<string, boolean>();
         const projectEnvironmentChanged = new Set<string>();
+        const moduleTargetsByFile = new Map<string, Map<string, string | undefined>>();
+        const originsByProject = new Map<string, Map<string, DeclarationOrigin>>();
         const claimsByFile = new Map<string, readonly import('./resolution').ResolutionClaim[]>();
 
         // Without a validated base, a warm session may hold files that changed
@@ -1146,8 +1180,38 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 }
             }
             projectReferenceAuthorityReady.set(plan.key, referenceReady);
-            const dependencies = buildReverseDependencies(program, plan, manifestPaths, session);
+            const origins = new Map<string, DeclarationOrigin>();
+            const conflicts = new Set<string>();
+            const controls = new Set(plan.controlFiles);
+            for (const state of plan.referenceStates?.values() ?? []) {
+                for (const origin of state.origins ?? []) {
+                    const relative = relativeInsideRoot(rootPath, origin.output);
+                    if (!relative || !controls.has(relative)) continue;
+                    if (origins.has(origin.output)) conflicts.add(origin.output);
+                    origins.set(origin.output, origin);
+                }
+            }
+            // A stale declaration must never identify a current implementation.
+            const unverifiedSources = new Set<string>();
+            const loaded = new Set(program.getSourceFileNames().map(normalizeAbsolute));
+            for (const [output, origin] of origins) {
+                if (!loaded.has(output)) {
+                    origins.delete(output);
+                    continue;
+                }
+                const declaration = program.getSourceFile(output);
+                if (conflicts.has(output) || !declaration || stableHash(declaration.text) !== origin.hash) {
+                    origins.delete(output);
+                    const source = relativeInsideRoot(rootPath, origin.source);
+                    if (source && manifestPaths.has(source)) unverifiedSources.add(source);
+                }
+            }
+            originsByProject.set(plan.key, origins);
+            const dependencies = buildReverseDependencies(program, plan, manifestPaths, session, origins, moduleTargetsByFile);
             const currentProjectGlobalFiles = projectGlobalSourceFiles(program, plan, manifestPaths);
+            // A source edit can restore a previously stale output even when
+            // that output supplied no usable reverse edge in the last snapshot.
+            for (const source of unverifiedSources) currentProjectGlobalFiles.add(source);
             currentSnapshots.set(plan.key, {
                 environmentConfigId: plan.environmentConfigId,
                 files: currentFiles,
@@ -1247,9 +1311,35 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 if (!sourceFile) continue;
                 programSources.push({ projectPath: relativeFile, sourceFile });
             }
+            const declarationTargets = new Map<string, Map<string, TypeScriptSemanticTarget>>();
+            const own = new Set(plan.relativeFiles);
+            for (const fileName of program.getSourceFileNames()) {
+                const absolute = normalizeAbsolute(fileName);
+                const origin = originsByProject.get(plan.key)?.get(absolute);
+                const relative = relativeInsideRoot(rootPath, origin?.source ?? absolute);
+                if (!relative || own.has(relative) || !manifestPaths.has(relative)) continue;
+                if (!origin) {
+                    const sourceFile = program.getSourceFile(fileName);
+                    if (sourceFile && !sourceFile.isDeclarationFile) programSources.push({ projectPath: relative, sourceFile });
+                    continue;
+                }
+                const targets = new Map<string, TypeScriptSemanticTarget>();
+                const symbols = input.registry.symbolsByFile.get(relative) ?? [];
+                for (const name of new Set(origin.functions)) {
+                    const matches = symbols.filter(symbol => symbol.kind === 'function' && symbol.name === name
+                        && symbol.parentQualifiedNamePath.length === 0);
+                    if (matches.length !== 1) continue;
+                    const { startLine, endLine, startByte, endByte, startColumn, endColumn } = matches[0].span;
+                    if (startByte === undefined || endByte === undefined || startColumn === undefined || endColumn === undefined) continue;
+                    targets.set(name, { file: relative, name, kind: 'function',
+                        span: { startLine, endLine, startByte, endByte, startColumn, endColumn } });
+                }
+                if (targets.size) declarationTargets.set(absolute, targets);
+            }
             const claimsStartedAt = performance.now();
             const evidence = analyzeTypeScriptProgram(program, programSources, {
                 api: activeSession.getApi(),
+                declarationTargets,
                 sourceFiles: new Set([...affected].filter((file) => manifestByPath.has(file))),
             });
             this.assertEvidenceSourcesCurrent(input, evidence, affected);
@@ -1284,6 +1374,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
             environmentConfigId: evidenceEnvironmentConfigId,
             claimsByFile,
+            moduleTargetsByFile,
             affectedSourceFiles,
             sourceControlFiles,
             coverage: {

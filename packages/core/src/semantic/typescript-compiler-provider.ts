@@ -119,7 +119,10 @@ interface AnalysisCaches {
     readonly baseConstraintByTypeId: Map<number, ts.Type | undefined>;
 }
 
+type DeclarationTargets = ReadonlyMap<string, ReadonlyMap<string, TypeScriptSemanticTarget>>;
+
 interface AnalysisContext {
+    readonly declarationTargets?: DeclarationTargets;
     readonly projectFilesByVirtualPath: ReadonlyMap<string, ProjectFile>;
     readonly projectCanonicalPaths: ReadonlySet<string>;
     readonly caches: AnalysisCaches;
@@ -416,6 +419,18 @@ function* implementationsForSymbolGen(
     const cached = context.caches.implementationsBySymbolId.get(resolved.id);
     if (cached !== undefined) return cached;
 
+    if (resolved.declarations.length === 1 && context.declarationTargets?.size) {
+        const [handle] = resolved.declarations;
+        const targets = context.declarationTargets.get(path.posix.normalize(String(handle.path).replace(/\\/g, '/')));
+        if (targets) {
+            const declaration = yield* handle.resolve.gen();
+            if (declaration && ts.isFunctionDeclaration(declaration) && declaration.name
+                && ts.isSourceFile(declaration.parent) && declaration.parent.isDeclarationFile) {
+                const target = targets.get(declaration.name.text);
+                if (target) return [target];
+            }
+        }
+    }
     const declarations = yield* resolveHandlesGen(resolved.declarations, context, true);
     const targets: TypeScriptSemanticTarget[] = [];
     for (const declaration of declarations) {
@@ -1749,6 +1764,7 @@ function analyzeProgramEvidence(
     sourceFiles?: ReadonlySet<string>,
     explicitApi?: NativeTypeScriptApi,
     executionMode: 'batched' | 'serial' = 'batched',
+    declarationTargets?: DeclarationTargets,
 ): TypeScriptProjectEvidence {
     const api = resolveBatchApi(program, explicitApi);
     const batched = executionMode === 'batched' && Boolean(api);
@@ -1814,6 +1830,7 @@ function analyzeProgramEvidence(
         projectCanonicalPaths,
         caches,
         skipExternalHandles: batched,
+        declarationTargets,
     };
 
     const occurrencesByFile = new Map<string, TypeScriptCallEvidence[]>();
@@ -1895,6 +1912,7 @@ export function analyzeTypeScriptProgram(
     sourceFiles: readonly TypeScriptProgramSourceFile[],
     providerOptions: Pick<TypeScriptCompilerProviderOptions, 'collectDiagnostics'> & {
         readonly sourceFiles?: ReadonlySet<string>;
+        readonly declarationTargets?: DeclarationTargets;
         readonly api?: NativeTypeScriptApi;
         readonly executionMode?: 'batched' | 'serial';
     } = {},
@@ -1915,6 +1933,7 @@ export function analyzeTypeScriptProgram(
         providerOptions.sourceFiles,
         providerOptions.api,
         providerOptions.executionMode ?? 'batched',
+        providerOptions.declarationTargets,
     );
 }
 

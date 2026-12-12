@@ -7,6 +7,7 @@ import {
 } from './typescript-bounded-reader';
 import { TypeScriptSourceBudgetTracker, type TypeScriptSourceBudget } from './typescript-configured-project';
 import type { TypeScriptFsBoundary } from './typescript-fs-boundary';
+import type { FileSystemEntries } from './typescript-api';
 
 /** What the compiler learned about a path it asked about. */
 export type TypeScriptFsObservationKind = 'missing' | 'file' | 'directory' | 'other';
@@ -31,6 +32,7 @@ export interface TypeScriptFsObservation {
     readonly reads: readonly (readonly [path: string, role: TypeScriptFsObservationRole])[];
     readonly readDigest: string;
     readonly listings: readonly (readonly [directory: string, names: readonly string[]])[];
+    readonly accessibleEntries?: readonly (readonly [directory: string, digest: string])[];
 }
 
 /** Largest number of probed, resolved and read paths a witness may keep. */
@@ -69,6 +71,14 @@ function directoryNames(directoryName: string): readonly string[] {
     }
 }
 
+// Preserve the compiler's enumeration order, entry kinds and visible symlinks.
+// A name-only listing cannot distinguish a file replaced by a directory.
+function entriesDigest(entries: FileSystemEntries): string {
+    return createHash('sha256').update(JSON.stringify([
+        entries.files, entries.directories, entries.symlinks,
+    ])).digest('hex');
+}
+
 /**
  * Frames one read so the aggregate digest binds its path and its content
  * without ambiguity. The path length is decimal and the content digest is a
@@ -91,6 +101,7 @@ export class TypeScriptFsObservationRecorder {
     private readonly readDigests = new Map<string, string>();
     private readonly sourceReads = new Set<string>();
     private readonly listings = new Map<string, readonly string[]>();
+    private readonly accessibleEntries = new Map<string, string>();
     private inconsistent = false;
 
     /** Returns the same path kind that the callback must use for its answer. */
@@ -131,11 +142,18 @@ export class TypeScriptFsObservationRecorder {
         this.listings.set(directoryName, names);
     }
 
+    recordAccessibleEntries(directoryName: string, entries: FileSystemEntries): void {
+        const digest = entriesDigest(entries);
+        const previous = this.accessibleEntries.get(directoryName);
+        if (previous !== undefined && previous !== digest) this.invalidate();
+        this.accessibleEntries.set(directoryName, digest);
+    }
+
     /** Refuses inconsistent computations and observations beyond the witness bounds. */
     capture(): TypeScriptFsObservation | undefined {
         if (this.inconsistent) return undefined;
         if (this.probes.size + this.realpaths.size + this.readDigests.size > MAX_TYPESCRIPT_FS_OBSERVATION_PATHS) return undefined;
-        if (this.listings.size > MAX_TYPESCRIPT_FS_OBSERVATION_LISTINGS) return undefined;
+        if (this.listings.size + this.accessibleEntries.size > MAX_TYPESCRIPT_FS_OBSERVATION_LISTINGS) return undefined;
         const digest = createHash('sha256');
         const reads = [...this.readDigests.keys()].sort().map((fileName) => {
             updateReadDigest(digest, fileName, this.readDigests.get(fileName)!);
@@ -147,6 +165,7 @@ export class TypeScriptFsObservationRecorder {
             reads,
             readDigest: digest.digest('hex'),
             listings: [...this.listings].sort(([left], [right]) => left.localeCompare(right)),
+            accessibleEntries: [...this.accessibleEntries].sort(([left], [right]) => left.localeCompare(right)),
         };
     }
 }
@@ -234,6 +253,10 @@ export function verifyTypeScriptFsObservation(
             const resolved = realpathTarget(fileName);
             if (!resolved || resolved !== target) return false;
         }
+        for (const [directoryName, expected] of observation.accessibleEntries ?? []) {
+            if (!scoped?.isAllowedPath(directoryName)) return false;
+            if (entriesDigest(scoped.getAccessibleEntries(directoryName)) !== expected) return false;
+        }
         for (const [directoryName, names] of observation.listings) {
             if (scoped && !scoped.resolveAllowedPath(directoryName)) return false;
             const current = directoryNames(directoryName);
@@ -292,5 +315,7 @@ export function isTypeScriptFsObservation(value: unknown): value is TypeScriptFs
     const realpaths = candidate.realpaths as unknown[];
     const reads = candidate.reads as unknown[];
     if (probes.length + realpaths.length + reads.length > MAX_TYPESCRIPT_FS_OBSERVATION_PATHS) return false;
-    return (candidate.listings as unknown[]).length <= MAX_TYPESCRIPT_FS_OBSERVATION_LISTINGS;
+    if (!isPathPairs(candidate.accessibleEntries, digest => typeof digest === 'string' && /^[a-f0-9]{64}$/.test(digest))) return false;
+    return (candidate.listings as unknown[]).length + (candidate.accessibleEntries as unknown[]).length
+        <= MAX_TYPESCRIPT_FS_OBSERVATION_LISTINGS;
 }

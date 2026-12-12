@@ -619,6 +619,40 @@ test('cached reference proofs match uncached results after config and output mut
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
+test('nested project discovery reuses compiler directory answers until the referenced glob changes', async t => {
+    const rootPath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-nested-'));
+    t.after(() => fs.rmSync(rootPath, { recursive: true, force: true }));
+    const sourceFiles = ['base/src/index.ts', 'lib/src/index.ts', 'app/src/index.ts'];
+    const compilerOptions = { composite: true, declaration: true, rootDir: 'src', outDir: 'dist', types: [], noLib: true };
+    for (const [name, dependency] of [['base'], ['lib', 'base'], ['app', 'lib']]) {
+        writeJson(path.join(rootPath, name, 'tsconfig.json'), {
+            compilerOptions, include: ['src/**/*'],
+            references: dependency ? [{ path: '../' + dependency }] : [],
+        });
+        write(path.join(rootPath, name, 'src/index.ts'), 'export const value = 1;');
+    }
+    const program = t.mock.method(TypeScriptProgramSession.prototype, 'getProgram');
+    const discover = async (stateDirectory?: string) => {
+        const analyzer = new TypeScriptSemanticProjectAnalyzer(1, undefined, undefined, { stateDirectory });
+        try {
+            return await analyzer.getSourceControlFiles({ rootPath, language: 'typescript', sourceFiles });
+        } finally {
+            await analyzer.dispose();
+        }
+    };
+    const saved = path.join(rootPath, 'state');
+    const cold = await discover(saved);
+    const coldPrograms = program.mock.callCount();
+    assert.ok(coldPrograms > 0);
+    assert.deepEqual(await discover(saved), cold);
+    assert.equal(program.mock.callCount(), coldPrograms, 'both saved projects should be reusable in a new analyzer');
+    write(path.join(rootPath, 'base/src/added.ts'), 'export const added = 1;');
+    const changed = await discover(saved);
+    assert.ok(program.mock.callCount() > coldPrograms);
+    assert.ok(changed.includes('base/dist/added.d.ts'));
+    assert.deepEqual(changed, await discover());
+});
+
 test('analyzer disposal releases its reference cache without clearing another analyzer', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-cache-owner-'));
     const first = new TypeScriptSemanticProjectAnalyzer();

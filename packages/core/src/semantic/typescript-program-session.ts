@@ -94,10 +94,13 @@ export class TypeScriptProgramSession {
                         if (boundary && !boundary.isAllowedPath(directoryName)) {
                             return { files: [], directories: [], symlinks: undefined };
                         }
-                        // The native listing distinguishes files, directories
-                        // and symlinks. Names alone cannot witness its answer.
-                        recorder.invalidate();
-                        return boundary ? boundary.getAccessibleEntries(directoryName) : serverFS.useOS;
+                        if (!boundary) {
+                            recorder.invalidate();
+                            return serverFS.useOS;
+                        }
+                        const entries = boundary.getAccessibleEntries(directoryName);
+                        recorder.recordAccessibleEntries(directoryName, entries);
+                        return entries;
                     }
                     : fsBoundary
                         ? (directoryName) => activeBoundary()!.getAccessibleEntries(directoryName)

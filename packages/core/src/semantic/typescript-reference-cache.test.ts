@@ -594,3 +594,32 @@ test('scoped boundary verification enforces symlink, missing-probe, and containm
         fs.rmSync(outer, { recursive: true, force: true });
     }
 });
+
+test('compiler directory answers are reusable only with identical entry kinds and visible symlinks', t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-entries-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const boundary = new TypeScriptFsBoundary(root);
+    const entry = path.join(root, 'item');
+    const file = path.join(root, 'file.ts');
+    fs.writeFileSync(file, 'export {};');
+    fs.writeFileSync(entry, '');
+    const record = () => {
+        const recorder = new TypeScriptFsObservationRecorder();
+        recorder.recordAccessibleEntries(root, boundary.getAccessibleEntries(root));
+        return recorder;
+    };
+    const initial = record();
+    const observation = initial.capture()!;
+    assert.equal(verifyTypeScriptFsObservation(observation, TEST_BUDGET, boundary), true);
+    assert.equal(verifyTypeScriptFsObservation(observation, TEST_BUDGET), false);
+    fs.unlinkSync(entry);
+    fs.symlinkSync(file, entry);
+    assert.equal(verifyTypeScriptFsObservation(observation, TEST_BUDGET, boundary), false);
+    const link = record().capture()!;
+    assert.equal(verifyTypeScriptFsObservation(link, TEST_BUDGET, boundary), true);
+    fs.unlinkSync(entry);
+    fs.mkdirSync(entry);
+    assert.equal(verifyTypeScriptFsObservation(observation, TEST_BUDGET, boundary), false);
+    initial.recordAccessibleEntries(root, boundary.getAccessibleEntries(root));
+    assert.equal(initial.capture(), undefined);
+});

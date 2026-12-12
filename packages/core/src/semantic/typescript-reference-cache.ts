@@ -26,7 +26,7 @@ export interface TypeScriptReferenceDeclarationState {
 }
 
 /** Version of the saved reference-metadata document. */
-export const REFERENCE_DECLARATION_FORMAT = 4;
+export const REFERENCE_DECLARATION_FORMAT = 5;
 
 /** Default number of retained reference proofs. */
 export const DEFAULT_REFERENCE_CACHE_ENTRIES = 128;
@@ -285,6 +285,9 @@ function observationBytes(observation: TypeScriptFsObservation): number {
     for (const [directoryName, names] of observation.listings) {
         bytes += 48 + Buffer.byteLength(directoryName, 'utf8');
         for (const name of names) bytes += 8 + Buffer.byteLength(name, 'utf8');
+    }
+    for (const [directoryName, digest] of observation.accessibleEntries ?? []) {
+        bytes += 48 + Buffer.byteLength(directoryName, 'utf8') + digest.length;
     }
     return bytes;
 }

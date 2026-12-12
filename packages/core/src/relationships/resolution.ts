@@ -194,6 +194,7 @@ export interface ResolutionProjectEvidence {
     readonly providerVersion: string;
     readonly environmentConfigId: string;
     readonly claimsByFile: ReadonlyMap<string, readonly ResolutionClaim[]>;
+    readonly moduleTargetsByFile?: ReadonlyMap<string, ReadonlyMap<string, string | undefined>>;
     /**
      * Complete conservative set of owners whose claims need replacement.
      * Files outside an explicit set may retain their previous claims.

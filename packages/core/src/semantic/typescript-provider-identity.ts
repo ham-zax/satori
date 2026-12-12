@@ -6,4 +6,4 @@
  */
 
 export const TYPESCRIPT_COMPILER_PROVIDER_ID = 'satori-typescript-compiler';
-export const TYPESCRIPT_COMPILER_PROVIDER_VERSION = 'ts-compiler-v12';
+export const TYPESCRIPT_COMPILER_PROVIDER_VERSION = 'ts-compiler-v13';

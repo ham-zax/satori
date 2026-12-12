@@ -10,7 +10,15 @@ import {
     type TypeScriptFsObservation,
 } from './typescript-fs-observation';
 
+export interface DeclarationOrigin {
+    readonly output: string;
+    readonly source: string;
+    readonly hash: string;
+    readonly functions: readonly string[];
+}
+
 export interface TypeScriptReferenceDeclarationState {
+    readonly origins?: readonly DeclarationOrigin[];
     readonly outputs: readonly string[];
     readonly references: readonly string[];
     readonly unproven: boolean;
@@ -18,7 +26,7 @@ export interface TypeScriptReferenceDeclarationState {
 }
 
 /** Version of the saved reference-metadata document. */
-export const REFERENCE_DECLARATION_FORMAT = 3;
+export const REFERENCE_DECLARATION_FORMAT = 4;
 
 /** Default number of retained reference proofs. */
 export const DEFAULT_REFERENCE_CACHE_ENTRIES = 128;
@@ -46,6 +54,7 @@ interface CacheEntry {
 }
 
 interface SavedEntry {
+    readonly origins: readonly DeclarationOrigin[];
     readonly configPath: string;
     readonly fingerprint: string;
     readonly outputs: readonly string[];
@@ -137,6 +146,7 @@ export class TypeScriptReferenceDeclarationCache {
         for (const entry of parseSavedDocument(document, witnessHash)) {
             this.store(entry.configPath, entry.fingerprint, {
                 outputs: entry.outputs,
+                ...(entry.origins.length ? { origins: entry.origins } : {}),
                 references: entry.references,
                 unproven: false,
             }, entry.observation, false);
@@ -193,6 +203,10 @@ export class TypeScriptReferenceDeclarationCache {
                 if (bytes > this.maxBytes) return;
             }
         }
+        for (const origin of state.origins ?? []) {
+            bytes += Buffer.byteLength(JSON.stringify(origin));
+            if (bytes > this.maxBytes) return;
+        }
         if (observation) {
             bytes += observationBytes(observation);
             if (bytes > this.maxBytes) return;
@@ -216,6 +230,7 @@ export class TypeScriptReferenceDeclarationCache {
                 configPath,
                 fingerprint: entry.fingerprint,
                 outputs: [...entry.state.outputs],
+                origins: entry.state.origins ?? [],
                 references: [...entry.state.references],
                 observation: entry.observation,
             });
@@ -291,12 +306,19 @@ function savedEntry(value: unknown): SavedEntry | undefined {
     if (typeof candidate.fingerprint !== 'string' || candidate.fingerprint === '') return undefined;
     const outputs = stringArray(candidate.outputs);
     const references = stringArray(candidate.references);
-    if (!outputs || !references) return undefined;
+    if (!outputs || !references || !Array.isArray(candidate.origins)) return undefined;
+    const origins: DeclarationOrigin[] = [];
+    for (const origin of candidate.origins) {
+        if (!origin || typeof origin.output !== 'string' || typeof origin.source !== 'string'
+            || typeof origin.hash !== 'string' || !stringArray(origin.functions)) return undefined;
+        origins.push(origin);
+    }
     if (!isTypeScriptFsObservation(candidate.observation)) return undefined;
     return {
         configPath: candidate.configPath,
         fingerprint: candidate.fingerprint,
         outputs,
+        origins,
         references,
         observation: candidate.observation,
     };

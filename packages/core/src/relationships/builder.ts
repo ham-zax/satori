@@ -189,6 +189,12 @@ export function buildCallRelationshipsForRegistryAsync(
     return drainResolutionWorkAsync(buildCallRelationshipsForRegistryWork(input), options);
 }
 
+function resolutionEvidence(input: BuildRelationshipsForRegistryInput, language: string): ResolutionProjectEvidence | undefined {
+    const providers = input.resolutionEvidenceByLanguage;
+    return providers instanceof Map ? providers.get(language)
+        : (providers as Record<string, ResolutionProjectEvidence> | undefined)?.[language];
+}
+
 function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsForRegistryInput): RelationshipResolutionWork<RelationshipRecord[]> {
     const semanticRegistry = input.semanticRegistry ?? defaultSemanticLanguageRegistry;
     const strategyRegistry = input.strategyRegistry ?? (input.semanticRegistry ? new DefaultLanguageResolutionStrategyRegistry(undefined, semanticRegistry) : defaultResolutionStrategyRegistry);
@@ -278,11 +284,7 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
     if (typeScriptLangs) {
         for (const [language, files] of typeScriptLangs) {
             if (files.size === 0) continue;
-            const evidence = input.resolutionEvidenceByLanguage
-                ? input.resolutionEvidenceByLanguage instanceof Map
-                    ? input.resolutionEvidenceByLanguage.get(language)
-                    : (input.resolutionEvidenceByLanguage as Record<string, ResolutionProjectEvidence>)[language]
-                : undefined;
+            const evidence = resolutionEvidence(input, language);
             if (!evidence) continue;
 
             const claims: ResolutionClaim[] = [];
@@ -369,6 +371,7 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
 
 function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForRegistryInput): RelationshipRecord[] {
     const fileOwners = getFileOwners(input.registry.symbols);
+    const moduleTargets = resolutionEvidence(input, 'typescript')?.moduleTargetsByFile;
     const symbolsByFile = input.registry.symbolsByFile;
     const availableFiles = new Set(input.registry.manifest.files.map((file) => file.path));
     const recordsByKey = new Map<string, RelationshipRecord>();
@@ -386,7 +389,9 @@ function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForR
                         source.file, `${specifier}${binding.importedName}`, input.registry, availableFiles,
                     )
                     : undefined;
-                const targetPath = submodulePath ?? (specifier
+                const workspaceTarget = source.language === 'typescript' && specifier && !specifier.startsWith('.')
+                    ? moduleTargets?.get(source.file)?.get(specifier) : undefined;
+                const targetPath = submodulePath ?? workspaceTarget ?? (specifier
                     ? source.language === 'python'
                         ? resolvePythonModulePath(source.file, specifier, input.registry, availableFiles)
                         : resolveRelativeModulePath(
@@ -569,7 +574,19 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         }
     }
 
-    const retained = input.existingRecords.filter((record) => !affectedFiles.has(record.file));
+    const semanticOwners = resolutionEvidence(input, 'typescript')?.affectedSourceFiles;
+    const retained = input.existingRecords.filter((record) => {
+        if (!affectedFiles.has(record.file)) return true;
+        // A same-name edit can select an unchanged caller whose compiler
+        // evidence was reused. Its package bindings are still authoritative.
+        if (!semanticOwners || semanticOwners.has(record.file) || input.changedFiles.has(record.file)
+            || previousFilesByPath.get(record.file)?.language !== 'typescript'
+            || (record.type !== 'IMPORTS' && record.type !== 'EXPORTS')
+            || !record.targetInstanceId || !input.registry.symbolsByInstanceId.has(record.targetInstanceId)) return false;
+        return getEvidence(input.analysisByFile, record.file)?.moduleBindings.some(binding =>
+            binding.moduleSpecifier && !binding.moduleSpecifier.startsWith('.')
+            && binding.span.startByte === record.span?.startByte && binding.span.endByte === record.span.endByte) ?? false;
+    });
     const existingEvidenceByFile = new Map<string, string>();
     for (const file of affectedFiles) {
         if (!input.changedFiles.has(file)) {

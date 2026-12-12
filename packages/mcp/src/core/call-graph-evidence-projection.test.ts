@@ -377,3 +377,22 @@ test("call graph keeps candidate disagreement visible in summary and pages its d
         assert.equal(page.evidencePage.items[0]?.construct, "typed_member_call");
     }
 });
+
+test("direct call guidance requires fresh endpoints and no conflicting candidates", () => {
+    const graph = payload();
+    graph.edges[0]!.resolutionAuthority = "direct_binding";
+    graph.nodes = ["caller", "target"].map(id => ({
+        symbolId: id, symbolLabel: "function " + id, language: "typescript",
+        file: "src/" + id + ".ts", span: { startLine: 1, endLine: 15 }, freshness: { sourceState: "fresh" },
+    }));
+    const guide = () => projectCallGraphEvidence(graph).hints?.directCalls;
+    assert.match(String(guide()), /caller.*target.*src\/caller.ts:10/);
+    graph.nodes[0]!.freshness = { sourceState: "stale" };
+    assert.equal(guide(), undefined);
+    graph.nodes[0]!.freshness = { sourceState: "fresh" };
+    graph.edges[0]!.resolutionAuthority = "unresolved";
+    assert.equal(guide(), undefined);
+    graph.edges[0]!.resolutionAuthority = "direct_binding";
+    graph.constructCoverage = [{ ...graph.constructCoverage![0]!, conflictingCandidateCount: 1 }];
+    assert.equal(guide(), undefined);
+});

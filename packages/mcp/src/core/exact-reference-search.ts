@@ -368,3 +368,48 @@ export async function findExactPublishedSourceReferences(input: {
         ...(hasMore ? { nextOffset: windowEnd } : {}),
     };
 }
+
+// detect_changes owns one batch per authorized request (at most 50 seeds).
+// When inbound coverage first needs source evidence, run the same exact
+// matchers over one shared observation. Only reads in flight are shared, never
+// source bytes across scans. Each matcher still owns its declaration and order.
+export function createImpactReferenceBatch(seedIds: readonly string[]): typeof findExactPublishedSourceReferences {
+    let observed: SymbolRegistry | undefined;
+    const results = new Map<SymbolRecord, ExactReferenceSearchResult>();
+    return async input => {
+        input.signal?.throwIfAborted();
+        const { registry, target } = input;
+        if (input.scope || input.offset || input.limit !== Number.MAX_SAFE_INTEGER
+            || registry.symbolsByInstanceId.get(target.symbolInstanceId) !== target) {
+            return findExactPublishedSourceReferences(input);
+        }
+        if (observed) {
+            return (observed === registry && results.get(target)) || findExactPublishedSourceReferences(input);
+        }
+        observed = registry;
+        const targets = new Set([target]);
+        for (const id of seedIds) {
+            const symbol = registry.symbolsByInstanceId.get(id);
+            if (symbol) targets.add(symbol);
+        }
+        const pending = new Map<string, Promise<ExactReferenceSourceRead>>();
+        const readPublishedSource = (file: string) => {
+            const existing = pending.get(file);
+            if (existing) return existing;
+            const read = input.readPublishedSource(file).finally(() => pending.delete(file));
+            pending.set(file, read);
+            return read;
+        };
+        // Bound speculative materialization. A larger result is recomputed in
+        // full only if its graph actually requires the source fallback.
+        const scans = await Promise.allSettled([...targets].map(async symbol => {
+            const result = await findExactPublishedSourceReferences({
+                ...input, target: symbol, readPublishedSource,
+                limit: symbol === target ? input.limit : 4096,
+            });
+            if (result.nextOffset === undefined) results.set(symbol, result);
+        }));
+        for (const scan of scans) if (scan.status === "rejected") throw scan.reason;
+        return results.get(target)!;
+    };
+}

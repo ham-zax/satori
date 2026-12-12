@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
-import { findExactPublishedSourceReferences } from "./exact-reference-search.js";
+import { createImpactReferenceBatch, findExactPublishedSourceReferences } from "./exact-reference-search.js";
 
 test("exact reference cancellation drains started reads before rejecting", async () => {
     const nav = registry();
@@ -415,4 +415,73 @@ test("exact reference reads overlap but results keep path order", async () => {
         ["src/ignored/caller.ts", "member"],
         ["src/target.ts", "declaration"],
     ]);
+});
+
+test("one impact request shares authorized reads across seeds and preserves exact evidence", async () => {
+    const nav = registry();
+    const targets = [...nav.symbolsByInstanceId.values()];
+    const ids = targets.map(target => target.symbolInstanceId);
+    const batch = createImpactReferenceBatch(ids);
+    let reads = 0;
+    const readPublishedSource = async (file: string) => {
+        reads++;
+        if (file.includes("ignored")) return { status: "skipped" as const, code: "source_unreadable" as const };
+        return { status: "ok" as const, text: sources.get(file)!, sourceSha256: "a".repeat(64) };
+    };
+    const entries = nav.manifest.files;
+    Object.assign(entries[0]!, { hash: "b".repeat(64) });
+    const input = { registry: nav, readPublishedSource, limit: Number.MAX_SAFE_INTEGER };
+    const expected = await Promise.all(targets.map(target => findExactPublishedSourceReferences({ ...input, target })));
+    reads = 0;
+    for (const [i, target] of targets.entries()) {
+        assert.deepEqual(await batch({ ...input, target }), expected[i]);
+    }
+    assert.equal(reads, entries.length);
+    const other = registry();
+    const changed = { ...input, registry: other, target: other.symbolsByInstanceId.get("caller")! };
+    assert.deepEqual(await batch(changed), await findExactPublishedSourceReferences(changed));
+    assert.equal(reads, entries.length * 3, "a different registry cannot reuse the first observation");
+    const repaired = { ...targets[0]!, span: { startLine: 2, endLine: 2 } };
+    assert.deepEqual(await batch({ ...input, target: repaired }), await findExactPublishedSourceReferences({ ...input, target: repaired }));
+});
+
+test("impact batches fall back for partial, scoped and paged observations", async () => {
+    const nav = registry();
+    const target = nav.symbolsByInstanceId.get("target")!;
+    const caller = nav.symbolsByInstanceId.get("caller")!;
+    const readPublishedSource = async (file: string) => ({
+        status: "ok" as const,
+        text: file === caller.file ? "run();\n".repeat(4200) : sources.get(file)!,
+    });
+    const input = { registry: nav, readPublishedSource, limit: Number.MAX_SAFE_INTEGER };
+    const batch = createImpactReferenceBatch(["target", "caller"]);
+    await batch({ ...input, target });
+    for (const request of [
+        { ...input, target: caller },
+        { ...input, target, scope: { excludePaths: ["src/ignored"] } },
+        { ...input, target, offset: 1 },
+        { ...input, target, limit: 1 },
+    ]) {
+        assert.deepEqual(await batch(request), await findExactPublishedSourceReferences(request));
+    }
+    const signal = AbortSignal.abort(new Error("cancelled between seeds"));
+    await assert.rejects(batch({ ...input, target, signal }), error => error === signal.reason);
+});
+
+test("failed impact reference batches drain all pending reads before returning", async () => {
+    const nav = registry();
+    const batch = createImpactReferenceBatch(["target", "caller"]);
+    let active = 0;
+    const failure = new Error("injected observation failure");
+    await assert.rejects(batch({
+        registry: nav, target: nav.symbolsByInstanceId.get("target")!, limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async file => {
+            if (file === "src/caller.ts") throw failure;
+            active++;
+            await new Promise<void>(resolve => setImmediate(resolve));
+            active--;
+            return { status: "ok", text: "" };
+        },
+    }), error => error === failure);
+    assert.equal(active, 0);
 });

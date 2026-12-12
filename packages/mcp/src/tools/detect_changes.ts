@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { bindNavigationRevision } from "../core/navigation-revision.js";
 import { detectChangeImpact } from "../core/change-impact.js";
+import { createImpactReferenceBatch } from "../core/exact-reference-search.js";
 import type { CallGraphResponseEnvelope, FileOutlineResponseEnvelope } from "../core/search-types.js";
 import { absoluteFilesystemPathSchema, formatZodError, type McpTool } from "./types.js";
 import { resolveVectorBackedToolContext } from "./provider-context.js";
@@ -64,6 +65,7 @@ export const detectChangesTool: McpTool = {
                 codebaseRoot: handlers.resolveIndexedRoot(authorized.canonicalPath) ?? authorized.canonicalPath };
             const publication = resolved.context.context?.getCurrentPublication?.(input.codebaseRoot);
             if (publication) await bindNavigationRevision(publication);
+            let impactReferences: ReturnType<typeof createImpactReferenceBatch> | undefined;
             const result = await detectChangeImpact(input, {
                 outline: (file, publishedSource) => readCompleteFileOutline(async (startLine, symbolOffset) => {
                     const response = await handlers.handleFileOutline({ path: input.path, file, limitSymbols: 500,
@@ -75,7 +77,7 @@ export const detectChangesTool: McpTool = {
                     });
                     return JSON.parse(response.content[0].text) as FileOutlineResponseEnvelope;
                 }, ctx.requestSignal),
-                callers: async (root, symbol, publishedSource) => {
+                callers: async (root, symbol, publishedSource, seedIds) => {
                     const callGraphArgs = {
                         path: root,
                         symbolRef: { file: symbol.file, symbolId: symbol.symbolId },
@@ -85,7 +87,10 @@ export const detectChangesTool: McpTool = {
                     };
                     const sourceOptions = publishedSource ? { publishedSource } : undefined;
                     if (typeof handlers.resolveUnprojectedCallGraph === "function") {
-                        return handlers.resolveUnprojectedCallGraph(callGraphArgs, ctx.workspacePolicy, ctx.requestSignal, sourceOptions);
+                        impactReferences ??= createImpactReferenceBatch(seedIds);
+                        return handlers.resolveUnprojectedCallGraph(callGraphArgs, ctx.workspacePolicy, ctx.requestSignal, {
+                            ...sourceOptions, impactReferences,
+                        });
                     }
                     const response = await handlers.handleCallGraph(callGraphArgs, ctx.workspacePolicy, ctx.requestSignal, sourceOptions);
                     return JSON.parse(response.content[0].text) as CallGraphResponseEnvelope;

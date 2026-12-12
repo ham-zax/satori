@@ -34,7 +34,8 @@ export type ChangeImpactPorts = {
      * published source.
      */
     outline(file: string, publishedSource?: Buffer): Promise<FileOutlineResponseEnvelope>;
-    callers(root: string, symbol: CallGraphNodeResult, publishedSource?: Buffer): Promise<CallGraphResponseEnvelope>;
+    callers(root: string, symbol: CallGraphNodeResult, publishedSource: Buffer | undefined,
+        seedIds: readonly string[]): Promise<CallGraphResponseEnvelope>;
 };
 
 type ImpactPathEdge = Readonly<{
@@ -268,9 +269,10 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     const directSeedTestReferences = new Map<string, DirectSeedTestReference>();
     const unavailableSeeds: Array<{ symbolId: string; reason: string }> = [];
     const warningCounts = new Map<string, number>();
+    const seedIds = seeds.map(seed => seed.symbolId);
     for (const seed of seeds) {
         signal?.throwIfAborted();
-        const graph = await ports.callers(seed.codebaseRoot, seed, publishedSourceByFile.get(seed.file));
+        const graph = await ports.callers(seed.codebaseRoot, seed, publishedSourceByFile.get(seed.file), seedIds);
         signal?.throwIfAborted();
         if (graph.status !== "ok") {
             unavailableSeeds.push({ symbolId: seed.symbolId, reason: graph.reason ?? graph.status });

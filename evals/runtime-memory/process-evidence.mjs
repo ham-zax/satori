@@ -55,17 +55,37 @@ export function parseCpuAffinity(status) {
   return { allowedCpuList, affinityCpuCount };
 }
 
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists',
+  '--diagnostic-dir', '--heapsnapshot-signal', '--title', '--redirect-warnings',
+]);
+
 // Arguments are inspected only for a fixed role classification. They are never
 // returned, persisted or included in errors; arbitrary process arguments may
 // contain credentials.
 export function classifyProcessCommand(bytes) {
-  const args = String(bytes).split('\0');
-  const basenames = args.slice(0, 4).map((arg) => path.basename(arg));
-  if (basenames.includes('lateon-reranker-worker.js')) return 'lateon';
-  if (basenames.includes('satori-potion')) return 'potion';
-  if (basenames.includes('mutation-sync-worker.js')) return 'sync';
-  if (basenames.includes('mutation-worker-containment.js')) return 'containment';
-  if (basenames.includes('shared-relay.mjs')) return 'legacy-relay';
+  const args = String(bytes).split('\0').filter((arg) => arg.length > 0);
+  if (!args.length) return 'other';
+  const candidates = [path.basename(args[0])];
+  for (let i = 1; i < args.length && i < 32; i += 1) {
+    const arg = args[i];
+    if (arg === '--') {
+      if (i + 1 < args.length) candidates.push(path.basename(args[i + 1]));
+      break;
+    }
+    if (arg.startsWith('-')) {
+      if (NODE_VALUE_FLAGS.has(arg)) i += 1;
+      continue;
+    }
+    candidates.push(path.basename(arg));
+    break;
+  }
+  if (candidates.includes('lateon-reranker-worker.js')) return 'lateon';
+  if (candidates.includes('satori-potion')) return 'potion';
+  if (candidates.includes('mutation-sync-worker.js')) return 'sync';
+  if (candidates.includes('mutation-worker-containment.js')) return 'containment';
+  if (candidates.includes('shared-relay.mjs')) return 'legacy-relay';
   return 'other';
 }
 

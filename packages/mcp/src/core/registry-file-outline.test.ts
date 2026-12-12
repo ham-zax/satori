@@ -290,3 +290,46 @@ test("a current span does not change the window filter or the page walk", async 
         await rm(root, { recursive: true, force: true });
     }
 });
+
+test("same-line count and byte continuations walk the ordered symbols once", async () => {
+    for (const limitSymbols of [1, 2, 3]) {
+        let args: Record<string, number> = { start_line: 14, limitSymbols };
+        const names: string[] = [];
+        for (let page = 0; page < 3; page++) {
+            const payload = await buildRegistryFileOutlinePayload({
+                codebaseRoot: "/repo", file: "src/a.ts",
+                symbols: ["a", "b", "c"].map(name => symbolRecord(name, "function", 14, 14)) as never,
+                limitSymbols, windowStart: args.start_line, resolveMode: "outline",
+                continuationArgs: args,
+                buildCallGraphHint: () => ({ supported: false, reason: "x".repeat(800) }) as never,
+                buildOutlineSpanWarningCodes: () => [],
+                readSourceLines: async () => undefined,
+            });
+            const result = fitFileOutlineResponseBudget({
+                payload, continuationArgs: args, requestedStartLine: args.start_line,
+                maxResponseBytes: limitSymbols === 3 ? 1800 : 8192, stringify,
+            });
+            names.push(...result.outline!.symbols.map(s => s.name!));
+            if (!result.hasMore) break;
+            assert.ok(result.hints?.nextPage);
+            args = (result.hints.nextPage as { args: Record<string, number> }).args;
+        }
+        assert.deepEqual(names, ["a", "b", "c"]);
+    }
+});
+
+test("revision-aware outline fits the delivered JSON including continuation", async () => {
+    const { withNavigationRevision, bindNavigationRevision } = await import("./navigation-revision.js");
+    const payload = outlinePayload(70);
+    const text = stringify(payload);
+    const response = await withNavigationRevision("file_outline", undefined, undefined, async () => {
+        await bindNavigationRevision({ id: "p".repeat(64), publication: { canonicalRoot: process.cwd() } } as never);
+        return { content: [{ type: "text", text: JSON.stringify({ ...payload, padding: "x".repeat(49152 - Buffer.byteLength(text) - 24) }) }] };
+    });
+    const delivered = response.content[0].text;
+    assert.ok(Buffer.byteLength(delivered) <= 49152);
+    const result = JSON.parse(delivered);
+    assert.ok(result.revision);
+    assert.ok(result.outline.symbols.length > 0);
+    assert.equal(result.hints.nextPage.args.start_line, payload.outline!.symbols[result.outline.symbols.length].span!.startLine);
+});

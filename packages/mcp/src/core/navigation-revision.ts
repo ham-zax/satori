@@ -3,7 +3,10 @@ import type { PublicationRef } from "@satori-code/core";
 import { observeGitCheckout, type GitCheckout } from "@satori-code/core/integration";
 import type { ToolResponse } from "../tools/types.js";
 
+import { FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES, fitFileOutlineResponseBudget } from "./registry-file-outline.js";
+
 type Observation = {
+    outlineWindow?: { continuationArgs: Record<string, unknown>; requestedStartLine?: number };
     pin?: string;
     signal?: AbortSignal;
     publication?: PublicationRef;
@@ -14,6 +17,11 @@ type Observation = {
 // Each nested CodeMode call has its own scope. Only the admitted reader knows
 // the serving publication, which may differ from the current pointer.
 const requests = new AsyncLocalStorage<Observation>();
+
+export function recordOutlineWindow(continuationArgs: Record<string, unknown>, requestedStartLine?: number): void {
+    const state = requests.getStore();
+    if (state) state.outlineWindow = { continuationArgs, requestedStartLine };
+}
 
 export function requestedRevision(): string | undefined {
     return requests.getStore()?.pin;
@@ -108,9 +116,21 @@ export async function withNavigationRevision(
         if (state.pin && payload.recommendedNextAction?.args && payload.recommendedNextAction.tool !== "manage_index") {
             payload.recommendedNextAction.args.revision = state.pin;
         }
+        if (state.pin && tool === "file_outline" && payload.hints?.nextPage?.args) {
+            payload.hints.nextPage.args.revision = state.pin;
+        }
+        const enriched = { ...payload, revision };
+        const delivered = tool === "file_outline" ? fitFileOutlineResponseBudget({
+            payload: enriched,
+            maxResponseBytes: FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES,
+            continuationArgs: { path: payload.path, file: payload.file, ...state.outlineWindow?.continuationArgs,
+                ...(state.pin ? { revision: state.pin } : {}) },
+            requestedStartLine: state.outlineWindow?.requestedStartLine,
+            stringify: JSON.stringify,
+        }) : enriched;
         return {
             ...response, _meta: metadata,
-            content: [{ ...first, text: JSON.stringify({ ...payload, revision }) }, ...rest],
+            content: [{ ...first, text: JSON.stringify(delivered) }, ...rest],
         };
     });
 }

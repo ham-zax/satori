@@ -309,6 +309,7 @@ export class ProviderRuntime {
     private searchContinuationCoordinator?: SearchContinuationCoordinator;
     private readonly onLifecycleActivityChanged?: () => void;
     private readonly indexMaintenanceCoordinator: IndexMaintenanceCoordinator;
+    private embeddingRuntimeReady: ToolContext | null = null;
     private embeddingRuntimePromise: Promise<ToolContext> | null = null;
     private vectorRuntimePromise: Promise<ToolContext> | null = null;
     private readonly toolContextRoles = new WeakMap<ProviderSyncContext, ProviderBackedOperation>();
@@ -524,6 +525,10 @@ export class ProviderRuntime {
         return role;
     }
 
+    public hasReadyToolContext(operation: "embedding_vector"): boolean {
+        return operation === "embedding_vector" && !this.shutdownStarted && this.embeddingRuntimeReady !== null;
+    }
+
     public async requireToolContext(
         operation: ProviderBackedOperation,
         restore?: { exactCapability: true },
@@ -541,10 +546,9 @@ export class ProviderRuntime {
         }
 
         if (operation === "vector_only") {
-            // Search prepares navigation authority in the embedding-capable context.
-            // Reuse that capability superset so follow-up reads observe the same cache.
-            if (this.embeddingRuntimePromise && !restore?.exactCapability) {
-                return this.embeddingRuntimePromise;
+            // Reuse prepared state only once bootstrap has finished.
+            if (this.embeddingRuntimeReady && !restore?.exactCapability) {
+                return this.embeddingRuntimeReady;
             }
             if (!this.vectorRuntimePromise) {
                 this.vectorRuntimePromise = this.trackPendingBootstrap(this.createRuntime(false).then((context) => {
@@ -561,6 +565,7 @@ export class ProviderRuntime {
         if (!this.embeddingRuntimePromise) {
             this.embeddingRuntimePromise = this.trackPendingBootstrap(this.createRuntime(true).then((context) => {
                 this.toolContextRoles.set(context, "embedding_vector");
+                this.embeddingRuntimeReady = context;
                 return context;
             }).catch((error) => {
                 this.embeddingRuntimePromise = null;
@@ -1003,6 +1008,7 @@ export class ProviderRuntime {
         while (this.pendingBootstraps.size > 0) {
             await Promise.all([...this.pendingBootstraps]);
         }
+        this.embeddingRuntimeReady = null;
         this.embeddingRuntimePromise = null;
         this.vectorRuntimePromise = null;
         this.syncRuntimePromise = null;

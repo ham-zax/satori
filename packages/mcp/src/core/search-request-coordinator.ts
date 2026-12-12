@@ -387,7 +387,8 @@ type SearchToolTextResponse = ToolTextResponse & {
     meta?: Record<string, unknown>;
 };
 
-type PreparedSearchResponse = SearchToolTextResponse | (() => SearchToolTextResponse);
+const PREFLIGHT_MISS = Symbol('search-preflight-miss');
+type PreparedSearchResponse = typeof PREFLIGHT_MISS | SearchToolTextResponse | (() => SearchToolTextResponse);
 
 function measureResponsePhase<T>(span: string, run: () => T): T {
     if (!isPerfTraceEnabled()) return run();
@@ -445,6 +446,7 @@ export interface SearchReadinessCollaborator {
         absolutePath: string,
         onPhase: (phase: ReadinessPhase, durationMs: number) => void,
         accessMode?: 'semantic' | 'navigation',
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean },
     ): Promise<TrackedRootReadinessState>;
 
     loadRegistryValidatedRelationshipNavigation(input: {
@@ -880,12 +882,15 @@ export class SearchRequestCoordinator {
         });
     }
 
+    public attempt(args: ToolArgs, sourceDriftRetryCount?: 0 | 1, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy): Promise<SearchToolTextResponse>;
+    public attempt(args: ToolArgs, sourceDriftRetryCount: 0 | 1, signal: AbortSignal | undefined, workspacePolicy: SessionWorkspacePolicy | undefined, preflight: true): Promise<SearchToolTextResponse | undefined>;
     public async attempt(
         args: ToolArgs,
         sourceDriftRetryCount: 0 | 1 = 0,
         signal?: AbortSignal,
         workspacePolicy?: SessionWorkspacePolicy,
-    ): Promise<SearchToolTextResponse> {
+        preflight = false,
+    ): Promise<SearchToolTextResponse | undefined> {
         this.activeSearchAttempts += 1;
         this.cancelCacheIdleEviction();
         try {
@@ -895,8 +900,9 @@ export class SearchRequestCoordinator {
                 if ('content' in request) return request;
                 for (const retryCount of [0, 1] as const) {
                     if (retryCount < sourceDriftRetryCount) continue;
-                    const response = await this.executeSearchAttempt(request, retryCount, signal, workspacePolicy);
+                    const response = await this.executeSearchAttempt(request, retryCount, signal, workspacePolicy, preflight);
                     signal?.throwIfAborted();
+                    if (response === PREFLIGHT_MISS) return undefined;
                     if (response) return typeof response === "function" ? response() : response;
                 }
                 throw new Error('Search exhausted its source-drift retry without a response.');
@@ -1023,6 +1029,7 @@ export class SearchRequestCoordinator {
         sourceDriftRetryCount: 0 | 1,
         signal?: AbortSignal,
         workspacePolicy?: SessionWorkspacePolicy,
+        preflight = false,
     ): Promise<PreparedSearchResponse | undefined> {
         const { input, parsedOperators } = request;
         const { debugMode } = input;
@@ -1087,7 +1094,7 @@ export class SearchRequestCoordinator {
             parsedOperators,
         );
         if (
-            !literalRequest
+            !literalRequest && !preflight
             && (earlyQueryPlan.route.kind === "conceptual"
                 || earlyQueryPlan.route.kind === "mixed")
             && this.readiness.getTrackedRootReadiness?.()?.resolveTrackedRoot?.(
@@ -1100,6 +1107,10 @@ export class SearchRequestCoordinator {
             this.reranker?.warmUp?.();
         }
 
+        // Only the speculative read must leave automatic indexing to the normal attempt.
+        const readOptions = preflight
+            ? { allowAutomaticCreate: false, allowAutomaticReindex: false }
+            : undefined;
         try {
             const frontDoor = await runSearchFrontDoor({
                 path: input.path,
@@ -1131,6 +1142,7 @@ export class SearchRequestCoordinator {
                         (phase, durationMs) => {
                             phaseTimings[readinessPhaseToSearchPhase[phase]] += durationMs;
                         },
+                        undefined, readOptions,
                     );
                     this.addSearchPhaseTiming(phaseTimings, 'prepareRead', prepareReadStartedAtMs);
                     return trackedRootState;
@@ -1165,6 +1177,7 @@ export class SearchRequestCoordinator {
                                 (phase, durationMs) => {
                                     phaseTimings[readinessPhaseToSearchPhase[phase]] += durationMs;
                                 },
+                                undefined, readOptions,
                             );
                             return trackedRootState;
                         },
@@ -1328,6 +1341,7 @@ export class SearchRequestCoordinator {
             });
 
             if (frontDoor.kind === 'blocked') {
+                if (preflight) return PREFLIGHT_MISS;
                 return {
                     content: [{ type: "text", text: this.hints.stringifyToolJson(frontDoor.payload) }],
                     ...(frontDoor.isError ? { isError: true } : {}),
@@ -1654,10 +1668,15 @@ export class SearchRequestCoordinator {
                                     ...literalScope, files: [{ path: file, language: getLanguageIdFromFilename(file) }],
                                 }).length > 0;
                         });
-                    const partialIndexOnlyWarnings = partialIndexSearchWarnings.filter(
-                        warning => warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT,
-                    );
-                    if (staleWhileSync || partialIndexOnlyWarnings.length > 0 || unscannedDirtyFile) {
+                    // An exact comparison covers precisely the observed paths. The scanner
+                    // reads current bytes for published paths, even when their hashes differ.
+                    const comparedKnownPaths = freshnessDecision.sourceFreshness?.state === "changed"
+                        && freshnessDecision.sourceFreshness.reason === "exact_source_comparison"
+                        && initialDirtyFilesNotFreshened && publishedHashes != null;
+                    const incomplete = partialIndexSearchWarnings.some(warning =>
+                        warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT
+                        && !(warning === WARNING_CODES.SOURCE_CHANGES_PENDING && comparedKnownPaths));
+                    if (staleWhileSync || incomplete || unscannedDirtyFile) {
                         scan.coverage = { ...scan.coverage, status: "partial", inspectionStatus: "partial" };
                     }
                     const diagnosticMiss = literalRequest.kind === "diagnostic" && scan.occurrences.length === 0
@@ -1818,6 +1837,7 @@ export class SearchRequestCoordinator {
                     };
                 }
 
+                if (preflight) return PREFLIGHT_MISS;
                 this.reranker?.warmUp?.();
 
                 let entrypointOwnerEvidence: EntrypointOwnerEvidenceResolution | undefined;

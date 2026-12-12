@@ -53,6 +53,7 @@ export interface ToolContext {
     /** Session-bound dispatcher supplied to run_script. Its caller owns operation drain. */
     callSessionTool?: (name: string, args: unknown, signal: AbortSignal) => Promise<ToolResponse>;
     providerRuntime?: {
+        hasReadyToolContext?(operation: "embedding_vector"): boolean;
         requireToolContext(
             operation: ProviderBackedOperation,
             request?: { signal?: AbortSignal },

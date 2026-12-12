@@ -1103,3 +1103,55 @@ test('search_codebase denial envelope never carries a continuation handle', asyn
         fs.rmSync(rootB, { recursive: true, force: true });
     }
 });
+test('explicit diagnostics and exact preflight acquire only the necessary capability', async () => {
+    const calls: string[] = [];
+    const response = { content: [{ type: 'text' as const, text: JSON.stringify({ status: 'ok', results: [] }) }] };
+    let miss = false;
+    let ready = false;
+    const base = {
+        capabilities: new CapabilityResolver(buildConfig()),
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        runtimeFingerprint: {
+            embeddingProvider: 'VoyageAI', embeddingModel: 'voyage-4-large', embeddingDimension: 1024,
+            vectorStoreProvider: 'Milvus', schemaVersion: 'hybrid_v3',
+        },
+    };
+    const cheap = {
+        ...base,
+        toolHandlers: {
+            handleSearchCode: async () => { calls.push('cheap-search'); return response; },
+            handleSearchCodePreflight: async () => { calls.push('preflight'); return miss ? undefined : response; },
+        },
+    };
+    const full = {
+        ...base,
+        toolHandlers: { handleSearchCode: async () => { calls.push('full-search'); return response; } },
+    };
+    const ctx = {
+        ...full,
+        providerRuntime: {
+            hasReadyToolContext: () => ready,
+            requireToolContext: async (operation: string) => {
+                calls.push(operation);
+                return operation === 'vector_only' ? cheap : full;
+            },
+        },
+    } as unknown as ToolContext;
+    const search = async (query: string, flags?: Record<string, boolean>) => {
+        calls.length = 0;
+        const result = await searchCodebaseTool.execute({ path: '/repo', query, ...(flags ? { flags } : {}) }, ctx);
+        assert.equal(result.isError, undefined);
+    };
+    await search('Managed Satori runtime package identity is incomplete', { literal_occurrences: true });
+    assert.deepEqual(calls, ['vector_only', 'preflight']);
+    await search('where is readInstalledMcpLauncher');
+    assert.deepEqual(calls, ['vector_only', 'preflight']);
+    miss = true;
+    await search('where is readInstalledMcpLauncher');
+    assert.deepEqual(calls, ['vector_only', 'preflight', 'embedding_vector', 'full-search']);
+    await search('explain how checkpoint recovery preserves authority');
+    assert.deepEqual(calls, ['embedding_vector', 'full-search']);
+    ready = true;
+    await search('where is readInstalledMcpLauncher');
+    assert.deepEqual(calls, ['embedding_vector', 'full-search']);
+});

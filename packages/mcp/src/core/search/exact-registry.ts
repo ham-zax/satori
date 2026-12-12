@@ -1,4 +1,5 @@
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
+import type { SearchQueryPlan } from "../search-lexical-scoring.js";
 
 export type ExactRegistryLookupStatus = "hit" | "miss" | "ambiguous" | "not_applicable";
 export type ExactRegistryLookupCandidateSet = "path_exact_file" | "registry_all";
@@ -136,6 +137,18 @@ function isIdentifierLikeQuery(query: string, input: ExactRegistryLookupInput): 
         return true;
     }
     return false;
+}
+
+export function canResolveRegistryQuery(plan: SearchQueryPlan, hasExactPathFilter: boolean): boolean {
+    return ((plan.route.kind === "ownership" || plan.route.kind === "references")
+        && plan.exactIdentifierTarget !== undefined)
+        || shouldAttemptExactRegistryLookup({
+            semanticQuery: plan.semanticQuery,
+            intent: plan.intent,
+            lexicalTerms: plan.lexicalTerms.map(term => term.value),
+            quotedLiteralPhrases: plan.quotedLiteralPhrases,
+            hasExactPathFilter,
+        });
 }
 
 export function shouldAttemptExactRegistryLookup(input: {

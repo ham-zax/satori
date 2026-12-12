@@ -1666,6 +1666,8 @@ export class SearchRequestCoordinator {
                         && scan.coverage.inspectionStatus === "complete" && !scan.coverage.unavailableReason;
                     if (!diagnosticMiss) {
                         const envelope = buildLiteralSearchResponse({
+                            navigationState: { relationshipReady: navigationAuthority === "valid" },
+                            navigationHelpers: this.hints.getSearchNavigationHelpers(),
                             codebaseRoot: effectiveRoot, absolutePath, query: input.query,
                             scope: input.scope, groupBy: input.groupBy, limit: input.limit, resultMode: input.resultMode,
                             debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,

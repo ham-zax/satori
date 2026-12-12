@@ -989,17 +989,21 @@ export function boundArchitectureOverviewResult<T extends ArchitectureOverviewRe
         }),
     ];
 
-    for (const stage of stages) {
-        if (fits()) break;
-        const initialLength = stage.getLength();
-        if (initialLength === 0) continue;
-        markTruncated(stage.section);
-        stage.onTrimmed?.();
-        const kept = longestFittingCount(initialLength, (candidate) => {
-            stage.truncateTo(candidate);
-            return fits();
-        });
-        stage.truncateTo(kept);
+    // Preserve one example per populated section before dropping any
+    // section entirely. The second pass handles unusually large rows.
+    for (const minimum of [1, 0]) {
+        for (const stage of stages) {
+            if (fits()) return working;
+            const initialLength = stage.getLength();
+            if (initialLength <= minimum) continue;
+            markTruncated(stage.section);
+            stage.onTrimmed?.();
+            const extra = longestFittingCount(initialLength - minimum, (candidate) => {
+                stage.truncateTo(minimum + candidate);
+                return fits();
+            });
+            stage.truncateTo(minimum + extra);
+        }
     }
 
     return working;

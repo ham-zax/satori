@@ -604,3 +604,24 @@ test("architecture overview bounds large payloads to 20 KiB UTF-8 and marks trun
     assert.ok(Array.isArray(result.truncatedSections) && result.truncatedSections.length > 0);
     assert.equal(result.coverage.includedSymbolCount, symbols.length);
 });
+
+for (const pathPrefix of ["src", "src/" + "long-directory/".repeat(12)]) {
+    test(`a large overview retains examples of both entry candidates and hotspots (prefix length ${pathPrefix.length})`, () => {
+        const entries = Array.from({ length: 50 }, (_, index) =>
+            sym(`entry-${index}`, `packages/area-${index}/${pathPrefix}/entry.ts`, "entry" + "LongName".repeat(10)));
+        const targets = entries.map((_, index) => sym(`target-${index}`, `packages/area-${index}/${pathPrefix}/target.ts`));
+        const symbols = [...entries, ...targets];
+        const files = symbols.map(symbol => symbol.file);
+        const result = buildArchitectureOverview({
+            manifest: { files: files.map(path => ({ path })) } as unknown as SymbolRegistryManifest,
+            packageOwnership: rootOwnership(files),
+            symbols,
+            relationships: entries.map((entry, index) => call(entry, targets[index])),
+            scope: "all", limit: 50,
+        });
+        assert.ok(result.entryCandidates.length > 0);
+        assert.ok(result.hotspots.length > 0);
+        assert.ok(result.entryCandidatesTruncated);
+        assert.ok(Buffer.byteLength(JSON.stringify(result)) <= ARCHITECTURE_OVERVIEW_RESPONSE_MAX_UTF8_BYTES);
+    });
+}

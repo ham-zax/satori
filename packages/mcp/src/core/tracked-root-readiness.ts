@@ -383,7 +383,7 @@ export class TrackedRootReadiness {
         absolutePath: string,
         accessMode: "semantic" | "navigation" = "semantic",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
-        options?: { allowAutomaticCreate?: boolean },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean },
     ): Promise<TrackedRootReadinessState> {
         const root = this.measurePhase(
             "tracked_root_resolution",
@@ -398,7 +398,7 @@ export class TrackedRootReadiness {
                 this.host.hasSearchableGeneration?.(indexingRoot.path) ?? false;
             let searchableRead: Extract<TrackedRootReadinessState, { state: "ready" }> | undefined;
             if (searchableGenerationAvailable && (operation?.action === "sync" || operation?.action === "reindex")) {
-                const evaluated = await this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase);
+                const evaluated = await this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase, options?.allowAutomaticReindex);
                 if (evaluated.state === "ready") {
                     searchableRead = evaluated;
                 }
@@ -443,7 +443,7 @@ export class TrackedRootReadiness {
             };
         }
 
-        return this.evaluateRootReadinessCoalesced(root, accessMode, onPhase);
+        return this.evaluateRootReadinessCoalesced(root, accessMode, onPhase, options?.allowAutomaticReindex);
     }
 
     private resolveAutomaticCreateTarget(absolutePath: string): string | null {
@@ -462,12 +462,13 @@ export class TrackedRootReadiness {
         targetRoot: TrackedRootEntry,
         accessMode: "semantic" | "navigation",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
+        allowAutomaticReindex = true,
     ): Promise<TrackedRootReadinessState> {
-        const key = `${targetRoot.path}\0${targetRoot.info.status}\0${accessMode}`;
+        const key = `${targetRoot.path}\0${targetRoot.info.status}\0${accessMode}\0${allowAutomaticReindex}`;
         const existing = this.evaluationFlights.get(key);
         if (existing) return existing;
 
-        const flight = this.evaluateRootReadiness(targetRoot, accessMode, onPhase);
+        const flight = this.evaluateRootReadiness(targetRoot, accessMode, onPhase, allowAutomaticReindex);
         this.evaluationFlights.set(key, flight);
         void flight.then(
             () => {
@@ -510,6 +511,7 @@ export class TrackedRootReadiness {
         targetRoot: TrackedRootEntry,
         accessMode: "semantic" | "navigation",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
+        allowAutomaticReindex = true,
     ): Promise<TrackedRootReadinessState> {
         const effectiveRoot = targetRoot.path;
 
@@ -520,7 +522,7 @@ export class TrackedRootReadiness {
         );
         if (completionProof.outcome === "policy_incompatible") {
             if (completionProof.reason === "runtime_policy_incompatible") {
-                const indexing = await this.scheduleAutomaticReindex(
+                const indexing = allowAutomaticReindex && await this.scheduleAutomaticReindex(
                     effectiveRoot,
                     "runtime_policy_incompatible",
                 );
@@ -534,7 +536,7 @@ export class TrackedRootReadiness {
         }
         if (completionProof.outcome === "stale_local") {
             if (completionProof.reason === "requires_reindex") {
-                const indexing = await this.scheduleAutomaticReindex(effectiveRoot, "requires_reindex");
+                const indexing = allowAutomaticReindex && await this.scheduleAutomaticReindex(effectiveRoot, "requires_reindex");
                 if (indexing) return indexing;
                 return {
                     state: "requires_reindex",
@@ -566,7 +568,7 @@ export class TrackedRootReadiness {
             && (completionProof.navigationStatus === "missing"
                 || completionProof.navigationStatus === "incompatible")
         ) {
-            const indexing = await this.scheduleAutomaticReindex(
+            const indexing = allowAutomaticReindex && await this.scheduleAutomaticReindex(
                 effectiveRoot,
                 "navigation_reindex_required",
             );
@@ -584,7 +586,7 @@ export class TrackedRootReadiness {
             return { state: "stale_local", codebasePath: effectiveRoot, reason: "probe_failed" };
         }
         if (collectionState.state === "missing") {
-            const indexing = await this.scheduleAutomaticReindex(
+            const indexing = allowAutomaticReindex && await this.scheduleAutomaticReindex(
                 effectiveRoot,
                 "missing_collection",
             );

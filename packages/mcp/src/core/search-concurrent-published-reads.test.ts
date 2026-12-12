@@ -425,6 +425,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
         let registry: SymbolRegistry | undefined;
         let publishedHashes: Map<string, string> | undefined;
         let changedFiles = new Set<string>();
+        let comparison: "exact_source_comparison" | "full_source_comparison" | undefined;
         const lifecycle: string[] = [];
         const sourceFile = 'src/billing0.ts';
         const sourceText = 'export function calculateBilling() {\n    return "Literal receipt marker";\n}\n// required elsewhere\n';
@@ -486,7 +487,8 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                     mode: 'read_only',
                     checkedAt: new Date().toISOString(),
                     thresholdMs: 0,
-                    sourceFreshness: { state: 'verified', reason: 'watcher_continuity' },
+                    sourceFreshness: comparison ? { state: 'changed', reason: comparison }
+                        : { state: 'verified', reason: 'watcher_continuity' },
                 }),
                 prepareTrackedRootReadWithObservation: async (): Promise<any> => {
                     const isN = currentGeneration === 'N';
@@ -743,9 +745,32 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             changedFiles = new Set();
         });
 
+        await t.test('literal inspection distinguishes scanned edits from unknown changes and preserves warnings', async () => {
+            const query = '"Literal receipt marker"';
+            const warm = await search(query);
+            try {
+                changedFiles = new Set([sourceFile]);
+                comparison = 'exact_source_comparison';
+                const cold = await search(query);
+                assert.ok(cold.envelope.warnings.some((warning: { code: string }) => warning.code === 'SOURCE_CHANGES_PENDING'));
+                assert.deepEqual(cold.envelope.hints.literalCoverage, warm.envelope.hints.literalCoverage);
+                changedFiles.add('src/unindexed.ts');
+                assert.equal((await search(query)).envelope.hints.literalCoverage.inspectionStatus, 'partial');
+                comparison = 'full_source_comparison';
+                changedFiles.clear();
+                assert.equal((await search(query)).envelope.hints.literalCoverage.inspectionStatus, 'partial');
+            } finally {
+                changedFiles.clear();
+                comparison = undefined;
+            }
+        });
+
         await t.test('a complete diagnostic miss falls through while a quoted miss stays literal', async () => {
             const query = 'Authentication token is invalid';
             const callsBefore = servedCollections.length;
+            const miss = await coordinator!.attempt({ path: tempRoot, query, ...literalFlags }, 0, undefined, workspacePolicy, true);
+            assert.equal(miss, undefined);
+            assert.equal(servedCollections.length, callsBefore);
             const diagnostic = await search(query, literalFlags);
             assert.notEqual(diagnostic.route, 'literal');
             assert.ok(servedCollections.length > callsBefore);

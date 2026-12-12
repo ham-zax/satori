@@ -640,8 +640,8 @@ export class ToolHandlers {
                         ? (codebasePath: string) => implementation.call(syncManager, codebasePath)
                         : undefined;
                 },
-                prepareTrackedRootReadWithObservation: (absolutePath, onPhase, accessMode) => (
-                    this.prepareTrackedRootReadWithObservation(absolutePath, onPhase, accessMode)
+                prepareTrackedRootReadWithObservation: (absolutePath, onPhase, accessMode, options) => (
+                    this.prepareTrackedRootReadWithObservation(absolutePath, onPhase, accessMode, options)
                 ),
                 loadRegistryValidatedRelationshipNavigation: (input) => (
                     this.loadRegistryValidatedRelationshipNavigation(input)
@@ -990,7 +990,7 @@ export class ToolHandlers {
         absolutePath: string,
         onPhase: (phase: ReadinessPhase, durationMs: number) => void,
         accessMode: 'semantic' | 'navigation' = 'semantic',
-        options?: { allowAutomaticCreate?: boolean },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean },
     ): Promise<TrackedRootReadinessState> {
         const state = await this.trackedRootReadiness.prepareTrackedRootForRead(
             absolutePath,
@@ -2077,6 +2077,10 @@ export class ToolHandlers {
 
     public async startAutomaticReindex(codebasePath: string) {
         return this.manageIndexingHandlers.startAutomaticReindex(codebasePath);
+    }
+
+    public async handleSearchCodePreflight(args: ToolArgs, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy) {
+        return this.searchRequestCoordinator.attempt(args, 0, signal, workspacePolicy, true);
     }
 
     public async handleSearchCode(args: ToolArgs, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy): Promise<SearchToolTextResponse> {

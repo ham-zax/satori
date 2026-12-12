@@ -8,6 +8,9 @@ import {
     absoluteFilesystemPathSchema,
     formatZodError,
 } from "./types.js";
+import { resolveSearchFlags } from "../core/search-flags.js";
+import { resolveLiteralRequest } from "../core/search-literal-occurrences.js";
+import { canResolveRegistryQuery } from "../core/search/exact-registry.js";
 import { emitSearchTelemetry } from "../telemetry/search.js";
 import { boundSerializedRawSearchResponse } from "../core/search-response-envelopes.js";
 import {
@@ -402,9 +405,26 @@ export const searchCodebaseTool: McpTool = {
         const providerOperation = queryPlan.retrievalMode === "lexical"
             ? "vector_only"
             : "embedding_vector";
+        let preflightResponse: ToolResponse | undefined;
         let executionContext: ToolContext | MissingProviderConfigIssue;
         try {
-            executionContext = ctx.providerRuntime
+            if (providerOperation === "embedding_vector"
+                && ctx.providerRuntime?.hasReadyToolContext?.("embedding_vector") === false) {
+                const literal = resolveSearchFlags(input.flags).literal_occurrences
+                    && resolveLiteralRequest(input.query, parsedOperators.prefixBlockChars);
+                // A path filter may be exact. The registry validates it during preflight.
+                const exact = input.resultMode === "grouped" && input.groupBy === "symbol"
+                    && canResolveRegistryQuery(queryPlan, parsedOperators.path.length > 0);
+                if (literal || exact) {
+                    const cheap = await ctx.providerRuntime.requireToolContext("vector_only", { signal: ctx.requestSignal });
+                    if (!isMissingProviderConfigIssue(cheap)) {
+                        preflightResponse = await cheap.toolHandlers.handleSearchCodePreflight(
+                            { ...input, limit }, ctx.requestSignal, workspacePolicy,
+                        );
+                    }
+                }
+            }
+            executionContext = preflightResponse ? ctx : ctx.providerRuntime
                 ? await ctx.providerRuntime.requireToolContext(providerOperation, { signal: ctx.requestSignal })
                 : ctx;
         } catch (error) {
@@ -464,7 +484,7 @@ export const searchCodebaseTool: McpTool = {
 
         let response: ToolResponse;
         try {
-            response = await executionContext.toolHandlers.handleSearchCode({
+            response = preflightResponse ?? await executionContext.toolHandlers.handleSearchCode({
                 ...input,
                 limit
             }, ctx.requestSignal, workspacePolicy);

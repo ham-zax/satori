@@ -166,6 +166,10 @@ class SessionProviderRuntime {
         }
     }
 
+    hasReadyToolContext(operation: "embedding_vector"): boolean {
+        return this.providerRuntime.hasReadyToolContext(operation);
+    }
+
     async requireToolContext(
         operation: ProviderBackedOperation,
         request: { signal?: AbortSignal; exactCapability?: true } = {},

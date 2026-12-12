@@ -46,7 +46,7 @@ import type {
 } from "./relationship-backed-call-graph.js";
 import {
     findExactRegistryMatch,
-    shouldAttemptExactRegistryLookup,
+    canResolveRegistryQuery,
     type ExactRegistryLookupDebug,
     type ExactRegistryLookupReason,
 } from "./search/exact-registry.js";
@@ -176,20 +176,9 @@ function isExactRegistryEligible(input: SearchExactFastPathInput, host: SearchEx
         return Boolean(normalized && host.searchQuerySupport.isExactSearchPathFilter(normalized));
     });
 
-    const deterministicStructuralTarget = (
-        input.queryPlan.route.kind === "ownership"
-        || input.queryPlan.route.kind === "references"
-    ) && input.queryPlan.exactIdentifierTarget !== undefined;
-
     return input.resultMode === "grouped"
         && input.groupBy === "symbol"
-        && (deterministicStructuralTarget || shouldAttemptExactRegistryLookup({
-            semanticQuery: input.semanticQuery,
-            intent: input.queryPlan.intent,
-            lexicalTerms: input.queryPlan.lexicalTerms.map((term) => term.value),
-            quotedLiteralPhrases: input.queryPlan.quotedLiteralPhrases,
-            hasExactPathFilter,
-        }));
+        && canResolveRegistryQuery(input.queryPlan, hasExactPathFilter);
 }
 
 const DEMOTED_DECLARATION_CATEGORIES = new Set([

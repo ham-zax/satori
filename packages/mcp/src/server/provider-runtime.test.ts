@@ -994,3 +994,40 @@ test("ProviderRuntime.shutdown waits for an in-flight bootstrap and cleans up ac
     assert.equal(events.includes("backend"), true, "in-flight vector backend must be closed");
     assert.equal(events.includes("embedding"), true, "in-flight embedding provider must be closed");
 });
+test("vector-only reads finish while an embedding bootstrap is unresolved", { timeout: 5000 }, async () => {
+    const runtime = createRuntime(baseConfig({ voyageKey: "pa-test", milvusEndpoint: "localhost:19530" }));
+    const gate = deferred();
+    const started = deferred();
+    const embeddingContext = {} as ToolContext;
+    const vectorContext = {} as ToolContext;
+    const calls: boolean[] = [];
+    const internals = runtime as unknown as { createRuntime(requireEmbedding: boolean): Promise<ToolContext> };
+    internals.createRuntime = async (requireEmbedding) => {
+        calls.push(requireEmbedding);
+        if (!requireEmbedding) return vectorContext;
+        started.resolve();
+        await gate.promise;
+        return embeddingContext;
+    };
+    const pending = runtime.requireToolContext("embedding_vector");
+    try {
+        await started.promise;
+        assert.equal(runtime.hasReadyToolContext("embedding_vector"), false);
+        const [a, b] = await Promise.all([
+            runtime.requireToolContext("vector_only"),
+            runtime.requireToolContext("vector_only"),
+        ]);
+        assert.equal(a, vectorContext);
+        assert.equal(b, vectorContext);
+        assert.deepEqual(calls, [true, false]);
+        gate.resolve();
+        assert.equal(await pending, embeddingContext);
+        assert.equal(runtime.hasReadyToolContext("embedding_vector"), true);
+        assert.equal(await runtime.requireToolContext("vector_only"), embeddingContext);
+    } finally {
+        gate.resolve();
+        await pending;
+        await runtime.shutdown();
+    }
+    assert.equal(runtime.hasReadyToolContext("embedding_vector"), false);
+});

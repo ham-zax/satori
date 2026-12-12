@@ -201,3 +201,25 @@ test('prepareTrackedRootForRead attaches searchableRead during reindex only when
         assert.equal(initialCreate.searchableRead, undefined);
     }
 });
+test('read-only and automatic-reindex readiness flights keep distinct mutation authority', async () => {
+    let reindexes = 0;
+    const host = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' } }],
+        validateCompletionProof: async () => ({ outcome: 'policy_incompatible', reason: 'runtime_policy_incompatible' }),
+        requestAutomaticReindex: async () => { reindexes += 1; return { outcome: 'started' }; },
+        getIndexingOperation: () => ({ action: 'reindex', phase: 'vector', generation: 1 }),
+        hasSearchableGeneration: () => false,
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+    const [cheap, normal] = await Promise.all([
+        readiness.prepareTrackedRootForRead('/repo', 'semantic', undefined, {
+            allowAutomaticCreate: false,
+            allowAutomaticReindex: false,
+        }),
+        readiness.prepareTrackedRootForRead('/repo', 'semantic'),
+    ]);
+    assert.equal(cheap.state, 'requires_reindex');
+    assert.equal(normal.state, 'indexing');
+    assert.equal(reindexes, 1);
+});

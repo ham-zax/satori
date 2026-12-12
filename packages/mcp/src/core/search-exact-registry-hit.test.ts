@@ -108,6 +108,7 @@ test("exact registry retains the complete frozen order behind a compact first pa
     if (completeIndexed.kind !== "ok") return;
     assert.equal(completeIndexed.envelope.resultMode, "grouped");
     assert.equal(completeIndexed.envelope.continuation, undefined);
+    assert.deepEqual(completeIndexed.envelope.pagination, { totalGroupCount: 1, returnedGroupCount: 1, continuation: "complete" });
     assert.equal(completeIndexed.resultSet?.orderedResults.length, 1);
 });
 

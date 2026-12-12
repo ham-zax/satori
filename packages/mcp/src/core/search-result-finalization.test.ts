@@ -319,6 +319,7 @@ test("grouped finalization unifies actionIntent with resolved answerFocus for ho
     assert.equal(openExec.symbolId, "sym_fn");
     assert.equal(openExec.context?.preset, "implementation");
     const pageAction0 = howDoes.finalized.resultSet?.recommendedActions[0];
+    assert.equal(pageAction0?.resultIndex, 0);
     assert.ok(pageAction0 && "open_symbol" in pageAction0.args);
     assert.equal(exactSymbolOpenRequestSchema.parse(pageAction0.args.open_symbol).context?.preset, "implementation");
 

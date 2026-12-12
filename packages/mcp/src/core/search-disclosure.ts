@@ -4,7 +4,8 @@ import type {
     SearchGroupedResultCounts,
     SearchGroupedResponseEnvelope,
 } from "./search-types.js";
-import { SEARCH_MAX_FROZEN_RESULTS } from "./search-constants.js";
+import { buildSearchContinuation } from "./search-continuation-cursor.js";
+import { SEARCH_MAX_FROZEN_RESULTS, SEARCH_RESULT_SET_DIGEST_PLACEHOLDER, SEARCH_RESULT_SET_HANDLE_PLACEHOLDER } from "./search-constants.js";
 
 export const SEARCH_DISCLOSURE_POLICY_VERSION = "search_disclosure_v1" as const;
 
@@ -43,6 +44,32 @@ export function resolveSearchGroupedResultCounts(input: {
         availableGroupCount: input.availableGroupCount,
         returnedGroupCount: input.returnedGroupCount,
         remainingGroupCount: effectiveFrozenTotal - input.returnedGroupCount,
+    };
+}
+
+// Size the same pagination evidence that will be delivered. On the first
+// page the cache handle and digest are not assigned until after projection.
+export function paginateSearchEnvelope(
+    envelope: SearchGroupedResponseEnvelope,
+    counts: SearchGroupedResultCounts,
+    handle?: string,
+): SearchGroupedResponseEnvelope {
+    const { effectiveFrozenTotal, returnedGroupCount, remainingGroupCount } = counts;
+    return {
+        ...envelope,
+        pagination: {
+            totalGroupCount: effectiveFrozenTotal,
+            returnedGroupCount,
+            continuation: remainingGroupCount > 0 ? "attached" : "complete",
+        },
+        ...(remainingGroupCount > 0 ? {
+            rankedSetDigest: envelope.rankedSetDigest ?? SEARCH_RESULT_SET_DIGEST_PLACEHOLDER,
+            continuation: buildSearchContinuation(
+                handle ?? SEARCH_RESULT_SET_HANDLE_PLACEHOLDER,
+                effectiveFrozenTotal - remainingGroupCount,
+                remainingGroupCount,
+            ),
+        } : {}),
     };
 }
 

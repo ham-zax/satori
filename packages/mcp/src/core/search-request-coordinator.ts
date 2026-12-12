@@ -134,6 +134,7 @@ import {
 } from "./search-result-set-cache.js";
 import {
     SEARCH_DISCLOSURE_POLICY_VERSION,
+    paginateSearchEnvelope,
     projectGroupedDisclosure,
 } from "./search-disclosure.js";
 import {
@@ -1489,6 +1490,7 @@ export class SearchRequestCoordinator {
                     delete baseEnvelopeDraft.results;
                     delete baseEnvelopeDraft.disclosure;
                     delete baseEnvelopeDraft.continuation;
+                    delete baseEnvelopeDraft.pagination;
                     delete baseEnvelopeDraft.recommendedNextAction;
                     delete baseEnvelopeDraft.rankedSetDigest;
                     delete baseEnvelopeDraft.resultIndex;
@@ -1600,11 +1602,7 @@ export class SearchRequestCoordinator {
                     });
                     if (indexed.status === "attached") return indexed.envelope;
                     const warnedEnvelope: SearchGroupedResponseEnvelope = {
-                        ...successfulEnvelope,
-                        rankedSetDigest: rankedSetBinding.rankedSetDigest,
-                        ...(boundEnvelope.continuation
-                            ? { continuation: boundEnvelope.continuation }
-                            : {}),
+                        ...boundEnvelope,
                         warnings: buildSearchWarningDetails([
                             ...(boundEnvelope.warnings?.map((warning) => warning.code) ?? []),
                             WARNING_CODES.SEARCH_RESULT_INDEX_NOT_ADMISSIBLE,
@@ -2661,14 +2659,10 @@ export class SearchRequestCoordinator {
                     ...(disclosure ? { disclosure } : {}),
                     results: [...results],
                 };
-                return (resultCounts?.remainingGroupCount ?? (remainingResults.length - results.length)) > 0
-                    ? {
-                        ...envelope,
-                        continuation: buildSearchContinuation(
-                            handle, lookup.nextOffset + results.length,
-                            resultCounts?.remainingGroupCount ?? (remainingResults.length - results.length),
-                        ),
-                    }
+                if (resultCounts) return paginateSearchEnvelope(envelope, resultCounts, handle);
+                const remaining = remainingResults.length - results.length;
+                return remaining > 0
+                    ? { ...envelope, continuation: buildSearchContinuation(handle, lookup.nextOffset + results.length, remaining) }
                     : envelope;
             },
         });

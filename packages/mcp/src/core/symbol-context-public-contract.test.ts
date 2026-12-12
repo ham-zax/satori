@@ -286,6 +286,36 @@ test("source continuation resolution preserves its validated range", () => {
     assert.deepEqual(resolved.effectiveRequest.continuation, { kind: "source_range" });
 });
 
+test("replay metadata is validated for each continuation kind and excluded from the composer request", () => {
+    const source = { kind: "source_range", fingerprint: "source", startLine: 1, endLine: 2 };
+    const callers = { kind: "caller_page", fingerprint: "callers", cursor: "cursor", pageSize: 2 };
+    const callees = { ...callers, kind: "callee_page" };
+    const open = { contractVersion: 2, symbolId: "sym_target" };
+    for (const [requestFields, metadata] of [
+        [source, { domains: ["symbol", "source"] }],
+        [callers, { domains: ["symbol", "relationships"], terminal: false }],
+        [callees, { domains: ["symbol", "relationships"], terminal: false }],
+    ] as const) {
+        const continuation = { ...requestFields, ...metadata };
+        const request = exactSymbolOpenRequestSchema.parse({ ...open, continuation });
+        const resolved = resolveSymbolContextOperation({ mode: "plain", request });
+        assert.equal(resolved.kind, "continuation");
+        if (resolved.kind === "continuation") assert.deepEqual(resolved.continuation, requestFields);
+        assert.equal(openSymbolRequestSchema.safeParse({
+            ...open, continuation: { ...continuation, unrelated: true },
+        }).success, false);
+    }
+
+    for (const invalid of [
+        { ...source, domains: ["symbol", "relationships"] },
+        { ...source, terminal: false },
+        { ...callers, domains: ["symbol", "source"] },
+        { ...callers, terminal: true },
+    ]) {
+        assert.equal(openSymbolRequestSchema.safeParse({ ...open, continuation: invalid }).success, false);
+    }
+});
+
 test("public envelope reserves its prefix inside the caller-clamped total response budget", () => {
     const request = exactSymbolOpenRequestSchema.parse({
         contractVersion: 2,

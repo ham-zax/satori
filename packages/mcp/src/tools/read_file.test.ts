@@ -179,7 +179,7 @@ function createExactReadHarness(t: test.TestContext, fileContent: string) {
         },
     } as unknown as ToolContext;
 
-    return { root, absFile, ctx };
+    return { root, absFile, ctx, snapshot };
 }
 
 test("read_file propagates a disconnect during exact symbol composition", async (t) => {
@@ -303,6 +303,93 @@ test("compact ordinary reads keep continuation requests inside the JSON envelope
         assert.equal(tail.source, lines.slice(3).join("\n"));
         assert.equal(tail.continuation, undefined);
     }
+});
+
+test("JSON symbol-context handles replay unchanged for source, callers, and callees", async (t) => {
+    const lines = Array.from({ length: 472 }, (_, index) => `const row_${index + 1} = ${index + 1};`);
+    const { root, absFile, ctx, snapshot } = createExactReadHarness(t, lines.join("\n"));
+    assert.equal(snapshot.relationships.status, "available");
+    for (const direction of ["callers", "callees"] as const) {
+        const relation = snapshot.relationships[direction];
+        const original = relation.edges[0]!;
+        snapshot.relationships[direction] = {
+            ...relation,
+            availableCount: 2,
+            edges: [original, { ...original, site: { ...original.site!, startLine: original.site!.startLine + 1 } }],
+        };
+    }
+
+    const args = { path: absFile, codebaseRoot: root };
+    const open = { contractVersion: 2, symbolId: "sym_handle_batch" };
+    const initial = await readFileTool.execute({
+        ...args,
+        open_symbol: {
+            ...open,
+            context: { preset: "implementation", budgets: { sourceLines: 12, edgesPerDirection: 1 } },
+        },
+    }, ctx);
+    assert.notEqual(initial.isError, true, initial.content[0].text);
+    const { continuations } = JSON.parse(initial.content[0].text);
+    for (const kind of ["source_range", "caller_page", "callee_page"] as const) {
+        const handle = continuations.find((candidate: { kind: string }) => candidate.kind === kind);
+        assert.ok(handle, `Expected a ${kind} continuation`);
+        const request = { ...args, open_symbol: { ...open, continuation: handle } };
+        const replay = await readFileTool.execute(request, ctx);
+        assert.notEqual(replay.isError, true, replay.content[0].text);
+        const page = JSON.parse(replay.content[0].text);
+        assert.deepEqual(page.effectiveRequest.continuation, { kind });
+        if (kind === "source_range") {
+            assert.ok(page.source.returnedLines > 0 && page.source.returnedLines <= 200);
+            assert.ok(page.source.omittedRanges.length > 0);
+            assert.ok(page.continuations.every((next: { startLine: number; endLine: number }) =>
+                next.startLine >= handle.startLine && next.endLine <= handle.endLine));
+            const stale = await readFileTool.execute({
+                ...args, open_symbol: { ...open, continuation: { ...handle, fingerprint: "stale" } },
+            }, ctx);
+            assert.equal(stale.isError, true);
+            assert.equal(JSON.parse(stale.content[0].text).code, "STALE_CONTINUATION");
+        } else {
+            const direction = kind === "caller_page" ? "callers" : "callees";
+            assert.equal(page.relationships[direction].returnedCount, 1);
+            assert.equal(page.continuations.length, 0);
+        }
+    }
+});
+
+test("completing a 12-line source continuation does not complete its 472-line symbol", async (t) => {
+    const lines = Array.from({ length: 472 }, (_, index) => `const row_${index + 1} = ${index + 1};`);
+    const { root, absFile, ctx } = createExactReadHarness(t, lines.join("\n"));
+    const args = { path: absFile, codebaseRoot: root };
+    const open = { contractVersion: 2, symbolId: "sym_handle_batch" };
+    const initial = await readFileTool.execute({ ...args, open_symbol: open }, ctx);
+    assert.notEqual(initial.isError, true, initial.content[0].text);
+    const { continuations } = JSON.parse(initial.content[0].text);
+    const handle = continuations.find((candidate: { kind: string }) => candidate.kind === "source_range");
+    assert.ok(handle);
+
+    const continuation = { kind: "source_range", fingerprint: handle.fingerprint, startLine: 461, endLine: 472 };
+    const request = { ...args, open_symbol: { ...open, continuation } };
+    const replay = await readFileTool.execute(request, ctx);
+    assert.notEqual(replay.isError, true, replay.content[0].text);
+    const page = JSON.parse(replay.content[0].text);
+    assert.deepEqual(page.symbol.span, { startLine: 1, endLine: 472 });
+    assert.equal(page.source.completeSymbolReturned, false);
+    assert.equal(page.source.truncated, false);
+    assert.equal(page.source.totalLines, 12);
+    assert.equal(page.source.returnedLines, 12);
+    const expectedSource = lines.slice(-12).join("\n");
+    assert.equal(page.source.totalBytes, Buffer.byteLength(expectedSource));
+    assert.equal(page.source.returnedBytes, page.source.totalBytes);
+    assert.deepEqual(page.source.excerpts.map((excerpt: { content: string }) => excerpt.content), [expectedSource]);
+    assert.notEqual(page.source.excerpts[0].reason, "complete_symbol");
+    assert.deepEqual(page.source.omittedRanges, []);
+    assert.deepEqual(page.continuations, []);
+
+    const text = await readFileTool.execute({ ...request, format: "text" }, ctx);
+    assert.match(text.content[0].text, /^# src\/service\.ts:1-472 /);
+    assert.match(text.content[0].text, /^461\| const row_461 = 461;$/m);
+    assert.match(text.content[0].text, /^472\| const row_472 = 472;$/m);
+    assert.doesNotMatch(text.content[0].text, /omitted lines|Continuations:/);
 });
 
 test("ordinary annotated text stays in annotated mode on continuation", async (t) => {

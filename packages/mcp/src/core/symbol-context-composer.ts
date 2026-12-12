@@ -931,17 +931,32 @@ async function composeSource(input: {
             : resolvedSymbol.span;
         let evidenceSpans: readonly SourceLineSpan[] | undefined;
         let selectionCapabilities: SourceSelectionCapabilities = prepared.evidence.selectionCapabilities;
-        const selectWithBudget = (maxSerializedSourceBytes: number) => selectBoundedSource({
-            sourceBytes: prepared.evidence.sourceBytes,
-            symbolSpan: selectionSpan,
-            budgets: {
-                ...input.request.budgets.source,
-                maxSerializedSourceBytes,
-            },
-            capabilities: selectionCapabilities,
-            ...(evidenceSpans ? { evidenceSpans } : {}),
-            ...(input.request.query ? { query: input.request.query } : {}),
-        });
+        const selectWithBudget = (maxSerializedSourceBytes: number) => {
+            const selection = selectBoundedSource({
+                sourceBytes: prepared.evidence.sourceBytes,
+                symbolSpan: selectionSpan,
+                budgets: {
+                    ...input.request.budgets.source,
+                    maxSerializedSourceBytes,
+                },
+                capabilities: selectionCapabilities,
+                ...(evidenceSpans ? { evidenceSpans } : {}),
+                ...(input.request.query ? { query: input.request.query } : {}),
+            });
+            // The selector measures the requested span. Only the composer
+            // knows whether that span covers the entire resolved symbol.
+            if (selection.status === "selected" && selection.source.completeSymbolReturned
+                && (selectionSpan.startLine !== resolvedSymbol.span.startLine
+                    || selectionSpan.endLine !== resolvedSymbol.span.endLine)) {
+                selection.source.completeSymbolReturned = false;
+                for (const excerpt of selection.source.excerpts) {
+                    excerpt.reason = "evidence_span";
+                    excerpt.selectionBases = ["source_range"];
+                }
+                selection.serializedSourceBytes = serializedBytes(selection.source);
+            }
+            return selection;
+        };
         const continuationBytesForSource = (source: SelectedSourceProjection): number => {
             return serializedBytes(sourceContinuations(source, continuationFingerprint)) - serializedBytes([]);
         };

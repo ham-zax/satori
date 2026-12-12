@@ -221,7 +221,10 @@ test('read_file advertises shallow typed symbol requests', () => {
     assert.equal(context.budgets.type, 'object');
     const continuation = fields.continuation.properties as Record<string, SchemaProperty>;
     assert.deepEqual(continuation.kind.enum, ['source_range', 'caller_page', 'callee_page']);
-    assert.deepEqual(Object.values(continuation).map((field) => field.type),
+    const { domains, terminal, ...requestFields } = continuation;
+    assert.equal(domains.type, "array");
+    assert.equal(terminal.type, "boolean");
+    assert.deepEqual(Object.values(requestFields).map((field) => field.type),
         ['string', 'string', 'integer', 'integer', 'string', 'integer']);
     assert.equal(fields.continuation.anyOf, undefined);
 });

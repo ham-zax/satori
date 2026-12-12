@@ -581,7 +581,7 @@ export async function runSearchExecution(
     const canSupplementLivePathEvidence = !publicationOnlyStaleRead
         && input.parsedOperators.path.length > 0;
 
-    let boostedCandidates = 0;
+    const boostedCandidates = 0;
     let attemptsUsed = 0;
     const searchWarningsSet = new Set<string>();
     const semanticPassFailures: SemanticPassFailureDiagnostic[] = [];
@@ -1364,10 +1364,6 @@ export async function runSearchExecution(
     if ([...suppressedDirtyPaths].some((relativePath) => !representedDirtyPaths.has(relativePath))) {
         searchWarnings.push(WARNING_CODES.SEARCH_DIRTY_FILE_EVIDENCE_UNAVAILABLE);
     }
-    if (changedFilesBoostSkippedForLargeChangeSet) {
-        searchWarnings.push(WARNING_CODES.SEARCH_CHANGED_FILES_BOOST_SKIPPED);
-    }
-    freshnessSummary.changedFilesBoostApplied = boostedCandidates > 0;
 
     input.signal?.throwIfAborted();
     const rerankPhase = await rerankSearchCandidates(

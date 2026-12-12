@@ -33,6 +33,7 @@ const boundedCursorSchema = z.string().trim().min(1).max(1_024);
 
 const sourceContinuationSchema = z.object({
     kind: z.literal("source_range"),
+    domains: z.tuple([z.literal("symbol"), z.literal("source")]).optional(),
     fingerprint: boundedFingerprintSchema,
     startLine: z.number().int().positive(),
     endLine: z.number().int().positive(),
@@ -48,6 +49,8 @@ const sourceContinuationSchema = z.object({
 
 const relationshipContinuationSchema = z.object({
     kind: z.enum(["caller_page", "callee_page"]),
+    domains: z.tuple([z.literal("symbol"), z.literal("relationships")]).optional(),
+    terminal: z.literal(false).optional(),
     fingerprint: boundedFingerprintSchema,
     cursor: boundedCursorSchema,
     pageSize: z.number().int().positive().optional(),
@@ -153,6 +156,8 @@ export const openSymbolAdvertisedSchema = z.strictObject({
         fingerprint: boundedFingerprintSchema,
         startLine: sourceContinuationSchema.shape.startLine.optional(),
         endLine: sourceContinuationSchema.shape.endLine.optional(),
+        domains: z.array(z.enum(["symbol", "source", "relationships"])).length(2).optional(),
+        terminal: relationshipContinuationSchema.shape.terminal,
         cursor: boundedCursorSchema.optional(),
         pageSize: relationshipContinuationSchema.shape.pageSize,
     }).optional(),
@@ -514,10 +519,13 @@ export function resolveSymbolContextOperation(input: {
     }
     let continuation: SymbolContextContinuationRequest;
     if ("startLine" in requested) {
-        continuation = requested;
+        const { kind, fingerprint, startLine, endLine } = requested;
+        continuation = { kind, fingerprint, startLine, endLine };
     } else if ("cursor" in requested) {
         continuation = {
-            ...requested,
+            kind: requested.kind,
+            fingerprint: requested.fingerprint,
+            cursor: requested.cursor,
             pageSize: clamp(
                 requested.pageSize,
                 SYMBOL_CONTEXT_LIMITS.defaultEdgesPerDirection,

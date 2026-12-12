@@ -191,6 +191,7 @@ export type BuildExactRegistryHitEnvelopeInput = {
     absolutePath: string;
     query: string;
     actionIntent?: SearchActionIntent;
+    structuralAnalysis?: SearchGroupedResponseEnvelope["structuralAnalysis"];
     scope: SearchResponseEnvelope["scope"];
     groupBy: SearchResponseEnvelope["groupBy"];
     limit: number;
@@ -313,6 +314,8 @@ export function buildExactRegistryHitEnvelope(
         );
         const envelope = buildGroupedSearchEnvelope({
             actionIntent: input.actionIntent,
+            frozenResults: eligibleResults,
+            structuralAnalysis: input.structuralAnalysis,
             codebaseRoot: input.codebaseRoot,
             absolutePath: input.absolutePath,
             query: input.query,

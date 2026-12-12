@@ -209,3 +209,17 @@ test("the body window skips multiline signatures with inline object types", () =
     assert.equal(excerpt?.returnedSpan.startLine, header.length + 1);
     assert.ok(excerpt?.content.startsWith("    compute();\n"));
 });
+
+test("unfocused implementation reads advance past a verified container prefix", () => {
+    const symbol = record(source, { startLine: 1, endLine: 500 });
+    const top = { ...result(symbol), symbolKind: "class" };
+    const envelope = {
+        status: "ok", resultMode: "grouped", path: "/repo", results: [top],
+        recommendedNextAction: { tool: "read_file", resultIndex: 0,
+            args: { path: "/repo/owner.ts", open_symbol: { symbolId: symbol.symbolInstanceId, context: { preset: "implementation" } } }, reason: "Read" },
+    } as unknown as SearchGroupedResponseEnvelope;
+    const sourceExcerpt = selectVerifiedSymbolExcerpt({ symbol, sourceContent: "line\n".repeat(499) + "end", terms: [] })!;
+    const next = attachSearchEvidence({ envelope, sourceExcerpt, referenceSeeking: false, maxResponseBytes: 48000 });
+    assert.equal(next.recommendedNextAction?.args.start_line, sourceExcerpt.returnedSpan.endLine + 1);
+    assert.equal(next.recommendedNextAction?.args.open_symbol, undefined);
+});

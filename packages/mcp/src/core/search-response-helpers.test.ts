@@ -150,6 +150,23 @@ test("non-oversized concrete result recommends role-neutral exact symbol context
     assert.equal(action.reason, "Open bounded symbol context for the highest-ranked concrete result.");
 });
 
+test("a bare container name opens implementation context without focusing on its declaration", () => {
+    const result = baseGroup({
+        displayLabel: "class JsonNavigationStore",
+        target: { file: "src/store.ts", span: { startLine: 568, endLine: 1417 }, symbolId: "store" },
+        evidenceSpan: undefined,
+    });
+    const intent = { semanticQuery: "JsonNavigationStore", referenceSeeking: false, implementationSeeking: false };
+    const context = (overrides: Partial<typeof intent> & { declarationSeeking?: boolean } = {}) => {
+        const action = buildSearchGroupRecommendedAction("/repo", result, 0, { ...intent, ...overrides });
+        return exactSymbolOpenRequestSchema.parse(action?.args.open_symbol).context;
+    };
+    assert.deepEqual(context(), { preset: "implementation" });
+    assert.deepEqual(context({ declarationSeeking: true }), { preset: "definition" });
+    assert.deepEqual(context({ semanticQuery: "JsonNavigationStore declaration" }), { preset: "definition" });
+    assert.equal(context({ referenceSeeking: true })?.preset, "call_context");
+});
+
 test("a matched evidence target keeps its bounded first read and exact symbol identity", () => {
     const result = baseGroup({
         target: {
@@ -339,6 +356,10 @@ test("top recommendation targets an unambiguous same-file function when #1 is a 
     assert.equal(openSingle.context?.preset, "implementation");
 
     // Two competing executables in the same file are ambiguous -> preserve #1.
+    const frozen = [fileHit, fnHit, secondFnHit];
+    for (const size of [1, 2, 3]) {
+        assert.equal(buildTopRecommendedSearchAction("/repo", frozen.slice(0, size), implIntent, undefined, frozen)?.resultIndex, 0);
+    }
     const ambiguousAction = buildTopRecommendedSearchAction("/repo", [fileHit, fnHit, secondFnHit], implIntent);
     assert.equal(ambiguousAction?.resultIndex, 0);
     assert.deepEqual(ambiguousAction?.args, {
@@ -596,4 +617,38 @@ test("recommendedNextAction helpers omit format by default and emit format='text
             process.env.SATORI_RECOMMEND_TEXT_READS = previousEnv;
         }
     }
+});
+
+test("a clipped closing fragment cannot stand in for a source preview", () => {
+    assert.equal(buildSearchGroupPreview("function compute()", "ath);\n    return computeValue();", 768), "return computeValue();");
+    assert.equal(buildSearchGroupPreview("function compute()", "ath);", 768), "");
+    assert.equal(buildSearchGroupPreview("function compute()", "run();", 768), "run();");
+});
+
+test("implementation guidance follows a nested match to its verified enclosing function across disclosure sizes", () => {
+    const coarse = baseGroup({ quality: { owner: "high", semantic: "low" } });
+    const executable = (id: string, startLine: number, endLine: number) => baseGroup({
+        symbolKind: "function", displayLabel: "function " + id, __sourceBackedQueryEvidence: true,
+        target: { file: "src/queue.ts", symbolId: id, span: { startLine, endLine } },
+        __declarationSpan: { startLine, endLine }, evidenceSpan: undefined,
+    });
+    const inner = executable("retry", 31, 38);
+    const outer = executable("drainQueue", 12, 95);
+    const all = [coarse, inner, outer];
+    const intent = { implementationSeeking: true, referenceSeeking: false, semanticQuery: "how is a queue drained after retry" };
+    for (const size of [1, 2, 3]) {
+        const action = buildTopRecommendedSearchAction("/repo", all.slice(0, size), intent, undefined, all);
+        const open = exactSymbolOpenRequestSchema.parse(action?.args.open_symbol);
+        assert.equal(open.symbolId, "drainQueue");
+        assert.equal(open.context?.preset, "implementation");
+        assert.equal(action?.resultIndex, size === 3 ? 2 : undefined);
+    }
+    for (const candidate of [
+        { ...outer, __sourceBackedQueryEvidence: false },
+        { ...outer, target: { ...outer.target, file: "src/other.ts" } },
+        executable("other", 39, 100),
+    ]) {
+        assert.equal(buildTopRecommendedSearchAction("/repo", [coarse, inner, candidate], intent)?.resultIndex, 0);
+    }
+    assert.equal(buildTopRecommendedSearchAction("/repo", all, { ...intent, declarationSeeking: true })?.resultIndex, 0);
 });

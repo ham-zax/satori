@@ -10,6 +10,7 @@ import {
     type SymbolRecord,
     type SymbolRegistry,
 } from "@satori-code/core";
+import { attachSearchEvidence } from "./search-evidence-composer.js";
 import { CapabilityResolver } from "./capabilities.js";
 import type { ContextMcpConfig } from "../config.js";
 import {
@@ -447,7 +448,10 @@ test("clean unique oversized 434-line exact hit with hydrateExact=true returns b
             fileHash: sha256(fileText),
             extractorVersion: "1.0.0",
         };
-        const host = makeHost(makeRegistry([sym]));
+        const registry = makeRegistry([sym]);
+        registry.manifest.files = [{ path: relFile, hash: sym.fileHash, language: sym.language, symbolCount: 1,
+            definitionStatus: "definitions_present", structuralStatus: "complete" }];
+        const host = makeHost(registry);
 
         const outcome = await runExactRegistryFastPath(
             makeInput(root, "runExactRegistryFastPath", { hydrateExact: true }),
@@ -461,6 +465,7 @@ test("clean unique oversized 434-line exact hit with hydrateExact=true returns b
         const env = attachHydratedExactSource(outcome.finalized.envelope, outcome.hydratedExactSource, 48 * 1024);
 
         assert.ok(env.hydratedExactSource);
+        assert.equal(env.structuralAnalysis?.completeFiles, 1);
         assert.equal(env.hydratedExactSource.file, relFile);
         assert.equal(env.hydratedExactSource.symbolId, sym.symbolInstanceId);
         assert.deepEqual(env.hydratedExactSource.span, { startLine: 227, endLine: 660 });
@@ -475,6 +480,11 @@ test("clean unique oversized 434-line exact hit with hydrateExact=true returns b
         assert.equal(env.hydratedExactSource.sourceAuthority, "publication_hash_matched");
         assert.ok(Buffer.byteLength(env.hydratedExactSource.content, "utf8") <= EXACT_HYDRATION_MAX_SOURCE_BYTES);
         assert.match(env.hydratedExactSource.content, /^export async function runExactRegistryFastPath/);
+
+        const delivered = attachSearchEvidence({ envelope: env, referenceSeeking: false, maxResponseBytes: 48 * 1024 });
+        assert.equal(delivered.recommendedNextAction?.args.start_line, 427);
+        assert.equal(delivered.recommendedNextAction?.args.end_line, 626);
+        assert.equal(delivered.recommendedNextAction?.args.open_symbol, undefined);
 
         // Preserves open_symbol recommendedNextAction on oversized exact hit
         assert.equal(env.recommendedNextAction?.tool, "read_file");

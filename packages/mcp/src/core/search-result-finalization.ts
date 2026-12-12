@@ -736,6 +736,7 @@ export async function finalizeSearchResults(
             const mustConstraintHint = buildMustConstraintHint();
             const envelope = buildGroupedSearchEnvelopeHelper({
                 actionIntent,
+                frozenResults: eligibleResults,
                 ...(searchSymbolRegistry ? {
                     structuralAnalysis: summarizePublishedStructuralAnalysis(searchSymbolRegistry.manifest.files),
                 } : {}),

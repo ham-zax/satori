@@ -498,9 +498,15 @@ export function buildSearchGroupRecommendedAction(
     }
 
     if (typeof result.target.symbolId === "string" && result.target.symbolId.length > 0) {
-        const preset = intent?.referenceSeeking ? "call_context"
-            : intent?.implementationSeeking ? "implementation" : "definition";
         const query = intent?.semanticQuery.trim();
+        const kind = result.symbolKind?.toLowerCase();
+        // A bare container name only points back to its declaration as a lexical focus.
+        const namedContainer = (kind === "class" || kind === "struct")
+            && !!query && query === extractIdentifierFromSymbolLabel(result.displayLabel);
+        const preset = intent?.referenceSeeking ? "call_context"
+            : !intent?.declarationSeeking && (intent?.implementationSeeking || namedContainer)
+                ? "implementation" : "definition";
+        const focus = preset === "call_context" || (preset === "implementation" && !namedContainer);
         return {
             ...(resultIndex !== undefined ? { resultIndex } : {}),
             tool: "read_file",
@@ -514,7 +520,7 @@ export function buildSearchGroupRecommendedAction(
                     symbolId: result.target.symbolId,
                     context: {
                         preset,
-                        ...(preset !== "definition" && query && query.length <= 512 ? { query } : {}),
+                        ...(focus && query && query.length <= 512 ? { query } : {}),
                     },
                 },
             },
@@ -627,11 +633,29 @@ function resolveUnambiguousSameFileExecutableAction(
     return undefined;
 }
 
+// A nested implementation match and its enclosing operation can both be
+// independently source-backed. Use declaration spans, never preview windows,
+// to offer the surrounding control flow when the leading container is weak.
+function enclosingImplementation(results: SearchGroupResult[]): SearchGroupResult | undefined {
+    const verified = results.filter(result => result.__sourceBackedQueryEvidence
+        && result.target.symbolId && result.quality.owner === "high"
+        && result.quality.semantic !== "low" && result.quality.semantic !== "unavailable"
+        && EXECUTABLE_IMPLEMENTATION_KINDS.has(result.symbolKind?.toLowerCase() ?? "")
+        && result.__declarationSpan && isValidSearchSpan(result.__declarationSpan));
+    const child = verified[0];
+    if (!child) return undefined;
+    const owners = verified.filter(result => result.target.file === child.target.file
+        && result.__declarationSpan!.startLine < child.__declarationSpan!.startLine
+        && result.__declarationSpan!.endLine >= child.__declarationSpan!.endLine);
+    return owners.length === 1 ? owners[0] : undefined;
+}
+
 export function buildTopRecommendedSearchAction(
     codebaseRoot: string,
     results: SearchGroupResult[],
     intent?: SearchActionIntent,
     recommendedReadFormat?: RecommendedReadFormat,
+    frozenResults: SearchGroupResult[] = results,
 ): SearchRecommendedNextAction | undefined {
     const firstActionableIndex = results.findIndex(
         (result) => buildSearchGroupRecommendedAction(codebaseRoot, result, undefined, undefined, recommendedReadFormat) !== undefined,
@@ -641,13 +665,26 @@ export function buildTopRecommendedSearchAction(
     }
     const executableAction = resolveUnambiguousSameFileExecutableAction(
         codebaseRoot,
-        results,
+        frozenResults,
         firstActionableIndex,
         intent,
         recommendedReadFormat,
     );
-    if (executableAction) {
+    if (executableAction?.resultIndex !== undefined && executableAction.resultIndex < results.length) {
         return executableAction;
+    }
+    const first = results[firstActionableIndex]!;
+    if (!executableAction && intent?.implementationSeeking && !intent.referenceSeeking && !intent.declarationSeeking
+        && isCoarseContainerResult(first) && first.quality.semantic === "low") {
+        const owner = enclosingImplementation(frozenResults);
+        if (owner) {
+            const index = frozenResults.indexOf(owner);
+            const action = buildSearchGroupRecommendedAction(codebaseRoot, owner,
+                index < results.length ? index : undefined, intent, recommendedReadFormat);
+            if (action?.args.open_symbol) {
+                return { ...action, reason: "Read the enclosing implementation to see how the matched helper participates in the operation." };
+            }
+        }
     }
     return buildSearchGroupRecommendedAction(codebaseRoot, results[firstActionableIndex], firstActionableIndex, intent, recommendedReadFormat);
 }
@@ -884,7 +921,8 @@ export function buildSearchGroupPreview(symbolLabel: string, content: string, pr
 
     for (const rawLine of content.split(/\r\n?|\n/)) {
         const line = normalizeSearchPreviewLine(rawLine);
-        if (!line || isSearchPreviewNoiseLine(line)) {
+        // A chunk can begin midway through the last argument of a call.
+        if (!line || isSearchPreviewNoiseLine(line) || (!previewLines.length && /^[\w$]+\)+;?$/.test(line))) {
             continue;
         }
         if (skippingSignatureContinuation) {

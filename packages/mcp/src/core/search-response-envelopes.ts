@@ -223,10 +223,13 @@ export function projectGroupedResultV2(result: SearchGroupResult): SearchGrouped
 
 export function buildGroupedSearchEnvelope(input: SearchResponseCommonInput & {
     results: SearchGroupResult[];
+    frozenResults?: SearchGroupResult[];
     resultCounts?: SearchGroupedResponseEnvelope["resultCounts"];
     disclosure?: SearchDisclosureSummary;
 }): SearchResponseEnvelope {
-    const recommendedNextAction = buildTopRecommendedSearchAction(input.codebaseRoot, input.results, input.actionIntent);
+    const recommendedNextAction = buildTopRecommendedSearchAction(
+        input.codebaseRoot, input.results, input.actionIntent, undefined, input.frozenResults,
+    );
     const results = input.results.map(projectGroupedResultV2);
     const exposeFreshnessEvidence = input.debugMode === "freshness"
         || input.debugMode === "full";

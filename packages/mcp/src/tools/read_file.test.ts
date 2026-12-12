@@ -265,6 +265,46 @@ test("omitted format and format='json' preserve exact legacy JSON parity on open
     assert.deepEqual(exactStringVersion, exactOmitted);
 });
 
+test("direct spans use the same end-of-file semantics as ordinary explicit ranges", async (t) => {
+    const lines = Array.from({ length: 116 }, (_, index) => `const row_${index + 1} = ${index + 1};`);
+    const { root, absFile, ctx } = createExactReadHarness(t, lines.join("\n"));
+    const args = { path: absFile, codebaseRoot: root };
+
+    const ordinaryError = await readFileTool.execute({ ...args, start_line: 117, end_line: 119 }, ctx);
+    assert.equal(ordinaryError.isError, true);
+    assert.match(ordinaryError.content[0].text, /start_line 117 is past the end.*116 lines/);
+    const directError = await readFileTool.execute({ ...args, open_symbol: { startLine: 117, endLine: 119 } }, ctx);
+    assert.deepEqual(directError, ordinaryError);
+
+    const directTail = await readFileTool.execute({ ...args, open_symbol: { startLine: 115, endLine: 119 } }, ctx);
+    assert.equal(directTail.content[0].text, lines.slice(114).join("\n"));
+});
+
+test("compact ordinary reads keep continuation requests inside the JSON envelope", async (t) => {
+    const lines = Array.from({ length: 6 }, (_, index) => `const row_${index + 1} = ${index + 1};`);
+    const { root, absFile, ctx } = createExactReadHarness(t, lines.join("\n"));
+    ctx.readFileMaxLines = 3;
+    const args = { path: absFile, codebaseRoot: root };
+
+    const raw = await readFileTool.execute({ ...args, presentation: "full" }, ctx);
+    assert.equal(raw.content[0].text, lines.slice(0, 3).join("\n")
+        + `\n\n(File truncated at line 3. To read more, call read_file with path="${absFile}" and start_line=4.)`);
+
+    for (const mode of ["plain", "annotated"] as const) {
+        const readCompact = async (readArgs: unknown) => {
+            const response = await readFileTool.execute(readArgs, ctx);
+            const text = response.content[0].text;
+            return JSON.parse(mode === "annotated" ? JSON.parse(text).content : text);
+        };
+        const first = await readCompact({ ...args, mode, presentation: "compact" });
+        assert.equal(first.source, lines.slice(0, 3).join("\n"));
+        assert.deepEqual(first.continuation, { ...args, mode, presentation: "compact", start_line: 4 });
+        const tail = await readCompact(first.continuation);
+        assert.equal(tail.source, lines.slice(3).join("\n"));
+        assert.equal(tail.continuation, undefined);
+    }
+});
+
 test("ordinary annotated text stays in annotated mode on continuation", async (t) => {
     const lines = Array.from({ length: 400 }, (_, index) => `const row_${index + 1} = ${index + 1};`);
     const { root, absFile, ctx } = createExactReadHarness(t, `${lines.join("\n")}\n`);

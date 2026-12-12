@@ -111,10 +111,6 @@ function splitIntoLines(content: string): string[] {
     return lines;
 }
 
-function clamp(value: number, min: number, max: number): number {
-    return Math.min(max, Math.max(min, value));
-}
-
 function normalizeRelativePath(value: string): string {
     return value.replace(/\\/g, "/");
 }
@@ -1020,52 +1016,24 @@ export const readFileTool: McpTool = {
                     });
                 }
                 const totalLines = lines.length;
+                const requestedStart = input.start_line ?? input.open_symbol?.startLine;
+                const requestedEnd = input.end_line ?? input.open_symbol?.endLine;
                 // Clamping a start past the end would serve the last line as if
                 // it were the requested one.
-                if (input.start_line !== undefined && input.start_line > Math.max(totalLines, 1)) {
+                if (requestedStart !== undefined && requestedStart > Math.max(totalLines, 1)) {
                     return {
                         content: [{
                             type: "text",
-                            text: `Error: start_line ${input.start_line} is past the end of '${absolutePath}' (${totalLines} lines).`,
+                            text: `Error: start_line ${requestedStart} is past the end of '${absolutePath}' (${totalLines} lines).`,
                         }],
                         isError: true,
                     };
                 }
 
-                const maxLines = Math.max(1, ctx.readFileMaxLines);
-                const hasStart = input.start_line !== undefined;
-                const hasEnd = input.end_line !== undefined;
-                let startLine = 1;
-                let endLine = totalLines > 0 ? totalLines : 0;
-                let addContinuationHint = false;
-
-                if (totalLines === 0) {
-                    startLine = 1;
-                    endLine = 0;
-                } else if (!hasStart && !hasEnd) {
-                    if (totalLines > maxLines) {
-                        endLine = maxLines;
-                        addContinuationHint = true;
-                    }
-                } else if (hasStart && !hasEnd) {
-                    startLine = clamp(input.start_line as number, 1, totalLines);
-                    endLine = Math.min(startLine + maxLines - 1, totalLines);
-                    addContinuationHint = endLine < totalLines;
-                } else if (!hasStart && hasEnd) {
-                    endLine = clamp(input.end_line as number, 1, totalLines);
-                } else {
-                    startLine = clamp(input.start_line as number, 1, totalLines);
-                    endLine = clamp(input.end_line as number, startLine, totalLines);
-                }
-
-                if (input.open_symbol && !isExactSymbolRequest(input.open_symbol) && totalLines > 0) {
-                    const openSymbol = input.open_symbol;
-                    if (typeof openSymbol.startLine === "number" && typeof openSymbol.endLine === "number") {
-                        startLine = clamp(openSymbol.startLine, 1, totalLines);
-                        endLine = clamp(openSymbol.endLine, startLine, totalLines);
-                        addContinuationHint = false;
-                    }
-                }
+                const maxLines = Math.max(1, ctx.readFileMaxLines ?? totalLines);
+                const startLine = requestedStart ?? 1;
+                const endLine = Math.min(requestedEnd ?? startLine + maxLines - 1, totalLines);
+                const addContinuationHint = requestedEnd === undefined && endLine < totalLines;
 
                 const selectedLines = totalLines === 0 ? [] : lines.slice(startLine - 1, endLine);
                 const nextStartLine = addContinuationHint ? endLine + 1 : undefined;
@@ -1101,12 +1069,21 @@ export const readFileTool: McpTool = {
                         lines: selectedLines,
                         ...(nextStartLine !== undefined ? { nextStartLine } : {}),
                     })
-                    : totalLines === 0
-                        ? content
-                        : compactEnvelope
-                            ? JSON.stringify(compactEnvelope)
-                            : selectedLines.join("\n");
-                const hint = input.format !== "text" && addContinuationHint
+                    : compactEnvelope
+                        ? JSON.stringify({
+                            ...compactEnvelope,
+                            ...(nextStartLine !== undefined ? {
+                                continuation: {
+                                    path: absolutePath,
+                                    codebaseRoot: allowedRoot,
+                                    mode,
+                                    presentation: "compact",
+                                    start_line: nextStartLine,
+                                },
+                            } : {}),
+                        })
+                        : totalLines === 0 ? content : selectedLines.join("\n");
+                const hint = !compactEnvelope && input.format !== "text" && addContinuationHint
                     ? `\n\n(File truncated at line ${endLine}. To read more, call read_file with path="${absolutePath}" and start_line=${nextStartLine}.)`
                     : "";
                 const contentWithHint = `${selected}${hint}`;

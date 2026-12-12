@@ -109,3 +109,25 @@ test("CodeMode deadline closes a downstream connection during handshake and perm
     const reused = await runScript({ code: "return 42;", callSessionTool: unexpectedTool });
     assert.deepEqual(reused.content, [{ type: "text", text: "42" }]);
 });
+
+test("CodeMode distinguishes raw JSON source from structured read_file results", async () => {
+    const source = '  {"status":"not_ready","reason":"indexing","humanText":"source"} ';
+    const result = await runScript({
+        code: `
+            const values = [];
+            for (const args of [{}, { open_symbol: { startLine: 1, endLine: 1 } },
+                { mode: "annotated" }, { presentation: "compact" },
+                { open_symbol: { symbolId: "id" } }, { path: "pending" }]) {
+                values.push(await tools.read_file(args));
+            }
+            return values;
+        `,
+        callSessionTool: async (_, args) => ({
+            content: [{ type: "text", text: source }],
+            ...((args as { path?: string }).path === "pending" ? { structuredContent: { status: "not_ready" } } : {}),
+        }),
+    });
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    const parsed = JSON.parse(source);
+    assert.deepEqual(JSON.parse(result.content[0]!.text), [source, source, parsed, parsed, parsed, { status: "not_ready" }]);
+});

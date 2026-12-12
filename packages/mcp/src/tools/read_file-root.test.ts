@@ -215,6 +215,8 @@ test('recommended plain-range reads retain their bound root across overlapping p
     const childBlockedPayload = JSON.parse(childBlocked.content[0].text);
     assert.equal(childBlockedPayload.status, 'not_ready');
     assert.equal(childBlockedPayload.codebaseRoot, child);
+    assert.equal(childBlocked.isError, undefined);
+    assert.deepEqual(childBlocked.structuredContent, childBlockedPayload);
 
     // When child has no publication at all, a child-pinned read must not silently fall back to parent.
     indexingRoot = undefined;

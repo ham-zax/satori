@@ -144,7 +144,11 @@ export async function runScript(options: {
                 && (args === null || typeof args !== "object" || !("action" in args) || args.action !== "status")) {
                 throw new Error("CodeMode supports only manage_index action='status'. Call manage_index directly for index mutations.");
             }
-            return nestedValue(name, await options.callSessionTool(name, args, callSignal), true);
+            const read = args as { mode?: string; presentation?: string; open_symbol?: object } | null;
+            const symbol = read?.open_symbol;
+            const decodeJson = name !== "read_file" || read?.mode === "annotated" || read?.presentation === "compact"
+                || (!!symbol && typeof symbol === "object" && ("symbolId" in symbol || "symbolLabel" in symbol));
+            return nestedValue(name, await options.callSessionTool(name, args, callSignal), decodeJson);
         }));
         for (const [name, invoke] of downstream?.tools ?? []) {
             tools.push(tool(name, async (args, callSignal) =>

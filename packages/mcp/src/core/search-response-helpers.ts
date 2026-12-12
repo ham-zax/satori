@@ -318,23 +318,6 @@ function buildSearchWarningDetail(warning: string): SearchWarningDetail {
     };
 }
 
-export function buildSearchSpanWarningCodes(repair: PythonSourceBackedSpanRepair | undefined): string[] {
-    if (!repair) {
-        return [];
-    }
-    const warnings: string[] = [];
-    if (repair.startBeforeDefinition) {
-        warnings.push("SEARCH_SPAN_START_BEFORE_DEF");
-    }
-    if (repair.endTruncated) {
-        warnings.push("SEARCH_TRUNCATED_SYMBOL_SPAN");
-    }
-    if (repair.attempted && !repair.validated) {
-        warnings.push("SEARCH_SYMBOL_SPAN_UNVERIFIED");
-    }
-    return warnings;
-}
-
 export function buildOutlineSpanWarningCodes(repair: PythonSourceBackedSpanRepair | undefined): string[] {
     if (!repair) {
         return [];

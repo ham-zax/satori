@@ -1,9 +1,5 @@
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
 import {
-    repairSourceBackedPythonSpan,
-    type PythonSourceBackedSpanRepair,
-} from "./python-call-fallback.js";
-import {
     SEARCH_PROXIMITY_WINDOW,
     type PathCategory,
     type SearchGroupBy,
@@ -31,7 +27,6 @@ import {
     buildDisplaySymbolLabel,
     buildSearchGraphNavigation,
     buildSearchGroupPreview,
-    buildSearchSpanWarningCodes,
     isValidSearchSpan,
     searchSpanContains,
     searchSpansEqual,
@@ -210,7 +205,6 @@ function resolveCompactTarget(input: {
     fallbackFile: string;
     fallbackSpan: SearchSpan;
     registrySymbol?: SymbolRecord;
-    ownershipRegistrySymbol?: SymbolRecord;
     ownershipValidated?: boolean;
     navigationHelpers: SearchNavigationHelpers;
 }): CompactTargetResolution | undefined {
@@ -230,24 +224,6 @@ function resolveCompactTarget(input: {
         return { target: fallbackTarget };
     }
 
-    const ownershipSymbol = input.ownershipRegistrySymbol ?? input.registrySymbol;
-    const ownershipFile = ownershipSymbol
-        ? input.navigationHelpers.sanitizeIndexedRelativeFilePath(ownershipSymbol.file)
-        : undefined;
-    const ownershipSpan: SearchSpan | undefined = ownershipSymbol
-        ? {
-            startLine: ownershipSymbol.span.startLine,
-            endLine: ownershipSymbol.span.endLine,
-        }
-        : undefined;
-    if (
-        !ownershipSymbol
-        || ownershipFile !== fallbackFile
-        || (!input.ownershipValidated && !searchSpanContains(ownershipSpan!, input.fallbackSpan))
-    ) {
-        return { target: fallbackTarget };
-    }
-
     const registryFile = input.navigationHelpers.sanitizeIndexedRelativeFilePath(input.registrySymbol.file);
     const registrySpan: SearchSpan = {
         startLine: input.registrySymbol.span.startLine,
@@ -256,7 +232,7 @@ function resolveCompactTarget(input: {
     if (
         registryFile !== fallbackFile
         || !isValidSearchSpan(registrySpan)
-        || input.registrySymbol.symbolInstanceId !== ownershipSymbol.symbolInstanceId
+        || (!input.ownershipValidated && !searchSpanContains(registrySpan, input.fallbackSpan))
     ) {
         return { target: fallbackTarget };
     }
@@ -313,7 +289,6 @@ function buildGraphEvidence(callGraphHint: CallGraphHint): NonNullable<SearchGro
 export function buildExactRegistryGroupResult(input: {
     symbol: SymbolRecord;
     preview?: string;
-    spanRepair?: PythonSourceBackedSpanRepair;
     indexedAt: string | null;
     navigationState: SearchNavigationState;
     graphUnavailableReasonOverride?: SearchNavigationUnavailableReasonV2;
@@ -352,9 +327,6 @@ export function buildExactRegistryGroupResult(input: {
         registryLoaded: true,
         navigationState: input.navigationState,
     }, input.navigationHelpers);
-    const spanValidation: SearchSpanValidation = input.spanRepair
-        ? (input.spanRepair.validated ? "verified" : input.spanRepair.attempted ? "unverified" : "not_applicable")
-        : "not_applicable";
     const graphEvidence = input.graphUnavailableReasonOverride
         ? undefined
         : buildGraphEvidence(callGraphHint);
@@ -371,7 +343,7 @@ export function buildExactRegistryGroupResult(input: {
             owner: buildOwnerQuality({
                 registrySymbol,
                 ownerSource: "owner_metadata",
-                spanValidation,
+                spanValidation: "not_applicable",
             }),
             semantic: "medium",
         },
@@ -414,7 +386,7 @@ export function buildExactRegistryGroupResult(input: {
                     lexicalCandidate: false,
                     rerankAdjusted: false,
                     exactMatchPinned: false,
-                    ownerRepairApplied: Boolean(input.spanRepair?.repaired),
+                    ownerRepairApplied: false,
                 },
             },
         } : {}),
@@ -432,7 +404,6 @@ export function buildGroupedSymbolSearchResult(input: {
     registrySymbol?: SymbolRecord;
     registryLoaded: boolean;
     registryUnavailableReason?: CallGraphUnavailableReason;
-    registrySymbolRepair?: PythonSourceBackedSpanRepair;
     navigationState: SearchNavigationState;
     graphUnavailableReasonOverride?: SearchNavigationUnavailableReasonV2;
     debugMode: SearchDebugMode;
@@ -450,16 +421,10 @@ export function buildGroupedSymbolSearchResult(input: {
     if (!Number.isFinite(input.representative.fusionScore ?? input.representative.finalScore)) {
         return undefined;
     }
-    const repairedRegistrySymbol = input.registrySymbolRepair?.validated
-        && input.registrySymbolRepair.symbol?.symbolInstanceId === input.registrySymbol?.symbolInstanceId
-        ? input.registrySymbolRepair.symbol
-        : undefined;
-    const candidateRegistrySymbol = repairedRegistrySymbol || input.registrySymbol;
     const targetResolution = resolveCompactTarget({
         fallbackFile: input.representative.result.relativePath,
         fallbackSpan: input.previewSpan,
-        registrySymbol: candidateRegistrySymbol,
-        ownershipRegistrySymbol: input.registrySymbol,
+        registrySymbol: input.registrySymbol,
         ownershipValidated: input.ownershipValidated,
         navigationHelpers: input.navigationHelpers,
     });
@@ -505,7 +470,7 @@ export function buildGroupedSymbolSearchResult(input: {
     );
     const effectiveOwnerSource: SearchOwnerSource = registrySymbol
         ? input.ownerSource
-        : candidateRegistrySymbol
+        : input.registrySymbol
             ? "fallback"
             : input.ownerSource;
     const representativeSymbolKind = typeof input.representative.result.symbolKind === "string"
@@ -513,7 +478,7 @@ export function buildGroupedSymbolSearchResult(input: {
         : undefined;
     const symbolKind = registrySymbol?.kind
         || representativeSymbolKind
-        || (!candidateRegistrySymbol ? input.ownerSymbolKind : undefined);
+        || (!input.registrySymbol ? input.ownerSymbolKind : undefined);
     const groupId = registrySymbol?.symbolInstanceId
         || registrySymbol?.symbolKey
         || buildFallbackGroupId(target.file, input.previewSpan);
@@ -770,19 +735,6 @@ export function buildVisibleGroupedSearchResults(input: {
         const rawRegistrySymbol = group.ownerSymbolInstanceId
             ? input.registry?.symbolsByInstanceId.get(group.ownerSymbolInstanceId)
             : undefined;
-        const registrySymbolRepair = rawRegistrySymbol
-            ? repairSourceBackedPythonSpan({
-                codebaseRoot: input.codebaseRoot,
-                symbol: rawRegistrySymbol,
-                // No authorized source lines are available in search result
-                // rendering: the shared repair fails closed without any
-                // pathname read (attempted=false, validated=false).
-            })
-            : undefined;
-        for (const warning of buildSearchSpanWarningCodes(registrySymbolRepair)) {
-            spanWarningCodes.add(warning);
-        }
-
         const semanticMatch: SearchCapabilityConfidence = representative.backendScoreKindsSeen.includes("dense_similarity")
             ? (input.queryPlan.intent === "semantic" || input.queryPlan.intent === "mixed" ? "high" : "medium")
             : representative.exactLexicalMatch
@@ -800,7 +752,6 @@ export function buildVisibleGroupedSearchResults(input: {
             registrySymbol: rawRegistrySymbol,
             registryLoaded: Boolean(input.registry),
             registryUnavailableReason: input.registryUnavailableReason,
-            registrySymbolRepair,
             navigationState: input.navigationState,
             graphUnavailableReasonOverride: input.graphUnavailableReasonOverride,
             debugMode: input.debugMode,
@@ -809,9 +760,7 @@ export function buildVisibleGroupedSearchResults(input: {
             navigationHelpers: input.navigationHelpers,
             chunkCount: group.chunks.length,
             semanticMatch,
-            spanValidation: registrySymbolRepair
-                ? (registrySymbolRepair.validated ? "verified" : registrySymbolRepair.attempted ? "unverified" : "not_applicable")
-                : "not_applicable",
+            spanValidation: "not_applicable",
             // One contained member proves this canonical group owner. Leading
             // documentation can join without containment proof and must not
             // erase the identity proved by another member.

@@ -2,9 +2,6 @@ import { buildSearchContinuation } from "./search-continuation-cursor.js";
 import type { SearchActionIntent } from "./search-response-helpers.js";
 import type { SymbolRecord } from "@satori-code/core";
 import {
-    repairSourceBackedPythonSpan,
-} from "./python-call-fallback.js";
-import {
     buildExactRegistryGroupResult,
 } from "./search-group-results.js";
 import type {
@@ -17,7 +14,6 @@ import {
 } from "./search-response-envelopes.js";
 import {
     buildSearchGroupRecommendedAction,
-    buildSearchSpanWarningCodes,
 } from "./search-response-helpers.js";
 import type {
     SearchDebugMode,
@@ -236,12 +232,8 @@ function buildExactRegistryWarnings(input: {
     navigationWarning?: string;
     dirtyFilesNotFreshened: boolean;
     changedFilesBoostSkippedForLargeChangeSet: boolean;
-    spanWarningCodes: string[];
 }): string[] {
-    const warnings = [
-        ...input.partialIndexSearchWarnings,
-        ...input.spanWarningCodes,
-    ];
+    const warnings = [...input.partialIndexSearchWarnings];
     if (input.navigationWarning) {
         warnings.push(`SEARCH_${input.navigationWarning}`);
     }
@@ -257,29 +249,17 @@ function buildExactRegistryWarnings(input: {
 export function buildExactRegistryHitEnvelope(
     input: BuildExactRegistryHitEnvelopeInput,
 ): FinalizedSearchResults | undefined {
-    const repairedMatches = input.matches.map((match) => ({
-        ...match,
-        repair: repairSourceBackedPythonSpan({
-            codebaseRoot: input.codebaseRoot,
-            symbol: match.symbol,
-            // No authorized source lines are available in search result
-            // rendering: the shared repair fails closed without any
-            // pathname read (attempted=false, validated=false).
-        }),
-    }));
     const finalizedSearchWarnings = buildExactRegistryWarnings({
         partialIndexSearchWarnings: input.partialIndexSearchWarnings,
         navigationWarning: input.navigationWarning,
         dirtyFilesNotFreshened: input.dirtyFilesNotFreshened,
         changedFilesBoostSkippedForLargeChangeSet: input.changedFilesBoostSkippedForLargeChangeSet,
-        spanWarningCodes: repairedMatches.flatMap(({ repair }) => buildSearchSpanWarningCodes(repair)),
     });
 
-    const visibleGroupedResults = repairedMatches.flatMap(({ preview, repair }) => {
+    const visibleGroupedResults = input.matches.flatMap(({ preview, symbol }) => {
         const group = buildExactRegistryGroupResult({
-            symbol: repair.symbol,
+            symbol,
             preview,
-            spanRepair: repair,
             indexedAt: input.indexedAt,
             navigationState: input.navigationState,
             graphUnavailableReasonOverride: input.partialIndexSearchWarnings.includes(

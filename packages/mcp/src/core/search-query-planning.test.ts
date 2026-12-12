@@ -43,6 +43,48 @@ test('lang: preserves unregistered normalized values instead of guessing', () =>
     assert.deepEqual(parsed.lang, ['notaregisteredlanguage']);
 });
 
+test('semantic words remain intact across the operator cutoff', () => {
+    const query = 'frozen '.padEnd(191, ' ') + 'unknown-freshness-reuse benchmark';
+    const parsed = parseSearchOperators(query);
+    assert.equal(parsed.semanticQuery, 'frozen unknown-freshness-reuse benchmark');
+});
+
+test('operators starting before the cutoff consume their entire values', () => {
+    const prefix = 'path:packages/mcp/src/core';
+    const file = 'packages/mcp/src/core/search-exact-fast-path.ts';
+    const exclusion = '-path:' + file;
+    for (const end of [199, 200, 201]) {
+        const query = prefix.padEnd(end - exclusion.length, ' ') + exclusion + ' runExactRegistryFastPath';
+        const parsed = parseSearchOperators(query);
+        assert.deepEqual(parsed.path, ['packages/mcp/src/core']);
+        assert.deepEqual(parsed.excludePath, [file], query);
+        assert.equal(parsed.semanticQuery, 'runExactRegistryFastPath');
+    }
+    const quoted = parseSearchOperators(' '.repeat(194) + 'must:"scope with -path:example" lang:ts target');
+    assert.deepEqual(quoted.must, ['scope with -path:example']);
+    assert.deepEqual(quoted.excludePath, []);
+    assert.deepEqual(quoted.lang, []);
+    assert.equal(quoted.semanticQuery, 'lang:ts target');
+    const after = parseSearchOperators(prefix.padEnd(200, ' ') + exclusion + ' runExactRegistryFastPath');
+    assert.deepEqual(after.excludePath, []);
+    assert.equal(after.semanticQuery, exclusion + ' runExactRegistryFastPath');
+});
+
+test('operator-looking text in quotations is preserved as semantic input', () => {
+    for (const quote of ['"', "'", '`']) {
+        const quoted = quote + 'literal path:excerpt\n\nmust:example' + quote;
+        const parsed = parseSearchOperators(quoted + ' -path:tests lookup');
+        assert.deepEqual(parsed.path, []);
+        assert.deepEqual(parsed.must, []);
+        assert.deepEqual(parsed.excludePath, ['tests']);
+        assert.equal(parsed.semanticQuery, quoted + ' lookup');
+    }
+    const afterBlankLine = parseSearchOperators('path:src topic\n\n-path:tests lookup');
+    assert.deepEqual(afterBlankLine.path, ['src']);
+    assert.deepEqual(afterBlankLine.excludePath, []);
+    assert.equal(afterBlankLine.semanticQuery, 'topic\n-path:tests lookup');
+});
+
 test('query plans do not carry a numeric lexical relevance weight', () => {
     const parsed = parseSearchOperators('where is the search reranker order decided');
     const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);

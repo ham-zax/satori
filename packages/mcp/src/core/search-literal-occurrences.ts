@@ -12,6 +12,7 @@ import {
 import { AuthorizedSourceReadError, readAuthorizedPublishedSource } from "./published-source-reader.js";
 import { openAuthorizedPublishedFile } from "./published-file-authorization.js";
 import { isNonProductionDistractor } from "./search-non-production-path.js";
+import { readSearchQueryQuoteEnd, scanSearchQueryPrefix } from "./search-query-planning.js";
 import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import type { SearchLiteralCoverage, SearchLiteralEvidence, SearchSpan } from "./search-types.js";
 
@@ -45,12 +46,13 @@ const LOCATOR_WORDS = new Set((
  */
 export function resolveLiteralRequest(query: string, prefixBlockChars: number): LiteralRequest | undefined {
     if (query.length > 16_384) return undefined;
-    const operatorToken = /(?:lang|path|-path|must|exclude):(?:"(?:\\[\s\S]|[^"\\])+"|(?:\\[\s\S]|[^"\s\\])+)(?=\s|$)/y;
+    const { operatorTokens } = scanSearchQueryPrefix(query);
+    let nextOperator = 0;
     const readOperator = (start: number): string | undefined => {
-        if (start >= prefixBlockChars || (start > 0 && !/\s/.test(query[start - 1]!))) return undefined;
-        operatorToken.lastIndex = start;
-        const token = operatorToken.exec(query)?.[0];
-        return token && start + token.length <= prefixBlockChars ? token : undefined;
+        const token = operatorTokens[nextOperator];
+        if (start >= prefixBlockChars || token?.start !== start) return undefined;
+        nextOperator++;
+        return query.slice(start, token.end);
     };
     const operators: string[] = [];
     let start = 0;
@@ -67,7 +69,7 @@ export function resolveLiteralRequest(query: string, prefixBlockChars: number): 
     const diagnosticShape = !question.test(diagnostic) && !diagnostic.endsWith("?") && (
         /^(?:[A-Za-z]*Error|[A-Za-z]*Exception|error|fatal|panic):\s*\S/.test(diagnostic)
         || /^\[?E_[A-Z0-9_]+\]?(?:\s|:)\s*\S/.test(diagnostic)
-        || /^[A-Z][^\r\n?]{2,240}\b(?:(?:is|are|was|were|has|have)\s+(?:incomplete|invalid|missing|unavailable|not found|not supported|not configured|drifted|failed|corrupt)|(?:does not|do not|cannot|must not|failed to|unable to)\s+[a-z]{2,24}\b[^\r\n?]{0,120}|unavailable\s+(?:during|for|while|in)\b[^\r\n?]{0,120})(?:[.!])?$/.test(diagnostic)
+        || /^[A-Z][^\r\n?]{2,240}\b(?:(?:is|are|was|were|has|have)\s+(?:incomplete|invalid|missing|unavailable|not found|not supported|not configured|not been bound to (?:an? )?[A-Z][A-Z0-9_]+(?: [\w-]+){1,8}|drifted|failed|corrupt)|(?:does not|do not|cannot|must not|failed to|unable to)\s+[a-z]{2,24}\b[^\r\n?]{0,120}|unavailable\s+(?:during|for|while|in)\b[^\r\n?]{0,120})(?:[.!])?$/.test(diagnostic)
     );
     if (diagnosticShape) {
         const fits = Buffer.byteLength(diagnostic) <= MAX_PHRASE_BYTES
@@ -88,15 +90,10 @@ export function resolveLiteralRequest(query: string, prefixBlockChars: number): 
             i += operator.length - 1;
             continue;
         }
+        const quoteEnd = readSearchQueryQuoteEnd(query, i);
+        if (quoteEnd === undefined) continue;
         const quote = query[i];
-        if (quote !== '"' && quote !== "'" && quote !== "`") continue;
-        // Apostrophes in words and escaped opening delimiters are not quotations.
-        if (i > 0 && /[\w\\]/.test(query[i - 1]!)) continue;
-        let end = i + 1;
-        for (; end < query.length && query[end] !== quote; end++) {
-            if (quote === '"' && query[end] === "\\" && /["\\]/.test(query[end + 1] ?? "")) end++;
-        }
-        if (end >= query.length) continue;
+        const end = quoteEnd - 1;
         if (end === i + 1) { i = end; continue; }
         const raw = query.slice(i + 1, end);
         const span = { start: i, end: end + 1, quote, content: quote === '"' ? raw.replace(/\\(["\\])/g, "$1") : raw };

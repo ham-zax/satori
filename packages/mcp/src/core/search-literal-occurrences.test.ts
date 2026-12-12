@@ -87,6 +87,56 @@ test("explicit quoted and high-signal diagnostic requests preserve the original 
     assert.equal(request('"' + "x".repeat(4097) + '"')?.phrasesTruncated, true);
 });
 
+test("literal requests keep a path exclusion which ends across the operator cutoff", () => {
+    const prefix = "path:packages/mcp/src/core";
+    const file = "packages/mcp/src/core/search-exact-fast-path.ts";
+    const exclusion = "-path:" + file;
+    for (const end of [199, 200, 201]) {
+        const text = prefix.padEnd(end - exclusion.length, " ") + exclusion + ' "runExactRegistryFastPath"';
+        const literal = request(text);
+        assert.deepEqual(literal?.phrases, ["runExactRegistryFastPath"], text);
+        assert.deepEqual(parseSearchOperators(literal?.operatorQuery ?? "").excludePath, [file]);
+    }
+});
+
+test("literal filters are eligible only when they start within the first block", () => {
+    for (const start of [199, 200, 201]) {
+        const literal = request(" ".repeat(start) + 'path:src "exact phrase"');
+        if (start === 199) assert.equal(literal?.operatorQuery, "path:src");
+        else assert.equal(literal, undefined);
+    }
+    assert.equal(request('path:src\n\n-path:tests "exact phrase"'), undefined);
+});
+
+test("a quoted filter preserves blank lines inside its value", () => {
+    const literal = request('must:"required\n\ntext" "exact phrase"');
+    assert.deepEqual(literal?.phrases, ["exact phrase"]);
+    assert.deepEqual(parseSearchOperators(literal?.operatorQuery ?? "").must, ["required\n\ntext"]);
+});
+
+test("an unquoted passive failure message finds the same exact bytes as a quotation", async t => {
+    const message = "Tool context has not been bound to an MCP session workspace policy.";
+    const f = fixture(t);
+    f.publish("unrelated.ts", "Tool context uses the MCP session workspace policy.");
+    f.publish("owner.ts", "throw new Error(" + JSON.stringify(message) + ");");
+    for (const query of [message, JSON.stringify(message)]) {
+        const literal = request(query);
+        assert.deepEqual(literal?.phrases, [message]);
+        const result = await f.scan({ request: literal });
+        assert.deepEqual(result.occurrences.map(hit => [hit.file, hit.literalEvidence.matchedText]), [["owner.ts", message]]);
+    }
+    for (const prose of [
+        "The release has not been scheduled yet.",
+        "I have not been bound to an NDA.",
+        "We have not been bound to an NDA.",
+        "Tool context has not been bound to an MCP session workspace policy?",
+        "Why has the tool context not been bound to an MCP session workspace policy?",
+        "Tool context is bound to an MCP session workspace policy.",
+    ]) {
+        assert.equal(request(prose), undefined, prose);
+    }
+});
+
 test("only verified whole phrase matches survive beyond the former 128-file/2 MiB limits", async t => {
     const f = fixture(t);
     for (let i = 0; i < 129; i++) f.publish("a" + String(i).padStart(3,"0") + ".ts", "// Managed runtime package\n".padEnd(17000, " "));

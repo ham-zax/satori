@@ -15,7 +15,9 @@ import type {
     SearchRouteReason,
 } from "./search-lexical-scoring.js";
 
-const SEARCH_OPERATOR_KEYS = new Set(["lang", "path", "-path", "must", "exclude"]);
+const SEARCH_OPERATOR_KEYS = new Map<string, keyof SearchOperatorFilters>([
+    ["lang", "lang"], ["path", "path"], ["-path", "excludePath"], ["must", "must"], ["exclude", "exclude"],
+]);
 // English filler only. Words that are also common identifiers or keywords
 // (get, set, new, not, all, each, after, before) stay searchable.
 const SEARCH_QUERY_STOPWORDS = new Set([
@@ -86,9 +88,7 @@ function classifyEntrypointQueryIntent(
     return { kinds, reasons };
 }
 
-export type ParsedSearchOperators = {
-    semanticQuery: string;
-    prefixBlockChars: number;
+type SearchOperatorFilters = {
     lang: string[];
     path: string[];
     excludePath: string[];
@@ -96,48 +96,24 @@ export type ParsedSearchOperators = {
     exclude: string[];
 };
 
-function tokenizeQueryPrefix(prefix: string): string[] {
-    const tokens: string[] = [];
-    let current = "";
-    let inQuotes = false;
-    let escaped = false;
+type SearchOperatorToken = { start: number; end: number; key: keyof SearchOperatorFilters; value: string };
 
-    for (let i = 0; i < prefix.length; i += 1) {
-        const ch = prefix[i];
-        if (escaped) {
-            current += ch;
-            escaped = false;
-            continue;
-        }
+export type ParsedSearchOperators = SearchOperatorFilters & {
+    semanticQuery: string;
+    prefixBlockChars: number;
+};
 
-        if (ch === "\\") {
-            current += ch;
-            escaped = true;
-            continue;
-        }
-
-        if (ch === "\"") {
-            inQuotes = !inQuotes;
-            current += ch;
-            continue;
-        }
-
-        if (!inQuotes && /\s/.test(ch)) {
-            if (current.length > 0) {
-                tokens.push(current);
-                current = "";
-            }
-            continue;
-        }
-
-        current += ch;
+/** End of a quotation at an opening delimiter, exclusive. */
+export function readSearchQueryQuoteEnd(query: string, start: number): number | undefined {
+    const quote = query[start];
+    if (quote !== '"' && quote !== "'" && quote !== "`") return undefined;
+    if (start > 0 && /[\w\\]/.test(query[start - 1])) return undefined;
+    for (let end = start + 1; end < query.length; end++) {
+        const char = query[end];
+        if (char === quote) return end + 1;
+        if (quote === '"' && char === "\\" && /["\\]/.test(query[end + 1] ?? "")) end++;
     }
-
-    if (current.length > 0) {
-        tokens.push(current);
-    }
-
-    return tokens;
+    return undefined;
 }
 
 function unquoteOperatorValue(value: string): string {
@@ -173,95 +149,75 @@ function deriveOperatorOnlySemanticQuery(operators: ParsedSearchOperators): stri
     return null;
 }
 
-export function parseSearchOperators(query: string): ParsedSearchOperators {
-    const trimmedQuery = query.trim();
-    if (trimmedQuery.length === 0) {
-        return {
-            semanticQuery: "",
-            prefixBlockChars: 0,
-            lang: [],
-            path: [],
-            excludePath: [],
-            must: [],
-            exclude: [],
-        };
-    }
-
-    const maxPrefixChars = Math.min(SEARCH_OPERATOR_PREFIX_MAX_CHARS, query.length);
-    const prefixWindow = query.slice(0, maxPrefixChars);
-    const blankLineOffset = prefixWindow.indexOf("\n\n");
-    const prefixChars = blankLineOffset >= 0 ? blankLineOffset : maxPrefixChars;
-    const prefixBlock = query.slice(0, prefixChars);
-    const suffixText = blankLineOffset >= 0
-        ? query.slice(blankLineOffset + 2)
-        : query.slice(prefixChars);
-
-    const operators: ParsedSearchOperators = {
-        semanticQuery: "",
-        prefixBlockChars: prefixChars,
-        lang: [],
-        path: [],
-        excludePath: [],
-        must: [],
-        exclude: [],
-    };
-
+export function scanSearchQueryPrefix(query: string) {
+    const maxPrefixChars = query.trim() ? Math.min(SEARCH_OPERATOR_PREFIX_MAX_CHARS, query.length) : 0;
+    const operatorTokens: SearchOperatorToken[] = [];
     const semanticTokens: string[] = [];
-    const tokens = tokenizeQueryPrefix(prefixBlock);
-    for (const token of tokens) {
+    let blankLineOffset: number | undefined;
+    let cursor = 0;
+    // The cutoff limits token starts. A token already started owns its full value.
+    while (cursor < maxPrefixChars) {
+        if (query.startsWith("\n\n", cursor)) {
+            blankLineOffset = cursor;
+            cursor += 2;
+            break;
+        }
+        if (/\s/.test(query[cursor])) {
+            cursor++;
+            continue;
+        }
+        const start = cursor;
+        let unclosedDoubleQuote = false;
+        while (cursor < query.length && !/\s/.test(query[cursor])) {
+            const char = query[cursor];
+            const quoteEnd = readSearchQueryQuoteEnd(query, cursor);
+            if (quoteEnd !== undefined) {
+                cursor = quoteEnd;
+            } else if (char === '"' && (cursor === 0 || !/[\w\\]/.test(query[cursor - 1]))) {
+                cursor = query.length;
+                unclosedDoubleQuote = true;
+            } else {
+                cursor += char === "\\" && cursor + 1 < query.length ? 2 : 1;
+            }
+        }
+        const token = query.slice(start, cursor);
         if (token.startsWith("\\") && token.length > 1) {
             semanticTokens.push(token.slice(1));
             continue;
         }
-
         const separator = token.indexOf(":");
-        if (separator <= 0) {
+        const key = separator > 0 ? SEARCH_OPERATOR_KEYS.get(token.slice(0, separator)) : undefined;
+        if (!key || unclosedDoubleQuote) {
             semanticTokens.push(token);
             continue;
         }
-
-        const key = token.slice(0, separator);
-        if (!SEARCH_OPERATOR_KEYS.has(key)) {
-            semanticTokens.push(token);
-            continue;
-        }
-
-        const rawValue = token.slice(separator + 1);
-        const value = unquoteOperatorValue(rawValue);
+        let value = unquoteOperatorValue(token.slice(separator + 1));
         if (value.length === 0) {
             continue;
         }
-
         if (key === "lang") {
-            operators.lang.push(normalizeLanguageId(value));
-            continue;
+            value = normalizeLanguageId(value);
+        } else if (key === "path" || key === "excludePath") {
+            value = value.replace(/\\/g, "/");
         }
-        if (key === "path") {
-            operators.path.push(value.replace(/\\/g, "/"));
-            continue;
-        }
-        if (key === "-path") {
-            operators.excludePath.push(value.replace(/\\/g, "/"));
-            continue;
-        }
-        if (key === "must") {
-            operators.must.push(value);
-            continue;
-        }
-        if (key === "exclude") {
-            operators.exclude.push(value);
-            continue;
-        }
-
-        semanticTokens.push(token);
+        operatorTokens.push({ start, end: cursor, key, value });
     }
 
-    const semanticFromPrefix = semanticTokens.join(" ").trim();
-    const semanticSuffix = suffixText.trim();
-    const semanticParts = [semanticFromPrefix, semanticSuffix].filter((part) => part.length > 0);
-    operators.semanticQuery = semanticParts.length > 0
-        ? semanticParts.join("\n")
-        : (deriveOperatorOnlySemanticQuery(operators) || "");
+    return {
+        operatorTokens,
+        semanticQuery: [semanticTokens.join(" ").trim(), query.slice(cursor).trim()]
+            .filter(Boolean).join(blankLineOffset === undefined ? " " : "\n"),
+        prefixBlockChars: blankLineOffset ?? maxPrefixChars,
+    };
+}
+
+export function parseSearchOperators(query: string): ParsedSearchOperators {
+    const { operatorTokens, semanticQuery, prefixBlockChars } = scanSearchQueryPrefix(query);
+    const operators: ParsedSearchOperators = {
+        semanticQuery, prefixBlockChars, lang: [], path: [], excludePath: [], must: [], exclude: [],
+    };
+    for (const { key, value } of operatorTokens) operators[key].push(value);
+    operators.semanticQuery ||= deriveOperatorOnlySemanticQuery(operators) ?? "";
     return operators;
 }
 

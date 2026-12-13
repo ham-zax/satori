@@ -1,5 +1,5 @@
 import v8 from 'node:v8';
-import type { RelationshipRecord } from '../symbols';
+import type { RelationshipRecord, SymbolRecord } from '../symbols';
 import { compareRelationshipRecords } from '../symbols/sidecar-reads';
 import { compareNavigationRelationshipRecords } from './relationship-adjacency';
 import { buildSymbolMetadataCorpus } from './metadata';
@@ -19,6 +19,35 @@ function pack(rows: Buffer[]): PackedRows {
     const offsets = new Uint32Array(rows.length + 1);
     for (let i = 0; i < rows.length; i++) offsets[i + 1] = offsets[i] + rows[i].length;
     return { offsets, bytes: Buffer.concat(rows) };
+}
+
+// Shard records are parsed JSON. Share ordered property names and the
+// publication's common extractor version, retaining any per-row override.
+function packSymbols(symbols: readonly SymbolRecord[]) {
+    const extractorVersion = symbols[0]?.extractorVersion;
+    const shapes: string[][] = [];
+    const ids = new Map<string, number>();
+    const rows = symbols.map(symbol => {
+        const keys = Object.keys(symbol);
+        if (keys.includes('__proto__')) return v8.serialize(symbol);
+        const signature = JSON.stringify(keys);
+        let id = ids.get(signature);
+        if (id === undefined) {
+            id = shapes.push(keys) - 1;
+            ids.set(signature, id);
+        }
+        const values = Object.values(symbol);
+        if (symbol.extractorVersion === extractorVersion) values[keys.indexOf('extractorVersion')] = null;
+        let lossless = true;
+        const json = JSON.stringify([id, ...values], (_, value) => {
+            if (value === undefined || (typeof value === 'number' && (!Number.isFinite(value) || Object.is(value, -0)))) {
+                lossless = false;
+            }
+            return value;
+        });
+        return lossless ? Buffer.from(json) : v8.serialize(symbol);
+    });
+    return { ...pack(rows), shapes, extractorVersion };
 }
 
 function directory(entries: Map<string, Buffer>): Buffer {
@@ -91,7 +120,7 @@ export function packSnapshot(registry: SnapshotRegistryOk, verification: Snapsho
         registry: { ...registry, registry: { manifest: reg.manifest, warnings: reg.warnings } },
         verification,
         adjacency: { ...adjacency, adjacency: { recordCount, validatedRecordCount } },
-        symbols: pack(reg.symbols.map(s => v8.serialize(s))),
+        symbols: packSymbols(reg.symbols),
         edges: pack(edges),
         directory: directory(entries),
     };

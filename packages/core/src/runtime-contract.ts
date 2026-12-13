@@ -21,7 +21,7 @@ export const SATORI_NATIVE_ENGINE_MMAP_THRESHOLD_BYTES = 128 * 1024;
 export const SATORI_SEARCH_CONTINUATION_CHECKPOINT_VERSION = 1 as const;
 
 /** Publication-bound binary navigation snapshot format version. */
-export const SATORI_NAVIGATION_SNAPSHOT_VERSION = 2 as const;
+export const SATORI_NAVIGATION_SNAPSHOT_VERSION = 3 as const;
 
 export const EMBEDDING_PROJECTION_VERSION = 'embedding_projection_v3' as const;
 export const LEXICAL_PROJECTION_VERSION = 'lexical_projection_v2' as const;

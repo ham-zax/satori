@@ -1,5 +1,6 @@
+import { encodeShard, packSnapshot } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
-import { lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
+import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/contracts';
 import type { RelationshipRecord, SymbolRecord } from '../symbols/contracts';
-import { buildSymbolRegistry } from '../symbols/registry';
+import { buildSymbolRegistry, indexSortedSymbols } from '../symbols/registry';
 import { writeRelationshipSidecar, writeSymbolRegistrySidecar } from '../symbols/sidecar-writes';
 import {
     NAVIGATION_SNAPSHOT_FILE_NAME,
@@ -705,4 +706,42 @@ test('overlapping snapshot buckets decode each ordinal once per table and public
     for (const suffix of ['a', 'b']) assert.equal(reg.symbolsByKey.get(padding + suffix), undefined);
     assert.deepEqual(selectSnapshotEdges(graph, a.symbolInstanceId), expected);
     assert.equal(edges.mock.callCount(), 2);
+});
+
+test('packed symbols preserve shard fields, key order and exceptional values across selective and bulk reads', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-codec-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-codec');
+    const store = new JsonNavigationStore({ persistentSnapshots: false });
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const reg = await store.getManifest(input);
+    const verification = await store.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    const adjacency = await store.getRelationshipAdjacency(input);
+    const relationships = await store.getRelationships(input);
+    assert.equal(reg.status, 'ok');
+    assert.equal(verification.status, 'ok');
+    assert.equal(adjacency.status, 'ok');
+    assert.equal(relationships.status, 'ok');
+    const base = reg.registry.symbols[0];
+    const records: SymbolRecord[] = [
+        base,
+        { ...base, symbolInstanceId: 'second', extractorVersion: 'Ω', parentKey: '親', exported: false },
+        { ...base, symbolInstanceId: 'third', name: 'λ🔎', parentQualifiedNamePath: ['a', 'β'] },
+        { ...base, symbolInstanceId: 'fourth', span: { ...base.span, startByte: -0 } },
+        { ...base, symbolInstanceId: 'fifth', parentKey: undefined },
+        { ...base, symbolInstanceId: 'seventh', extractorVersion: 'alternate' },
+        { ...base, symbolInstanceId: 'sixth', ...JSON.parse('{"__proto__":"own"}') },
+    ];
+    const registry = indexSortedSymbols(reg.registry.manifest, records);
+    const packed = packSnapshot({ ...reg, registry }, verification, adjacency,
+        new Map([['src/a.ts', encodeShard(relationships.records)]]));
+    const [opened] = openSnapshotIndex(packed as PackedSnapshot);
+    const view = registryLookupView(opened.registry);
+    for (const row of records) {
+        const actual = view.symbolsByInstanceId.get(row.symbolInstanceId)!;
+        assert.deepEqual(actual, row);
+        assert.deepEqual(Object.keys(actual), Object.keys(row));
+    }
+    assert.deepEqual(view.symbols, records);
+    assert.equal(view.symbols[1], view.symbolsByInstanceId.get('second'));
 });

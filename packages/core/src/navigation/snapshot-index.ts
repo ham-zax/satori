@@ -16,25 +16,45 @@ export const NavigationDirectory = (loadAddon(resolveNativeProjectionAddonPath({
 // bytes and ordinal references. Large queries bypass retention.
 class WorkingSet {
     private bytes = 0;
-    private readonly entries = new Map<string, unknown>();
-    read<T>(key: string, load: () => { value: T; bytes: number }): T {
-        if (this.entries.has(key)) return this.entries.get(key) as T;
-        const { value, bytes } = load();
-        const charge = bytes + Buffer.byteLength(key) + 64;
+    private readonly entries = new Map<string, unknown[]>();
+    private readonly rows = new Map<number, unknown>();
+
+    select<T>(index: Index<T>, keys: string[]): T[] {
+        const key = keys.length === 1 ? keys[0] : JSON.stringify(keys);
+        const cached = this.entries.get(key);
+        if (cached) return cached as T[];
+        const ids = index.directory.select(keys);
+        // Symbols and edges have independent, zero-based ordinal spaces.
+        const ordinal = (id: number) => index.edge ? ~id : id;
+        const values: T[] = [];
         const limit = 4 * 1024 * 1024;
-        if (charge <= limit) {
-            if (this.bytes + charge > limit) {
-                this.entries.clear();
-                this.bytes = 0;
-            }
-            this.entries.set(key, value);
-            this.bytes += charge;
+        let charge = Buffer.byteLength(key) + 64 + ids.length * 8;
+        let standalone = charge;
+        for (const id of ids) {
+            const value = this.rows.get(ordinal(id)) as T | undefined;
+            const size = index.offsets[id + 1] - index.offsets[id] + 32;
+            standalone += size;
+            if (value === undefined) charge += size;
+            values.push(value ?? index.row(id));
         }
-        return value;
+        if (this.bytes + charge > limit) {
+            if (standalone > limit) return values;
+            // Clearing the buckets also retires every shared row. Re-charge
+            // the whole selection, including rows borrowed from the old set.
+            this.entries.clear();
+            this.rows.clear();
+            this.bytes = 0;
+            charge = standalone;
+        }
+        for (let i = 0; i < ids.length; i++) this.rows.set(ordinal(ids[i]), values[i]);
+        this.entries.set(key, values);
+        this.bytes += charge;
+        return values;
     }
 }
 
 interface Index<T> {
+    edge: boolean;
     working: WorkingSet;
     offsets: Uint32Array;
     directory: Directory;
@@ -49,22 +69,16 @@ export type SymbolColumn = 'symbolsByKey' | 'symbolsByFile' | 'symbolsByName' | 
 export function lookupRegistrySymbol(registry: SymbolRegistry, id: string): SymbolRecord | undefined {
     const index = snapshotSymbols.get(registry);
     if (!index) return registry.symbolsByInstanceId.get(id);
-    const [ordinal] = index.directory.select(['id:' + id]);
-    return ordinal === undefined ? undefined : index.row(ordinal);
+    const key = 'id:' + id;
+    return index.working.select(index, [key])[0];
 }
 
 export function lookupRegistryBucket(registry: SymbolRegistry, field: SymbolColumn, value: string): SymbolRecord[] | undefined {
     const index = snapshotSymbols.get(registry);
     if (!index) return registry[field]?.get(value);
     const key = field + ':' + value;
-    return index.working.read(key, () => {
-        const ids = index.directory.select([key]);
-        return { value: ids.length ? Array.from(ids, index.row) : undefined, bytes: charge(index, ids) };
-    });
-}
-
-function charge<T>(index: Index<T>, ids: Uint32Array) {
-    return ids.reduce((sum, id) => sum + 8 + index.offsets[id + 1] - index.offsets[id], 0);
+    const values = index.working.select(index, [key]);
+    return values.length ? values : undefined;
 }
 
 export function selectSnapshotEdges(adjacency: RelationshipAdjacency, source?: string, target?: string): RelationshipRecord[] | undefined {
@@ -74,10 +88,7 @@ export function selectSnapshotEdges(adjacency: RelationshipAdjacency, source?: s
     if (source) keys.push('out:' + source);
     if (target) keys.push('in:' + target);
     if (!keys.length) return undefined;
-    return index.working.read(JSON.stringify(keys), () => {
-        const ids = index.directory.select(keys);
-        return { value: Array.from(ids, index.row), bytes: charge(index, ids) };
-    });
+    return index.working.select(index, keys);
 }
 
 /** Both snapshot and shard readers expose the same compact, exact-endpoint edges. */
@@ -168,8 +179,8 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
     for (const field of ['recordsBySourceInstanceId', 'recordsByTargetInstanceId'] as const) {
         Object.defineProperty(graph, field, { enumerable: true, get: () => bulkEdges()[field] });
     }
-    snapshotSymbols.set(reg, { directory, working, offsets: symbols.offsets, manifestHash: registry.manifestHash, row });
-    snapshotEdges.set(graph, { directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
+    snapshotSymbols.set(reg, { edge: false, directory, working, offsets: symbols.offsets, manifestHash: registry.manifestHash, row });
+    snapshotEdges.set(graph, { edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
     return [registry, verification, adjacency];
 }
 

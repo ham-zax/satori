@@ -9,6 +9,7 @@ import { ReleaseProgress } from './progress/release-progress.mjs';
 export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
   Object.freeze({ label: 'refresh workspace links', command: 'pnpm', args: Object.freeze(['install', '--frozen-lockfile', '--ignore-scripts']) }),
   Object.freeze({ label: 'repository lint and version checks', command: 'pnpm', args: Object.freeze(['run', 'check:fast']) }),
+  Object.freeze({ label: 'MCP native assets', command: 'node', args: Object.freeze(['scripts/build-native-runtime.mjs', '--verify']) }),
   Object.freeze({ label: 'clean release build', command: 'pnpm', args: Object.freeze(['run', 'build']) }),
   Object.freeze({ label: 'Workspace tests', cached: true, command: 'pnpm', args: Object.freeze(['test', '--no-cache']) }),
   Object.freeze({ label: 'release script tests', cached: true, command: 'pnpm', args: Object.freeze(['run', 'test:scripts']) }),

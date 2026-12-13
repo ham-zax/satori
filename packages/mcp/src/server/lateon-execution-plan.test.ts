@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planLateOnExecution, planNativeLateOnExecution } from "./lateon-execution-plan.js";
+import { planLateOnExecution, planNativeLateOnExecution, planSharedLateOnExecution } from "./lateon-execution-plan.js";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -66,4 +66,12 @@ test("native LateOn uses one session with affinity-aware threads while the direc
     }
     assert.deepEqual(planLateOnExecution({ logicalCpus: 16, availableMemoryBytes: 64 * GIB }),
         { encoderSessions: 4, intraOpThreads: 2 });
+});
+
+test("shared LateOn caps concurrent callers by affinity with one CPU session", () => {
+    for (const [affinityCpuCount, concurrentCallers] of [[1, 1], [2, 2], [3, 3], [4, 4], [16, 4]]) {
+        assert.deepEqual(planSharedLateOnExecution(affinityCpuCount), {
+            encoderSessions: 1, intraOpThreads: 1, concurrentCallers, affinityCpuCount, cpuMemArena: true,
+        });
+    }
 });

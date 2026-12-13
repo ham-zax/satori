@@ -307,6 +307,9 @@ async function main(): Promise<void> {
         const tarballPath = packPackage(packageRoot, smokePackDir);
         const packedRuntime = installPackedRuntimeClosure(coreTarballPath, tarballPath, smokeExecDir);
         if (isSupportedPackedLinuxHost()) {
+            const lateOnEntry = path.join(path.dirname(packedRuntime.sharedRuntimeClientEntry), "lateon-native-assets.js");
+            const { resolveNativeLateOnAssets } = await import(pathToFileURL(lateOnEntry).href);
+            resolveNativeLateOnAssets();
             await runPackedPotionSmoke(packedRuntime.runtimeRoot);
         }
         runPackedCoreParserSmoke(packedRuntime.runtimeRoot);

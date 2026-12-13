@@ -381,3 +381,23 @@ test("CodeMode settings select the shared host before the session can attach", (
     assert.equal(compact.hash, enabled.hash);
     assert.equal(disabledCompact.hash, disabled.hash);
 });
+
+test("shared-session LateOn cannot attach to an existing Node control broker", () => {
+    const env = { ...offlineEnv("/tmp/satori-native-lateon"), SATORI_RERANKER_PROVIDER: "lateon" };
+    const control = buildSharedRuntimeIdentity(runtimeEntry, env);
+    const candidate = buildSharedRuntimeIdentity(runtimeEntry, { ...env, SATORI_LATEON_NATIVE_WORKER: "1" });
+    assert.notEqual(candidate.hash, control.hash);
+});
+
+test("a configured LateOn model defaults to the Rust worker and isolates explicit Node rollback", () => {
+    const env = {
+        ...offlineEnv("/tmp/satori-default-lateon"),
+        SATORI_RERANKER_PROVIDER: "lateon",
+        SATORI_LATEON_MODEL_PATH: "/tmp/satori-default-lateon/model",
+    };
+    const normal = buildSharedRuntimeIdentity(runtimeEntry, env);
+    const rust = buildSharedRuntimeIdentity(runtimeEntry, { ...env, SATORI_LATEON_NATIVE_WORKER: "1" });
+    const node = buildSharedRuntimeIdentity(runtimeEntry, { ...env, SATORI_LATEON_NATIVE_WORKER: "0" });
+    assert.equal(normal.hash, rust.hash);
+    assert.notEqual(normal.hash, node.hash);
+});

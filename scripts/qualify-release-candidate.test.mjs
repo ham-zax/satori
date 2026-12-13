@@ -96,6 +96,7 @@ test('qualification stops subsequent phases when a command fails', async () => {
   assert.deepEqual(executed, [
     'refresh workspace links',
     'repository lint and version checks',
+    'MCP native assets',
     'clean release build',
   ]);
 });

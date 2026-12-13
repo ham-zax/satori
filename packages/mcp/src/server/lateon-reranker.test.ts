@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import type { RerankExecutionDiagnostics } from "@satori-code/core";
+import { planSharedLateOnExecution } from "./lateon-execution-plan.js";
 import {
     LATEON_RUNTIME_PROFILE_IDS,
     LateOnOperationalError,
@@ -26,6 +27,7 @@ import {
     QUERY_CACHE_LIMIT,
     SCORE_CACHE_LIMIT,
     scoreDocuments,
+    stageNativeCacheWrites,
     type DocumentEncoding,
     type DocumentScore,
     type LateOnEncoderHandle,
@@ -1792,4 +1794,98 @@ test("LateOn cached raw model rows retain exact normalized scores and eviction w
     const result = await scoreDocuments(state, "another query", documents, query);
     assert.deepEqual(result.scores, expected);
     assert.equal(result.tokenCount, 134);
+});
+
+test("shared LateOn rejects a worker that cannot attest the requested topology", async t => {
+    const reranker = new LateOnReranker({
+        modelDirectory: "/unused/by/fake-worker",
+        workerPath: createFakeWorker(t),
+        executionPlan: {
+            encoderSessions: 1, intraOpThreads: 1, concurrentCallers: 4, affinityCpuCount: 4, cpuMemArena: true,
+        },
+    });
+    t.after(() => reranker.close());
+    await assertOperationalReason(reranker.waitUntilReady(), "lateon_worker_failure");
+    assert.equal(reranker.getExecutionPlanObservation(), null);
+});
+
+test("shared LateOn publishes ordered results and cache entries only for a completed batch", async () => {
+    const slow = "longest document";
+    for (const abort of [true, false]) {
+        let release!: () => void;
+        const first = new Promise<void>(resolve => { release = resolve; });
+        const completed: string[] = [];
+        let cancelled = false;
+        const encoder: LateOnEncoderHandle = {
+            async request(message) {
+                if (message.type === "set_query") return { type: "query_set" };
+                if (message.type !== "score_document") throw new Error("unexpected encoder message");
+                if (message.text === slow) await first;
+                else {
+                    cancelled = abort;
+                    release();
+                }
+                completed.push(message.text);
+                return { type: "scored", relevanceScore: message.text.length, tokenCount: 1,
+                    vectors: new Float32Array([1, 0]), dimensions: 2 };
+            },
+            async terminate() { return 0; },
+        };
+        const documentCache = new ByteBoundedCache<DocumentEncoding>(DOCUMENT_CACHE_MAX_BYTES, estimateDocumentEncodingBytes);
+        const scoreCache = new BoundedCache<DocumentScore>(SCORE_CACHE_LIMIT);
+        const queryCache = new BoundedCache<QueryEncoding>(QUERY_CACHE_LIMIT);
+        const batch = stageNativeCacheWrites({
+            encoders: [encoder, encoder], documentCache, scoreCache, queryCache,
+            sharedSession: true, profile: loadLateOnRuntimeProfile(),
+        });
+        const query = { vectors: new Float64Array([1, 0]), dimensions: 2, tokenCount: 1 };
+        batch.state.queryCache.set("owner", query);
+        const operation = scoreDocuments(batch.state, "owner", [slow, "b"], query, createDocumentCacheKey, () => cancelled);
+        if (abort) await assert.rejects(operation, LateOnWorkerCancelledError);
+        else assert.deepEqual((await operation).scores, [slow.length, 1]);
+        assert.deepEqual(completed, ["b", slow]);
+        assert.deepEqual([queryCache.size, documentCache.size, scoreCache.size], [0, 0, 0]);
+        if (!abort) {
+            batch.publish();
+            assert.deepEqual([queryCache.size, documentCache.size, scoreCache.size], [1, 2, 2]);
+        }
+    }
+});
+
+test("the engine owns the Rust LateOn child directly and releases it on idle", {
+    skip: process.platform !== "linux" || !["x64", "arm64"].includes(process.arch)
+        || !realLateOnModelDirectory || !fs.existsSync(path.join(realLateOnModelDirectory, "model.onnx")),
+}, async t => {
+    const reranker = new LateOnReranker({
+        modelDirectory: realLateOnModelDirectory as string,
+        executionPlan: planSharedLateOnExecution(os.availableParallelism()),
+    });
+    t.after(() => reranker.close());
+    const rank = () => reranker.rerank("find the handler", ["function handle() {}", "const value = 1"]);
+    const results = await rank();
+    const pid = reranker.getExecutionPlanObservation()?.workerPid;
+    assert.ok(pid);
+    assert.equal(path.basename(fs.readlinkSync(`/proc/${pid}/exe`)), "satori-lateon");
+    const status = fs.readFileSync(`/proc/${pid}/status`, "utf8");
+    assert.equal(Number(/^PPid:\s+(\d+)/m.exec(status)?.[1]), process.pid);
+    await reranker.releaseIdleWorker();
+    assert.equal(fs.existsSync(`/proc/${pid}`), false);
+    assert.deepEqual(await rank(), results);
+});
+
+test("Rust LateOn matches Node on truncated input, Unicode ties and warm cache hits", {
+    skip: process.platform !== "linux" || !["x64", "arm64"].includes(process.arch)
+        || !realLateOnModelDirectory || !fs.existsSync(path.join(realLateOnModelDirectory, "model.onnx")),
+}, async t => {
+    const modelDirectory = realLateOnModelDirectory as string;
+    const control = new LateOnReranker({ modelDirectory, executionPlan: { encoderSessions: 1, intraOpThreads: 1 } });
+    const native = new LateOnReranker({ modelDirectory, executionPlan: planSharedLateOnExecution(os.availableParallelism()) });
+    t.after(() => control.close());
+    t.after(() => native.close());
+    const documents = ["x ".repeat(2200), "ΣΟΣ 👋🏽", "ΣΟΣ 👋🏽", "", "find handler"];
+    const identities = ["long", "\u{10000}", "\ue000", "empty", "short"];
+    for (const query of ["find handler", "find handler", "x ".repeat(300)]) {
+        const expected = await control.rerank(query, documents, { identities });
+        assert.deepEqual(await native.rerank(query, documents, { identities }), expected);
+    }
 });

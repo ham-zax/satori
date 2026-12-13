@@ -1,3 +1,4 @@
+import type { LateOnExecutionPlan } from "./lateon-execution-plan.js";
 import {
     LATEON_ACTIVATION_POLICY,
     LATEON_PROFILE_ID,
@@ -84,12 +85,10 @@ export type LateOnRuntimeProfileV7 = LateOnRuntimeProfileBase & Readonly<{
 export type LateOnRuntimeProfile = LateOnRuntimeProfileV7;
 
 export type LateOnWorkerRequest =
-    | Readonly<{
+    | Readonly<LateOnExecutionPlan & {
         type: "initialize";
         modelDirectory: string;
         profile: LateOnRuntimeProfile;
-        encoderSessions: number;
-        intraOpThreads: number;
     }>
     | Readonly<{
         type: "rerank";
@@ -106,6 +105,7 @@ export type LateOnWorkerRequest =
 export type LateOnWorkerResponse =
     | Readonly<{
         type: "ready";
+        executionPlan?: LateOnExecutionPlan;
         modelRevision: string;
         projectionVersion: LateOnRuntimeProfile["identity"]["projectionVersion"];
         candidateDepth: number;

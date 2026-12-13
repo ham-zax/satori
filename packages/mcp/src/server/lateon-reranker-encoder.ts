@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import { parentPort, type Transferable } from "node:worker_threads";
 import path from "node:path";
-import type * as onnxRuntime from "onnxruntime-node";
 import type {
     LateOnEncoderRequest,
     LateOnEncoderResponse,
@@ -43,16 +42,12 @@ export type LateOnTokenizer = (
 type RuntimeState = Readonly<{
     profile: LateOnRuntimeProfile;
     tokenizer: LateOnTokenizer;
-    session: onnxRuntime.InferenceSession;
-    // The tensor constructor travels with the runtime, so the native ONNX
-    // Runtime module is only loaded once an encoder actually initializes.
-    Tensor: typeof onnxRuntime.Tensor;
+    run: (ids: BigInt64Array, mask: BigInt64Array) => Promise<Float32Array>;
     skippedTokens: ReadonlySet<number>;
     scoreDocument: ReturnType<typeof createDocumentScorer>;
 }>;
 
 let runtime: RuntimeState | null = null;
-let currentQuery: QueryProjection | null = null;
 
 // Normalizes the kept token rows of a model output tensor into one flat
 // Float64Array. The accumulation and division order matches the previous
@@ -230,30 +225,7 @@ async function encodeText(
     const attentionMask = tokenized.attention_mask.data instanceof BigInt64Array
         ? tokenized.attention_mask.data
         : new BigInt64Array(tokenized.attention_mask.data);
-    const output = await state.session.run({
-        [inference.inputIdsName]: new state.Tensor(
-            "int64",
-            inputIds,
-            [1, sequenceLength],
-        ),
-        [inference.attentionMaskName]: new state.Tensor(
-            "int64",
-            attentionMask,
-            [1, sequenceLength],
-        ),
-    });
-    const tensor = output[inference.outputName];
-    const tensorData = tensor?.data;
-    if (
-        !tensor
-        || tensor.type !== "float32"
-        || tensor.dims[0] !== 1
-        || tensor.dims[1] !== sequenceLength
-        || tensor.dims[2] !== dimensions
-        || !(tensorData instanceof Float32Array)
-    ) {
-        throw new Error("LateOn model returned an incompatible output tensor.");
-    }
+    const tensorData = await state.run(inputIds, attentionMask);
     const skippedTokens = state.skippedTokens;
     const vectors = selectTokenRows(
         tensorData,
@@ -334,13 +306,41 @@ async function initialize(
             interOpNumThreads: request.profile.inference.interOpThreads,
             executionMode: request.profile.execution.executionMode,
             graphOptimizationLevel: request.profile.execution.graphOptimizationLevel,
-        } as unknown as Parameters<typeof onnxRuntime.InferenceSession.create>[1],
+        } as unknown as Parameters<typeof onnxRuntimeModule.InferenceSession.create>[1],
     );
     runtime = {
         profile: request.profile,
         tokenizer,
-        session,
-        Tensor: onnxRuntimeModule.Tensor,
+        async run(inputIds, attentionMask) {
+            const { inference } = request.profile;
+            const dimensions = inference.embeddingDimensions;
+            const sequenceLength = inputIds.length;
+            const output = await session.run({
+                [inference.inputIdsName]: new onnxRuntimeModule.Tensor(
+                    "int64",
+                    inputIds,
+                    [1, sequenceLength],
+                ),
+                [inference.attentionMaskName]: new onnxRuntimeModule.Tensor(
+                    "int64",
+                    attentionMask,
+                    [1, sequenceLength],
+                ),
+            });
+            const tensor = output[inference.outputName];
+            const tensorData = tensor?.data;
+            if (
+                !tensor
+                || tensor.type !== "float32"
+                || tensor.dims[0] !== 1
+                || tensor.dims[1] !== sequenceLength
+                || tensor.dims[2] !== dimensions
+                || !(tensorData instanceof Float32Array)
+            ) {
+                throw new Error("LateOn model returned an incompatible output tensor.");
+            }
+            return tensorData;
+        },
         scoreDocument: createDocumentScorer(),
         skippedTokens: new Set(request.profile.inference.documentSkipTokenIds),
     };
@@ -352,6 +352,16 @@ async function handle(request: LateOnEncoderRequest): Promise<LateOnEncoderRespo
         return { type: "ready" };
     }
     if (!runtime) throw new Error("LateOn encoder is not initialized.");
+    return handleEncoding(runtime, request);
+}
+
+let currentQuery: QueryProjection | null = null;
+
+// Both execution topologies use the identical tokenizer, mask, projection and scorer.
+// The worker serializes reranks, so all concurrent lanes share the same query.
+export async function handleEncoding(
+    runtime: RuntimeState, request: Exclude<LateOnEncoderRequest, { type: "initialize" }>,
+): Promise<LateOnEncoderResponse> {
     if (request.type === "set_query") {
         if (!Number.isSafeInteger(request.dimensions) || request.dimensions <= 0) {
             throw new Error("LateOn encoder received a malformed query projection.");
@@ -408,7 +418,7 @@ function transferListFor(response: LateOnEncoderResponse): Transferable[] {
 
 // The encoder is only ever started as a worker thread, so the port is present
 // in production. Guarding it keeps the pure projection helpers importable.
-if (parentPort) {
+if (parentPort && import.meta.main) {
     const port = parentPort;
     port.on("message", (request: LateOnEncoderRequest) => {
         void handle(request).then(

@@ -163,29 +163,19 @@ export function createScoreCacheKey(query: string, documentText: string): string
         .digest("hex");
 }
 
+type Cache<T> = { get(key: string): T | undefined; set(key: string, value: T): void };
+
 export type ScoreDocumentsState = Readonly<{
     encoders: readonly LateOnEncoderHandle[];
-    documentCache: ByteBoundedCache<DocumentEncoding>;
-    scoreCache: BoundedCache<DocumentScore>;
+    documentCache: Cache<DocumentEncoding>;
+    scoreCache: Cache<DocumentScore>;
 }>;
 
 type RuntimeState = ScoreDocumentsState & Readonly<{
     profile: LateOnRuntimeProfile;
-    queryCache: BoundedCache<QueryEncoding>;
+    queryCache: Cache<QueryEncoding>;
+    sharedSession: boolean;
 }>;
-
-let runtime: RuntimeState | null = null;
-let encoders: readonly LateOnEncoderHandle[] = [];
-let shuttingDown = false;
-let operation: Promise<void> = Promise.resolve();
-
-function send(message: LateOnWorkerResponse): void {
-    if (process.send) process.send(message);
-}
-
-function sha256File(filePath: string): string {
-    return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
-}
 
 function resolvePackageVersion(packageName: string): string {
     const require = createRequire(import.meta.url);
@@ -206,16 +196,30 @@ function resolvePackageVersion(packageName: string): string {
     throw new Error(`Unable to resolve ${packageName} version.`);
 }
 
-function assertArtifacts(profile: LateOnRuntimeProfile, modelDirectory: string): void {
+async function assertArtifacts(profile: LateOnRuntimeProfile, modelDirectory: string, signal: AbortSignal): Promise<void> {
+    // Bound transient memory while verifying the model inside the serving engine.
+    const buffer = Buffer.allocUnsafe(1024 * 1024);
     for (const artifact of profile.artifacts) {
         const artifactPath = path.join(modelDirectory, artifact.path);
-        if (sha256File(artifactPath) !== artifact.sha256) {
+        const digest = crypto.createHash("sha256");
+        const file = await fs.promises.open(artifactPath, "r");
+        try {
+            for (;;) {
+                signal.throwIfAborted();
+                const { bytesRead } = await file.read(buffer);
+                if (!bytesRead) break;
+                digest.update(buffer.subarray(0, bytesRead));
+            }
+        } finally {
+            await file.close();
+        }
+        if (digest.digest("hex") !== artifact.sha256) {
             throw new Error(`LateOn artifact digest mismatch: ${artifact.path}.`);
         }
     }
 }
 
-function startEncoder(): LateOnEncoderHandle {
+function startEncoder(signal: AbortSignal): LateOnEncoderHandle {
     const thread = new Worker(new URL("./lateon-reranker-encoder.js", import.meta.url));
     let pending: Readonly<{
         resolve: (response: LateOnEncoderResponse) => void;
@@ -224,7 +228,7 @@ function startEncoder(): LateOnEncoderHandle {
     // An encoder that dies mid-run leaves the pool in an unknown state; the parent
     // treats this process exit as a worker failure and starts a fresh worker.
     const abandon = (): void => {
-        if (!shuttingDown) process.exit(1);
+        if (!signal.aborted) process.exit(1);
     };
     thread.once("error", abandon);
     thread.once("exit", abandon);
@@ -256,49 +260,6 @@ function startEncoder(): LateOnEncoderHandle {
 
 function isPositiveInteger(value: unknown): value is number {
     return Number.isSafeInteger(value) && (value as number) >= 1;
-}
-
-async function initialize(
-    request: Extract<LateOnWorkerRequest, { type: "initialize" }>,
-): Promise<void> {
-    if (runtime || encoders.length > 0) throw new Error("LateOn worker is already initialized.");
-    if (!isPositiveInteger(request.encoderSessions) || !isPositiveInteger(request.intraOpThreads)) {
-        throw new Error("LateOn execution plan is malformed.");
-    }
-    if (request.profile.runtime.tokenizers !== resolvePackageVersion("@huggingface/tokenizers")) {
-        throw new Error("Tokenizers version does not match the LateOn profile.");
-    }
-    if (request.profile.runtime.onnxruntimeNode !== resolvePackageVersion("onnxruntime-node")) {
-        throw new Error("ONNX Runtime version does not match the LateOn profile.");
-    }
-    assertArtifacts(request.profile, request.modelDirectory);
-    // Encoder threads copy the environment when they start.
-    process.env.TOKENIZERS_PARALLELISM = "false";
-    encoders = Array.from({ length: request.encoderSessions }, startEncoder);
-    // Wait for every encoder, so no initialization is in flight when this fails.
-    const settled = await Promise.allSettled(encoders.map((encoder) => encoder.request({
-        type: "initialize",
-        modelDirectory: request.modelDirectory,
-        profile: request.profile,
-        intraOpThreads: request.intraOpThreads,
-    })));
-    for (const outcome of settled) {
-        if (outcome.status === "rejected") throw outcome.reason;
-        if (outcome.value.type !== "ready") throw new Error("LateOn encoder emitted an unexpected response.");
-    }
-    runtime = {
-        profile: request.profile,
-        encoders,
-        queryCache: new BoundedCache(QUERY_CACHE_LIMIT),
-        documentCache: new ByteBoundedCache(DOCUMENT_CACHE_MAX_BYTES, estimateDocumentEncodingBytes),
-        scoreCache: new BoundedCache(SCORE_CACHE_LIMIT),
-    };
-    send({
-        type: "ready",
-        modelRevision: request.profile.identity.revision,
-        projectionVersion: request.profile.identity.projectionVersion,
-        candidateDepth: request.profile.inference.candidateDepth,
-    });
 }
 
 async function encodeQuery(state: RuntimeState, query: string): Promise<QueryEncoding> {
@@ -439,7 +400,26 @@ export async function scoreDocuments(
     return { scores, tokenCount };
 }
 
+// D24 bounds pending writes. A native batch publishes only after all lanes
+// settle and the aggregate token budget passes. A cancelled batch is discarded.
+export function stageNativeCacheWrites(state: RuntimeState) {
+    const writes: Array<() => void> = [];
+    function stage<T>(cache: Cache<T>): Cache<T> {
+        return {
+            get: key => cache.get(key),
+            set: (key, value) => writes.push(() => cache.set(key, value)),
+        };
+    }
+    return {
+        state: { ...state, queryCache: stage(state.queryCache), documentCache: stage(state.documentCache),
+            scoreCache: stage(state.scoreCache) },
+        publish: () => { for (const write of writes) write(); },
+    };
+}
+
 async function rerank(
+    runtime: RuntimeState | null,
+    send: (response: LateOnWorkerResponse) => void,
     request: Extract<LateOnWorkerRequest, { type: "rerank" }>,
     isCancelled: () => boolean,
 ): Promise<void> {
@@ -454,7 +434,9 @@ async function rerank(
     ) {
         throw new Error("LateOn rerank request violates the candidate contract.");
     }
-    const queryEncoding = await encodeQuery(runtime, request.query);
+    const batch = runtime.sharedSession ? stageNativeCacheWrites(runtime) : undefined;
+    const state = batch?.state ?? runtime;
+    const queryEncoding = await encodeQuery(state, request.query);
     if (isCancelled()) {
         send({ type: "cancelled", requestId: request.requestId });
         return;
@@ -462,7 +444,7 @@ async function rerank(
     let documentScores: Readonly<{ scores: readonly number[]; tokenCount: number }>;
     try {
         documentScores = await scoreDocuments(
-            runtime,
+            state,
             request.query,
             request.documents,
             queryEncoding,
@@ -486,6 +468,7 @@ async function rerank(
     ) {
         throw new Error("LateOn rerank request exceeds the aggregate token contract.");
     }
+    batch?.publish();
     const scored = request.documents.map((_, index) => ({
         index,
         identity: request.identities[index],
@@ -502,13 +485,70 @@ async function rerank(
     });
 }
 
-// The worker is only ever forked with an IPC channel, so `process.send` is
-// present in production. Guarding it keeps the cache helpers importable.
-if (process.send) {
+// Native sessions run inside the engine. Keep all state local so a restart
+// cannot publish a late response or cached rows into its replacement.
+export function createLateOnSession(send: (response: LateOnWorkerResponse) => void, onCrash: () => void) {
+    const controller = new AbortController();
+    let native: Awaited<ReturnType<typeof import("./lateon-native-encoder.js").startNativeRanker>> | undefined;
+    let runtime: RuntimeState | null = null;
+    let encoders: readonly LateOnEncoderHandle[] = [];
+    let operation: Promise<void> = Promise.resolve();
+
+    async function initialize(
+        request: Extract<LateOnWorkerRequest, { type: "initialize" }>,
+    ): Promise<void> {
+        if (native || runtime || encoders.length > 0) throw new Error("LateOn worker is already initialized.");
+        if (!isPositiveInteger(request.encoderSessions) || !isPositiveInteger(request.intraOpThreads)) {
+            throw new Error("LateOn execution plan is malformed.");
+        }
+        if (request.concurrentCallers === undefined && request.profile.runtime.tokenizers !== resolvePackageVersion("@huggingface/tokenizers")) {
+            throw new Error("Tokenizers version does not match the LateOn profile.");
+        }
+        if (request.profile.runtime.onnxruntimeNode !== resolvePackageVersion("onnxruntime-node")) {
+            throw new Error("ONNX Runtime version does not match the LateOn profile.");
+        }
+        await assertArtifacts(request.profile, request.modelDirectory, controller.signal);
+        if (request.concurrentCallers !== undefined) {
+            const { startNativeRanker } = await import("./lateon-native-encoder.js");
+            native = await startNativeRanker(request, send, onCrash, controller.signal);
+        } else {
+            process.env.TOKENIZERS_PARALLELISM = "false";
+            encoders = Array.from({ length: request.encoderSessions }, () => startEncoder(controller.signal));
+            // Wait for every encoder, so no initialization is in flight when this fails.
+            const settled = await Promise.allSettled(encoders.map((encoder) => encoder.request({
+                type: "initialize",
+                modelDirectory: request.modelDirectory,
+                profile: request.profile,
+                intraOpThreads: request.intraOpThreads,
+            })));
+            for (const outcome of settled) {
+                if (outcome.status === "rejected") throw outcome.reason;
+                if (outcome.value.type !== "ready") throw new Error("LateOn encoder emitted an unexpected response.");
+            }
+            runtime = {
+                profile: request.profile,
+                encoders,
+                sharedSession: false,
+                queryCache: new BoundedCache<QueryEncoding>(QUERY_CACHE_LIMIT),
+                documentCache: new ByteBoundedCache(DOCUMENT_CACHE_MAX_BYTES, estimateDocumentEncodingBytes),
+                scoreCache: new BoundedCache<DocumentScore>(SCORE_CACHE_LIMIT),
+            };
+        }
+        send({
+            type: "ready",
+            executionPlan: native?.executionPlan,
+            modelRevision: request.profile.identity.revision,
+            projectionVersion: request.profile.identity.projectionVersion,
+            candidateDepth: request.profile.inference.candidateDepth,
+        });
+    }
+
     const queuedOrActiveRequestIds = new Set<number>();
     const cancelledRequestIds = new Set<number>();
 
-    process.on("message", (message: LateOnWorkerRequest) => {
+    function dispatch(message: LateOnWorkerRequest) {
+        if (controller.signal.aborted) throw new Error("LateOn session closed.");
+        if (native && message.type !== "initialize") return native.dispatch(message);
         // Handle cancellation out-of-band so an active rerank loop observes it
         // between document dispatches without waiting for the serialized queue.
         if (message.type === "cancel") {
@@ -525,7 +565,7 @@ if (process.send) {
                 if (message.type === "initialize") {
                     await initialize(message);
                 } else {
-                    await rerank(message, () => cancelledRequestIds.has(message.requestId));
+                    await rerank(runtime, send, message, () => controller.signal.aborted || cancelledRequestIds.has(message.requestId));
                 }
             } catch (error) {
                 send({
@@ -540,15 +580,25 @@ if (process.send) {
                 }
             }
         });
-    });
+    }
 
+    return {
+        get pid() { return native?.pid; },
+        get connected() { return !controller.signal.aborted; },
+        send: dispatch,
+        async close() {
+            controller.abort();
+            await operation;
+            if (native) return native.closed;
+            await Promise.all(encoders.map(encoder => encoder.terminate()));
+        },
+    };
+}
+
+if (import.meta.main && process.send) {
+    const session = createLateOnSession(message => process.send?.(message), () => process.exit(1));
+    process.on("message", session.send);
     process.once("disconnect", () => {
-        void operation
-            .catch(() => undefined)
-            .then(() => {
-                shuttingDown = true;
-                return Promise.all(encoders.map((encoder) => encoder.terminate()));
-            })
-            .finally(() => process.exit(0));
+        void session.close().finally(() => process.exit(0));
     });
 }

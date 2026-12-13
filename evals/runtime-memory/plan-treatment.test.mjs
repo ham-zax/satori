@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { compareConcurrency } from './contracts.mjs';
+import { compareConcurrency, NATIVE_WORKER_SINGLE_SESSION_TREATMENT } from './contracts.mjs';
+import { buildTrialRuntimeEnv } from './run.mjs';
+import { buildIsolatedEnvironment } from './session.mjs';
 import { createRegistration, validateRegistration } from './workload.mjs';
 
 const treatment = {
@@ -33,6 +35,78 @@ function pairSet(cpus = 8) {
     },
   };
 }
+
+function nativeWorkerPairSet(cpus = 8) {
+  const input = pairSet(cpus);
+  input.registration.inferencePlanTreatment = structuredClone(NATIVE_WORKER_SINGLE_SESSION_TREATMENT);
+  for (const candidate of input.candidate) {
+    const plan = { intraOpThreads: 1, concurrentCallers: Math.min(4, cpus), cpuMemArena: true, affinityCpuCount: cpus };
+    Object.assign(candidate.inferencePlans[0], plan);
+    Object.assign(candidate.planReceipt.rows[0], plan);
+  }
+  return input;
+}
+
+test('native worker qualification requires the full preregistered plan on small and large affinities', () => {
+  for (const cpus of [1, 2, 3, 4, 16]) assert.equal(compareConcurrency(nativeWorkerPairSet(cpus)).passed, true);
+  for (const [field, value] of Object.entries({
+    encoderSessions: 2, intraOpThreads: 2, concurrentCallers: 2, cpuMemArena: false, affinityCpuCount: 4,
+  })) {
+    const input = nativeWorkerPairSet();
+    const candidate = input.candidate[0];
+    candidate.inferencePlans[0][field] = value;
+    candidate.planReceipt.rows[0][field] = value;
+    assert.ok(compareConcurrency(input).failures.some(row => row.code === 'candidate_execution_plan_not_declared'), field);
+  }
+  for (const field of ['concurrentCallers', 'cpuMemArena', 'affinityCpuCount']) {
+    const input = nativeWorkerPairSet();
+    delete input.candidate[0].planReceipt.rows[0][field];
+    assert.ok(compareConcurrency(input).failures.some(row => row.code === 'candidate_initialization_receipt_mismatch'), field);
+  }
+});
+
+test('native worker receipts cover both diagnosed and sampled engines, including the ranked wake', () => {
+  const input = nativeWorkerPairSet(2);
+  const candidate = input.candidate[0];
+  const wake = { pid: 101, epoch: 2, bootId: 'boot', processStartTime: '124' };
+  const wakeSample = { pid: 101, startTime: '124', bootId: 'boot', role: 'other', affinityCpuCount: 2 };
+  candidate.wakes = [{ cycle: 1 }];
+  candidate.parkEvidence = [{ previousEngine: candidate.engineHistory[0] }];
+  candidate.afterWakeStatus = { engine: wake };
+  candidate.engineHistory.push(wake);
+  candidate.samples.push({ processes: [wakeSample] });
+  const wakeReceipt = { ...candidate.planReceipt.rows[0], enginePid: 101, workerPid: 201 };
+  assert.ok(compareConcurrency(input).failures.some(row => row.code === 'missing_candidate_engine_initialization_receipt'));
+  candidate.planReceipt.rows.push(wakeReceipt);
+  assert.equal(compareConcurrency(input).passed, true);
+
+  wakeReceipt.affinityCpuCount = 3;
+  assert.ok(compareConcurrency(input).failures.some(row => row.code === 'candidate_initialization_receipt_mismatch'));
+  wakeReceipt.affinityCpuCount = 2;
+  candidate.afterWakeStatus.engine = candidate.engineHistory[0];
+  assert.ok(compareConcurrency(input).failures.some(row => row.code === 'unattested_candidate_wake_engine'));
+  candidate.afterWakeStatus.engine = wake;
+  candidate.samples[1].processes.push({ ...wakeSample, pid: 102, role: 'engine' });
+  assert.ok(compareConcurrency(input).failures.some(row => row.code === 'unattested_candidate_engine_sample'));
+});
+
+test('candidate native worker opt-in requires both exact registration and an explicit runtime value', () => {
+  const registration = createRegistration({ inferencePlanTreatment: NATIVE_WORKER_SINGLE_SESSION_TREATMENT });
+  assert.strictEqual(validateRegistration(registration), registration);
+  const key = 'SATORI_LATEON_NATIVE_WORKER';
+  const config = { arm: 'candidate', runtimeEnv: { [key]: '1' } };
+  const file = '/trial/execution-plans.jsonl';
+  assert.equal(buildTrialRuntimeEnv(config, registration, file)[key], '1');
+  assert.throws(() => buildTrialRuntimeEnv({ arm: 'candidate' }, registration, file), /explicitly/);
+  assert.throws(() => buildTrialRuntimeEnv({ ...config, arm: 'baseline' }, registration, file), /explicitly/);
+  assert.throws(() => buildTrialRuntimeEnv(config, { inferencePlanTreatment: treatment }, file), /explicitly/);
+  assert.throws(() => buildTrialRuntimeEnv(config, {}, file), /explicitly/);
+  assert.throws(() => buildTrialRuntimeEnv({ ...config, runtimeEnv: { [key]: 1 } }, registration, file), /explicitly/);
+  const off = buildTrialRuntimeEnv({ arm: 'baseline' }, registration, file);
+  const isolated = { stateRoot: '/state', roots: ['/workspace'], runtimeEnv: off, baseProcessEnv: { [key]: '1' } };
+  assert.equal(buildIsolatedEnvironment({ ...isolated, managedEnv: {} }).effective[key], undefined);
+  assert.throws(() => buildIsolatedEnvironment({ ...isolated, managedEnv: { [key]: '1' } }), /defeats/);
+});
 
 test('the exact declared plan admits observed 1, 2, 3 and at least 4 CPU affinity without changing latency gates', () => {
   for (const cpus of [1, 2, 3, 4, 8, 16]) {
@@ -126,4 +200,16 @@ test('without a declaration the original exact plan matching rule still applies'
   assert.equal(compareConcurrency(input).passed, true);
   delete input.candidate[0].inferencePlans[0].modelRevision;
   assert.equal(compareConcurrency(input).passed, false);
+});
+
+test('a recovery run cannot be included in the three steady-state pairs', () => {
+  const pairs = pairSet();
+  pairs.registration.seedCondition = 'valid';
+  for (const member of [...pairs.baseline, ...pairs.candidate]) {
+    member.seedCondition = 'valid';
+    member.seedSnapshots = { verified: true };
+  }
+  assert.equal(compareConcurrency(pairs).passed, true);
+  pairs.candidate[0].seedCondition = 'moved';
+  assert.equal(compareConcurrency(pairs).passed, false);
 });

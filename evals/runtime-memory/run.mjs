@@ -6,17 +6,33 @@ import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { ensureIndexed, settleSync, runQualificationQuery, summarizeArmRepo } from '../reranker-benchmark/run.mjs';
 import { normalizeHit, scoreQuery } from '../real-repo-quality/score.mjs';
-import { ACCEPTANCE, assessTrial } from './contracts.mjs';
+import {
+  ACCEPTANCE, NATIVE_WORKER_SINGLE_SESSION_TREATMENT, assessTrial, validateInferencePlanTreatment,
+} from './contracts.mjs';
 import { assertInstalledNativeProtocolVersion, requestDiagnostic } from './diagnostics.mjs';
 import { LinuxProcessLedger, startBufferedSampling } from './process-evidence.mjs';
 import { buildIsolatedEnvironment, inspectInstalledLauncher, openInstalledSession } from './session.mjs';
 import { inspectParkedAuthorityFiles, readExecutionPlanReceipt } from './state-evidence.mjs';
 import { validateRegistration } from './workload.mjs';
+import { inspectSeedSnapshots } from './seed-snapshots.mjs';
 import {
   copyIndexSeeds, loadRuntimePorts, observeHost, processGroupGone, readRunArguments,
   sameProcessLive, sha256, signalKnownHostForCleanup, sleep, validateRunConfig,
-  verifyArtifacts, verifyWorkspaces, waitForOwnedExit,
+  verifyArtifacts, verifySeedContinuity, verifyWorkspaces, waitForOwnedExit,
 } from './runner-support.mjs';
+
+const NATIVE_WORKER_ENV = 'SATORI_LATEON_NATIVE_WORKER';
+
+export function buildTrialRuntimeEnv(config, registration, planReceiptPath) {
+  const declared = validateInferencePlanTreatment(registration.inferencePlanTreatment);
+  const expected = config.arm === 'candidate' && declared === NATIVE_WORKER_SINGLE_SESSION_TREATMENT ? '1' : undefined;
+  if (config.runtimeEnv?.[NATIVE_WORKER_ENV] !== expected) {
+    throw new Error(NATIVE_WORKER_ENV + ' must be explicitly set to "1" only in a preregistered native-worker candidate');
+  }
+  // Pin older candidate registrations to Node. An undefined control value lets the launcher
+  // merge check reject a managed override.
+  return { ...config.runtimeEnv, [NATIVE_WORKER_ENV]: expected ?? (config.arm === 'candidate' ? '0' : undefined), SATORI_LATEON_PLAN_RECEIPT_PATH: planReceiptPath };
+}
 
 export async function runTrial({ configPath, outputDirectory }) {
   const configBytes = fs.readFileSync(configPath);
@@ -24,15 +40,17 @@ export async function runTrial({ configPath, outputDirectory }) {
   const registrationBytes = fs.readFileSync(config.registrationPath);
   const registration = validateRegistration(JSON.parse(registrationBytes.toString('utf8')));
   const names = validateRunConfig(config, registration, outputDirectory);
+  const planReceiptPath = path.join(outputDirectory, 'execution-plans.jsonl');
+  const runtimeEnv = buildTrialRuntimeEnv(config, registration, planReceiptPath);
   if (!ACCEPTANCE.platforms.includes(process.platform + '-' + process.arch)) {
     throw new Error('Runtime memory qualification requires Linux x64 or ARM64');
   }
   fs.mkdirSync(outputDirectory, { mode: 0o700 });
   const stateRoot = path.join(outputDirectory, 'state');
-  const planReceiptPath = path.join(outputDirectory, 'execution-plans.jsonl');
   const reportPath = path.join(outputDirectory, 'trial.json');
   const report = {
     schemaVersion: 1, arm: config.arm, pair: config.pair, scenario: config.scenario,
+    seedCondition: registration.seedCondition,
     clients: names.length, roots: names.length, workloadDigest: registration.workloadDigest,
     registrationSha256: sha256(registrationBytes), configSha256: sha256(configBytes),
     startedAt: new Date().toISOString(), completed: false, stateRoot,
@@ -68,19 +86,37 @@ export async function runTrial({ configPath, outputDirectory }) {
   let diagnostic;
   let failure = null;
   const launcher = inspectInstalledLauncher(config.launcherPath);
+  let snapshotInput;
   try {
     report.artifactsBefore = verifyArtifacts(config.artifacts);
     report.workspacesBefore = verifyWorkspaces(names, config.workspaces);
     report.copiedIndexes = copyIndexSeeds(names, config.workspaces, stateRoot);
-    const runtimeEnv = { ...config.runtimeEnv, SATORI_LATEON_PLAN_RECEIPT_PATH: planReceiptPath };
     const settings = buildIsolatedEnvironment({
       stateRoot, roots: names.map((name) => config.workspaces[name].path),
       arm: config.arm, managedEnv: launcher.managedEnv, runtimeEnv,
     });
     report.recordedSettings = settings.recordedSettings;
+    if (settings.effective[NATIVE_WORKER_ENV] !== undefined) {
+      report.recordedSettings[NATIVE_WORKER_ENV] = settings.effective[NATIVE_WORKER_ENV];
+    }
     ports = await loadRuntimePorts(launcher.runtimeEntry);
+    if (registration.seedCondition) {
+      const condition = registration.seedCondition;
+      snapshotInput = { coreEntry: ports.coreEntry, stateRoot, roots: names.map((name) => config.workspaces[name].path) };
+      const started = performance.now();
+      const before = await inspectSeedSnapshots({
+        ...snapshotInput, prepare: condition !== 'moved', corrupt: condition === 'corrupt',
+      });
+      report.seedSnapshots = { before, preparationMs: performance.now() - started };
+      // Phase 1 predates persistent snapshots. Still verify its publication and shards.
+      if (config.arm === 'baseline' && condition === 'valid' && before.every(row => row.witness === 'unsupported')) {
+        report.seedSnapshots.storage = 'shards-only';
+      } else if (before.some(row => ['missing', 'unsupported'].includes(row.witness) || row.valid !== (condition === 'valid'))) {
+        throw new Error('Seed does not match registered condition: ' + condition);
+      }
+    }
     identity = ports.buildSharedRuntimeIdentity(launcher.runtimeEntry, settings.effective);
-    paths = ports.resolveSharedRuntimePaths(identity);
+    paths = ports.resolveSharedRuntimePaths(identity, settings.effective);
     report.runtimeIdentityHash = identity.hash;
     report.metadataPath = paths.metadataPath;
     const observeMetadata = () => {
@@ -153,6 +189,9 @@ export async function runTrial({ configPath, outputDirectory }) {
       const indexed = await ensureIndexed(session, workspace.path, { timeoutMs: config.setupTimeoutMs ?? 180000 });
       const synced = await settleSync(session, workspace.path, { timeoutMs: config.setupTimeoutMs ?? 180000 });
       publications.set(name, synced.publicationId ?? indexed.publicationId);
+      if (snapshotInput && report.seedSnapshots.before.find((row) => row.root === workspace.path)?.publicationId !== publications.get(name)) {
+        throw new Error('Seed publication changed during setup: ' + name);
+      }
       const warm = await session.call('search_codebase', {
         path: workspace.path, query: 'Find implementation that validates input and returns a result', limit: 10,
       });
@@ -295,6 +334,12 @@ export async function runTrial({ configPath, outputDirectory }) {
     try {
       report.artifactsAfter = verifyArtifacts(config.artifacts);
       report.workspacesAfter = verifyWorkspaces(names, config.workspaces);
+      if (snapshotInput && report.completed) {
+        const snapshots = report.seedSnapshots;
+        snapshots.after = await inspectSeedSnapshots(snapshotInput);
+        verifySeedContinuity(snapshots.storage ?? registration.seedCondition, snapshots.before, snapshots.after);
+        snapshots.verified = true;
+      }
     } catch (error) {
       report.runtimeOrSourceChanged = true;
       report.cleanupErrors.push({ stage: 'final-provenance', message: error.message });

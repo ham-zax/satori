@@ -160,3 +160,15 @@ test('latency summaries reject empty or nonfinite samples', () => {
   assert.throws(() => quantile([NaN], 0.95), /finite/);
   assert.equal(quantile([1, 2, 3, 4, 5], 0.95), 5);
 });
+
+test('snapshot recovery and missing verification cannot qualify as steady state', () => {
+  const steady = { ...registration, seedCondition: 'valid' };
+  const measured = { ...trial(), arm: 'candidate', seedCondition: 'valid', seedSnapshots: { verified: true } };
+  assert.equal(assessTrial(measured, steady).passed, true);
+  assert.equal(assessTrial({ ...measured, seedSnapshots: {} }, steady).passed, false);
+  for (const seedCondition of ['moved', 'corrupt']) {
+    const recovery = { ...measured, seedCondition };
+    assert.equal(assessTrial(recovery, steady).passed, false);
+    assert.equal(assessTrial(recovery, { ...registration, seedCondition }).passed, false);
+  }
+});

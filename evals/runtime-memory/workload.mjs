@@ -2,17 +2,23 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { ACCEPTANCE, validateInferencePlanTreatment } from './contracts.mjs';
+import { ACCEPTANCE, NATIVE_WORKER_SINGLE_SESSION_TREATMENT, validateInferencePlanTreatment } from './contracts.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const digest = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 
+function validateSeedCondition(value) {
+  if (!['valid', 'moved', 'corrupt'].includes(value)) throw new Error('Invalid navigation seed condition');
+}
+
 export function createRegistration({
   casesPath = path.join(HERE, '../reranker-benchmark/cases.json'),
   singleRepoName = 'trufflehog',
+  seedCondition = 'valid',
   inferencePlanTreatment = null,
 } = {}) {
   validateInferencePlanTreatment(inferencePlanTreatment);
+  validateSeedCondition(seedCondition);
   const bytes = fs.readFileSync(casesPath);
   const cases = JSON.parse(bytes.toString('utf8'));
   if (cases.schemaVersion !== 1 || cases.topK !== 10 || !Array.isArray(cases.repos) || cases.repos.length !== 3) {
@@ -49,7 +55,7 @@ export function createRegistration({
   const instrumentationPath = path.join(HERE, 'instrumentation/lateon-plan-observer-v3.json');
   const instrumentation = fs.readFileSync(instrumentationPath);
   return {
-    schemaVersion: 1,
+    schemaVersion: 1, seedCondition,
     acceptanceSha256: digest(JSON.stringify(ACCEPTANCE)),
     commonInstrumentationSha256: digest(instrumentation),
     createdAt: new Date().toISOString(),
@@ -64,6 +70,8 @@ export function createRegistration({
 }
 
 export function validateRegistration(registration) {
+  // Archived registrations predate preparation and retain their original copied state.
+  if (registration.seedCondition !== undefined) validateSeedCondition(registration.seedCondition);
   validateInferencePlanTreatment(registration.inferencePlanTreatment);
   if (registration.schemaVersion !== 1
       || registration.acceptanceSha256 !== digest(JSON.stringify(ACCEPTANCE))
@@ -88,11 +96,24 @@ export function registerToFile(destination, options) {
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const args = process.argv.slice(2);
-  if (args[0] !== '--out' || !args[1]) {
-    process.stderr.write('Usage: node evals/runtime-memory/workload.mjs --out /absolute/new-registration.json\n');
+  const [outFlag, destination, ...options] = process.argv.slice(2);
+  const treatment = NATIVE_WORKER_SINGLE_SESSION_TREATMENT;
+  const flags = new Map();
+  for (let index = 0; index < options.length; index += 2) {
+    const [flag, value] = options.slice(index, index + 2);
+    if (flags.has(flag) || !(flag === '--seed-condition' && value
+        || flag === '--inference-plan-treatment' && value === treatment.kind)) break;
+    flags.set(flag, value);
+  }
+  if (outFlag !== '--out' || !destination || flags.size * 2 !== options.length) {
+    process.stderr.write('Usage: node evals/runtime-memory/workload.mjs --out /absolute/new-registration.json'
+      + ' [--seed-condition valid|moved|corrupt] [--inference-plan-treatment ' + treatment.kind + ']\n');
     process.exitCode = 1;
   } else {
-    process.stdout.write(JSON.stringify(registerToFile(path.resolve(args[1]))) + '\n');
+    const registration = registerToFile(path.resolve(destination), {
+      seedCondition: flags.get('--seed-condition'),
+      inferencePlanTreatment: flags.has('--inference-plan-treatment') ? treatment : null,
+    });
+    process.stdout.write(JSON.stringify(registration) + '\n');
   }
 }

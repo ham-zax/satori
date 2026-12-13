@@ -81,7 +81,7 @@ export function classifyProcessCommand(bytes) {
     candidates.push(path.basename(arg));
     break;
   }
-  if (candidates.includes('lateon-reranker-worker.js')) return 'lateon';
+  if (candidates.includes('lateon-reranker-worker.js') || candidates.includes('satori-lateon')) return 'lateon';
   if (candidates.includes('satori-potion')) return 'potion';
   if (candidates.includes('mutation-sync-worker.js')) return 'sync';
   if (candidates.includes('mutation-worker-containment.js')) return 'containment';

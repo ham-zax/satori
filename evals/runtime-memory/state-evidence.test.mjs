@@ -74,6 +74,26 @@ test('plan receipts reject incomplete frames and unsafe file modes', (t) => {
   assert.throws(() => readExecutionPlanReceipt(file), /private/);
 });
 
+test('native worker receipts preserve plan evidence and reject partial or malformed fields', (t) => {
+  const file = path.join(fixture(t), 'plans.jsonl');
+  const plan = {
+    encoderSessions: 1, intraOpThreads: 1, profileId: 'frozen', profileDigest: 'a'.repeat(64), modelRevision: 'rev',
+    concurrentCallers: 2, cpuMemArena: true, affinityCpuCount: 2,
+  };
+  const row = { enginePid: 100, workerPid: 101, sequence: 1, recordedAtMs: 123, ...plan };
+  const write = (...rows) => fs.writeFileSync(file, rows.map(value => JSON.stringify(value) + '\n').join(''), { mode: 0o600 });
+  write(row, { ...row, enginePid: 200, affinityCpuCount: 4 });
+  const result = readExecutionPlanReceipt(file);
+  assert.deepEqual(result.plans, [plan, { ...plan, affinityCpuCount: 4 }]);
+  assert.deepEqual(result.rows[0], row);
+  for (const change of [
+    { affinityCpuCount: undefined }, { affinityCpuCount: 0 }, { cpuMemArena: 'true' }, { concurrentCallers: 1.5 },
+  ]) {
+    write({ ...row, ...change });
+    assert.throws(() => readExecutionPlanReceipt(file), /Invalid actual execution-plan receipt/);
+  }
+});
+
 test('cleanup audit follows a dangling model link into a soon-deleted directory', (t) => {
   const root = fixture(t);
   const deleted = path.join(root, 'old-cache');

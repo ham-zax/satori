@@ -87,6 +87,56 @@ redirects these settings. It never changes the user's installed state.
 Use separate compatible seeds for each arm. The historical baseline uses LanceDB
 under `vector/lancedb`. The candidate uses Native under `vector/native`.
 
+### Shared-session LateOn candidate
+
+Register before measurement with the existing immutable case file and thresholds.
+
+```sh
+node evals/runtime-memory/workload.mjs --out /absolute/new-registration.json \
+  --inference-plan-treatment native-worker-single-session-v1
+```
+
+Only the candidate's trial configuration sets `runtimeEnv.SATORI_LATEON_NATIVE_WORKER` to the string `"1"`. Omit it for the control. Outside the harness, the native engine defaults to Rust when a LateOn model is configured. Set `SATORI_LATEON_NATIVE_WORKER=0` to select the Node worker. Each backend has a separate broker identity. On Linux x64 and ARM64 the Rust child uses the CPU library shipped by `onnxruntime-node`, one session, one intra-op thread, CPU arena enabled and one caller per available CPU up to four. The engine launches Rust directly, checks the child handshake and records the Rust PID. Rust owns tokenization, ONNX inference, MaxSim scoring, ranking and bounded caches. Each concurrent group has a sum-of-squared-token-counts budget of 4 × 512². Documents of 1,024 tokens or more run alone. The worker applies the tokenizer limit after encoding and accepts text and identities over IPC. The harness checks the observed affinity and receipts across engine births including wake. Older registrations retain their previous topology.
+
+For correctness replay, supply two built MCP package directories, the model directory and the matching registered 45-case capture. The first package is the unchanged Node control. A successful replay verifies ordered scores for both passes and the Unicode, truncation and cache probes. It does not qualify latency or memory.
+
+```sh
+node evals/reranker-benchmark/qualify-native-lateon.mjs \
+  "$NODE_MCP" "$CANDIDATE_MCP" "$SATORI_LATEON_MODEL_PATH" "$REGISTRATION" "$CORPUS"
+```
+
+### Navigation seed conditions
+
+New registrations default to `valid`. After copying to the final isolated path,
+a short-lived process loads that installation's Core, checks each expected
+publication and its authoritative navigation, and rebuilds only invalid derived
+snapshots. It verifies the result and exits before sampling starts. The pinned
+Phase 1 baseline has shards only. Its reader still checks the publication and
+navigation. Bootstrap, setup, search, parking and wake stay inside the original
+measurement window. Archived registrations without a seed condition retain
+their original copy-only behavior.
+
+To exercise recovery, create separate registrations before running the same
+launcher with fresh state and output directories. Set each config's
+`registrationPath` to the corresponding file.
+
+```sh
+node evals/runtime-memory/workload.mjs --out "$D/moved.json" --seed-condition moved
+node evals/runtime-memory/workload.mjs --out "$D/corrupt.json" --seed-condition corrupt
+```
+
+`moved` leaves the copied snapshot in place and requires Core to reject it.
+`corrupt` first verifies a valid copy, flips its last byte, then requires
+rejection. Inspect `trial.json` for `seedSnapshots.preparationMs`, the per-root
+`before` and `after` records, and `seedSnapshots.verified`. Steady state requires
+an unchanged publication and snapshot witness through shutdown. Recovery
+requires a new witness and a readable snapshot on the original publication.
+Compare clean fingerprints and full-debug ranking evidence with the valid run.
+These diagnostics always fail performance admission with
+`not_verified_steady_state` and exit nonzero. Check completion, recovery,
+sampling, output equivalence and cleanup separately. Never include recovery
+in steady-state pairs.
+
 The PSS observer follows children created by every thread and retains identities
 of reparented children. It counts each process once, rejects missing counters,
 records swap/load/headroom, and buffers samples in memory during timed work.

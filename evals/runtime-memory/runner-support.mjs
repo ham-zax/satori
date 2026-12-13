@@ -79,6 +79,20 @@ export function copyIndexSeeds(names, workspaces, stateRoot) {
   return copies;
 }
 
+export function verifySeedContinuity(condition, before, after) {
+  if (!before.length || after.length !== before.length) throw new Error('Seed root count changed');
+  for (const initial of before) {
+    const current = after.find((entry) => entry.root === initial.root);
+    if (!current || current.publicationId !== initial.publicationId) throw new Error('Seed publication changed: ' + initial.root);
+    if (condition === 'shards-only' && initial.witness === 'unsupported' && current.witness === 'unsupported') continue;
+    if (initial.valid !== (condition === 'valid') || !current.valid) throw new Error('Unexpected invalid snapshot state: ' + initial.root);
+    // Snapshot publication uses atomic rename. Even a byte-identical rewrite changes the witness.
+    if (!initial.witness || !current.witness || (current.witness === initial.witness.replace(/^invalid:/, '')) !== (condition === 'valid')) {
+      throw new Error('Unexpected snapshot witness after ' + condition + ' trial: ' + initial.root);
+    }
+  }
+}
+
 export async function loadRuntimePorts(runtimeEntry) {
   const directory = path.dirname(runtimeEntry);
   const identity = await import(pathToFileURL(path.join(directory, 'server/shared-runtime-identity.js')).href);
@@ -88,6 +102,7 @@ export async function loadRuntimePorts(runtimeEntry) {
   const contract = await import(pathToFileURL(require.resolve('@satori-code/core/runtime-contract')).href);
   return {
     ...identity, ...lifecycle, classifyPathCategory: ranking.classifyPathCategory,
+    coreEntry: require.resolve('@satori-code/core'),
     nativeProtocolVersion: contract.SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION ?? null,
   };
 }

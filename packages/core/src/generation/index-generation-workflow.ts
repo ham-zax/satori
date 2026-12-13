@@ -1678,6 +1678,7 @@ export class IndexGenerationWorkflow {
             await measurePublicationPhase(
                 'publication_activation',
                 async () => {
+                    await this.ports.vectorDatabase.finalizeCollectionForSearch?.(candidateCollectionName);
                     await perfSpan('sync.verify_publication', () => this.verifyPreparedSyncPublication(
                         input.codebasePath,
                         candidateCollectionName,

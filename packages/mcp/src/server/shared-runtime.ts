@@ -370,7 +370,7 @@ export class SharedRuntimeHost {
             externalSyncFlightSource: (codebasePath) => this.providerRuntime.captureExternalSyncFlight(codebasePath),
         });
 
-        if ((runMode === "mcp" || runMode === "host") && config.vectorStoreProvider === "LanceDB") {
+        if ((runMode === "mcp" || runMode === "host") && config.vectorStoreProvider === "Native") {
             this.scheduleStartupStorageMaintenance();
         }
     }
@@ -397,18 +397,9 @@ export class SharedRuntimeHost {
                 process.env.SATORI_MAX_STORAGE_GIB,
                 DEFAULT_MAX_STORAGE_GIB,
             );
-            const defaultStateRoot = path.resolve(os.homedir(), ".satori");
-            const defaultLanceDbPath = path.resolve(os.homedir(), ".satori", "vector", "lancedb");
-            const configuredLanceDbPath = this.config.lanceDbPath ? path.resolve(this.config.lanceDbPath) : undefined;
-            const vectorDbPath = configuredLanceDbPath === undefined
-                ? null
-                : (
-                    path.resolve(this.config.stateRoot) !== defaultStateRoot
-                    && configuredLanceDbPath === defaultLanceDbPath
-                    && process.env.LANCEDB_PATH?.trim() !== configuredLanceDbPath
-                )
-                    ? null
-                    : configuredLanceDbPath;
+            const vectorDbPath = this.config.vectorDbPath
+                ? path.resolve(this.config.vectorDbPath)
+                : null;
             const leasePort = createRootMutationLeasePort(this.mutationRuntime);
             const readerGuard = createStorageMaintenanceReaderGuard(this.publicationRuntime, this.mutationRuntime);
             const runMaintenance = () => runPublicationStorageMaintenance({

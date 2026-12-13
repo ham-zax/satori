@@ -12,7 +12,7 @@
 //   - one-file edit: time until the edit is published / re-indexed
 //
 // Satori runs this checkout's packages/mcp/dist with the installed runtime's
-// providers but an isolated HOME and LanceDB path. CBM runs one account-wide
+// providers but an isolated HOME and Native path. CBM runs one account-wide
 // daemon, so its indexing memory is sampled on the daemon process, and every
 // benchmark project is deleted afterwards.
 //
@@ -353,8 +353,8 @@ function satoriEnv(home, lateonModel) {
         ...process.env,
         HOME: home,
         SATORI_RUNTIME_PROFILE: 'offline',
-        VECTOR_STORE_PROVIDER: 'LanceDB',
-        LANCEDB_PATH: path.join(home, '.satori/vector/lancedb'),
+        VECTOR_STORE_PROVIDER: 'Native',
+        SATORI_VECTOR_PATH: path.join(home, '.satori/vector/native'),
         EMBEDDING_PROVIDER: 'Potion',
         EMBEDDING_MODEL: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
         EMBEDDING_OUTPUT_DIMENSION: '256',

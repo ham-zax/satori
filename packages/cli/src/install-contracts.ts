@@ -25,7 +25,7 @@ export const MANAGED_LAUNCHER_FILE = "satori-mcp.js";
 export const SATORI_RUNTIME_ENV_VARS = [
     "SATORI_RUNTIME_PROFILE",
     "VECTOR_STORE_PROVIDER",
-    "LANCEDB_PATH",
+    "SATORI_VECTOR_PATH",
     "EMBEDDING_PROVIDER",
     "EMBEDDING_MODEL",
     "EMBEDDING_OUTPUT_DIMENSION",
@@ -53,7 +53,7 @@ export const SATORI_CLIENT_TOOL_ENV_VARS = [
 export const LAUNCHER_OWNED_RUNTIME_ENV_VARS = [
     "SATORI_RUNTIME_PROFILE",
     "VECTOR_STORE_PROVIDER",
-    "LANCEDB_PATH",
+    "SATORI_VECTOR_PATH",
     "EMBEDDING_PROVIDER",
     "EMBEDDING_MODEL",
     "EMBEDDING_OUTPUT_DIMENSION",
@@ -100,7 +100,7 @@ type InstallCommandBase = {
 export type InstallCommandInput =
     | (InstallCommandBase & {
         runtime: "offline";
-        vectorStore?: "LanceDB";
+        vectorStore?: "Native";
         reranker?: InstallReranker;
         rerankerModel?: string;
     })

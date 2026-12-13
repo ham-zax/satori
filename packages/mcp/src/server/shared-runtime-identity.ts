@@ -44,7 +44,7 @@ export type SharedRuntimeIdentity = Readonly<{
     lateOnActivationPolicy: string;
     lateOnProfileDigest: string;
     vectorStoreProvider: string;
-    lanceDbPath: string;
+    vectorDbPath: string;
     watcherEnabled: string;
     autoIndexWorkspace: string;
     readFileMaxLines: string;
@@ -134,7 +134,7 @@ export function isSharedOfflineRuntimeEligible(
     return env.SATORI_SHARED_RUNTIME_DISABLE !== "1"
         && env.SATORI_RUNTIME_PROFILE === "offline"
         && env.EMBEDDING_PROVIDER === "Potion"
-        && env.VECTOR_STORE_PROVIDER === "LanceDB"
+        && env.VECTOR_STORE_PROVIDER === "Native"
         && platform === "linux"
         && (architecture === "x64" || architecture === "arm64");
 }
@@ -217,8 +217,8 @@ export function buildSharedRuntimeIdentity(
                 : ""),
         lateOnProfileDigest: resolveLateOnProfileDigest(env),
         vectorStoreProvider: env.VECTOR_STORE_PROVIDER ?? "",
-        lanceDbPath: env.LANCEDB_PATH
-            ? canonicalizePath(env.LANCEDB_PATH)
+        vectorDbPath: env.SATORI_VECTOR_PATH
+            ? canonicalizePath(env.SATORI_VECTOR_PATH)
             : "",
         autoIndexWorkspace: env.SATORI_AUTO_INDEX_WORKSPACE?.trim().toLowerCase() === "false" ? "false" : "true",
         watcherEnabled: env.MCP_ENABLE_WATCHER ?? "",

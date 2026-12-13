@@ -9,7 +9,7 @@ import {
 } from '../packages/core/src/symbols/sidecar-reads';
 import { WasmSemanticProjectAnalyzer } from '../packages/core/src/semantic/wasm/wasm-analyzer';
 import { Embedding, type EmbeddingIdentity, type EmbeddingVector } from '../packages/core/src/embedding/base-embedding';
-import { LanceDbVectorDatabase } from '../packages/core/src/vectordb/lancedb-vectordb';
+import { NativeVectorDatabase } from '../packages/core/src/vectordb/native-vectordb';
 
 const TRUFFLEHOG_PATH = '/home/hamza/repo/trufflehog';
 
@@ -194,9 +194,9 @@ async function runExperiment() {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-trufflehog-exp-'));
     process.env.SATORI_STATE_DIR = stateDir;
 
-    const lanceDir = path.join(stateDir, 'lancedb');
-    fs.mkdirSync(lanceDir, { recursive: true });
-    const vectorDatabase = new LanceDbVectorDatabase({ databasePath: lanceDir });
+    const vectorDir = path.join(stateDir, 'native');
+    fs.mkdirSync(vectorDir, { recursive: true });
+    const vectorDatabase = new NativeVectorDatabase({ databasePath: vectorDir });
     const embedding = new DeterministicSemanticEmbedding();
     const context = new Context({ embedding, vectorDatabase });
 

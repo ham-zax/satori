@@ -11,7 +11,7 @@ npx -y @satori-code/cli@latest install
 npx -y @satori-code/cli@latest doctor
 ```
 
-The default offline runtime downloads Potion and LateOn models, then uses local embeddings, reranking, and LanceDB without a model API key. The installer detects Codex, Claude Code, OpenCode, Cursor, VS Code, Windsurf, and Pi. Select one with `--client <name>`, or use `--client agy` for Antigravity.
+The default offline runtime downloads Potion and LateOn models, then uses local embeddings, reranking, and Satori's native vector store without a model API key. The installer detects Codex, Claude Code, OpenCode, Cursor, VS Code, Windsurf, and Pi. Select one with `--client <name>`, or use `--client agy` for Antigravity.
 
 Run `install --dry-run` to see the planned changes. Use `--index` inside a Git repository to index it during setup. Restart your coding agent after installation.
 

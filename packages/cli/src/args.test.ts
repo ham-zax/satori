@@ -262,12 +262,13 @@ test("parseCliArgs supports --index and --no-index for install only", () => {
     assert.throws(() => parseCliArgs(["uninstall", "--index"]), /Unknown arguments for uninstall/);
 });
 
-test("parseCliArgs accepts explicit lancedb and rejects milvus", () => {
-    const parsed = parseCliArgs(["install", "--vector-store", "lancedb"]);
+test("parseCliArgs accepts explicit native and rejects milvus and lancedb", () => {
+    const parsed = parseCliArgs(["install", "--vector-store", "native"]);
     assert.equal(parsed.command.kind, "install");
     if (parsed.command.kind !== "install") assert.fail("Expected install command parsing");
-    assert.equal(parsed.command.vectorStore, "LanceDB");
+    assert.equal(parsed.command.vectorStore, "Native");
     assert.throws(() => parseCliArgs(["install", "--vector-store", "milvus"]), /--vector-store milvus is no longer supported/);
+    assert.throws(() => parseCliArgs(["install", "--vector-store", "lancedb"]), /--vector-store lancedb is no longer supported/);
 });
 
 test("parseCliArgs supports install profile selection", () => {

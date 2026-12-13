@@ -10,7 +10,7 @@ import { IndexingPipeline } from '../core/indexing-pipeline';
 import { JsonNavigationStore } from '../navigation/store';
 import { Embedding, EMBEDDING_NORMALIZATION_POLICY_VERSION } from '../embedding';
 import { resolvePublicationGenerationRoot } from './publication-store';
-import { LanceDbVectorDatabase } from '../vectordb/lancedb-vectordb';
+import { NativeVectorDatabase } from '../vectordb/native-vectordb';
 
 class FixtureEmbedding extends Embedding {
     protected maxTokens = 8192;
@@ -42,7 +42,7 @@ function writeFile(root: string, relativePath: string, contents: string): void {
 }
 
 function createContext(databasePath: string, navigationStore?: JsonNavigationStore) {
-    const database = new LanceDbVectorDatabase({ databasePath });
+    const database = new NativeVectorDatabase({ databasePath });
     const context = new Context({
         embedding: new FixtureEmbedding(),
         vectorDatabase: database,
@@ -569,7 +569,7 @@ test('an embedding failure while navigation runs fails the index without publish
     for (let index = 0; index < 40; index++) {
         writeFile(root, `src/file${index}.py`, `def f${index}():\n    return ${index}\n`);
     }
-    const database = new LanceDbVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
+    const database = new NativeVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
     const context = new Context({
         embedding: new FailingEmbedding(),
         vectorDatabase: database,
@@ -658,7 +658,7 @@ function writeOversizedPythonFile(root: string): void {
 
 function createGatedContext(tempRoot: string) {
     const embedding = new GatedEmbedding();
-    const database = new LanceDbVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
+    const database = new NativeVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
     const context = new Context({
         embedding,
         vectorDatabase: database,

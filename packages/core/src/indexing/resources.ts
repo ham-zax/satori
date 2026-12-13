@@ -232,8 +232,8 @@ export class IndexingResourcePlanner {
             analysisWindowSourceBytes,
             analysisWorkerMode, analysisProcessMaxFiles: 128, analysisProcessMaxSourceBytes,
             analysisLargeFileBytes: Math.floor(analysisProcessMaxSourceBytes / 2),
-            // Native LanceDB work (payload writes, FTS build) leaves freed glibc
-            // arenas resident in the mutation process at every budget: the FTS
+            // Native allocations during indexing can leave freed glibc
+            // arenas resident in the mutation process. The previous LanceDB FTS
             // build alone kept 1.45 GiB on a 547k-chunk index, enough to OOM
             // navigation staging in 6 GiB. Bound arenas at mutation-process
             // spawn; the measured cost was ~5 s on that FTS build and none on

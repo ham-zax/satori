@@ -182,8 +182,8 @@ function checkTitle(check: DoctorCheck): string {
     if (client) return `${client} configuration`;
     const titles: Record<string, string> = {
         embedding_provider_env: "Embedding credentials",
-        lancedb_native_load: "LanceDB runtime",
-        lancedb_path: "LanceDB storage",
+        native_vector_load: "Native vector runtime",
+        vector_path: "Vector storage",
         managed_client_configuration: "MCP client configuration",
         managed_launcher: "Managed runtime",
         mutation_leases: "Indexing operation",
@@ -213,8 +213,8 @@ function issueMessage(check: DoctorCheck, verbose: boolean): string {
     if (check.name === "mutation_leases" && /abandoned/i.test(check.message)) {
         return "An abandoned indexing operation was found.";
     }
-    if (check.name === "lancedb_native_load") {
-        return "The managed runtime could not load LanceDB.";
+    if (check.name === "native_vector_load") {
+        return "The managed runtime could not load the native vector store.";
     }
     if (check.name === "npm_package_access") {
         return "The configured Satori MCP package could not be verified on npm.";

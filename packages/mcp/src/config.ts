@@ -33,9 +33,9 @@ import { assertRemovedRuntimeEnvUnset } from "./removed-runtime-env.js";
 export { assertRemovedRuntimeEnvUnset };
 
 export type EmbeddingProvider = 'Potion';
-export type VectorStoreProvider = 'LanceDB';
+export type VectorStoreProvider = 'Native';
 export type RerankerProvider = 'none' | 'voyage' | 'lateon';
-export type ResolvedVectorStoreConfig = { vectorStoreProvider: 'LanceDB'; lanceDbPath: string };
+export type ResolvedVectorStoreConfig = { vectorStoreProvider: 'Native'; vectorDbPath: string };
 /**
  * Distinct freshness / sync timing knobs. Values may coincide numerically but
  * must not be treated as one concept.
@@ -55,26 +55,29 @@ export const DEFAULT_MANAGE_RETRY_AFTER_MS = 2000;
 
 export function resolveVectorStoreConfig(input: {
     provider?: string;
-    lanceDbPath?: string;
+    vectorDbPath?: string;
+    stateRoot?: string;
     homeDir: string;
 }): ResolvedVectorStoreConfig {
-    const provider = input.provider || 'LanceDB';
-    if (provider === 'Milvus') {
+    const provider = input.provider || 'Native';
+    if (provider === 'Milvus' || provider === 'LanceDB') {
         throw new Error(
-            "VECTOR_STORE_PROVIDER='Milvus' is no longer supported; Satori uses local LanceDB. Reinstall with `satori install` and reindex.",
+            `VECTOR_STORE_PROVIDER='${provider}' is no longer supported; Satori uses local Native vector storage. Reinstall with \`satori install\` and reindex.`,
         );
     }
-    if (provider !== 'LanceDB') {
-        throw new Error(`Invalid VECTOR_STORE_PROVIDER '${provider}'. Expected LanceDB.`);
+    if (provider !== 'Native') {
+        throw new Error(`Invalid VECTOR_STORE_PROVIDER '${provider}'. Expected Native.`);
     }
 
-    const databasePath = input.lanceDbPath || path.join(input.homeDir, '.satori', 'vector', 'lancedb');
+    const stateRoot = input.stateRoot || path.join(input.homeDir, '.satori');
+    const configuredPath = input.vectorDbPath?.trim();
+    const databasePath = configuredPath || path.join(stateRoot, 'vector', 'native');
     if (!path.isAbsolute(databasePath)) {
-        throw new Error('LANCEDB_PATH must be absolute when VECTOR_STORE_PROVIDER=LanceDB.');
+        throw new Error('SATORI_VECTOR_PATH must be absolute when VECTOR_STORE_PROVIDER=Native.');
     }
     return {
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: path.resolve(databasePath),
+        vectorStoreProvider: 'Native',
+        vectorDbPath: path.resolve(databasePath),
     };
 }
 
@@ -149,7 +152,7 @@ export interface ContextMcpConfig {
     potionRequestTimeoutMs?: number;
     // Vector database configuration
     vectorStoreProvider: VectorStoreProvider;
-    lanceDbPath?: string;
+    vectorDbPath?: string;
     // Reranker configuration
     rerankerProvider?: RerankerProvider;
     rankerModel?: string;
@@ -186,9 +189,9 @@ export function assertExecutionPolicyAllowsRuntime(input: {
             `Unsupported EMBEDDING_PROVIDER '${String(input.encoderProvider)}'; Satori uses local Potion embeddings.`,
         );
     }
-    if (input.vectorStoreProvider !== 'LanceDB') {
+    if (input.vectorStoreProvider !== 'Native') {
         throw new Error(
-            `Unsupported VECTOR_STORE_PROVIDER '${String(input.vectorStoreProvider)}'; Satori uses local LanceDB.`,
+            `Unsupported VECTOR_STORE_PROVIDER '${String(input.vectorStoreProvider)}'; Satori uses local Native vector storage.`,
         );
     }
 }
@@ -298,15 +301,25 @@ export function createMcpConfig(): ContextMcpConfig {
     const defaultReadFileMaxBytes = 8 * 1024 * 1024;
     const readFileMaxBytesMin = 65_536;
     const readFileMaxBytesMax = 67_108_864;
+    const stateRoot = resolveSatoriStateRoot({
+        configured: envManager.get('SATORI_STATE_ROOT'),
+        homeDir: os.homedir(),
+    });
     const configuredVectorStoreProvider = envManager.get('VECTOR_STORE_PROVIDER')?.trim();
     if (!configuredVectorStoreProvider && envManager.get('MILVUS_ADDRESS')?.trim()) {
         throw new Error(
-            "MILVUS_ADDRESS is no longer supported; Satori uses local LanceDB. Unset MILVUS_ADDRESS or reinstall with `satori install` and reindex.",
+            "MILVUS_ADDRESS is no longer supported; Satori uses local Native vector storage. Unset MILVUS_ADDRESS or reinstall with `satori install` and reindex.",
+        );
+    }
+    if (envManager.get('LANCEDB_PATH')?.trim()) {
+        throw new Error(
+            "LANCEDB_PATH is no longer supported; Satori uses SATORI_VECTOR_PATH with local Native vector storage. Unset LANCEDB_PATH or reinstall with `satori install` and reindex.",
         );
     }
     const vectorStore = resolveVectorStoreConfig({
-        provider: configuredVectorStoreProvider || 'LanceDB',
-        lanceDbPath: envManager.get('LANCEDB_PATH'),
+        provider: configuredVectorStoreProvider || 'Native',
+        vectorDbPath: envManager.get('SATORI_VECTOR_PATH'),
+        stateRoot,
         homeDir: os.homedir(),
     });
     assertExecutionPolicyAllowsRuntime({
@@ -450,10 +463,7 @@ export function createMcpConfig(): ContextMcpConfig {
     const config: ContextMcpConfig = {
         name: envManager.get('MCP_SERVER_NAME') || "Satori MCP Server",
         version: envManager.get('MCP_SERVER_VERSION') || resolveMcpPackageVersion(),
-        stateRoot: resolveSatoriStateRoot({
-            configured: envManager.get('SATORI_STATE_ROOT'),
-            homeDir: os.homedir(),
-        }),
+        stateRoot,
         executionProfile: executionPolicy.executionProfile,
         networkPolicy: executionPolicy.networkPolicy,
         // Embedding provider configuration
@@ -468,7 +478,7 @@ export function createMcpConfig(): ContextMcpConfig {
         potionRequestTimeoutMs,
         // Vector database configuration
         vectorStoreProvider: vectorStore.vectorStoreProvider,
-        lanceDbPath: vectorStore.lanceDbPath,
+        vectorDbPath: vectorStore.vectorDbPath,
         // Reranker configuration
         rerankerProvider,
         rankerModel,
@@ -507,7 +517,7 @@ export function logConfigurationSummary(config: ContextMcpConfig): void {
     console.log(`[MCP]   Reranker Provider: ${resolveRerankerProvider(config)}`);
     console.log(`[MCP]   Embedding Model: ${config.encoderModel}`);
     console.log(`[MCP]   Vector Store: ${config.vectorStoreProvider}`);
-    console.log(`[MCP]   LanceDB Path: ${config.lanceDbPath}`);
+    console.log(`[MCP]   Vector DB Path: ${config.vectorDbPath}`);
     console.log(`[MCP]   Filesystem Watcher: ${config.watchSyncEnabled ? 'enabled (observation only)' : 'disabled'}`);
     console.log(`[MCP]   Potion Helper: ${config.potionHelperPath ? '✅ Configured' : '❌ Missing'}`);
     console.log(`[MCP]   Potion Model Artifacts: ${config.potionModelPath ? '✅ Configured' : '❌ Missing'}`);
@@ -539,8 +549,8 @@ Environment Variables:
   VOYAGEAI_RERANKER_MODEL Voyage reranker model (default: rerank-3-lite)
 
   Vector Database Configuration:
-  VECTOR_STORE_PROVIDER   Vector store: LanceDB (default: LanceDB)
-  LANCEDB_PATH            Absolute LanceDB directory (default: ~/.satori/vector/lancedb)
+  VECTOR_STORE_PROVIDER   Vector store: Native (default: Native)
+  SATORI_VECTOR_PATH      Absolute Native vector directory (default: <state>/vector/native)
 
   Read File Configuration:
   READ_FILE_MAX_LINES     Max lines returned by read_file when no explicit range is provided (default: 1000)

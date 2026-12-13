@@ -436,11 +436,11 @@ test("Scenario E: provider timeout freezes retrieval order and reports qualified
     );
 });
 
-const LANCEDB_FINGERPRINT: IndexFingerprint = {
+const NATIVE_FINGERPRINT: IndexFingerprint = {
     embeddingProvider: "Potion",
     embeddingModel: "pinned-potion",
     embeddingDimension: 256,
-    vectorStoreProvider: "LanceDB",
+    vectorStoreProvider: "Native",
     schemaVersion: "hybrid_v3",
     embeddingNormalizationPolicy: "test_normalization_v1",
     parserVersion: "test_parser_v1",
@@ -450,10 +450,10 @@ const LANCEDB_FINGERPRINT: IndexFingerprint = {
     lexicalProjectionVersion: "test_lexical_projection_v1",
 };
 
-function ownerIdentity(satoriVersion: string, lanceDbPath: string) {
+function ownerIdentity(satoriVersion: string, vectorDbPath: string) {
     return buildRuntimeOwnerIdentity({
         satoriVersion,
-        runtimeFingerprint: LANCEDB_FINGERPRINT,
+        runtimeFingerprint: NATIVE_FINGERPRINT,
         configSource: "env",
         configSummary: {
             executionProfile: "offline",
@@ -461,9 +461,9 @@ function ownerIdentity(satoriVersion: string, lanceDbPath: string) {
             embeddingProvider: "Potion",
             embeddingModel: "pinned-potion",
             embeddingDimension: 256,
-            vectorStoreProvider: "LanceDB",
+            vectorStoreProvider: "Native",
             schemaVersion: "hybrid_v3",
-            lanceDbPath,
+            vectorDbPath,
         },
     });
 }
@@ -485,12 +485,12 @@ test("Scenario F: state-root isolation scopes mutation ownership to the backend 
     try {
         const alphaDir = resolveRuntimeOwnerStateDir({
             stateRoot: alphaRoot,
-            vectorStoreProvider: "LanceDB",
+            vectorStoreProvider: "Native",
             homeDir,
         });
         const betaDir = resolveRuntimeOwnerStateDir({
             stateRoot: betaRoot,
-            vectorStoreProvider: "LanceDB",
+            vectorStoreProvider: "Native",
             homeDir,
         });
         assert.notEqual(alphaDir, betaDir);
@@ -498,13 +498,13 @@ test("Scenario F: state-root isolation scopes mutation ownership to the backend 
 
         const alphaRuntime = new RuntimeOwnerRegistry({
             stateDir: alphaDir,
-            identity: ownerIdentity("6.8.2", path.join(alphaRoot, "lancedb")),
+            identity: ownerIdentity("6.8.2", path.join(alphaRoot, "native")),
             currentProcess: liveProcess(101),
             processInspector: { inspect: (pid) => (pid === 101 ? liveProcess(101) : null) },
         });
         const betaRuntime = new RuntimeOwnerRegistry({
             stateDir: betaDir,
-            identity: ownerIdentity("6.8.2", path.join(betaRoot, "lancedb")),
+            identity: ownerIdentity("6.8.2", path.join(betaRoot, "native")),
             currentProcess: liveProcess(202),
             processInspector: { inspect: (pid) => (pid === 202 ? liveProcess(202) : null) },
         });
@@ -518,7 +518,7 @@ test("Scenario F: state-root isolation scopes mutation ownership to the backend 
         // Same state root, incompatible identities: mutation conflicts.
         const intruder = new RuntimeOwnerRegistry({
             stateDir: alphaDir,
-            identity: ownerIdentity("6.9.0", path.join(alphaRoot, "lancedb")),
+            identity: ownerIdentity("6.9.0", path.join(alphaRoot, "native")),
             currentProcess: liveProcess(303),
             processInspector: {
                 inspect: (pid) => (

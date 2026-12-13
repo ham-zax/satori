@@ -9,6 +9,7 @@ import {
     LEXICAL_PROJECTION_VERSION,
     POTION_DIMENSION,
     POTION_MODEL_ID,
+    resolveSatoriStateRoot,
 } from "./local-runtime-contract.js";
 import { connectCliMcpSession } from "./client.js";
 import { CliError } from "./errors.js";
@@ -66,7 +67,7 @@ export interface InstallPreflightResult {
 
 export interface InstallPreflightDependencies {
     fetchImpl?: typeof fetch;
-    probeLanceDb?: (databasePath: string) => Promise<void>;
+    probeNativeVectorDb?: (databasePath: string) => Promise<void>;
     verifyPotionRuntime?: (assetsRoot: string, modelPath: string, target?: PotionInstallTarget) => Promise<void>;
     probeCandidateRuntime?: (input: ManagedRuntimeCandidateProbeInput) => Promise<void>;
 }
@@ -97,13 +98,14 @@ export interface ManagedRuntimeCandidateProbeInput {
     closure?: ManagedRuntimeClosure;
 }
 
+export type NativeConfig = { databasePath: string };
 type ProbeVectorDatabase = VectorDatabase & { close(): Promise<void> };
-export type LanceDbModule = {
-    LanceDbVectorDatabase: new (config: { databasePath: string }) => ProbeVectorDatabase;
+export type NativeVectorDatabaseModule = {
+    NativeVectorDatabase: new (config: NativeConfig) => ProbeVectorDatabase;
 };
 
-export interface LanceDbProbeDependencies {
-    loadLanceDb?: () => Promise<LanceDbModule>;
+export interface NativeVectorDbProbeDependencies {
+    loadNativeVectorDb?: () => Promise<NativeVectorDatabaseModule>;
 }
 
 interface PotionArtifactManifest {
@@ -436,11 +438,15 @@ export async function probeManagedRuntimeCandidate(
     }
 }
 
-export function resolveLanceDbPath(homeDir: string, env: NodeJS.ProcessEnv): string {
-    const configured = env.LANCEDB_PATH?.trim();
-    const databasePath = configured || path.join(homeDir, ".satori", "vector", "lancedb");
+export function resolveVectorDbPath(homeDir: string, env: NodeJS.ProcessEnv): string {
+    const configured = env.SATORI_VECTOR_PATH?.trim();
+    const stateRoot = resolveSatoriStateRoot({
+        configured: env.SATORI_STATE_ROOT,
+        homeDir,
+    });
+    const databasePath = configured || path.join(stateRoot, "vector", "native");
     if (!path.isAbsolute(databasePath)) {
-        throw new Error("LANCEDB_PATH must be absolute.");
+        throw new Error("SATORI_VECTOR_PATH must be absolute.");
     }
     return path.resolve(databasePath);
 }
@@ -450,13 +456,13 @@ function nearestExistingDirectory(candidatePath: string): string {
     while (!fs.existsSync(current)) {
         const parent = path.dirname(current);
         if (parent === current) {
-            throw new Error(`No existing parent directory is available for LANCEDB_PATH '${candidatePath}'.`);
+            throw new Error(`No existing parent directory is available for SATORI_VECTOR_PATH '${candidatePath}'.`);
         }
         current = parent;
     }
     const stat = fs.lstatSync(current);
     if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error(`Existing LANCEDB_PATH ancestor '${current}' must be a real directory.`);
+        throw new Error(`Existing SATORI_VECTOR_PATH ancestor '${current}' must be a real directory.`);
     }
     return current;
 }
@@ -468,12 +474,12 @@ function assertNoSymlinkComponents(candidatePath: string): void {
         current = path.join(current, segment);
         if (!fs.existsSync(current)) return;
         if (fs.lstatSync(current).isSymbolicLink()) {
-            throw new Error(`LANCEDB_PATH component '${current}' must not be a symbolic link.`);
+            throw new Error(`SATORI_VECTOR_PATH component '${current}' must not be a symbolic link.`);
         }
     }
 }
 
-function validateLanceDbTargetPath(databasePath: string): {
+function validateVectorDbTargetPath(databasePath: string): {
     existing: boolean;
     probeParent: string;
     filesystemReference: string;
@@ -482,7 +488,7 @@ function validateLanceDbTargetPath(databasePath: string): {
     if (fs.existsSync(databasePath)) {
         const stat = fs.lstatSync(databasePath);
         if (!stat.isDirectory()) {
-            throw new Error(`LANCEDB_PATH '${databasePath}' must be a directory.`);
+            throw new Error(`SATORI_VECTOR_PATH '${databasePath}' must be a directory.`);
         }
         fs.accessSync(databasePath, fs.constants.R_OK | fs.constants.W_OK);
         const probeParent = path.dirname(databasePath);
@@ -495,17 +501,17 @@ function validateLanceDbTargetPath(databasePath: string): {
     return { existing: false, probeParent, filesystemReference: probeParent };
 }
 
-export async function probeLanceDbRuntime(
+export async function probeNativeVectorDbRuntime(
     databasePath: string,
-    dependencies: LanceDbProbeDependencies = {},
+    dependencies: NativeVectorDbProbeDependencies = {},
 ): Promise<void> {
-    const target = validateLanceDbTargetPath(databasePath);
-    const loadLanceDb = dependencies.loadLanceDb ?? (async () => {
-        const moduleSpecifier = "@satori-code/core/lancedb";
-        return import(moduleSpecifier) as Promise<LanceDbModule>;
+    const target = validateVectorDbTargetPath(databasePath);
+    const loadNativeVectorDb = dependencies.loadNativeVectorDb ?? (async () => {
+        const moduleSpecifier = "@satori-code/core/native";
+        return import(moduleSpecifier) as Promise<NativeVectorDatabaseModule>;
     });
-    const { LanceDbVectorDatabase } = await loadLanceDb();
-    // Locking, mmap, transactions, and FTS must be proven on the target
+    const { NativeVectorDatabase } = await loadNativeVectorDb();
+    // Artifact creation, atomic rename and reopening must work on the target
     // filesystem. A global temp directory can live on a materially different
     // filesystem and would make the preflight claim false.
     // Never place a synthetic database inside an existing live database root.
@@ -515,9 +521,9 @@ export async function probeLanceDbRuntime(
     let database: ProbeVectorDatabase | null = null;
     try {
         if (fs.statSync(probeDirectory).dev !== fs.statSync(target.filesystemReference).dev) {
-            throw new Error(`LanceDB preflight cannot prove target filesystem identity for '${databasePath}'.`);
+            throw new Error(`Native vector preflight cannot prove target filesystem identity for '${databasePath}'.`);
         }
-        database = new LanceDbVectorDatabase({ databasePath: probeDirectory });
+        database = new NativeVectorDatabase({ databasePath: probeDirectory });
         await database.createHybridCollection(PREFLIGHT_COLLECTION, 2, undefined, {
             deferIndexBuild: true,
         });
@@ -549,11 +555,11 @@ export async function probeLanceDbRuntime(
             limit: 1,
         });
         if (dense[0]?.document.id !== "preflight_document" || lexical[0]?.document.id !== "preflight_document") {
-            throw new Error("LanceDB preflight could not read the acknowledged probe row.");
+            throw new Error("Native vector preflight could not read the acknowledged probe row.");
         }
 
         await database.close();
-        database = new LanceDbVectorDatabase({ databasePath: probeDirectory });
+        database = new NativeVectorDatabase({ databasePath: probeDirectory });
         const reopenedDense = await database.retrieveDense(PREFLIGHT_COLLECTION, {
             vector: [1, 0],
             limit: 1,
@@ -566,13 +572,13 @@ export async function probeLanceDbRuntime(
             reopenedDense[0]?.document.id !== "preflight_document"
             || reopenedLexical[0]?.document.id !== "preflight_document"
         ) {
-            throw new Error("LanceDB preflight probe did not survive close and reopen.");
+            throw new Error("Native vector preflight probe did not survive close and reopen.");
         }
         await database.dropCollection(PREFLIGHT_COLLECTION);
 
         if (target.existing) {
             await database.close();
-            database = new LanceDbVectorDatabase({ databasePath });
+            database = new NativeVectorDatabase({ databasePath });
             await database.listCollections();
         } else {
             const accessProbe = fs.mkdtempSync(path.join(target.probeParent, ".satori-path-preflight-"));
@@ -641,8 +647,8 @@ function planProviderRuntimeEnvironment(
     const modelPath = input.potionModelPath;
     return Object.freeze({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: resolveLanceDbPath(input.homeDir, input.env),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: resolveVectorDbPath(input.homeDir, input.env),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: POTION_MODEL_ID,
         EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -732,8 +738,8 @@ export async function runInstallPreflight(
 ): Promise<InstallPreflightResult> {
     const proposedEnvironment = planInstallRuntimeEnvironment(input);
 
-    const databasePath = resolveLanceDbPath(input.homeDir, input.env);
-    await (dependencies.probeLanceDb ?? probeLanceDbRuntime)(databasePath);
+    const databasePath = resolveVectorDbPath(input.homeDir, input.env);
+    await (dependencies.probeNativeVectorDb ?? probeNativeVectorDbRuntime)(databasePath);
     assertSupportedPotionPlatform(input);
     if (!input.potionAssetsRoot || !input.potionModelPath) {
         throw new Error("Potion offline install preflight requires the runtime asset root and model path.");

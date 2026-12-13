@@ -353,7 +353,7 @@ function parseCurrentFingerprint(value, label) {
             || !/^[a-f0-9]{64}$/.test(fingerprint.embeddingArtifactDigest))) {
         throw new Error(`${label} artifact digest must be null or a lowercase SHA-256 digest.`);
     }
-    if (!["Milvus", "LanceDB"].includes(fingerprint.vectorStoreProvider)) {
+    if (!["Milvus", "LanceDB", "Native"].includes(fingerprint.vectorStoreProvider)) {
         throw new Error(`${label} has an unsupported vector store provider.`);
     }
     if (!["dense_v3", "hybrid_v3"].includes(fingerprint.schemaVersion)) {

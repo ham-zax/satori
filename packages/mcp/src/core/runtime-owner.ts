@@ -26,7 +26,7 @@ export interface RuntimeOwnerConfigSummary {
     embeddingDimension: number;
     vectorStoreProvider: string;
     schemaVersion: string;
-    lanceDbPath?: string | null;
+    vectorDbPath?: string | null;
     rerankerProvider?: string | null;
     rankerModel?: string | null;
     rerankerArtifactPath?: string | null;
@@ -178,8 +178,8 @@ export function buildRuntimeOwnerIdentity(args: {
         embeddingDimension: args.configSummary.embeddingDimension,
         vectorStoreProvider: args.configSummary.vectorStoreProvider,
         schemaVersion: args.configSummary.schemaVersion,
-        ...(args.configSummary.lanceDbPath
-            ? { lanceDbPath: path.resolve(args.configSummary.lanceDbPath) }
+        ...(args.configSummary.vectorDbPath
+            ? { vectorDbPath: path.resolve(args.configSummary.vectorDbPath) }
             : {}),
         rerankerProvider: args.configSummary.rerankerProvider ?? null,
         rankerModel: args.configSummary.rankerModel ?? null,
@@ -217,7 +217,7 @@ export function buildRuntimeOwnerIdentityFromConfig(args: {
             embeddingDimension: args.runtimeFingerprint.embeddingDimension,
             vectorStoreProvider: args.runtimeFingerprint.vectorStoreProvider,
             schemaVersion: args.runtimeFingerprint.schemaVersion,
-            ...(args.config.lanceDbPath ? { lanceDbPath: args.config.lanceDbPath } : {}),
+            ...(args.config.vectorDbPath ? { vectorDbPath: args.config.vectorDbPath } : {}),
             rerankerProvider: args.config.rerankerProvider || null,
             rankerModel: args.config.rankerModel || null,
             rerankerArtifactPath: args.config.lateOnModelPath || null,

@@ -66,7 +66,7 @@ test("Doctor renders effective configuration for every supported client as a tab
                 embeddingDimension: "256",
                 rerankerProvider: "lateon",
                 rerankerProfile: LATEON_PROFILE_ID,
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             },
             {
                 client: "claude" as const,
@@ -90,7 +90,7 @@ test("Doctor renders effective configuration for every supported client as a tab
                 embeddingDimension: "256",
                 rerankerProvider: "none",
                 rerankerProfile: null,
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             },
             {
                 client: "agy" as const,
@@ -111,9 +111,9 @@ test("Doctor renders effective configuration for every supported client as a tab
     assert.match(text, /Applied runtime configuration:/);
     assert.match(text, /Antigravity\s+\| Not configured\s+\| —/);
     assert.match(text, /Client\s+\| Status\s+\| Profile\s+\| Embedding\s+\| Dim\s+\| Reranker\s+\| Storage\s+\| Source/);
-    assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code\s+\| 256\s+\| LateOn · Code-edge D24\s+\| LanceDB\s+\| Managed launcher/);
+    assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code\s+\| 256\s+\| LateOn · Code-edge D24\s+\| Native\s+\| Managed launcher/);
     assert.match(text, /Claude Code\s+\| Not configured\s+\| —/);
-    assert.match(text, /OpenCode\s+\| Needs repair\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| none\s+\| LanceDB\s+\| Client config/);
+    assert.match(text, /OpenCode\s+\| Needs repair\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| none\s+\| Native\s+\| Client config/);
     assert.doesNotMatch(text, /Online: search queries and code excerpts are sent to Voyage\./);
     assert.doesNotMatch(text, /Selected runtime:|Configured runtimes:/);
 });
@@ -132,12 +132,12 @@ test("Doctor table reports the Voyage reranker model and online disclosure", () 
             rerankerProvider: "voyage",
             rerankerModel: "rerank-3-lite",
             rerankerProfile: null,
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
         }],
     };
 
     const text = formatDoctorText(result, { verbose: false });
-    assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| Voyage \/ rerank-3-lite\s+\| LanceDB\s+\| Managed launcher/);
+    assert.match(text, /Codex\s+\| Configured\s+\| offline\s+\| Potion \/ potion-code-16M-v2\s+\| 256\s+\| Voyage \/ rerank-3-lite\s+\| Native\s+\| Managed launcher/);
     assert.match(text, /Online: search queries and code excerpts are sent to Voyage\./);
 });
 
@@ -155,7 +155,7 @@ test("Doctor table shortens model identity and verbose output keeps the full ide
             embeddingDimension: "256",
             rerankerProvider: "none",
             rerankerProfile: null,
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
         }],
     };
 
@@ -194,7 +194,7 @@ test("Doctor renders Cursor, VS Code, Windsurf, and Pi in runtime table and expa
                 embeddingDimension: "256",
                 rerankerProvider: "none",
                 rerankerProfile: null,
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             },
             {
                 client: "vscode",
@@ -206,7 +206,7 @@ test("Doctor renders Cursor, VS Code, Windsurf, and Pi in runtime table and expa
                 embeddingDimension: "256",
                 rerankerProvider: "lateon",
                 rerankerProfile: LATEON_PROFILE_ID,
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             },
             {
                 client: "windsurf",
@@ -230,7 +230,7 @@ test("Doctor renders Cursor, VS Code, Windsurf, and Pi in runtime table and expa
                 embeddingDimension: "256",
                 rerankerProvider: "none",
                 rerankerProfile: null,
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             },
         ],
     };

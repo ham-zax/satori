@@ -29,7 +29,7 @@ function fixture(t) {
     writeCases();
 
     // Replace external I/O at the CLI boundary; keep the runner, scorer, logger,
-    // JSON writes, and target resolution against a real temporary LanceDB.
+    // JSON writes, and target resolution against a real temporary native collection.
     fs.writeFileSync(path.join(root, 'os.mjs'), `export default { homedir: () => ${JSON.stringify(path.join(root, 'home'))} };`);
     fs.writeFileSync(path.join(root, 'git.mjs'), `
         export function execFileSync(command, args) {
@@ -54,9 +54,9 @@ function fixture(t) {
             };
         }
     `);
-    const lanceUrl = pathToFileURL(path.join(workspaceRoot, 'packages/core/node_modules/@lancedb/lancedb/dist/index.js')).href;
+    const nativeUrl = pathToFileURL(path.join(workspaceRoot, 'packages/core/dist/native.js')).href;
     fs.writeFileSync(path.join(root, 'session.mjs'), `
-        import * as lancedb from ${JSON.stringify(lanceUrl)};
+        import { NativeVectorDatabase } from ${JSON.stringify(nativeUrl)};
         import path from 'node:path';
         import fs from 'node:fs';
         export function explicitRuntimeEnvironment() {
@@ -68,7 +68,7 @@ function fixture(t) {
         export async function localOfflineEnvironment() { return {}; }
         export async function openLocalSession({ stateRoot }) {
             fs.appendFileSync(${JSON.stringify(path.join(root, 'sessions'))}, 'started\\n');
-            const db = await lancedb.connect(path.join(stateRoot, 'vector/lancedb'));
+            const db = new NativeVectorDatabase({ databasePath: path.join(stateRoot, 'vector/native') });
             const startupSync = process.env.SATORI_HARNESS_TEST_STARTUP_SYNC === '1';
             let syncRequested = false;
             let syncStatusPolls = 0;
@@ -80,12 +80,17 @@ function fixture(t) {
                     const repo = path.basename(args.path).split('@')[0];
                     const id = 'chunk-' + repo;
                     if (tool === 'manage_index') {
-                        if (args.action === 'clear') await db.dropTable(repo);
-                        if (args.action === 'create') await db.createTable(repo, [{
-                            id, relativePath: 'src/owner.ts', startLine: 1, endLine: 10,
-                            metadataJson: JSON.stringify({ codebasePath: args.path, symbolLabel: 'function owner' }),
-                        }]);
-                        const status = (await db.tableNames()).includes(repo) ? 'ok' : 'not_indexed';
+                        if (args.action === 'clear') await db.dropCollection(repo);
+                        if (args.action === 'create') {
+                            await db.createHybridCollection(repo, 2);
+                            await db.writeDocuments(repo, [{
+                                document: { id, relativePath: 'src/owner.ts', startLine: 1, endLine: 10,
+                                    vector: [1, 0], fileExtension: '.ts', content: '',
+                                    metadata: { codebasePath: args.path, symbolLabel: 'function owner' } },
+                                projections: { lexicalText: 'owner' },
+                            }]);
+                        }
+                        const status = (await db.listCollections()).includes(repo) ? 'ok' : 'not_indexed';
                         let json = { status };
                         if (startupSync && status === 'ok') {
                             if (args.action === 'sync') {

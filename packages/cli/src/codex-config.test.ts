@@ -95,7 +95,7 @@ test("new Codex wiring formats env vars and uninstall removes installer comments
 
 test("install and uninstall preserve user options, environment, and custom forwarding", () => {
     const options = 'enabled = false\nstartup_timeout_sec = 120\ntool_timeout_sec = 60\nenabled_tools = ["search"]\n';
-    const environment = '\n[mcp_servers.satori.env]\nVOYAGEAI_API_KEY = "keep-key"\nVECTOR_STORE_PROVIDER = "LanceDB"\n';
+    const environment = '\n[mcp_servers.satori.env]\nVOYAGEAI_API_KEY = "keep-key"\nVECTOR_STORE_PROVIDER = "Native"\n';
     const content = `[mcp_servers.satori]\n${wiring}env_vars = ["MY_CUSTOM_ENV", "VOYAGEAI_API_KEY"]\n${options}${environment}`;
     const updated = install(content);
     assert.ok(updated.includes(options));
@@ -177,15 +177,19 @@ test("diagnostics distinguish disabled and incomplete forwarding without text ma
 });
 
 test("environment and vector-store inspection resolve quoted and inline TOML paths", () => {
-    const content = `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'LanceDB', VOYAGEAI_API_KEY = "from-config" }\n`;
+    const content = `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'Native', VOYAGEAI_API_KEY = "from-config" }\n`;
     assert.equal(readCodexRuntimeEnvironment(content, {}).VOYAGEAI_API_KEY, "from-config");
     withConfig((configPath) => {
         fs.writeFileSync(configPath, content);
-        assert.equal(readCodexVectorStore(configPath), "LanceDB");
+        assert.equal(readCodexVectorStore(configPath), "Native");
     });
     withConfig((configPath) => {
         fs.writeFileSync(configPath, `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'Milvus' }\n`);
         assert.throws(() => readCodexVectorStore(configPath), /VECTOR_STORE_PROVIDER=Milvus is no longer supported/);
+    });
+    withConfig((configPath) => {
+        fs.writeFileSync(configPath, `mcp_servers."satori".env = { VECTOR_STORE_PROVIDER = 'LanceDB' }\n`);
+        assert.throws(() => readCodexVectorStore(configPath), /VECTOR_STORE_PROVIDER=LanceDB is no longer supported/);
     });
 });
 
@@ -196,7 +200,7 @@ test("an unusable unrelated Codex config cannot masquerade as Satori in another 
         fs.mkdirSync(path.dirname(codexPath));
         fs.writeFileSync(codexPath, 'provider="satori"\nbroken=[\n');
         fs.writeFileSync(path.join(homeDir, ".claude.json"), JSON.stringify({
-            mcpServers: { satori: { command: "node", args: ["/custom.js"], env: { VECTOR_STORE_PROVIDER: "LanceDB" } } },
+            mcpServers: { satori: { command: "node", args: ["/custom.js"], env: { VECTOR_STORE_PROVIDER: "Native" } } },
         }));
         const target = { client: "codex" as const, configPath: codexPath, companions: [] };
         assert.equal(hasSatoriClientEntry(target), false);

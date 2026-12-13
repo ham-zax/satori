@@ -447,35 +447,26 @@ export function computeSummaryReport(records, baselineRecordsMap = null, regress
 export async function resolveRepoTargetChunkIds(stateRoot, repoDir, queries) {
     const targetMap = new Map();
     const unanswerableQueryIds = [];
-    const lancedbPath = path.resolve('packages/core/node_modules/@lancedb/lancedb/dist/index.js');
+    const databasePath = path.join(stateRoot, 'vector', 'native');
     let db;
+    let rows;
     try {
-        const lancedb = await import(pathToFileURL(lancedbPath).href);
-        db = await lancedb.connect(path.join(stateRoot, 'vector', 'lancedb'));
-    } catch (cause) {
-        throw new Error(
-            `harness target resolution failed: cannot open the vector index at ${stateRoot}/vector/lancedb (${cause?.message ?? cause})`,
-            { cause },
-        );
-    }
-    let targetTable = null;
-    const tableNames = await db.tableNames();
-    for (const name of tableNames) {
-        const t = await db.openTable(name);
-        const sample = await t.query().limit(1).toArray();
-        const meta = JSON.parse(sample[0]?.metadataJson || '{}');
-        if (meta.codebasePath === repoDir) {
-            targetTable = t;
+        const { NativeVectorDatabase } = await import(pathToFileURL(path.resolve('packages/core/dist/native.js')).href);
+        db = new NativeVectorDatabase({ databasePath });
+        for (const name of await db.listCollections()) {
+            const [first] = await db.queryDocuments(name, { fields: ['metadata'], limit: 1 });
+            if (first?.metadata.codebasePath !== repoDir) continue;
+            rows = await db.queryDocuments(name, { fields: ['id', 'relativePath', 'startLine', 'endLine', 'metadata'] });
             break;
         }
+    } catch (cause) {
+        throw new Error('harness target resolution failed: cannot open the vector index at ' + databasePath, { cause });
+    } finally {
+        await db?.close();
     }
-    if (!targetTable) {
-        throw new Error(
-            `harness target resolution failed: no published index table for ${repoDir} under ${stateRoot}. `
-            + `Re-index the repo before running the harness; a missing target table would report every query as a miss.`,
-        );
+    if (!rows) {
+        throw new Error('harness target resolution failed: no published index table for ' + repoDir + ' under ' + stateRoot);
     }
-    const rows = await targetTable.query().toArray();
     for (const q of queries) {
         const chunkIds = new Set();
         for (const acc of q.acceptable) {
@@ -488,7 +479,7 @@ export async function resolveRepoTargetChunkIds(stateRoot, repoDir, queries) {
                     chunkIds.add(r.id);
                     continue;
                 }
-                const meta = JSON.parse(r.metadataJson || '{}');
+                const meta = r.metadata;
                 const label = (meta.symbolLabel || '').replace(/^(function|method|class|constructor|interface|type|enum|struct|trait|module|namespace|variable|constant|macro|file)\s+/, '');
                 const lineOverlaps = evidenceLines.some(l => l >= r.startLine && l <= r.endLine);
                 if (symRe.test(label) || lineOverlaps) {

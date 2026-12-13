@@ -82,7 +82,7 @@ export interface DoctorRuntimeConfiguration {
     rerankerProvider: InstallReranker | null;
     rerankerModel?: string | null;
     rerankerProfile: string | null;
-    vectorStore: "LanceDB" | null;
+    vectorStore: "Native" | null;
     toolSettings?: DoctorToolSettings;
 }
 
@@ -160,8 +160,8 @@ export interface DoctorOptions {
     inspectManagedClients?: (homeDir: string) => ReturnType<typeof inspectManagedClientConfigurations>;
     /** Override local diagnostics event log path. */
     diagnosticsPath?: string;
-    /** Read-only exact-runtime LanceDB module load override. */
-    loadManagedLanceDb?: (runtimeTarget: string) => Promise<void>;
+    /** Read-only exact-runtime native vector store module load override. */
+    loadManagedNativeVectorDb?: (runtimeTarget: string) => Promise<void>;
 }
 
 interface DoctorRuntimeContext {
@@ -185,7 +185,7 @@ const DISPLAYED_EMBEDDING_PROVIDERS = new Set<NonNullable<DoctorRuntimeConfigura
 const DISPLAYED_RERANKER_PROVIDERS = new Set<NonNullable<DoctorRuntimeConfiguration["rerankerProvider"]>>(
     Object.keys(RERANKER_PROVIDERS) as InstallReranker[],
 );
-const DISPLAYED_VECTOR_STORES = new Set<NonNullable<DoctorRuntimeConfiguration["vectorStore"]>>(["LanceDB"]);
+const DISPLAYED_VECTOR_STORES = new Set<NonNullable<DoctorRuntimeConfiguration["vectorStore"]>>(["Native"]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -816,24 +816,24 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     );
 
     if (
-        evaluatedRuntimeContexts.some((context) => selectedVectorStore(context.environment) === "LanceDB")
+        evaluatedRuntimeContexts.some((context) => selectedVectorStore(context.environment) === "Native")
         && activeManagedRuntime?.status === "active"
     ) {
         try {
-            await (options.loadManagedLanceDb ?? loadManagedLanceDbFromRuntime)(activeManagedRuntime.target);
+            await (options.loadManagedNativeVectorDb ?? loadManagedNativeVectorDbFromRuntime)(activeManagedRuntime.target);
             addCheck(
                 checks,
-                "lancedb_native_load",
+                "native_vector_load",
                 "ok",
-                "The managed MCP runtime loaded its LanceDB adapter and native dependency without writing database state.",
+                "The managed MCP runtime loaded its native vector store adapter without writing database state.",
             );
         } catch (error) {
             const message = error instanceof Error ? error.message : String(error);
             addCheck(
                 checks,
-                "lancedb_native_load",
+                "native_vector_load",
                 "error",
-                `The managed MCP runtime could not load LanceDB: ${message}`,
+                `The managed MCP runtime could not load the native vector store: ${message}`,
             );
             nextSteps.push("Reinstall Satori on a supported Node/platform pair or repair the managed MCP runtime package.");
         }
@@ -849,7 +849,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
                 checks,
                 `offline_execution_invariant${checkSuffix}`,
                 "ok",
-                `${clientLabel(context.client)} offline profile selects LanceDB and Potion; embeddings stay local.`,
+                `${clientLabel(context.client)} offline profile selects Native vector storage and Potion; embeddings stay local.`,
             );
         }
     }
@@ -1225,9 +1225,9 @@ function appendMutationLeaseChecks(
     }
 }
 
-async function loadManagedLanceDbFromRuntime(runtimeTarget: string): Promise<void> {
+async function loadManagedNativeVectorDbFromRuntime(runtimeTarget: string): Promise<void> {
     const requireFromRuntime = createRequire(runtimeTarget);
-    const resolvedModule = requireFromRuntime.resolve("@satori-code/core/lancedb");
+    const resolvedModule = requireFromRuntime.resolve("@satori-code/core/native");
     await import(pathToFileURL(resolvedModule).href);
 }
 

@@ -7,7 +7,7 @@ reranking, grouping, runtime, source authority, and publication receipt fixed.
 It calls the production `search_codebase` and `continue_search` tools. It does
 not implement search, grouping, paging, or retry semantics. The runtime guard
 disables watcher/background ownership, replaces freshness synchronization with
-a no-sync published-index decision, blocks reindex and LanceDB mutation entry
+a no-sync published-index decision, blocks reindex and Native mutation entry
 points, and records provider/storage operations without their inputs or output
 data.
 
@@ -24,7 +24,7 @@ the evidence directory is moved or archived.
 
 ## Local-first runtime configuration
 
-The pilot runs against the local Potion (256-dimensional) + LanceDB runtime
+The pilot runs against the local Potion (256-dimensional) + Native runtime
 with explicit reranker selection (`lateon`, `voyage`, or `none`). Because
 Potion embeddings produce a different vector space than the retired 1024-dim
 Voyage embedding model, results from Potion runs require their own baseline and

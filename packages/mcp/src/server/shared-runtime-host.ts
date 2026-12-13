@@ -517,7 +517,7 @@ export async function startSharedRuntimeHostFromEnv(): Promise<SharedRuntimeSock
         throw new Error("Shared runtime host requires its installed runtime entry path.");
     }
     if (!isSharedOfflineRuntimeEligible(process.env)) {
-        throw new Error("Shared runtime host requires managed offline Potion + LanceDB configuration.");
+        throw new Error("Shared runtime host requires managed offline Potion + Native configuration.");
     }
     const identity = buildSharedRuntimeIdentity(runtimeEntry, process.env);
     if (process.env.SATORI_SHARED_RUNTIME_EXPECTED_HASH !== identity.hash) {

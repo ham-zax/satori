@@ -45,7 +45,7 @@ export type ParsedCommand =
         dryRun: boolean;
         profile?: InstallProfile;
         runtime: "offline";
-        vectorStore?: "LanceDB";
+        vectorStore?: "Native";
         reranker?: InstallReranker;
         rerankerModel?: string;
         noVerify?: boolean;
@@ -70,7 +70,7 @@ export interface ResolveRawArgsOptions {
 export type InstallClient = "auto" | "all" | "claude" | "codex" | "opencode" | "agy" | "cursor" | "vscode" | "windsurf" | "pi";
 export type InstallProfile = "default" | "minimal" | "all-text";
 export type InstallRuntime = "offline";
-export type InstallVectorStore = "LanceDB";
+export type InstallVectorStore = "Native";
 export type RerankerOperation = "enable" | "disable" | "status" | "use";
 
 export interface CommandOptionSpec {
@@ -94,8 +94,8 @@ const INSTALL_CLIENT_VALUES = "auto|all|claude|codex|opencode|agy|cursor|vscode|
 export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOptionSpec[]>> = {
     install: [
         { flag: "--client", value: INSTALL_CLIENT_VALUES, description: "Clients to configure (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, Windsurf, Pi; agy is opt-in)" },
-        { flag: "--runtime", value: "offline", description: "Local Potion embeddings + LanceDB vector store (default)" },
-        { flag: "--vector-store", value: "lancedb", description: "Local LanceDB vector store (default)" },
+        { flag: "--runtime", value: "offline", description: "Local Potion embeddings + native vector store (default)" },
+        { flag: "--vector-store", value: "native", description: "Local native vector store (default)" },
         { flag: "--reranker", value: Object.keys(RERANKER_PROVIDERS).join("|"), description: "Select the reranker provider (lateon default, optional voyage HTTP, or none)" },
         { flag: "--reranker-model", value: "model", description: "Select a Voyage reranker model (requires --reranker voyage)" },
         { flag: "--no-verify", description: "Skip the Voyage reranker test call (requires --reranker voyage)" },
@@ -388,7 +388,7 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
             if (next === "voyage") {
                 throw new CliError(
                     "E_USAGE",
-                    "--runtime voyage is no longer supported; Satori uses local Potion embeddings with LanceDB. Use --reranker voyage for optional Voyage reranking.",
+                    "--runtime voyage is no longer supported; Satori uses local Potion embeddings with the native vector store. Use --reranker voyage for optional Voyage reranking.",
                     2,
                 );
             }
@@ -401,17 +401,17 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         }
         if (kind === "install" && token === "--vector-store") {
             const next = args[i + 1]?.trim().toLowerCase();
-            if (next === "milvus") {
+            if (next === "milvus" || next === "lancedb") {
                 throw new CliError(
                     "E_USAGE",
-                    "--vector-store milvus is no longer supported; Satori uses local LanceDB.",
+                    `--vector-store ${next} is no longer supported; Satori uses the native vector store.`,
                     2,
                 );
             }
-            if (next !== "lancedb") {
-                throw new CliError("E_USAGE", "--vector-store must be lancedb.", 2);
+            if (next !== "native") {
+                throw new CliError("E_USAGE", "--vector-store must be native.", 2);
             }
-            vectorStore = "LanceDB";
+            vectorStore = "Native";
             i += 1;
             continue;
         }
@@ -477,7 +477,7 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         dryRun,
         profile,
         runtime,
-        vectorStore: vectorStore === "LanceDB" ? "LanceDB" : undefined,
+        vectorStore: vectorStore === "Native" ? "Native" : undefined,
         ...(reranker ? { reranker } : {}),
         ...(rerankerModel ? { rerankerModel } : {}),
         ...(noVerify ? { noVerify: true } : {}),

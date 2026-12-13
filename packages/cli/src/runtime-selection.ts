@@ -329,17 +329,17 @@ export function assertOfflinePotionSelection(
         );
     }
     const configuredVectorStore = env.VECTOR_STORE_PROVIDER?.trim();
-    if (configuredVectorStore && configuredVectorStore !== "LanceDB") {
+    if (configuredVectorStore && configuredVectorStore !== "Native") {
         throw new CliError(
             "E_USAGE",
-            `VECTOR_STORE_PROVIDER=${configuredVectorStore} is no longer supported; Satori uses local LanceDB. Remove the conflicting environment value.`,
+            `VECTOR_STORE_PROVIDER=${configuredVectorStore} is no longer supported; Satori uses the native vector store. Remove the conflicting environment value.`,
             2,
         );
     }
     if (!configuredVectorStore && env.MILVUS_ADDRESS?.trim()) {
         throw new CliError(
             "E_USAGE",
-            "MILVUS_ADDRESS is no longer supported; Satori uses local LanceDB. Unset MILVUS_ADDRESS before installing.",
+            "MILVUS_ADDRESS is no longer supported; Satori uses the native vector store. Unset MILVUS_ADDRESS before installing.",
             2,
         );
     }

@@ -36,7 +36,7 @@ function writePublicationFixture(options: {
 }) {
     const key = rootKey(options.canonicalRoot);
     const pubRoot = path.join(options.stateRoot, 'publications', key);
-    const vectorRoot = options.vectorDbPath ?? path.join(options.stateRoot, 'vector', 'lancedb');
+    const vectorRoot = options.vectorDbPath ?? path.join(options.stateRoot, 'vector', 'native');
     const tsRoot = path.join(options.stateRoot, 'typescript-resolution');
     fs.mkdirSync(pubRoot, { recursive: true });
     fs.mkdirSync(vectorRoot, { recursive: true });
@@ -59,9 +59,9 @@ function writePublicationFixture(options: {
         if (options.payloadBytes && options.payloadBytes > 0) {
             fs.writeFileSync(path.join(genDir, 'payload.bin'), Buffer.alloc(options.payloadBytes, 0x61));
         }
-        const lanceDir = path.join(vectorRoot, `${collectionName}.lance`);
-        fs.mkdirSync(lanceDir, { recursive: true });
-        fs.writeFileSync(path.join(lanceDir, 'data.lance'), Buffer.alloc(4096, 0x62));
+        const collectionDir = path.join(vectorRoot, `${collectionName}.sqi`);
+        fs.mkdirSync(collectionDir, { recursive: true });
+        fs.writeFileSync(path.join(collectionDir, 'data.sqi'), Buffer.alloc(4096, 0x62));
         return collectionName;
     };
 
@@ -105,9 +105,9 @@ test('storage maintenance sweeps orphaned roots, retired generations, unreferenc
         lastUsedAtIso: '2026-11-19T00:00:00.000Z',
     });
 
-    const strayLance = path.join(stateRoot, 'vector', 'lancedb', 'hybrid_code_chunks_deadbeef__gen_stray.lance');
+    const strayLance = path.join(stateRoot, 'vector', 'native', 'hybrid_code_chunks_deadbeef__gen_stray.sqi');
     fs.mkdirSync(strayLance, { recursive: true });
-    fs.writeFileSync(path.join(strayLance, 'data.lance'), Buffer.alloc(8192, 0x63));
+    fs.writeFileSync(path.join(strayLance, 'data.sqi'), Buffer.alloc(8192, 0x63));
 
     const leasePort = leasePortForStateRoot(stateRoot);
     const nowMs = Date.parse('2026-11-20T00:00:00.000Z');
@@ -130,16 +130,16 @@ test('storage maintenance sweeps orphaned roots, retired generations, unreferenc
     assert.equal(applied.after.publicationRootCount, dry.after.publicationRootCount);
     assert.equal(applied.after.vectorCollectionCount, dry.after.vectorCollectionCount);
     assert.equal(fs.existsSync(orphan.pubRoot), false);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${orphan.currentCollection}.lance`)), false);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${orphan.currentCollection}.sqi`)), false);
     assert.equal(fs.existsSync(path.join(stateRoot, 'typescript-resolution', `${orphan.key}.json`)), false);
     assert.equal(fs.existsSync(strayLance), false);
     // Live repo current generation and its collection remain intact, while retired generations & their collections are gone.
     assert.equal(fs.existsSync(path.join(live.pubRoot, 'generations', 'gen-2', 'publication.json')), true);
     assert.equal(fs.existsSync(path.join(live.pubRoot, 'generations', 'gen-1')), false);
     assert.equal(fs.existsSync(path.join(live.pubRoot, 'generations', 'gen-0')), false);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${live.currentCollection}.lance`)), true);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${live.retiredCollections[0]}.lance`)), false);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${live.incompatCollections[0]}.lance`)), false);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${live.currentCollection}.sqi`)), true);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${live.retiredCollections[0]}.sqi`)), false);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${live.incompatCollections[0]}.sqi`)), false);
 });
 
 test('storage maintenance evicts idle Git worktrees and enforces LRU budget while respecting active leases and protected roots', (t) => {
@@ -375,8 +375,8 @@ test('malformed or invalid current.json fails closed for root generations and ve
     assert.ok(result.skippedRoots.some((s) => s.rootKey === fixture.key && s.reason === 'uncertain_state'));
     assert.equal(fs.existsSync(path.join(fixture.pubRoot, 'generations', 'gen-1', 'publication.json')), true);
     assert.equal(fs.existsSync(path.join(fixture.pubRoot, 'generations', 'gen-0', 'publication.json')), true);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${fixture.currentCollection}.lance`)), true);
-    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'lancedb', `${fixture.retiredCollections[0]}.lance`)), true);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${fixture.currentCollection}.sqi`)), true);
+    assert.equal(fs.existsSync(path.join(stateRoot, 'vector', 'native', `${fixture.retiredCollections[0]}.sqi`)), true);
     assert.equal(fs.existsSync(emptyPubRoot), false, 'truly absent pointer empty root is still cleaned');
 });
 
@@ -449,11 +449,11 @@ test('dry-run and apply match on orphan + existing repo budget eviction and hard
     assert.equal(dry.after.vectorCollectionCount, applied.after.vectorCollectionCount);
 });
 
-test('custom LANCEDB_PATH is accounted and swept while disabled and unowned DBs are untouched', (t) => {
+test('custom SATORI_VECTOR_PATH is accounted and swept while disabled and unowned DBs are untouched', (t) => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-storage-vectordb-'));
     t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
     const stateRoot = path.join(tmp, 'state');
-    const customLance = path.join(tmp, 'custom-lancedb');
+    const customNative = path.join(tmp, 'custom-native');
     const liveRepo = fs.realpathSync(fs.mkdtempSync(path.join(tmp, 'live-repo-')));
     const orphanRepo = path.join(tmp, 'gone-repo');
     const live = writePublicationFixture({
@@ -461,26 +461,26 @@ test('custom LANCEDB_PATH is accounted and swept while disabled and unowned DBs 
         canonicalRoot: liveRepo,
         currentId: 'gen-1',
         lastUsedAtIso: '2026-11-19T00:00:00.000Z',
-        vectorDbPath: customLance,
+        vectorDbPath: customNative,
     });
     const orphan = writePublicationFixture({
         stateRoot,
         canonicalRoot: orphanRepo,
         currentId: 'gen-1',
         lastUsedAtIso: '2026-11-19T00:00:00.000Z',
-        vectorDbPath: customLance,
+        vectorDbPath: customNative,
     });
-    const stray = path.join(customLance, 'hybrid_code_chunks_deadbeef__gen_stray.lance');
+    const stray = path.join(customNative, 'hybrid_code_chunks_deadbeef__gen_stray.sqi');
     fs.mkdirSync(stray, { recursive: true });
-    fs.writeFileSync(path.join(stray, 'data.lance'), Buffer.alloc(4096, 0x55));
+    fs.writeFileSync(path.join(stray, 'data.sqi'), Buffer.alloc(4096, 0x55));
 
     const leasePort = leasePortForStateRoot(stateRoot);
     const nowMs = Date.parse('2026-11-20T00:00:00.000Z');
-    // Disabled vectorDbPath must never sweep LanceDB.
+    // Disabled vectorDbPath must never sweep Native.
     const disabledRes = runPublicationStorageMaintenance({
         stateRoot,
         soleOwner: true,
-        vectorStoreProvider: 'LanceDB',
+        vectorStoreProvider: 'Native',
         vectorDbPath: null,
         dryRun: true,
         nowMs,
@@ -490,13 +490,13 @@ test('custom LANCEDB_PATH is accounted and swept while disabled and unowned DBs 
     assert.equal(fs.existsSync(stray), true);
 
     // Unowned external DB containing non-Satori entries must not be swept or budgeted.
-    const foreignFile = path.join(customLance, 'foreign-user-notes.txt');
+    const foreignFile = path.join(customNative, 'foreign-user-notes.txt');
     fs.writeFileSync(foreignFile, 'do not touch');
     const unownedRes = runPublicationStorageMaintenance({
         stateRoot,
         soleOwner: true,
-        vectorStoreProvider: 'LanceDB',
-        vectorDbPath: customLance,
+        vectorStoreProvider: 'Native',
+        vectorDbPath: customNative,
         dryRun: true,
         nowMs,
         ...leasePort,
@@ -505,20 +505,20 @@ test('custom LANCEDB_PATH is accounted and swept while disabled and unowned DBs 
     assert.ok(unownedRes.warnings.some((w) => /non-Satori entries/i.test(w)));
     fs.rmSync(foreignFile);
 
-    // Valid custom LANCEDB_PATH sweeps explicitly owned orphan collection while keeping live and unowned external stray tables.
+    // Valid custom SATORI_VECTOR_PATH sweeps explicitly owned orphan collection while keeping live and unowned external stray tables.
     const lanceRes = runPublicationStorageMaintenance({
         stateRoot,
         soleOwner: true,
-        vectorStoreProvider: 'LanceDB',
-        vectorDbPath: customLance,
+        vectorStoreProvider: 'Native',
+        vectorDbPath: customNative,
         dryRun: false,
         nowMs,
         ...leasePort,
     });
     assert.equal(lanceRes.before.vectorCollectionCount, 3);
     assert.equal(lanceRes.after.vectorCollectionCount, 2);
-    assert.equal(fs.existsSync(path.join(customLance, `${live.currentCollection}.lance`)), true);
-    assert.equal(fs.existsSync(path.join(customLance, `${orphan.currentCollection}.lance`)), false);
+    assert.equal(fs.existsSync(path.join(customNative, `${live.currentCollection}.sqi`)), true);
+    assert.equal(fs.existsSync(path.join(customNative, `${orphan.currentCollection}.sqi`)), false);
     assert.equal(fs.existsSync(stray), true, 'external DB skips arbitrary unreferenced-table sweep without namespace proof');
 });
 

@@ -34,7 +34,7 @@ export class CapabilityResolver {
     private buildMatrix(): CapabilityMatrix {
         const embeddingLocality: EmbeddingLocality = 'local';
 
-        const hasVectorStore = Boolean(this.config.lanceDbPath);
+        const hasVectorStore = Boolean(this.config.vectorDbPath);
         const rerankerProvider = resolveRerankerProvider(this.config);
         // Config owns the reranker choice; a resolved reranker with its requirement
         // met is always used. Under local-only, Voyage resolves only after explicit selection.

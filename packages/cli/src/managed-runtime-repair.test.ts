@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -27,7 +28,7 @@ const MCP_VERSION = "6.1.0";
 const CORE_VERSION = "3.0.0";
 const MCP_SPECIFIER = `@satori-code/mcp@${MCP_VERSION}`;
 const HOST_CLOSURE: ManagedRuntimeClosure = {
-    vectorStore: "LanceDB",
+    vectorStore: "Native",
     platform: "linux",
     architecture: "x64",
     libc: "gnu",
@@ -72,6 +73,7 @@ function writeCompleteClosurePackages(
     fs.mkdirSync(destPotionRoot, { recursive: true });
     fs.copyFileSync(path.join(POTION_ASSETS_ROOT, "manifest.json"), path.join(destPotionRoot, "manifest.json"));
 
+    writeQueryAssetFixture(runtimeRoot);
     const nestedSet = new Set(options.nestUnderMcp ?? []);
     const resolved = resolveManagedRuntimeDependencyClosure(closure);
     for (const dep of resolved.expectedDependencies) {
@@ -107,8 +109,8 @@ function makeFakeInstaller(
 function offlineManagedEnv(homeDir: string): Readonly<Record<string, string>> {
     return Object.freeze({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(homeDir, ".satori", "vector", "native"),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: POTION_MODEL_ID,
         EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -175,7 +177,7 @@ test("findReusableManagedRuntime rejects every single missing required dependenc
     });
 
     // Stale or malformed closure manifest
-    for (const raw of ["{not-json", JSON.stringify({ formatVersion: 4 })]) {
+    for (const raw of ["{not-json", JSON.stringify({ formatVersion: 4 }), JSON.stringify({ formatVersion: 5 })]) {
         await withTempHome(async (homeDir) => {
             const { runtimeRoot } = writeActiveInstallation(homeDir);
             fs.writeFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), raw, "utf8");
@@ -428,5 +430,17 @@ test("repair failure preserves the previous launcher and removes the failed cand
         assert.equal(fs.readFileSync(launcherPath, "utf8"), originalLauncher);
         assert.equal(fs.existsSync(counters.prefixes[0]), false, "failed repair candidate must be cleaned up");
         assert.equal(fs.existsSync(runtimeRoot), true, "previous runtime directory must stay intact on failed repair");
+    });
+});
+
+test("matching closure cannot reuse a missing or damaged native query engine", async () => {
+    await withTempHome(async homeDir => {
+        const { runtimeRoot } = writeActiveInstallation(homeDir);
+        const asset = path.join(runtimeRoot, "node_modules/@satori-code/core/assets/local-query/linux-x64/query");
+        assert.ok(findReusableManagedRuntime(homeDir, MCP_SPECIFIER, CORE_VERSION, HOST_CLOSURE));
+        fs.appendFileSync(asset, "corrupt");
+        assert.equal(findReusableManagedRuntime(homeDir, MCP_SPECIFIER, CORE_VERSION, HOST_CLOSURE), null);
+        fs.unlinkSync(asset);
+        assert.equal(findReusableManagedRuntime(homeDir, MCP_SPECIFIER, CORE_VERSION, HOST_CLOSURE), null);
     });
 });

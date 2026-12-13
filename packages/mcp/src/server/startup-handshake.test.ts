@@ -68,6 +68,8 @@ const PROVIDER_ENV_KEYS = [
     "SATORI_LATEON_INTRA_OP_THREADS",
     "GEMINI_API_KEY",
     "VECTOR_STORE_PROVIDER",
+    "SATORI_VECTOR_PATH",
+    "LANCEDB_PATH",
     "MILVUS_ADDRESS",
     "MILVUS_TOKEN",
     "SATORI_CODEMODE",
@@ -374,12 +376,12 @@ test("direct stdio disables both advertisement and dispatch of run_script even w
     }, "mcp");
 });
 
-test("configured provider env does not instantiate Potion or LanceDB during startup or tools/list", async () => {
+test("configured provider env does not instantiate Potion or Native vector backend during startup or tools/list", async () => {
     await withProviderEnvSession({
         EMBEDDING_PROVIDER: "Potion",
         POTION_HELPER_PATH: "/tmp/satori-potion",
         POTION_MODEL_PATH: "/tmp/satori-model",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
     }, async ({ session, logs }) => {
         const response = await session.request("tools/list");
         assert.equal(response.error, undefined);

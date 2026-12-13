@@ -14,7 +14,7 @@ export function resolveRuntimeOwnerRegistryPath(
     });
     const stateDir = resolveRuntimeOwnerStateDir({
         stateRoot,
-        vectorStoreProvider: "LanceDB",
+        vectorStoreProvider: "Native",
         homeDir,
     });
     return path.join(stateDir, "owners.json");

@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,12 +10,13 @@ import { executeInstallCommand as executeInstallCommandProduction, type InstallC
 import {
     assertSupportedPotionPlatform,
     formatCandidatePreflightFailure,
-    probeLanceDbRuntime,
+    probeNativeVectorDbRuntime,
     probeManagedRuntimeCandidate,
     planInstallRuntimeEnvironment,
     readPotionModelSpec,
     runInstallPreflight,
     verifyBundledPotionRuntime,
+    type NativeVectorDatabaseModule,
     type PotionRuntimeCoreModule,
 } from "./install-preflight.js";
 import { CliError } from "./errors.js";
@@ -71,12 +73,13 @@ function installRuntimeWithProbeMarker(markerPath: string) {
         fs.writeFileSync(path.join(mcpRoot, "dist", "index.js"), "", "utf8");
         fs.writeFileSync(path.join(coreRoot, "package.json"), JSON.stringify({
             name: "@satori-code/core",
+            version: "0.0.0-test",
             type: "module",
-            exports: { "./lancedb": "./lancedb.mjs" },
+            exports: { "./native": "./native.mjs" },
         }), "utf8");
-        fs.writeFileSync(path.join(coreRoot, "lancedb.mjs"), `
+        fs.writeFileSync(path.join(coreRoot, "native.mjs"), `
 import fs from "node:fs";
-export class LanceDbVectorDatabase {
+export class NativeVectorDatabase {
   constructor(config) { fs.appendFileSync(${JSON.stringify(markerPath)}, config.databasePath + "\\n"); }
   async createHybridCollection() {}
   async writeDocuments() {}
@@ -88,7 +91,8 @@ export class LanceDbVectorDatabase {
   async close() {}
 }
 `, "utf8");
-        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+        writeQueryAssetFixture(runtimeRoot);
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "Native" }).expectedDependencies) {
             const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
             fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
             fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
@@ -110,7 +114,7 @@ function executeInstallCommand(
     });
 }
 
-test("install preflight loads LanceDB from the installed MCP runtime", async () => {
+test("install preflight loads the native vector store from the installed MCP runtime", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-exact-runtime-preflight-"));
     const markerPath = path.join(homeDir, "managed-core-probe.log");
     try {
@@ -610,7 +614,7 @@ test("candidate probe failure leaves the existing managed launcher unchanged", a
     }
 });
 
-test("offline install preflight proves and pins the default LanceDB and Potion identity", async () => {
+test("offline install preflight proves and pins the default Native and Potion identity", async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-offline-preflight-default-"));
     const probedPaths: string[] = [];
     try {
@@ -622,17 +626,17 @@ test("offline install preflight proves and pins the default LanceDB and Potion i
             potionAssetsRoot: POTION_ASSETS_ROOT,
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
         }, {
-            probeLanceDb: async (databasePath) => {
+            probeNativeVectorDb: async (databasePath) => {
                 probedPaths.push(databasePath);
             },
             verifyPotionRuntime: async () => {},
         });
 
-        assert.deepEqual(probedPaths, [path.join(homeDir, ".satori", "vector", "lancedb")]);
+        assert.deepEqual(probedPaths, [path.join(homeDir, ".satori", "vector", "native")]);
         assert.equal(result.runtimeEnvironment.SATORI_RUNTIME_PROFILE, "offline");
-        assert.equal(result.runtimeEnvironment.VECTOR_STORE_PROVIDER, "LanceDB");
+        assert.equal(result.runtimeEnvironment.VECTOR_STORE_PROVIDER, "Native");
         assert.equal(result.runtimeEnvironment.EMBEDDING_PROVIDER, "Potion");
-        assert.equal(result.runtimeEnvironment.LANCEDB_PATH, path.join(homeDir, ".satori", "vector", "lancedb"));
+        assert.equal(result.runtimeEnvironment.SATORI_VECTOR_PATH, path.join(homeDir, ".satori", "vector", "native"));
         assert.equal(Object.isFrozen(result.runtimeEnvironment), true);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
@@ -651,15 +655,15 @@ test("offline install defaults to the integrity- and capability-verified bundled
             platform: "linux",
             architecture: "x64",
         }, {
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
         });
 
         assert.deepEqual(result.runtimeEnvironment, {
             SATORI_RUNTIME_PROFILE: "offline",
             SATORI_CBM_EXTENDED_DIR: "",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, ".satori", "vector", "native"),
             EMBEDDING_PROVIDER: "Potion",
             EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
             EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -690,7 +694,7 @@ test("offline install plan composes Potion embeddings with LateOn D24 reranking"
             platform: "linux",
             architecture: "x64",
         }, {
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
         });
 
@@ -769,7 +773,7 @@ test("Linux arm64 glibc offline install selects the pinned ARM helper", async ()
             potionModelPath: path.join(ARM64_POTION_ASSETS_ROOT, "model"),
             ...ARM64_TARGET,
         }, {
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             verifyPotionRuntime: (assetsRoot, modelPath, target) => verifyBundledPotionRuntime(
                 assetsRoot,
                 modelPath,
@@ -803,7 +807,7 @@ test("Linux arm64 musl rejects before artifact verification", async () => {
             architecture: "arm64",
             libc: "musl",
         }, {
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             verifyPotionRuntime: async () => { verificationCalls += 1; },
         }),
         /supports Linux x64 and Linux arm64 glibc; received linux arm64\/musl/,
@@ -947,7 +951,7 @@ test("new offline install persists Potion embeddings and LateOn D24 in the manag
             runtimeCommand: fixture.runtimeCommand,
             fetchImpl: fixture.fetchImpl,
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
             },
         });
@@ -1002,7 +1006,7 @@ test("offline install persists an explicit reranker opt-out", async () => {
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
             },
         });
@@ -1097,7 +1101,7 @@ test("Potion default fails before artifact verification on unsupported platforms
             platform: "darwin",
             architecture: "arm64",
         }, {
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             verifyPotionRuntime: async () => { verificationCalls += 1; },
         }),
         /supports Linux x64/,
@@ -1126,14 +1130,11 @@ test("unsupported Potion platform fails before managed package installation", as
     assert.equal(installCalls, 0);
 });
 
-test("the real LanceDB preflight proves FTS and dense reads after reopen", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lancedb-preflight-"));
+test("the real native vector preflight proves FTS and dense reads after reopen", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-vector-preflight-"));
     try {
-        await probeLanceDbRuntime(path.join(homeDir, ".satori", "vector", "lancedb"), {
-            loadLanceDb: async () => {
-                const { LanceDbVectorDatabase } = await import("../../core/src/vectordb/lancedb-vectordb.js");
-                return { LanceDbVectorDatabase };
-            },
+        await probeNativeVectorDbRuntime(path.join(homeDir, ".satori", "vector", "native"), {
+            loadNativeVectorDb: () => import("@satori-code/core/native") as Promise<NativeVectorDatabaseModule>,
         });
         assert.equal(fs.existsSync(path.join(homeDir, ".satori")), false);
     } finally {
@@ -1141,33 +1142,33 @@ test("the real LanceDB preflight proves FTS and dense reads after reopen", async
     }
 });
 
-test("LanceDB preflight rejects unsafe exact target paths without loading native code", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lancedb-path-shape-"));
-    const filePath = path.join(homeDir, "lancedb");
-    const symlinkPath = path.join(homeDir, "lancedb-link");
+test("native vector preflight rejects unsafe exact target paths without loading native code", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-vector-path-shape-"));
+    const filePath = path.join(homeDir, "native");
+    const symlinkPath = path.join(homeDir, "native-link");
     fs.writeFileSync(filePath, "not a database", "utf8");
     fs.symlinkSync(homeDir, symlinkPath);
     let nativeLoads = 0;
     const dependencies = {
-        loadLanceDb: async () => {
+        loadNativeVectorDb: async () => {
             nativeLoads += 1;
             throw new Error("native loader must not run");
         },
     };
     try {
-        await assert.rejects(probeLanceDbRuntime(filePath, dependencies), /must be a directory/);
-        await assert.rejects(probeLanceDbRuntime(symlinkPath, dependencies), /must not be a symbolic link/);
+        await assert.rejects(probeNativeVectorDbRuntime(filePath, dependencies), /must be a directory/);
+        await assert.rejects(probeNativeVectorDbRuntime(symlinkPath, dependencies), /must not be a symbolic link/);
         assert.equal(nativeLoads, 0);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
 });
 
-test("LanceDB capability operations run on the configured target filesystem", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lancedb-target-filesystem-"));
-    const databasePath = path.join(homeDir, ".satori", "vector", "lancedb");
+test("native vector capability operations run on the configured target filesystem", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-vector-target-filesystem-"));
+    const databasePath = path.join(homeDir, ".satori", "vector", "native");
     const constructedPaths: string[] = [];
-    class FakeLanceDb {
+    class FakeNativeVectorDb {
         constructor(config: { databasePath: string }) {
             constructedPaths.push(config.databasePath);
         }
@@ -1181,8 +1182,8 @@ test("LanceDB capability operations run on the configured target filesystem", as
         async close() {}
     }
     try {
-        await probeLanceDbRuntime(databasePath, {
-            loadLanceDb: async () => ({ LanceDbVectorDatabase: FakeLanceDb }) as never,
+        await probeNativeVectorDbRuntime(databasePath, {
+            loadNativeVectorDb: async () => ({ NativeVectorDatabase: FakeNativeVectorDb }) as never,
         });
         assert.equal(constructedPaths.length, 2);
         assert.equal(constructedPaths.every((candidate) => candidate.startsWith(`${homeDir}${path.sep}`)), true);
@@ -1192,12 +1193,12 @@ test("LanceDB capability operations run on the configured target filesystem", as
     }
 });
 
-test("an existing LanceDB target is inspected but never contains the synthetic probe database", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lancedb-existing-target-"));
-    const databasePath = path.join(homeDir, "lancedb");
+test("an existing native vector target is inspected but never contains the synthetic probe database", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-vector-existing-target-"));
+    const databasePath = path.join(homeDir, "native");
     fs.mkdirSync(databasePath);
     const constructedPaths: string[] = [];
-    class FakeLanceDb {
+    class FakeNativeVectorDb {
         constructor(config: { databasePath: string }) {
             constructedPaths.push(config.databasePath);
         }
@@ -1211,8 +1212,8 @@ test("an existing LanceDB target is inspected but never contains the synthetic p
         async close() {}
     }
     try {
-        await probeLanceDbRuntime(databasePath, {
-            loadLanceDb: async () => ({ LanceDbVectorDatabase: FakeLanceDb }) as never,
+        await probeNativeVectorDbRuntime(databasePath, {
+            loadNativeVectorDb: async () => ({ NativeVectorDatabase: FakeNativeVectorDb }) as never,
         });
         assert.equal(constructedPaths.length, 3);
         assert.equal(constructedPaths[2], databasePath);
@@ -1228,20 +1229,20 @@ test("an existing LanceDB target is inspected but never contains the synthetic p
 
 for (const currentValues of [
     {},
-    { LANCEDB_PATH: "" },
+    { SATORI_VECTOR_PATH: "" },
 ] as const) {
-test(`offline reinstall preserves the managed LanceDB path with ${"LANCEDB_PATH" in currentValues ? "blank" : "absent"} shell values`, async () => {
+test(`offline reinstall preserves the managed vector path with ${"SATORI_VECTOR_PATH" in currentValues ? "blank" : "absent"} shell values`, async () => {
     const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-offline-path-reinstall-"));
     const launcherPath = path.join(homeDir, ".satori", "bin", "satori-mcp.js");
-    const databasePath = path.join(homeDir, "custom", "offline-lancedb");
+    const databasePath = path.join(homeDir, "custom", "offline-native");
     fs.mkdirSync(path.dirname(launcherPath), { recursive: true });
     fs.writeFileSync(launcherPath, buildLauncherScript({
         command: process.execPath,
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: databasePath,
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: databasePath,
             EMBEDDING_PROVIDER: "Potion",
             EMBEDDING_OUTPUT_DIMENSION: "256",
             POTION_HELPER_PATH: path.join(POTION_ASSETS_ROOT, "satori-potion"),
@@ -1265,15 +1266,15 @@ test(`offline reinstall preserves the managed LanceDB path with ${"LANCEDB_PATH"
             potionAssetsRoot: POTION_ASSETS_ROOT,
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             preflightDependencies: {
-                probeLanceDb: async (candidate) => { probedPaths.push(candidate); },
+                probeNativeVectorDb: async (candidate) => { probedPaths.push(candidate); },
                 verifyPotionRuntime: async () => undefined,
             },
         });
 
         assert.deepEqual(probedPaths, [databasePath]);
-        assert.equal(result.runtimeEnvironment?.LANCEDB_PATH, databasePath);
+        assert.equal(result.runtimeEnvironment?.SATORI_VECTOR_PATH, databasePath);
         const launcherEnvironment = parseManagedLauncherEnvironment(fs.readFileSync(launcherPath, "utf8"));
-        assert.equal(launcherEnvironment.LANCEDB_PATH, databasePath);
+        assert.equal(launcherEnvironment.SATORI_VECTOR_PATH, databasePath);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
@@ -1289,8 +1290,8 @@ test("offline reinstall rejects an existing managed non-Potion provider", async 
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "VoyageAI",
         },
     }), "utf8");
@@ -1334,8 +1335,8 @@ function writeHistoricalD16Launcher(homeDir: string): string {
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "lateon",
             SATORI_LATEON_PROFILE: "lateon_projection_v2_d16_v1",
@@ -1406,7 +1407,7 @@ test("managed D16 + CLI --reranker lateon migrates to D24", async () => {
             runtimeCommand: fixture.runtimeCommand,
             fetchImpl: fixture.fetchImpl,
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
             },
         });
@@ -1446,7 +1447,7 @@ test("managed D16 + CLI --reranker none disables LateOn", async () => {
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             runtimeCommand: { command: process.execPath, args: ["/tmp/satori-runtime.js"] },
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
             },
         });
@@ -1515,7 +1516,7 @@ test("Linux x64 managed Potion keeps its LateOn D24 selection", async () => {
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             EMBEDDING_MODEL: POTION_MODEL_ID,
             EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -1575,7 +1576,7 @@ test("existing managed none stays none", async () => {
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         },
@@ -1607,7 +1608,7 @@ test("existing managed D24 stays D24", async () => {
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "lateon",
             SATORI_LATEON_PROFILE: LATEON_PROFILE_ID,
@@ -1648,7 +1649,7 @@ test("existing managed v6 D128 launcher migrates seamlessly to v7 D24 without ex
         args: ["/tmp/old-runtime.js"],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "lateon",
             SATORI_LATEON_PROFILE: "lateon_offline_quality_projection_v6_d128_v1",
@@ -1698,7 +1699,7 @@ test("--reranker none performs zero LateOn fetch calls", async () => {
                 throw new Error("fetch must not be invoked");
             }) as typeof fetch,
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath) => verifyBundledPotionRuntime(assetsRoot, modelPath, loadWorkspaceCore),
             },
         });
@@ -1722,7 +1723,7 @@ test("programmatic offline installs reject a contradictory Milvus backend", asyn
     } as unknown as InstallCommandInput;
     await assert.rejects(
         executeInstallCommand(command, { homeDir: "/tmp/satori-offline-invalid", env: {} }),
-        /only supports --vector-store lancedb/,
+        /only supports --vector-store native/,
     );
 });
 
@@ -1818,7 +1819,7 @@ test("successful offline install persists its non-secret identity in the shared 
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     EMBEDDING_MODEL: POTION_MODEL_ID,
                     EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -1865,8 +1866,8 @@ function seedManagedLateOnInstallation(homeDir: string): ManagedLateOnSnapshot {
         args: [oldRuntimePath],
         managedEnv: {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "lateon",
             SATORI_LATEON_PROFILE: LATEON_PROFILE_ID,

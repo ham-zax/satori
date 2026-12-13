@@ -44,8 +44,8 @@ async function installFixture(homeDir: string) {
         preflightRunner: async () => ({
             runtimeEnvironment: Object.freeze({
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(homeDir, ".satori", "vector", "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_MODEL: POTION_MODEL_ID,
                 EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -125,8 +125,8 @@ test("install postflight validates the installed profile over stale ambient prov
             runtime: "offline" as const,
             runtimeEnvironment: Object.freeze({
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(homeDir, ".satori", "vector", "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(homeDir, ".satori", "vector", "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_MODEL: POTION_MODEL_ID,
                 EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -255,7 +255,7 @@ test("install postflight reports incomplete static config as a warning without p
                 ...baseInstallResult,
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                 }),
             },

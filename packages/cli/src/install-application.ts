@@ -12,11 +12,11 @@ import type {
     PlannedChangeKind,
 } from "./install-contracts.js";
 import {
-    probeLanceDbRuntime,
+    probeNativeVectorDbRuntime,
     verifyBundledPotionRuntime,
     type InstallPreflightDependencies,
     type InstallPreflightResult,
-    type LanceDbModule,
+    type NativeVectorDatabaseModule,
     type PotionRuntimeCoreModule,
 } from "./install-preflight.js";
 import {
@@ -350,13 +350,13 @@ export function resolveInstalledRuntimeCommand(
     };
 }
 
-export function exactRuntimeLanceDbProbe(runtimeCommand: ManagedRuntimeCommand): (databasePath: string) => Promise<void> {
+export function exactRuntimeNativeVectorDbProbe(runtimeCommand: ManagedRuntimeCommand): (databasePath: string) => Promise<void> {
     const runtimeEntry = runtimeCommand.args[0];
     return async (databasePath: string): Promise<void> => {
         const requireFromRuntime = createRequire(runtimeEntry);
-        const resolved = requireFromRuntime.resolve("@satori-code/core/lancedb");
-        await probeLanceDbRuntime(databasePath, {
-            loadLanceDb: () => import(pathToFileURL(resolved).href) as Promise<LanceDbModule>,
+        const resolved = requireFromRuntime.resolve("@satori-code/core/native");
+        await probeNativeVectorDbRuntime(databasePath, {
+            loadNativeVectorDb: () => import(pathToFileURL(resolved).href) as Promise<NativeVectorDatabaseModule>,
         });
     };
 }
@@ -370,9 +370,9 @@ async function loadExactRuntimeCore(runtimeCommand: ManagedRuntimeCommand): Prom
 
 export function exactRuntimePreflightDependencies(
     runtimeCommand: ManagedRuntimeCommand,
-): Pick<InstallPreflightDependencies, "probeLanceDb" | "verifyPotionRuntime"> {
+): Pick<InstallPreflightDependencies, "probeNativeVectorDb" | "verifyPotionRuntime"> {
     return {
-        probeLanceDb: exactRuntimeLanceDbProbe(runtimeCommand),
+        probeNativeVectorDb: exactRuntimeNativeVectorDbProbe(runtimeCommand),
         verifyPotionRuntime: (assetsRoot, modelPath, target) => verifyBundledPotionRuntime(
             assetsRoot,
             modelPath,
@@ -429,7 +429,7 @@ export function applyInstallPlan(
                         options.execFileSyncImpl ?? execFileSync,
                         undefined,
                         {
-                            vectorStore: "LanceDB",
+                            vectorStore: "Native",
                             platform: options.platform,
                             architecture: options.architecture,
                             libc: options.libc,

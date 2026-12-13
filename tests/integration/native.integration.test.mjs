@@ -13,7 +13,7 @@ const {
     Context,
     EMBEDDING_NORMALIZATION_POLICY_VERSION,
 } = require('../../packages/core/dist/index.js');
-const { LanceDbVectorDatabase } = require('../../packages/core/dist/lancedb.js');
+const { NativeVectorDatabase } = require('../../packages/core/dist/native.js');
 const execFileAsync = promisify(execFile);
 const repositoryRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
 const builtCorePath = path.join(repositoryRoot, 'packages/core/dist/index.js');
@@ -60,11 +60,11 @@ class IntegrationEmbedding {
     }
 }
 
-test('built Core LanceDB adapter is visible from a fresh Node process', async (t) => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-built-'));
+test('built Core Native adapter is visible from a fresh Node process', async (t) => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-built-'));
     t.after(() => fs.rmSync(databasePath, { recursive: true, force: true }));
     const collectionName = 'hybrid_code_chunks_built__gen_current';
-    const database = new LanceDbVectorDatabase({ databasePath });
+    const database = new NativeVectorDatabase({ databasePath });
     t.after(() => database.close());
 
     await database.createHybridCollection(collectionName, 2, undefined, { deferIndexBuild: true });
@@ -89,10 +89,10 @@ test('built Core LanceDB adapter is visible from a fresh Node process', async (t
     await database.finalizeCollectionForSearch(collectionName);
 
     const childScript = `
-        const { LanceDbVectorDatabase } = require(${JSON.stringify(path.join(path.dirname(builtCorePath), "lancedb.js"))});
+        const { NativeVectorDatabase } = require(${JSON.stringify(path.join(path.dirname(builtCorePath), "native.js"))});
         (async () => {
-            const database = new LanceDbVectorDatabase({ databasePath: process.env.SATORI_TEST_LANCEDB_PATH });
-            const collection = process.env.SATORI_TEST_LANCEDB_COLLECTION;
+            const database = new NativeVectorDatabase({ databasePath: process.env.SATORI_TEST_VECTOR_PATH });
+            const collection = process.env.SATORI_TEST_NATIVE_COLLECTION;
             const lexical = await database.retrieveLexical(collection, { query: 'builtprocessprobe', limit: 5 });
             await database.close();
             process.stdout.write(JSON.stringify({ ids: lexical.map((entry) => entry.document.id) }));
@@ -105,8 +105,8 @@ test('built Core LanceDB adapter is visible from a fresh Node process', async (t
         cwd: repositoryRoot,
         env: {
             ...process.env,
-            SATORI_TEST_LANCEDB_PATH: databasePath,
-            SATORI_TEST_LANCEDB_COLLECTION: collectionName,
+            SATORI_TEST_VECTOR_PATH: databasePath,
+            SATORI_TEST_NATIVE_COLLECTION: collectionName,
         },
     });
 
@@ -115,8 +115,8 @@ test('built Core LanceDB adapter is visible from a fresh Node process', async (t
     });
 });
 
-test('Core publishes and reopens a LanceDB-backed hybrid generation', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-context-'));
+test('Core publishes and reopens a Native-backed hybrid generation', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-context-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const repositoryPath = path.join(root, 'repo');
     const databasePath = path.join(root, 'database');
@@ -133,12 +133,12 @@ test('Core publishes and reopens a LanceDB-backed hybrid generation', async (t) 
         else process.env.HYBRID_MODE = previousHybridMode;
     });
 
-    const database = new LanceDbVectorDatabase({ databasePath });
+    const database = new NativeVectorDatabase({ databasePath });
     t.after(() => database.close());
     const context = new Context({
         embedding: new IntegrationEmbedding(),
         vectorDatabase: database,
-        vectorStoreProvider: 'LanceDB',
+        vectorStoreProvider: 'Native',
         symbolRegistryStateRoot: path.join(root, 'navigation'),
         indexPolicyStateRoot: path.join(root, 'policy'),
     });
@@ -149,7 +149,7 @@ test('Core publishes and reopens a LanceDB-backed hybrid generation', async (t) 
     assert.ok(publication);
     const collectionName = publication.publication.vector.collectionName;
     const indexFormat = JSON.parse(publication.publication.format.indexFormatVersion);
-    assert.equal(indexFormat.vectorStoreProvider, 'LanceDB');
+    assert.equal(indexFormat.vectorStoreProvider, 'Native');
 
     const results = await context.semanticSearch({
         codebasePath: repositoryPath,
@@ -161,12 +161,12 @@ test('Core publishes and reopens a LanceDB-backed hybrid generation', async (t) 
     assert.ok(results.some((result) => result.relativePath === 'auth.ts'));
 
     await database.close();
-    const reopenedDatabase = new LanceDbVectorDatabase({ databasePath });
+    const reopenedDatabase = new NativeVectorDatabase({ databasePath });
     t.after(() => reopenedDatabase.close());
     const reopenedContext = new Context({
         embedding: new IntegrationEmbedding(),
         vectorDatabase: reopenedDatabase,
-        vectorStoreProvider: 'LanceDB',
+        vectorStoreProvider: 'Native',
         symbolRegistryStateRoot: path.join(root, 'navigation'),
         indexPolicyStateRoot: path.join(root, 'policy'),
     });
@@ -176,8 +176,8 @@ test('Core publishes and reopens a LanceDB-backed hybrid generation', async (t) 
     assert.equal(reopenedPublication.publication.vector.collectionName, collectionName);
 });
 
-test('LanceDB all-terms lexical retrieval excludes partial-term matches', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-conjunctive-'));
+test('Native all-terms lexical retrieval excludes partial-term matches', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-conjunctive-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const repositoryPath = path.join(root, 'repo');
     const databasePath = path.join(root, 'database');
@@ -185,7 +185,7 @@ test('LanceDB all-terms lexical retrieval excludes partial-term matches', async 
     // The all-token candidate carries each token exactly once; the single-token
     // files repeat their token heavily. Only conjunctive (all-terms) retrieval
     // must surface both.ts. This test proves genuine conjunctive semantics on
-    // a real LanceDB index; outside-primary-pool recovery is covered by the
+    // a real Native index; outside-primary-pool recovery is covered by the
     // mocked must-lane MCP test, not by this integration test.
     fs.writeFileSync(path.join(repositoryPath, 'both.ts'), 'export const both = "alpha beta";\n', 'utf8');
     for (let index = 0; index < 4; index += 1) {
@@ -208,12 +208,12 @@ test('LanceDB all-terms lexical retrieval excludes partial-term matches', async 
         else process.env.HYBRID_MODE = previousHybridMode;
     });
 
-    const database = new LanceDbVectorDatabase({ databasePath });
+    const database = new NativeVectorDatabase({ databasePath });
     t.after(() => database.close());
     const context = new Context({
         embedding: new IntegrationEmbedding(),
         vectorDatabase: database,
-        vectorStoreProvider: 'LanceDB',
+        vectorStoreProvider: 'Native',
         symbolRegistryStateRoot: path.join(root, 'navigation'),
         indexPolicyStateRoot: path.join(root, 'policy'),
     });

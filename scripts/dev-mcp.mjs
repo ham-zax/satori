@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Run the MCP server from this checkout next to the installed Satori runtime.
 // Reuses the installed launcher's provider/model environment, but isolates all
-// state (index, LanceDB, runtime ownership) under SATORI_DEV_STATE so the
+// state (index, Native, runtime ownership) under SATORI_DEV_STATE so the
 // installed runtime and its index are never touched. See docs/LOCAL_DEV_MCP.md.
 import fs from 'node:fs';
 import os from 'node:os';
@@ -39,8 +39,10 @@ fs.mkdirSync(path.join(stateRoot, 'vector'), { recursive: true });
 const env = {
   ...process.env,
   ...managedEnv,
+  LANCEDB_PATH: undefined,
   SATORI_STATE_ROOT: stateRoot,
-  ...(managedEnv.LANCEDB_PATH ? { LANCEDB_PATH: path.join(stateRoot, 'vector', 'lancedb') } : {}),
+  VECTOR_STORE_PROVIDER: 'Native',
+  SATORI_VECTOR_PATH: path.join(stateRoot, 'vector', 'native'),
 };
 
 const child = spawn(process.execPath, [entry, ...process.argv.slice(2)], { env, stdio: 'inherit' });

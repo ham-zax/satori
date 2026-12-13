@@ -21,7 +21,7 @@ function buildContext(): ToolContext {
         stateRoot: path.join(os.tmpdir(), "satori-norm-test-state"),
         executionProfile: "offline",
         networkPolicy: { kind: "local-only" },
-        vectorStoreProvider: "LanceDB",
+        vectorStoreProvider: "Native",
         encoderProvider: "Potion",
         encoderModel: "minishlab/potion-code-16M-v2",
         encoderOutputDimension: 256,

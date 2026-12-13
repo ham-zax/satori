@@ -13,8 +13,8 @@ import { parseNativeSessionState } from "./native-session-state.js";
 function host(stateRoot: string) {
     const config: ContextMcpConfig = {
         name: "native-state-test", version: "1", stateRoot, executionProfile: "offline",
-        networkPolicy: { kind: "local-only" }, vectorStoreProvider: "LanceDB",
-        lanceDbPath: path.join(stateRoot, "vector", "lancedb"), encoderProvider: "Potion",
+        networkPolicy: { kind: "local-only" }, vectorStoreProvider: "Native",
+        vectorDbPath: path.join(stateRoot, "vector", "native"), encoderProvider: "Potion",
         encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b", encoderOutputDimension: 256, watchSyncEnabled: false,
     };
     return new SharedRuntimeHost(config, buildRuntimeIndexFingerprint(config, 256), "cli");

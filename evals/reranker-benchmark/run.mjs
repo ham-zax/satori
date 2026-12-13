@@ -426,7 +426,7 @@ export function buildSessionEnvironment({
       ...baseProcessEnv,
       SATORI_RUNTIME_PROFILE: 'offline',
       EMBEDDING_PROVIDER: 'Potion',
-      VECTOR_STORE_PROVIDER: 'LanceDB',
+      VECTOR_STORE_PROVIDER: 'Native',
       POTION_HELPER_PATH: localArtifacts.potionHelperPath,
       POTION_MODEL_PATH: localArtifacts.potionModelPath,
       ...(localArtifacts.lateonModelPath ? { SATORI_LATEON_MODEL_PATH: localArtifacts.lateonModelPath } : {}),
@@ -443,7 +443,7 @@ export function buildSessionEnvironment({
     SATORI_AUTO_INDEX_WORKSPACE: 'false',
     SATORI_STATE_ROOT: stateRoot,
     SATORI_SESSION_ROOTS_JSON: JSON.stringify(roots),
-    LANCEDB_PATH: path.join(stateRoot, 'vector', 'lancedb'),
+    SATORI_VECTOR_PATH: path.join(stateRoot, 'vector', 'native'),
   };
 
   if (env.SATORI_RERANKER_PROVIDER !== 'lateon') {

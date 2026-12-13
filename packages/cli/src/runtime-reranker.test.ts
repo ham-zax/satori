@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -43,7 +44,8 @@ function writeRuntimePackages(runtimeRoot: string): string {
         name: "@satori-code/core",
         version: VERSION,
     }), "utf8");
-    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB", platform: "linux", architecture: "x64", libc: "gnu" }).expectedDependencies) {
+    writeQueryAssetFixture(runtimeRoot);
+    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "Native", platform: "linux", architecture: "x64", libc: "gnu" }).expectedDependencies) {
         const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
         fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
         fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
@@ -76,8 +78,8 @@ function writeLauncher(
 function baseManagedEnvironment(homeDir: string): Record<string, string> {
     return {
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(homeDir, "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(homeDir, "vector-native"),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: POTION_MODEL_ID,
         EMBEDDING_OUTPUT_DIMENSION: String(POTION_DIMENSION),
@@ -122,7 +124,7 @@ function optionsFor(
         architecture: "x64",
         preflightDependencies: {
             fetchImpl,
-            probeLanceDb: async () => undefined,
+            probeNativeVectorDb: async () => undefined,
             probeCandidateRuntime: async () => undefined,
             verifyPotionRuntime: async () => {},
         },
@@ -681,7 +683,7 @@ test("reranker status reads a Voyage provider from a connected launcher", async 
     await withTempHome(async (homeDir) => {
         writeLauncher(homeDir, {
             SATORI_RUNTIME_PROFILE: "connected",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
         });

@@ -99,7 +99,7 @@ import {
 function managedRuntimePreflightDependencies(
     homeDir: string,
     runtimeCommand: NonNullable<InstallCommandOptions["runtimeCommand"]>,
-): Pick<InstallPreflightDependencies, "probeLanceDb" | "verifyPotionRuntime"> {
+): Pick<InstallPreflightDependencies, "probeNativeVectorDb" | "verifyPotionRuntime"> {
     if (runtimeCommand.args.length !== 1 || !path.isAbsolute(runtimeCommand.args[0] ?? "")) {
         return {};
     }
@@ -154,15 +154,15 @@ export async function executeInstallCommand(
             }
         }
         if (command.kind === "install") {
-            if (command.vectorStore !== undefined && command.vectorStore !== "LanceDB") {
-                throw new CliError("E_USAGE", "Satori only supports --vector-store lancedb.", 2);
+            if (command.vectorStore !== undefined && command.vectorStore !== "Native") {
+                throw new CliError("E_USAGE", "Satori only supports --vector-store native.", 2);
             }
             if (!command.dryRun) {
                 releaseRuntimeMutationLock = acquireManagedRuntimeMutationLock({ homeDir });
             }
             const managedRuntimeEnvironment = readManagedRuntimeEnvironment(homeDir);
             const envWithStoredSecrets = withVoyageApiKeyFallback(homeDir, env);
-            const vectorStore = "LanceDB" as const;
+            const vectorStore = "Native" as const;
             const effectiveEnv = runtimeEnvironmentWithManagedFallbacks(managedRuntimeEnvironment, envWithStoredSecrets);
             assertOfflinePotionSelection(managedRuntimeEnvironment, env);
             const reranker = resolveOfflineReranker(
@@ -357,7 +357,8 @@ export async function executeInstallCommand(
             }
             const currentManagedRuntimeEnvironment = readManagedRuntimeEnvironment(homeDir);
             for (const key of [
-                "LANCEDB_PATH",
+                "VECTOR_STORE_PROVIDER",
+                "SATORI_VECTOR_PATH",
                 "EMBEDDING_PROVIDER",
                 "EMBEDDING_MODEL",
                 "SATORI_RERANKER_PROVIDER",

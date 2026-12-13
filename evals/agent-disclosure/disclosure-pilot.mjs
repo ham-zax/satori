@@ -480,8 +480,8 @@ export async function runPilot(options) {
         ...process.env,
         HOME: process.env.SATORI_DISCLOSURE_PILOT_HOME,
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: process.env.SATORI_DISCLOSURE_PILOT_LANCEDB_PATH,
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: process.env.SATORI_DISCLOSURE_PILOT_VECTOR_PATH,
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: potionModelId,
         EMBEDDING_OUTPUT_DIMENSION: String(potionDimension),
@@ -507,9 +507,9 @@ export async function runPilot(options) {
     if (rerankerProvider !== "voyage") {
         delete childEnv.VOYAGEAI_API_KEY;
     }
-    if (!childEnv.HOME || !childEnv.LANCEDB_PATH || !childEnv.POTION_HELPER_PATH || !childEnv.POTION_MODEL_PATH) {
+    if (!childEnv.HOME || !childEnv.SATORI_VECTOR_PATH || !childEnv.POTION_HELPER_PATH || !childEnv.POTION_MODEL_PATH) {
         throw new Error(
-            "Pilot requires SATORI_DISCLOSURE_PILOT_HOME, SATORI_DISCLOSURE_PILOT_LANCEDB_PATH, and Potion helper/model paths through the bounded pilot environment.",
+            "Pilot requires SATORI_DISCLOSURE_PILOT_HOME, SATORI_DISCLOSURE_PILOT_VECTOR_PATH, and Potion helper/model paths through the bounded pilot environment.",
         );
     }
     if (rerankerProvider === "lateon" && !childEnv.SATORI_LATEON_MODEL_PATH) {
@@ -540,11 +540,11 @@ export async function runPilot(options) {
         const statusBefore = decodeSerializedToolResponse(statusBeforeResult);
         const publicationBefore = publicationAuthority(statusBefore, sourceBefore.canonicalRoot, stateRoot);
         const fingerprintModel = publicationBefore.runtimeFingerprint.embeddingModel;
-        if (publicationBefore.runtimeFingerprint.vectorStoreProvider !== "LanceDB"
+        if (publicationBefore.runtimeFingerprint.vectorStoreProvider !== "Native"
             || publicationBefore.runtimeFingerprint.embeddingProvider !== "Potion"
             || (fingerprintModel !== potionModelId && !String(fingerprintModel).startsWith(`${potionModelId}+`))
             || publicationBefore.runtimeFingerprint.embeddingDimension !== potionDimension) {
-            throw new Error(`Existing publication is not the required LanceDB/Potion ${potionDimension}-dimensional runtime.`);
+            throw new Error(`Existing publication is not the required Native/Potion ${potionDimension}-dimensional runtime.`);
         }
 
         const commonSearch = {

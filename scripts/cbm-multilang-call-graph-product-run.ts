@@ -284,8 +284,8 @@ async function connect(repoRoot: string, stateRoot: string): Promise<CliMcpSessi
         env: {
             ...childEnv,
             EMBEDDING_PROVIDER: 'Potion',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: path.join(stateRoot, 'lancedb'),
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: path.join(stateRoot, 'native'),
             SATORI_STATE_ROOT: stateRoot,
             SATORI_RUNTIME_PROFILE: 'offline',
             SATORI_RERANKER_PROVIDER: 'none',

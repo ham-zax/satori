@@ -90,7 +90,7 @@ export function execNativeRuntimeRelay(options: {
     assertRemovedRuntimeEnvUnset(name => options.env[name]);
     if (!isSharedOfflineRuntimeEligible(options.env)
         || (process.arch !== "x64" && process.arch !== "arm64")) {
-        throw new Error("Native runtime requires managed offline Linux Potion + LanceDB configuration.");
+        throw new Error("Native runtime requires managed offline Linux Potion + Native configuration.");
     }
     if (typeof process.execve !== "function") {
         throw new Error("Native Satori requires Node.js with process.execve support (the supported Node minimum is 22.22.0).");

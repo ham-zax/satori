@@ -33,8 +33,8 @@ function offlineEnv(root: string): NodeJS.ProcessEnv {
         POTION_HELPER_PATH: path.join(root, "helper"),
         POTION_MODEL_PATH: path.join(root, "model"),
         POTION_REQUEST_TIMEOUT_MS: "5000",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(root, "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(root, "native"),
         MCP_ENABLE_WATCHER: "true",
     };
 }
@@ -48,6 +48,7 @@ test("shared offline eligibility supports Linux x64 and arm64", () => {
             { SATORI_RUNTIME_PROFILE: "connected" },
             { EMBEDDING_PROVIDER: "VoyageAI" },
             { VECTOR_STORE_PROVIDER: "Milvus" },
+            { VECTOR_STORE_PROVIDER: "LanceDB" },
         ]) {
             assert.equal(isSharedOfflineRuntimeEligible({ ...env, ...override }, "linux", architecture), false);
         }

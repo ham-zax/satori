@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
@@ -6,15 +7,6 @@ import { CliError } from "./errors.js";
 import type { InstallVectorStore } from "./args.js";
 import { readManagedRuntimeRelease } from "./managed-package.js";
 
-const LANCEDB_NATIVE_PACKAGES = new Map<string, string>([
-    ["darwin-arm64-", "@lancedb/lancedb-darwin-arm64"],
-    ["linux-arm64-gnu", "@lancedb/lancedb-linux-arm64-gnu"],
-    ["linux-arm64-musl", "@lancedb/lancedb-linux-arm64-musl"],
-    ["linux-x64-gnu", "@lancedb/lancedb-linux-x64-gnu"],
-    ["linux-x64-musl", "@lancedb/lancedb-linux-x64-musl"],
-    ["win32-arm64-", "@lancedb/lancedb-win32-arm64-msvc"],
-    ["win32-x64-", "@lancedb/lancedb-win32-x64-msvc"],
-]);
 const OXC_PARSER_NATIVE_PACKAGES = new Map<string, string>([
     ["darwin-arm64-", "@oxc-parser/binding-darwin-arm64"],
     ["darwin-x64-", "@oxc-parser/binding-darwin-x64"],
@@ -49,6 +41,8 @@ export const RETIRED_MANAGED_RUNTIME_PACKAGES = Object.freeze([
     "@google/genai",
     "voyageai",
     "@zilliz/milvus2-sdk-node",
+    "@lancedb/lancedb",
+    "apache-arrow",
 ] as const);
 
 export interface ManagedRuntimeClosure {
@@ -59,13 +53,12 @@ export interface ManagedRuntimeClosure {
 }
 
 export type ManagedRuntimeClosureIdentity = Readonly<{
-    // Format 5 retires Transformers.js/Sharp native package entries and pins
-    // the direct @huggingface/tokenizers + onnxruntime-node runtime identity.
-    // Older manifests intentionally fail closed and trigger a fresh generation.
-    formatVersion: 5;
+    // Format 6 retires LanceDB native package entries and uses Core's built-in
+    // native vector runtime. Older manifests fail closed so legacy runtimes are
+    // never reused.
+    formatVersion: 6;
     omitOptional: true;
-    vectorStore: "LanceDB";
-    lanceDbNativePackage: string;
+    vectorStore: "Native";
     oxcParserNativePackage: string;
     typeScriptNativePackage: string;
     tokenizersPackage: string;
@@ -96,10 +89,6 @@ function parsePinnedPackageSpecifier(specifier: string): ManagedRuntimePackageRe
     });
 }
 
-function readManagedLanceDbVersion(): string {
-    return readManagedRuntimeRelease().lanceDb;
-}
-
 function readManagedOxcParserVersion(): string {
     return readManagedRuntimeRelease().oxcParser;
 }
@@ -120,24 +109,6 @@ export function detectLinuxLibc(): "gnu" | "musl" {
     } catch {
         return "gnu";
     }
-}
-
-export function resolveLanceDbNativePackage(
-    closure: ManagedRuntimeClosure = {},
-): string {
-    const platform = closure.platform ?? process.platform;
-    const architecture = closure.architecture ?? process.arch;
-    const libc = closure.libc ?? detectLinuxLibc();
-    const platformKey = `${platform}-${architecture}-${platform === "linux" ? libc : ""}`;
-    const packageName = LANCEDB_NATIVE_PACKAGES.get(platformKey);
-    if (!packageName) {
-        throw new CliError(
-            "E_USAGE",
-            `LanceDB managed runtime is unsupported on ${platform}/${architecture}${platform === "linux" ? `/${libc}` : ""}.`,
-            2,
-        );
-    }
-    return `${packageName}@${readManagedLanceDbVersion()}`;
 }
 
 export function resolveOxcParserNativePackage(
@@ -180,36 +151,32 @@ export function resolveTypeScriptNativePackage(
 export function resolveManagedRuntimeDependencyClosure(
     closure: ManagedRuntimeClosure = {},
 ): ResolvedManagedRuntimeDependencyClosure {
-    if (closure.vectorStore !== undefined && closure.vectorStore !== "LanceDB") {
+    if (closure.vectorStore !== undefined && closure.vectorStore !== "Native") {
         throw new CliError(
             "E_USAGE",
-            `Unsupported managed runtime vector store '${String(closure.vectorStore)}'. Expected LanceDB.`,
+            `Unsupported managed runtime vector store '${String(closure.vectorStore)}'. Expected Native.`,
             2,
         );
     }
     const release = readManagedRuntimeRelease();
-    const lanceDbNativePackage = resolveLanceDbNativePackage(closure);
     const oxcParserNativePackage = resolveOxcParserNativePackage(closure);
     const typeScriptNativePackage = resolveTypeScriptNativePackage(closure);
     const tokenizersPackage = `@huggingface/tokenizers@${release.lateOn.tokenizers}`;
     const onnxruntimeNodePackage = `onnxruntime-node@${release.lateOn.onnxruntimeNode}`;
     const nativeInstallTargets = Object.freeze([
-        lanceDbNativePackage,
         oxcParserNativePackage,
         typeScriptNativePackage,
     ]);
     const identity: ManagedRuntimeClosureIdentity = Object.freeze({
-        formatVersion: 5,
+        formatVersion: 6,
         omitOptional: true,
-        vectorStore: "LanceDB",
-        lanceDbNativePackage,
+        vectorStore: "Native",
         oxcParserNativePackage,
         typeScriptNativePackage,
         tokenizersPackage,
         onnxruntimeNodePackage,
     });
     const expectedDependencies = Object.freeze([
-        parsePinnedPackageSpecifier(lanceDbNativePackage),
         parsePinnedPackageSpecifier(oxcParserNativePackage),
         parsePinnedPackageSpecifier(typeScriptNativePackage),
         parsePinnedPackageSpecifier(tokenizersPackage),
@@ -255,8 +222,6 @@ export function managedRuntimeClosureMatches(
             && (actual as Record<string, unknown>).formatVersion === expected.formatVersion
             && (actual as Record<string, unknown>).omitOptional === expected.omitOptional
             && (actual as Record<string, unknown>).vectorStore === expected.vectorStore
-            && (actual as Record<string, unknown>).lanceDbNativePackage
-                === expected.lanceDbNativePackage
             && (actual as Record<string, unknown>).oxcParserNativePackage
                 === expected.oxcParserNativePackage
             && (actual as Record<string, unknown>).typeScriptNativePackage
@@ -447,6 +412,20 @@ export function verifyManagedRuntimeDependencyClosure(
                 `Managed runtime candidate at '${runtimeRoot}' must not include retired dependency '${retiredPackage}' (${installed.packageJsonPath}).`,
             );
         }
+    }
+    // The query engine ships inside Core, outside npm's host dependency list.
+    const core = findInstalledPackageJson(runtimeRoot, runtimeEntry, "@satori-code/core");
+    if (!core) throw new Error("Managed runtime is missing required dependency '@satori-code/core'.");
+    const root = path.dirname(core.packageJsonPath);
+    const asset = path.join(root, "assets", "local-query", (closure.platform ?? process.platform)
+        + "-" + (closure.architecture ?? process.arch));
+    const executable = path.join(asset, "query");
+    const manifest = path.join(asset, "manifest.json");
+    if (!isPathInsideRoot(root, executable) || !isPathInsideRoot(root, manifest)
+        || !fs.lstatSync(executable).isFile() || !fs.lstatSync(manifest).isFile()
+        || createHash("sha256").update(fs.readFileSync(executable)).digest("hex")
+            !== JSON.parse(fs.readFileSync(manifest, "utf8")).sha256) {
+        throw new Error("Managed native query engine is missing or corrupt.");
     }
     verifyEncoderImports(runtimeEntry, encoderPackages);
 }

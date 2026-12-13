@@ -3,9 +3,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { connect, type Connection, type Table } from '@lancedb/lancedb';
+import { openArtifact, readRecord, vectorAt, NativeCandidate } from './native-artifact.js';
 import { buildSearchProjections } from '../core/search-projections.js';
-import { LanceDbVectorDatabase } from './lancedb-vectordb.js';
+import { NativeVectorDatabase } from './native-vectordb.js';
 import type { IndexedVectorDocument } from './types.js';
 
 function indexedDocument(id: string, content: string, vector: [number, number] = [1, 0]): IndexedVectorDocument {
@@ -19,27 +19,18 @@ function indexedDocument(id: string, content: string, vector: [number, number] =
 
 /** Every physical row, all columns, ordered by id: the published row content. */
 async function physicalRows(databasePath: string, collectionName: string): Promise<unknown[]> {
-    const connection = await connect(databasePath);
+    const artifact = openArtifact(path.join(databasePath, collectionName + '.sqi', 'index'), collectionName);
     try {
-        const table = await connection.openTable(collectionName);
-        try {
-            const rows = await table.query().toArray();
-            return rows
-                .map((row) => JSON.parse(JSON.stringify(row, (_key, value) => (
-                    ArrayBuffer.isView(value) ? Array.from(value as Float32Array) : value
-                ))))
-                .sort((left, right) => String(left.id).localeCompare(String(right.id)));
-        } finally {
-            table.close();
-        }
-    } finally {
-        connection.close();
-    }
+        return artifact.rows.map(row => {
+            const { document } = JSON.parse(readRecord(row).toString());
+            return { ...document, vector: vectorAt(row) };
+        });
+    } finally { artifact.close(); }
 }
 
-async function withDatabase(prefix: string, body: (database: LanceDbVectorDatabase, databasePath: string) => Promise<void>): Promise<void> {
+async function withDatabase(prefix: string, body: (database: NativeVectorDatabase, databasePath: string) => Promise<void>): Promise<void> {
     const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
-    const database = new LanceDbVectorDatabase({ databasePath, maxWriteBatchSize: 2 });
+    const database = new NativeVectorDatabase({ databasePath, maxWriteBatchSize: 2 });
     try {
         await body(database, databasePath);
     } finally {
@@ -48,28 +39,10 @@ async function withDatabase(prefix: string, body: (database: LanceDbVectorDataba
     }
 }
 
-/** Wraps every opened table so `add` runs `onAdd` around the real append. */
-function interceptAdds(database: LanceDbVectorDatabase, onAdd: (add: () => Promise<unknown>) => Promise<unknown>): void {
-    const adapter = database as unknown as { getConnection(): Promise<Connection> };
-    const getConnection = adapter.getConnection.bind(database);
-    adapter.getConnection = async () => {
-        const connection = await getConnection();
-        return new Proxy(connection, {
-            get(target, property, receiver) {
-                if (property !== 'openTable') return Reflect.get(target, property, receiver);
-                return async (...args: Parameters<Connection['openTable']>) => {
-                    const table = await target.openTable(...args);
-                    return new Proxy(table, {
-                        get(tableTarget, tableProperty) {
-                            const value = Reflect.get(tableTarget, tableProperty, tableTarget);
-                            if (tableProperty !== 'add') return typeof value === 'function' ? value.bind(tableTarget) : value;
-                            return (...addArgs: Parameters<Table['add']>) => onAdd(() => tableTarget.add(...addArgs));
-                        },
-                    });
-                };
-            },
-        });
-    };
+function interceptAdds(database: NativeVectorDatabase, onAdd: (add: () => Promise<void>) => Promise<void>): void {
+    const candidate: NativeCandidate = database["candidates"].get("candidate")!;
+    const append = candidate.append.bind(candidate);
+    candidate.append = documents => onAdd(() => append(documents));
 }
 
 // Writes in this order: new ids, an unchanged rewrite, a changed rewrite of an
@@ -82,8 +55,8 @@ const WRITES: IndexedVectorDocument[][] = [
     [indexedDocument('e', 'const e = 5;'), indexedDocument('a', 'const a = 10;'), indexedDocument('f', 'const f = 6;')],
 ];
 
-test('LanceDB candidate appends publish the same rows as the query-and-merge path', async () => {
-    await withDatabase('satori-lancedb-append-', async (database, databasePath) => {
+test('Native candidate appends publish the same rows as the query-and-merge path', async () => {
+    await withDatabase('satori-native-append-', async (database, databasePath) => {
         await database.createHybridCollection('merged', 2);
         await database.createHybridCollection('candidate', 2, undefined, { deferIndexBuild: true });
         for (const documents of WRITES) {
@@ -100,8 +73,8 @@ test('LanceDB candidate appends publish the same rows as the query-and-merge pat
     });
 });
 
-test('LanceDB candidate append that fails after commit ends tracking, so a retry does not duplicate rows', async () => {
-    await withDatabase('satori-lancedb-append-fault-', async (database, databasePath) => {
+test('Native candidate append that fails after commit ends tracking, so a retry does not duplicate rows', async () => {
+    await withDatabase('satori-native-append-fault-', async (database, databasePath) => {
         await database.createHybridCollection('candidate', 2, undefined, { deferIndexBuild: true });
         let failNext = true;
         interceptAdds(database, async (add) => {
@@ -116,16 +89,17 @@ test('LanceDB candidate append that fails after commit ends tracking, so a retry
         await assert.rejects(database.writeDocuments('candidate', documents), /injected failure after append commit/);
         await database.writeDocuments('candidate', documents);
 
+        await database.finalizeCollectionForSearch('candidate');
         assert.deepEqual((await physicalRows(databasePath, 'candidate')).map((row) => (row as { id: string }).id), ['a', 'b']);
     });
 });
 
-test('LanceDB candidate writes stop appending after finalization, when other writers may add rows', async () => {
-    await withDatabase('satori-lancedb-append-final-', async (database, databasePath) => {
+test('Native candidate writes stop appending after finalization, when other writers may add rows', async () => {
+    await withDatabase('satori-native-append-final-', async (database, databasePath) => {
         await database.createHybridCollection('candidate', 2, undefined, { deferIndexBuild: true });
         await database.writeDocuments('candidate', [indexedDocument('a', 'const a = 1;')]);
         await database.finalizeCollectionForSearch('candidate');
-        const otherWriter = new LanceDbVectorDatabase({ databasePath });
+        const otherWriter = new NativeVectorDatabase({ databasePath });
         try {
             await otherWriter.writeDocuments('candidate', [indexedDocument('b', 'const b = 2;')]);
         } finally {
@@ -138,8 +112,8 @@ test('LanceDB candidate writes stop appending after finalization, when other wri
     });
 });
 
-test('LanceDB candidate collection refuses an overlapping write instead of racing an in-flight append', async () => {
-    await withDatabase('satori-lancedb-append-overlap-', async (database, databasePath) => {
+test('Native candidate collection refuses an overlapping write instead of racing an in-flight append', async () => {
+    await withDatabase('satori-native-append-overlap-', async (database, databasePath) => {
         await database.createHybridCollection('candidate', 2, undefined, { deferIndexBuild: true });
         let releaseAppend!: () => void;
         const appendHeld = new Promise<void>((resolve) => { releaseAppend = resolve; });
@@ -159,6 +133,43 @@ test('LanceDB candidate collection refuses an overlapping write instead of racin
         releaseAppend();
         await first;
 
+        await database.finalizeCollectionForSearch('candidate');
         assert.deepEqual((await physicalRows(databasePath, 'candidate')).map((row) => (row as { id: string }).id), ['a']);
+    });
+});
+
+test('a fork remaps unchanged postings exactly when documents move, change and disappear', async () => {
+    await withDatabase('satori-fork-postings-', async (database, root) => {
+        const before = [
+            indexedDocument('b', 'rare rare shared'),
+            indexedDocument('c', 'obsolete'),
+            indexedDocument('d', 'removed'),
+            indexedDocument('z', 'shared shared'),
+        ];
+        const added = [indexedDocument('a', 'rare'), indexedDocument('c', 'rare shared')];
+        for (const [name, documents] of [
+            ['source', before], ['fresh', [...added, before[0], before[3]]],
+        ] as const) {
+            await database.createHybridCollection(name, 2, undefined, { deferIndexBuild: true });
+            await database.writeDocuments(name, [...documents]);
+            await database.finalizeCollectionForSearch(name);
+        }
+        await database.forkCollection('source', 'delta');
+        await database.deleteDocuments('delta', ['d']);
+        await database.writeDocuments('delta', added);
+        await database.finalizeCollectionForSearch('delta');
+        assert.deepEqual(await physicalRows(root, 'delta'), await physicalRows(root, 'fresh'));
+        const searchableBytes = (name: string) => {
+            const file = fs.readFileSync(path.join(root, name + '.sqi', 'index'));
+            return file.subarray(128, Number(file.readBigUInt64LE(104)));
+        };
+        assert.deepEqual(searchableBytes('delta'), searchableBytes('fresh'));
+        for (const query of ['rare', 'shared', 'rare shared', 'obsolete', 'removed']) {
+            for (const matchMode of ['all_terms', 'any_terms'] as const) {
+                const request = { query, limit: 10, matchMode };
+                assert.deepEqual(await database.retrieveLexical('delta', request), await database.retrieveLexical('fresh', request));
+            }
+        }
+        assert.equal((await database.retrieveLexical('source', { query: 'removed', limit: 10 })).length, 1);
     });
 });

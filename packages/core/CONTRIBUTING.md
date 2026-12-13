@@ -17,7 +17,7 @@ pnpm --filter @satori-code/core test
 - `src/generation/` — Publication store and full-index generation workflow
 - `src/sync/` — incremental synchronization
 - `src/embedding/` — embedding providers (Potion, Voyage, OpenAI, Gemini)
-- `src/vectordb/` — vector stores (LanceDB, Milvus/Zilliz gRPC and REST)
+- `src/vectordb/` — native collection storage and retrieval
 - `src/reranker/` — query-time reranking
 - `src/symbols/`, `src/navigation/`, `src/relationships/` — symbol registry, navigation sidecars, and relationship evidence
 - `src/language/`, `src/languages/`, `src/language-analysis/`, `src/semantic/` — language catalog, capabilities, parsers, and the CBM semantic engine

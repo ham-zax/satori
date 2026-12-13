@@ -33,7 +33,7 @@ function standardWorkspace(overrides = {}) {
     'packages/core/package.json': {
       name: '@satori-code/core',
       version: '3.6.0',
-      dependencies: { '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
+      dependencies: { 'oxc-parser': '0.139.0' },
     },
     'packages/mcp/package.json': {
       name: '@satori-code/mcp',
@@ -51,7 +51,6 @@ function standardWorkspace(overrides = {}) {
       satoriManagedRuntime: {
         mcp: '6.8.0',
         core: '3.6.0',
-        lanceDb: '0.31.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
       },
@@ -140,7 +139,6 @@ test('stale TypeScript compiler metadata is rejected', () => {
       name: '@satori-code/core',
       version: '3.6.0',
       dependencies: {
-        '@lancedb/lancedb': '0.31.0',
         'oxc-parser': '0.139.0',
         typescript: '7.1.0-beta',
       },
@@ -169,7 +167,6 @@ test('CLI bootstrap dependency on managed runtime is rejected', () => {
       satoriManagedRuntime: {
         mcp: '6.8.0',
         core: '3.6.0',
-        lanceDb: '0.31.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
       },

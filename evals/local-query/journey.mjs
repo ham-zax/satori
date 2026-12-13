@@ -1,7 +1,6 @@
 // node evals/local-query/journey.mjs ENV_MANIFEST
 // Uses the workspace build with the same local model assets as live.mjs.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,26 +11,25 @@ const manifest = JSON.parse(fs.readFileSync(process.argv[2]));
 const { Client, StdioClientTransport } = loadSdk(resolve('packages/mcp/package.json'));
 const dir = fs.mkdtempSync(join(tmpdir(), 'satori-native-journey-'));
 const root = join(dir, 'repo');
-const log = join(dir, 'calls.jsonl');
-const binary = join(dir, 'query');
-const config = join(dir, 'config.json');
 const runtimeEntry = resolve('packages/mcp/dist/index.js');
-const coreEntry = resolve('packages/core/dist/index.js');
 const stateRoot = join(dir, 'state');
 const edit = name => fs.writeFileSync(join(root, 'validation.js'),
   'export function ' + name + '(token) { return token.startsWith("validated"); }\n');
 const { env } = buildIsolatedEnvironment({
   stateRoot, roots: [root], managedEnv: {}, runtimeEnv: manifest.managedEnv,
-  baseProcessEnv: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8', LOCAL_QUERY_CONFIG: config },
+  baseProcessEnv: { PATH: process.env.PATH, HOME: dir, LANG: 'C.UTF-8' },
 });
 // Control the edit boundary explicitly for this test.
 env.MCP_ENABLE_WATCHER = 'false';
+env.VECTOR_STORE_PROVIDER = 'Native';
+env.SATORI_VECTOR_PATH = join(stateRoot, 'vector', 'native');
+delete env.LANCEDB_PATH;
 env.SATORI_CODEMODE = '0';
 
 async function session(run) {
   const client = new Client({ name: 'native-journey', version: '1.0.0' });
   const transport = new StdioClientTransport({
-    command: process.execPath, args: ['--import', join(import.meta.dirname, 'live-adapter.mjs'), runtimeEntry],
+    command: process.execPath, args: [runtimeEntry],
     env, stderr: 'pipe',
   });
   let errors = '';
@@ -75,8 +73,6 @@ async function session(run) {
 
 try {
   fs.mkdirSync(root);
-  execFileSync('rustc', ['--edition=2021', '-O', '-Dwarnings', join(import.meta.dirname, 'rust.rs'), '-o', binary]);
-  fs.writeFileSync(config, JSON.stringify({ arm: 'bm25', binary, runtimeEntry, coreEntry, log }));
   fs.writeFileSync(join(root, 'caller.js'), 'export function normalizeToken(token) { return token.trim(); }\n');
   edit('verifyOldToken');
   await session(async ({ publish, search }) => {
@@ -89,13 +85,8 @@ try {
     console.log({ first, second });
   });
   await session(({ search }) => search('verifyReplacementToken'));
-  const records = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
-  const count = op => records.filter(r => r.op === op).length;
-  assert.equal(count('stage'), 2);
-  assert.equal(count('worker'), 3);
-  assert(count('dense') && count('lex'));
-  assert(!records.some(r => r.op.startsWith('retrieve') || r.op === 'error'));
-  console.log('create, search, sync, search and cold reopen passed', { dense: count('dense'), lexical: count('lex') });
+  assert(fs.readdirSync(env.SATORI_VECTOR_PATH).some(name => name.endsWith('.sqi')));
+  console.log('Native MCP create, search, sync, search and cold reopen passed');
 } finally {
   fs.rmSync(dir, { recursive: true, force: true });
 }

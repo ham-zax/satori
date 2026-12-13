@@ -1,30 +1,22 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-    serializeLanceDbFilter,
+    compileVectorFilterPredicate,
     validateVectorFilter,
 } from './filters';
 
-test('LanceDB filter serialization escapes SQL literals and keeps the field allowlist', () => {
-    assert.equal(
-        serializeLanceDbFilter({
-            kind: 'and',
-            operands: [
-                {
-                    kind: 'comparison',
-                    field: 'relativePath',
-                    operator: 'eq',
-                    value: "src/O'Brien.ts' OR 1=1 --",
-                },
-                {
-                    kind: 'in',
-                    field: 'fileExtension',
-                    values: ['.ts', '.tsx'],
-                },
-            ],
-        }),
-        "(relativePath = 'src/O''Brien.ts'' OR 1=1 --') AND (fileExtension IN ('.ts', '.tsx'))",
-    );
+test('Native filters treat SQL-like strings as literal values', () => {
+    const relativePath = "src/O'Brien.ts' OR 1=1 --";
+    const accept = compileVectorFilterPredicate(validateVectorFilter({
+        kind: 'and',
+        operands: [
+            { kind: 'comparison', field: 'relativePath', operator: 'eq', value: relativePath },
+            { kind: 'in', field: 'fileExtension', values: ['.ts', '.tsx'] },
+        ],
+    }));
+    assert.equal(accept({ relativePath, fileExtension: '.ts', id: '1' }), true);
+    assert.equal(accept({ relativePath: 'other', fileExtension: '.ts', id: '1' }), false);
+    assert.equal(accept({ relativePath, fileExtension: '.js', id: '1' }), false);
 });
 
 test('vector filter validation rejects unsupported runtime shapes', () => {

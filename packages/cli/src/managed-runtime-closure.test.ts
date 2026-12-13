@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -8,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { CliError } from "./errors.js";
 import {
     managedRuntimeClosureMatches,
-    resolveLanceDbNativePackage,
     resolveManagedRuntimeDependencyClosure,
     resolveManagedRuntimeInstallTargets,
     resolveOxcParserNativePackage,
@@ -38,57 +38,10 @@ const typeScriptPackageJson = JSON.parse(fs.readFileSync(typeScriptPackageJsonPa
     optionalDependencies?: Record<string, string>;
 };
 
-test("resolves the exact WSL Linux GNU LanceDB native package", () => {
-    assert.equal(
-        resolveLanceDbNativePackage({
-            vectorStore: "LanceDB",
-            platform: "linux",
-            architecture: "x64",
-            libc: "gnu",
-        }),
-        "@lancedb/lancedb-linux-x64-gnu@0.40.0",
-    );
-});
-
-test("resolves supported Linux musl and Windows architectures deterministically", () => {
-    assert.equal(
-        resolveLanceDbNativePackage({
-            vectorStore: "LanceDB",
-            platform: "linux",
-            architecture: "arm64",
-            libc: "musl",
-        }),
-        "@lancedb/lancedb-linux-arm64-musl@0.40.0",
-    );
-    assert.equal(
-        resolveLanceDbNativePackage({
-            vectorStore: "LanceDB",
-            platform: "win32",
-            architecture: "x64",
-        }),
-        "@lancedb/lancedb-win32-x64-msvc@0.40.0",
-    );
-});
-
-test("rejects a platform without a published LanceDB native closure", () => {
-    assert.throws(
-        () => resolveLanceDbNativePackage({
-            vectorStore: "LanceDB",
-            platform: "darwin",
-            architecture: "x64",
-        }),
-        (error: unknown) => (
-            error instanceof CliError
-            && error.token === "E_USAGE"
-            && /unsupported on darwin\/x64/.test(error.message)
-        ),
-    );
-});
-
 test("resolves the exact pinned oxc-parser native binding for the host platform", () => {
     assert.equal(
         resolveOxcParserNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "linux",
             architecture: "x64",
             libc: "gnu",
@@ -97,7 +50,7 @@ test("resolves the exact pinned oxc-parser native binding for the host platform"
     );
     assert.equal(
         resolveOxcParserNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "darwin",
             architecture: "arm64",
         }),
@@ -105,7 +58,7 @@ test("resolves the exact pinned oxc-parser native binding for the host platform"
     );
     assert.equal(
         resolveOxcParserNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "win32",
             architecture: "x64",
         }),
@@ -123,7 +76,7 @@ test("mapped Oxc native packages match the upstream optional dependency metadata
     ] as const;
     for (const [platform, architecture, libc, packageName] of cases) {
         const specifier = resolveOxcParserNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform,
             architecture,
             ...(libc ? { libc } : {}),
@@ -136,7 +89,7 @@ test("mapped Oxc native packages match the upstream optional dependency metadata
 test("rejects a platform without a published oxc-parser native binding", () => {
     assert.throws(
         () => resolveOxcParserNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "linux",
             architecture: "s390x",
             libc: "gnu",
@@ -152,7 +105,7 @@ test("rejects a platform without a published oxc-parser native binding", () => {
 test("resolves the exact host-native TypeScript compiler for the host platform", () => {
     assert.equal(
         resolveTypeScriptNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "linux",
             architecture: "x64",
             libc: "gnu",
@@ -161,7 +114,7 @@ test("resolves the exact host-native TypeScript compiler for the host platform",
     );
     assert.equal(
         resolveTypeScriptNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "darwin",
             architecture: "arm64",
         }),
@@ -169,7 +122,7 @@ test("resolves the exact host-native TypeScript compiler for the host platform",
     );
     assert.equal(
         resolveTypeScriptNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "win32",
             architecture: "x64",
         }),
@@ -188,7 +141,7 @@ test("mapped TypeScript compiler packages match the upstream optional dependency
     ] as const;
     for (const [platform, architecture, libc, packageName] of cases) {
         const specifier = resolveTypeScriptNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform,
             architecture,
             ...(libc ? { libc } : {}),
@@ -201,7 +154,7 @@ test("mapped TypeScript compiler packages match the upstream optional dependency
 test("rejects a host without a managed TypeScript compiler target", () => {
     assert.throws(
         () => resolveTypeScriptNativePackage({
-            vectorStore: "LanceDB",
+            vectorStore: "Native",
             platform: "linux",
             architecture: "s390x",
         }),
@@ -213,32 +166,39 @@ test("rejects a host without a managed TypeScript compiler target", () => {
     );
 });
 
-test("runtime closure manifest pins formatVersion 5, rejects Milvus and stale manifests, and drives install targets", () => {
+test("runtime closure manifest pins formatVersion 6, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-"));
     try {
-        const lanceDbClosure = {
-            vectorStore: "LanceDB" as const,
+        const nativeClosure = {
+            vectorStore: "Native" as const,
             platform: "linux" as const,
             architecture: "x64",
             libc: "gnu" as const,
         };
-        assert.equal(managedRuntimeClosureMatches(runtimeRoot, lanceDbClosure), false);
+        assert.equal(managedRuntimeClosureMatches(runtimeRoot, nativeClosure), false);
         assert.throws(
             () => resolveManagedRuntimeDependencyClosure({
-                ...lanceDbClosure,
-                vectorStore: "Milvus" as unknown as "LanceDB",
+                ...nativeClosure,
+                vectorStore: "Milvus" as unknown as "Native",
+            }),
+            /Unsupported managed runtime vector store/,
+        );
+        assert.throws(
+            () => resolveManagedRuntimeDependencyClosure({
+                ...nativeClosure,
+                vectorStore: "LanceDB" as unknown as "Native",
             }),
             /Unsupported managed runtime vector store/,
         );
 
-        const resolved = resolveManagedRuntimeDependencyClosure(lanceDbClosure);
+        const resolved = resolveManagedRuntimeDependencyClosure(nativeClosure);
         assert.deepEqual(
-            resolveManagedRuntimeInstallTargets("@satori-code/mcp@0.18.0", lanceDbClosure),
+            resolveManagedRuntimeInstallTargets("@satori-code/mcp@0.18.0", nativeClosure),
             ["@satori-code/mcp@0.18.0", ...resolved.nativeInstallTargets],
         );
 
-        writeManagedRuntimeClosureManifest(runtimeRoot, lanceDbClosure);
-        assert.equal(managedRuntimeClosureMatches(runtimeRoot, lanceDbClosure), true);
+        writeManagedRuntimeClosureManifest(runtimeRoot, nativeClosure);
+        assert.equal(managedRuntimeClosureMatches(runtimeRoot, nativeClosure), true);
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }
@@ -248,14 +208,16 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-oxc-"));
     try {
         const closure = {
-            vectorStore: "LanceDB" as const,
+            vectorStore: "Native" as const,
             platform: "linux" as const,
             architecture: "x64",
             libc: "gnu" as const,
         };
         writeManagedRuntimeClosureManifest(runtimeRoot, closure);
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
-        assert.equal(manifest.formatVersion, 5);
+        assert.equal(manifest.formatVersion, 6);
+        assert.equal(manifest.vectorStore, "Native");
+        assert.equal("lanceDbNativePackage" in manifest, false);
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-x64-gnu@${oxcParserVersion}`);
         assert.equal(manifest.typeScriptNativePackage, `@typescript/typescript-linux-x64@${typeScriptVersion}`);
         assert.equal(manifest.tokenizersPackage, "@huggingface/tokenizers@0.2.0");
@@ -273,6 +235,7 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         );
 
         const resolved = resolveManagedRuntimeDependencyClosure(closure);
+        writeQueryAssetFixture(runtimeRoot);
         for (const dep of resolved.expectedDependencies) {
             const pkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
             fs.mkdirSync(path.dirname(pkgPath), { recursive: true });
@@ -281,19 +244,21 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         }
         assert.doesNotThrow(() => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure));
 
-        // Retired SDK presence fails preflight.
-        const retiredPkg = path.join(runtimeRoot, "node_modules", "openai", "package.json");
-        fs.mkdirSync(path.dirname(retiredPkg), { recursive: true });
-        fs.writeFileSync(retiredPkg, JSON.stringify({ name: "openai", version: "7.0.0" }));
-        assert.throws(
-            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
-            /must not include retired dependency 'openai'/,
-        );
-        fs.rmSync(path.join(runtimeRoot, "node_modules", "openai"), { recursive: true, force: true });
+        // Retired SDK presence (including @lancedb/lancedb) fails preflight.
+        for (const retired of [{ name: "openai", version: "7.0.0" }, { name: "@lancedb/lancedb", version: "0.40.0" }]) {
+            const retiredPkg = path.join(runtimeRoot, "node_modules", ...retired.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(retiredPkg), { recursive: true });
+            fs.writeFileSync(retiredPkg, JSON.stringify(retired));
+            assert.throws(
+                () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+                new RegExp(`must not include retired dependency '${retired.name.replace("/", "\\/")}'`),
+            );
+            fs.rmSync(path.join(runtimeRoot, "node_modules", retired.name.split("/")[0]!), { recursive: true, force: true });
+        }
 
         fs.writeFileSync(
             path.join(runtimeRoot, ".satori-runtime-closure.json"),
-            JSON.stringify({ ...manifest, formatVersion: 4 }),
+            JSON.stringify({ ...manifest, formatVersion: 5 }),
         );
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, closure), false);
 
@@ -311,7 +276,7 @@ test("closure identity pins Linux arm64 GNU native packages without Sharp", () =
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-arm64-"));
     try {
         const closure = {
-            vectorStore: "LanceDB" as const,
+            vectorStore: "Native" as const,
             platform: "linux" as const,
             architecture: "arm64",
             libc: "gnu" as const,

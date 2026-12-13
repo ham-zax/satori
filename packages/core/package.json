@@ -43,10 +43,10 @@
       "require": "./dist/utils/file-lock.js",
       "default": "./dist/utils/file-lock.js"
     },
-    "./lancedb": {
-      "types": "./dist/lancedb.d.ts",
-      "require": "./dist/lancedb.js",
-      "default": "./dist/lancedb.js"
+    "./native": {
+      "types": "./dist/native.d.ts",
+      "require": "./dist/native.js",
+      "default": "./dist/native.js"
     },
     "./package.json": "./package.json"
   },
@@ -64,9 +64,7 @@
     "test:integration": "pnpm run build && HOME=/tmp node --test --test-concurrency=1 ../../tests/integration/*.test.mjs"
   },
   "dependencies": {
-    "@lancedb/lancedb": "0.40.0",
     "@vscode/tree-sitter-wasm": "0.3.1",
-    "apache-arrow": "21.2.0",
     "ignore": "^7.0.14",
     "oxc-parser": "0.155.0",
     "web-tree-sitter": "0.27.1",
@@ -79,6 +77,7 @@
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "assets/tree-sitter/**",
+    "assets/local-query/**",
     "assets/cbm-extractor/*.js",
     "assets/cbm-extractor/*.wasm",
     "assets/cbm-extractor/manifest.json",

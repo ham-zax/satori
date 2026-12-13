@@ -306,7 +306,7 @@ async function runSnapshotCheckpoint({ envManifest, seedsManifest, workload, cle
     const r = await client.callTool({ name: tool, arguments: a }, { timeout: 300_000 });
     const text = r.content?.find((c) => c.type === 'text')?.text ?? '';
     let json = null;
-    try { json = JSON.parse(text); } catch {}
+    try { json = JSON.parse(text); } catch { /* Preserve the raw response for diagnostics. */ }
     return { text, json, isError: r.isError === true };
   };
 

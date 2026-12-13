@@ -42,7 +42,8 @@ test('source runtime bridge and local contract match the lightweight core export
     const expected = pickAuthoritativeValues(coreContract);
     assert.deepEqual(pickAuthoritativeValues(bridge), expected);
     assert.deepEqual(pickAuthoritativeValues(sourceContract), expected);
-    assert.equal(sourceContract.LEXICAL_PROJECTION_VERSION, 'lexical_projection_v2');
+    assert.equal(sourceContract.EMBEDDING_PROJECTION_VERSION, 'embedding_projection_v4');
+    assert.equal(sourceContract.LEXICAL_PROJECTION_VERSION, 'lexical_projection_v3');
 });
 
 test('built local runtime contract works in an isolated package without core installed', (t) => {

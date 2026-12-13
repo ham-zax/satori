@@ -477,7 +477,9 @@ export class Context {
             indexingResourcePlanner: config.indexingResourcePlanner ?? new IndexingResourcePlanner(),
             recordIndexingMemoryBudget: this.rootMutationRuntime.recordIndexingMemoryBudget.bind(this.rootMutationRuntime),
             isRepositoryVocabularyIndexingEnabled: () => this.indexingPipeline.isRepositoryVocabularyIndexingEnabled(),
-            activatePublication: (publication, lease) => this.publicationStore.activate(publication, lease),
+            activatePublication: (publication, lease) => this.publicationStore.activate(
+                publication, lease, this.rootMutationRuntime.getCurrentSignal(lease.canonicalRoot),
+            ),
             getCurrentPublicationSourceCheckpoint: (canonicalRoot) => (
                 this.publicationStore.getCurrentSourceCheckpoint(canonicalRoot)
             ),

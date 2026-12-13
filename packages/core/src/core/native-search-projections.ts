@@ -2,7 +2,12 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { isAbsolute, extname, join, resolve } from 'node:path';
-import { buildSearchProjections, type SearchProjectionInput } from './search-projections';
+import {
+    buildSearchProjections,
+    EMBEDDING_PROJECTION_VERSION,
+    LEXICAL_PROJECTION_VERSION,
+    type SearchProjectionInput,
+} from './search-projections';
 import { validateRepositoryRelativePath } from '../paths/repository-path';
 import type { SearchProjections } from '../vectordb/types';
 import { perfTrace } from '../utils/perf-trace';
@@ -161,8 +166,24 @@ export function createNativeProjectionBatchBuilder(options: Options = {}): Nativ
                 checkAbort(signal);
                 if (results.length !== batch.length) throw new Error('Native projection batch length mismatch');
                 for (let i = 0; i < results.length; i++) {
-                    output[indices[i]] = results[i];
-                    if (results[i] !== null) counts.native++;
+                    const item = results[i];
+                    if (!item) continue;
+                    if (item.embeddingVersion === EMBEDDING_PROJECTION_VERSION
+                        && item.lexicalVersion === LEXICAL_PROJECTION_VERSION) {
+                        output[indices[i]] = item;
+                    } else if (item.embeddingVersion === 'embedding_projection_v3'
+                        && item.lexicalVersion === 'lexical_projection_v2') {
+                        // The shipped addon only builds plain projections. Their text is
+                        // unchanged. Never upgrade a stored projection or a mixed pair.
+                        output[indices[i]] = {
+                            ...item,
+                            embeddingVersion: EMBEDDING_PROJECTION_VERSION,
+                            lexicalVersion: LEXICAL_PROJECTION_VERSION,
+                        };
+                    } else {
+                        continue;
+                    }
+                    counts.native++;
                 }
             } finally { signal.removeEventListener('abort', cancel); }
             batch = [];
@@ -171,6 +192,7 @@ export function createNativeProjectionBatchBuilder(options: Options = {}): Nativ
         };
         for (let index = 0; index < inputs.length; index++) {
             checkAbort(signal);
+            if (inputs[index].leadingDocSummary?.trim()) continue;
             if ((inputs[index].chunk.metadata.breadcrumbs?.length ?? 0) > 256) continue;
             if (!addon) continue;
             const raw = flatten(inputs[index]);
@@ -207,7 +229,9 @@ export async function buildProjectionBatch(inputs: readonly SearchProjectionInpu
 /** Measures flattened input without allocating a second breadcrumb array. */
 export function projectionInputBytes(input: SearchProjectionInput): number {
     const { language, symbolKind, symbolLabel, breadcrumbs } = input.chunk.metadata;
-    let bytes = Buffer.byteLength(input.chunk.content, 'utf8') + Buffer.byteLength(input.relativePath, 'utf8');
+    let bytes = Buffer.byteLength(input.chunk.content, 'utf8')
+        + Buffer.byteLength(input.relativePath, 'utf8')
+        + Buffer.byteLength(input.leadingDocSummary ?? '', 'utf8');
     for (const value of [language, symbolKind, symbolLabel]) bytes += Buffer.byteLength(value ?? '', 'utf8');
     for (const value of breadcrumbs ?? []) bytes += Buffer.byteLength(value, 'utf8');
     return bytes;

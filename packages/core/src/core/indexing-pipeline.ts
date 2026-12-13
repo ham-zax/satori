@@ -27,7 +27,8 @@ import {
     hasIndexingAnalysisCapability,
     type IndexingAnalysisResult,
 } from '../language-analysis/indexing-analysis';
-import { buildSearchProjections } from './search-projections';
+import { buildSearchProjections, type SearchProjectionInput } from './search-projections';
+import { extractLeadingDocSummary } from './leading-doc-summary';
 import { createConfiguredNativeProjectionBatchBuilder } from './native-search-projections';
 import { streamIndexingProjections, type IndexingProjectionEvent } from './indexing-projection-stream';
 import { buildIndexedChunkId } from './indexed-chunk-identity';
@@ -247,22 +248,6 @@ function chunksWithResolvedOwners(
             },
         };
     });
-}
-
-function chunkWithResolvedOwner(
-    chunk: CodeChunk,
-    symbols: SymbolRecord[],
-): CodeChunk {
-    const owner = resolveOwnerSymbolForChunk({ chunk, symbols });
-    return {
-        ...chunk,
-        metadata: {
-            ...chunk.metadata,
-            ownerSymbolKey: owner.symbolKey,
-            ownerSymbolInstanceId: owner.symbolInstanceId,
-            symbolKind: owner.kind,
-        },
-    };
 }
 
 type ProcessingAnalysisFile = Omit<AnalyzedIndexedFile, 'chunks'> & (
@@ -962,7 +947,8 @@ export class IndexingPipeline {
 
             // Both paths consume the same deferred iterator exactly once and resolve
             // trusted identity before projection. Only the opt-in path retains a window.
-            const resolveChunk = (fileChunkIndex: number): CodeChunk => {
+            let docSource: { sourceLines: string[]; declarationEnds: Set<number> } | undefined;
+            const resolveProjectionInput = (fileChunkIndex: number): SearchProjectionInput => {
                 const span = chunkSpans?.next();
                 if (deferredPlan && (!span || span.done)) {
                     throw new Error(`Deferred chunk span count changed while indexing '${relativePath}'.`);
@@ -970,23 +956,50 @@ export class IndexingPipeline {
                 const untrustedChunk = deferredPlan
                     ? deferredPlan.materialize(span!.value)
                     : analyzed.chunks![fileChunkIndex];
-                return chunkWithResolvedOwner(
-                    chunkWithTrustedRelativePath(untrustedChunk, relativePath),
-                    symbolFacts.symbolRecords,
-                );
+                const trustedChunk = chunkWithTrustedRelativePath(untrustedChunk, relativePath);
+                const owner = resolveOwnerSymbolForChunk({
+                    chunk: trustedChunk,
+                    symbols: symbolFacts.symbolRecords,
+                });
+                const chunk: CodeChunk = {
+                    ...trustedChunk,
+                    metadata: {
+                        ...trustedChunk.metadata,
+                        ownerSymbolKey: owner.symbolKey,
+                        ownerSymbolInstanceId: owner.symbolInstanceId,
+                        symbolKind: owner.kind,
+                    },
+                };
+                let leadingDocSummary: string | undefined;
+                if (owner.kind !== 'file' && owner.span.startLine >= 2) {
+                    docSource ??= {
+                        sourceLines: analyzed.source.split(/\r?\n/),
+                        declarationEnds: new Set(symbolFacts.symbolRecords
+                            .filter(symbol => symbol.kind !== 'file')
+                            .map(symbol => symbol.span.endLine)),
+                    };
+                    leadingDocSummary = extractLeadingDocSummary({ ...docSource, chunk, owner });
+                }
+                return { chunk, relativePath, leadingDocSummary };
             };
-            return { chunkCount, relativePath, resolveChunk };
+            return { chunkCount, resolveProjectionInput };
         };
         // Both paths share token checks, identities and embedding batch boundaries.
         // The default loop awaits only a real embedding flush.
         const enqueueChunk = (
-            chunk: CodeChunk,
-            relativePath: RepositoryRelativePath,
+            projectionInput: SearchProjectionInput,
             fileChunkIndex: number,
             projections: SearchProjections,
             filePath: string,
         ): Promise<void> | undefined => {
-            const chunkEstimatedTokens = estimateEmbeddingTokens(projections.embeddingText);
+            const { chunk } = projectionInput;
+            const relativePath = projectionInput.relativePath as RepositoryRelativePath;
+            let chunkEstimatedTokens = estimateEmbeddingTokens(projections.embeddingText);
+            // Optional retrieval context must not make a previously indexable chunk fail.
+            if (projectionInput.leadingDocSummary && hardTokenLimit !== undefined && chunkEstimatedTokens > hardTokenLimit) {
+                projections = buildSearchProjections({ chunk, relativePath });
+                chunkEstimatedTokens = estimateEmbeddingTokens(projections.embeddingText);
+            }
             if (hardTokenLimit !== undefined && chunkEstimatedTokens > hardTokenLimit) {
                 throw new Error(
                     `Embedding projection for '${relativePath}' chunk ${fileChunkIndex} is estimated at ${chunkEstimatedTokens} tokens, exceeding the provider hard limit of ${hardTokenLimit}.`,
@@ -1020,8 +1033,8 @@ export class IndexingPipeline {
                             const prepared = await prepareFile(fileIndex);
                             if (prepared === null) continue;
                             for (let fileChunkIndex = 0; fileChunkIndex < prepared.chunkCount; fileChunkIndex++) {
-                                const chunk = prepared.resolveChunk(fileChunkIndex);
-                                yield { kind: 'chunk', input: { chunk, relativePath: prepared.relativePath }, filePath, fileIndex, fileChunkIndex };
+                                const projectionInput = prepared.resolveProjectionInput(fileChunkIndex);
+                                yield { kind: 'chunk', input: projectionInput, filePath, fileIndex, fileChunkIndex };
                             }
                             yield { kind: 'file-complete', filePath, fileIndex };
                         } catch (error) {
@@ -1041,7 +1054,7 @@ export class IndexingPipeline {
                     if (event.kind === 'file-complete') completeFile(event.filePath);
                     else {
                         const pending = enqueueChunk(
-                            event.input.chunk, event.input.relativePath as RepositoryRelativePath,
+                            event.input,
                             event.fileChunkIndex, event.projections, event.filePath,
                         );
                         if (pending) await pending;
@@ -1054,9 +1067,9 @@ export class IndexingPipeline {
                         const prepared = await prepareFile(fileIndex);
                         if (prepared === null) continue;
                         for (let fileChunkIndex = 0; fileChunkIndex < prepared.chunkCount; fileChunkIndex++) {
-                            const chunk = prepared.resolveChunk(fileChunkIndex);
-                            const pending = enqueueChunk(chunk, prepared.relativePath, fileChunkIndex,
-                                buildSearchProjections({ chunk, relativePath: prepared.relativePath }), activeFilePath);
+                            const projectionInput = prepared.resolveProjectionInput(fileChunkIndex);
+                            const pending = enqueueChunk(projectionInput, fileChunkIndex,
+                                buildSearchProjections(projectionInput), activeFilePath);
                             if (pending) await pending;
                         }
                         completeFile(activeFilePath);

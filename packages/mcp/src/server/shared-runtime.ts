@@ -285,6 +285,8 @@ export class SharedRuntimeHost {
     private activeSessions = 0;
     private activeOperations = 0;
     private readonly detachedMutationCompletions = new Set<Promise<void>>();
+    private nativeMaintenancePending = false;
+    private maintenanceTimer?: NodeJS.Timeout;
     private shutdownStarted = false;
     private shutdownPromise: Promise<void> | null = null;
     private readonly activityListeners = new Set<() => void>();
@@ -371,12 +373,24 @@ export class SharedRuntimeHost {
         });
 
         if ((runMode === "mcp" || runMode === "host") && config.vectorStoreProvider === "Native") {
-            this.scheduleStartupStorageMaintenance();
+            if (native) this.nativeMaintenancePending = true;
+            else this.ownDetachedMutationCompletion(Promise.resolve().then(() => this.runStartupStorageMaintenance()));
         }
     }
 
-    private scheduleStartupStorageMaintenance(): void {
-        const task = Promise.resolve().then(() => {
+    private cancelMaintenanceTimer(): void {
+        clearTimeout(this.maintenanceTimer);
+        this.maintenanceTimer = undefined;
+    }
+
+    flushNativeMaintenance(): void {
+        if (!this.nativeMaintenancePending) return;
+        this.cancelMaintenanceTimer();
+        this.runStartupStorageMaintenance();
+    }
+
+    private runStartupStorageMaintenance(): void {
+        try {
             if (this.shutdownStarted) return;
             const parseNonNegativeNumber = (raw: string | undefined, fallback: number): number => {
                 if (raw === undefined || raw.trim() === "") return fallback;
@@ -428,6 +442,7 @@ export class SharedRuntimeHost {
             let result: ReturnType<typeof runPublicationStorageMaintenance> | undefined;
             if (this.runtimeOwnerRegistered) {
                 this.runtimeOwnerRegistry.withSoleRegisteredOwnerLock(() => {
+                    this.nativeMaintenancePending = false;
                     if (!this.shutdownStarted) result = runMaintenance();
                 });
             }
@@ -446,10 +461,9 @@ export class SharedRuntimeHost {
                     + `orphanCollections=${result.removedOrphanCollections.length}, soleOwner=${soleOwner}).`,
                 );
             }
-        }).catch((error: unknown) => {
+        } catch (error: unknown) {
             console.warn(`[STORAGE-GC] Startup storage maintenance failed: ${errorMessage(error)}`);
-        });
-        this.ownDetachedMutationCompletion(task);
+        }
     }
 
     createSession(
@@ -659,12 +673,17 @@ export class SharedRuntimeHost {
     }
 
     beginOperation(): void {
+        if (this.maintenanceTimer) this.cancelMaintenanceTimer();
         this.activeOperations += 1;
         this.notifyActivityChanged();
     }
 
     endOperation(): void {
         this.activeOperations = Math.max(0, this.activeOperations - 1);
+        // An immediate sweep blocks the next request in a burst. Wait for a quiet second.
+        if (this.nativeMaintenancePending && !this.shutdownStarted && this.activeOperations === 0) {
+            this.maintenanceTimer = setTimeout(() => this.flushNativeMaintenance(), 1000).unref();
+        }
         this.notifyActivityChanged();
     }
 
@@ -717,6 +736,7 @@ export class SharedRuntimeHost {
     async shutdown(): Promise<void> {
         if (this.shutdownPromise) return this.shutdownPromise;
         this.shutdownStarted = true;
+        this.cancelMaintenanceTimer();
         this.shutdownPromise = (async () => {
             await this.localSyncManager.stopAndDrainLifecycle();
             await this.drainDetachedMutationCompletions();

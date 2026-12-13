@@ -5,6 +5,9 @@ export type LateOnExecutionPlan = Readonly<{
     encoderSessions: number;
     /** ONNX Runtime intra-op threads per session. */
     intraOpThreads: number;
+    concurrentCallers?: number;
+    cpuMemArena?: boolean;
+    affinityCpuCount?: number;
 }>;
 
 export type LateOnHostResources = Readonly<{
@@ -87,4 +90,21 @@ export function resolveHostLateOnExecutionPlan(
         activeMutations: options.activeMutations,
         reserveMemoryBytes: LATEON_HOST_RESERVE_BYTES,
     });
+}
+
+export function planSharedLateOnExecution(logicalCpus: number) {
+    const affinityCpuCount = wholeAtLeastOne(logicalCpus);
+    return Object.freeze({
+        encoderSessions: 1,
+        intraOpThreads: 1,
+        concurrentCallers: Math.min(4, affinityCpuCount),
+        cpuMemArena: true,
+        affinityCpuCount,
+    });
+}
+
+/** A configured local model uses the shared Rust session unless explicitly disabled. */
+export function useNativeLateOnWorker(env: NodeJS.ProcessEnv): boolean {
+    return env.SATORI_LATEON_NATIVE_WORKER === "1"
+        || (env.SATORI_LATEON_NATIVE_WORKER === undefined && !!env.SATORI_LATEON_MODEL_PATH?.trim());
 }

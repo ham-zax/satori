@@ -12,7 +12,7 @@ import { NativeSourceObservationDriver } from "./native-source-observation.js";
 import { NativeSessionTransport, type NativeInitialization } from "./native-session-transport.js";
 import { parseNativeSessionState } from "./native-session-state.js";
 import { restoreNativeEngineChildEnvironment } from "./native-engine-memory.js";
-import { planNativeLateOnExecution } from "./lateon-execution-plan.js";
+import { planNativeLateOnExecution, planSharedLateOnExecution, useNativeLateOnWorker } from "./lateon-execution-plan.js";
 import type { NativeEnvelope, NativeFrame } from "./native-runtime-protocol.js";
 import { createNativeInvocationReceiptSink } from "../telemetry/native-receipts.js";
 
@@ -135,6 +135,8 @@ export class NativeRuntimeEngine {
                     await this.channel.send("hibernate_committed", {
                         quiesceId: payload.quiesceId, checkpointId: payload.checkpointId,
                     }, envelope.requestId);
+                    // Passive sessions can park before a quiet interval. Preparation is still abortable.
+                    this.host.flushNativeMaintenance();
                     await this.shutdown();
                     this.exit(0);
                 } catch (error) {
@@ -382,7 +384,9 @@ export async function startNativeRuntimeEngineFromEnv(): Promise<NativeRuntimeEn
             runtimeIdentityHash: identity.hash,
             engineEpoch: epoch,
         }),
-        lateOnExecutionPlan: planNativeLateOnExecution(os.availableParallelism()),
+        lateOnExecutionPlan: useNativeLateOnWorker(process.env)
+            ? planSharedLateOnExecution(os.availableParallelism())
+            : planNativeLateOnExecution(os.availableParallelism()),
         onExecutionPlanSelected: plan => {
             void channel.send("engine.plan", { plans: [plan] }).catch(error => socket.destroy(error));
         },

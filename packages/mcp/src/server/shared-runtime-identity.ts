@@ -6,7 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { serializeCanonicalJson } from "../core/canonical-json.js";
-import { NATIVE_RUNTIME_ASSET_SHA256 } from "./native-runtime-assets.js";
+import { useNativeLateOnWorker } from "./lateon-execution-plan.js";
+import { NATIVE_LATEON_ASSET_SHA256, NATIVE_RUNTIME_ASSET_SHA256 } from "./native-runtime-assets.js";
 import {
     LATEON_ACTIVATION_POLICY_IDS,
     LATEON_RUNTIME_PROFILE_IDS,
@@ -43,6 +44,7 @@ export type SharedRuntimeIdentity = Readonly<{
     lateOnProfile: string;
     lateOnActivationPolicy: string;
     lateOnProfileDigest: string;
+    nativeLateOnWorkerSha256?: string;
     vectorStoreProvider: string;
     vectorDbPath: string;
     watcherEnabled: string;
@@ -216,6 +218,9 @@ export function buildSharedRuntimeIdentity(
                 ? LATEON_ACTIVATION_POLICY_IDS.ownerDefaultContextV7
                 : ""),
         lateOnProfileDigest: resolveLateOnProfileDigest(env),
+        ...(useNativeLateOnWorker(env) ? {
+            nativeLateOnWorkerSha256: NATIVE_LATEON_ASSET_SHA256[process.arch as "x64" | "arm64"] ?? "",
+        } : {}),
         vectorStoreProvider: env.VECTOR_STORE_PROVIDER ?? "",
         vectorDbPath: env.SATORI_VECTOR_PATH
             ? canonicalizePath(env.SATORI_VECTOR_PATH)

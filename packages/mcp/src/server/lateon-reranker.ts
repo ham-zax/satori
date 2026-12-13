@@ -1,4 +1,6 @@
+import { isDeepStrictEqual } from "node:util";
 import type { ChildProcess } from "node:child_process";
+import { createLateOnSession } from "./lateon-reranker-worker.js";
 import { fork } from "node:child_process";
 import * as crypto from "node:crypto";
 import fs from "node:fs";
@@ -277,6 +279,17 @@ function operationalError(
     );
 }
 
+type LateOnWorker = ChildProcess | ReturnType<typeof createLateOnSession>;
+
+async function terminateWorker(worker: LateOnWorker | null) {
+    if (!worker) return;
+    if ("close" in worker) return worker.close();
+    if (worker.exitCode !== null || worker.signalCode !== null) return;
+    const exited = new Promise<void>(resolve => worker.once("exit", () => resolve()));
+    worker.kill("SIGKILL");
+    await exited;
+}
+
 export class LateOnReranker implements Reranker {
     private readonly profile: LateOnRuntimeProfile;
     private readonly rawProfileDigest: string;
@@ -287,11 +300,11 @@ export class LateOnReranker implements Reranker {
     private readonly onExecutionPlanSelected?: (observation: LateOnExecutionPlanObservation) => void;
     private executionPlanObservation: LateOnExecutionPlanObservation | null = null;
     private executionPlanSequence = 0;
-    private readonly workerPath: string;
+    private readonly workerPath?: string;
     private readonly idleShutdownMs: number;
     private readonly cooperativeCancelGraceMs: number;
     private idleShutdownTimer?: NodeJS.Timeout;
-    private worker: ChildProcess | null = null;
+    private worker: LateOnWorker | null = null;
     private workerState: WorkerState = "idle";
     private readinessPromise: Promise<void>;
     private resolveReadiness!: () => void;
@@ -334,7 +347,7 @@ export class LateOnReranker implements Reranker {
         });
         this.workerPath = config.workerPath
             ? path.resolve(config.workerPath)
-            : fileURLToPath(new URL("./lateon-reranker-worker.js", import.meta.url));
+            : undefined;
         this.idleShutdownMs = Math.max(0, config.idleShutdownMs ?? LATEON_DEFAULT_IDLE_SHUTDOWN_MS);
         this.cooperativeCancelGraceMs = Math.max(
             1,
@@ -519,13 +532,7 @@ export class LateOnReranker implements Reranker {
         const worker = this.worker;
         this.worker = null;
         this.workerState = "idle";
-        const termination = (async () => {
-            if (worker.exitCode === null && worker.signalCode === null) {
-                const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
-                worker.kill("SIGKILL");
-                await exited;
-            }
-        })();
+        const termination = terminateWorker(worker);
         this.termination = termination;
         try {
             await termination;
@@ -634,33 +641,38 @@ export class LateOnReranker implements Reranker {
         } else {
             this.bootstrapAttemptCount += 1;
         }
-        const worker = fork(this.workerPath, [], {
-            stdio: ["ignore", "ignore", "ignore", "ipc"],
-            execArgv: process.execArgv.filter(
-                (argument) => !argument.startsWith("--input-type"),
-            ),
-        });
+        const executionPlan = this.resolveExecutionPlan();
+        const receive = (message: unknown) => {
+            if (this.worker === worker) this.handleWorkerMessage(worker, message, executionPlan);
+        };
+        const worker: LateOnWorker = !this.workerPath && executionPlan.concurrentCallers !== undefined
+            ? createLateOnSession(receive, () => fail(operationalError(
+                "lateon_worker_failure", "Native LateOn exited before completion.",
+            )))
+            : fork(this.workerPath ?? fileURLToPath(new URL("./lateon-reranker-worker.js", import.meta.url)), [], {
+                stdio: ["ignore", "ignore", "ignore", "ipc"],
+                execArgv: process.execArgv.filter(argument => !argument.startsWith("--input-type")),
+            });
         this.worker = worker;
         const fail = (error: LateOnOperationalError): void => {
             if (this.worker !== worker) return;
             this.failWorker(error, true);
         };
-        worker.once("error", (error) => fail(operationalError(
-            "lateon_worker_failure",
-            "LateOn worker process failed.",
-            error,
-        )));
-        worker.once("exit", (code, signal) => {
-            if (this.worker !== worker) return;
-            fail(operationalError(
+        if ("on" in worker) {
+            worker.once("error", (error) => fail(operationalError(
                 "lateon_worker_failure",
-                `LateOn worker exited before completion (${signal ?? code ?? "unknown"}).`,
-            ));
-        });
-        worker.on("message", (message: unknown) => {
-            if (this.worker !== worker) return;
-            this.handleWorkerMessage(worker, message);
-        });
+                "LateOn worker process failed.",
+                error,
+            )));
+            worker.once("exit", (code, signal) => {
+                if (this.worker !== worker) return;
+                fail(operationalError(
+                    "lateon_worker_failure",
+                    `LateOn worker exited before completion (${signal ?? code ?? "unknown"}).`,
+                ));
+            });
+            worker.on("message", receive);
+        }
         this.readinessTimer = setTimeout(() => {
             fail(operationalError(
                 "lateon_not_ready",
@@ -668,21 +680,21 @@ export class LateOnReranker implements Reranker {
             ));
         }, LATEON_HARD_OPERATION_TIMEOUT_MS);
         this.readinessTimer.unref();
-        // Planned per start, so a restarted worker sizes itself to current free memory.
-        const executionPlan = this.resolveExecutionPlan();
         const initialization = {
             type: "initialize",
             modelDirectory: this.modelDirectory,
             profile: this.profile,
-            encoderSessions: executionPlan.encoderSessions,
-            intraOpThreads: executionPlan.intraOpThreads,
+            ...executionPlan,
         } satisfies LateOnWorkerRequest;
         worker.send(initialization);
+        if (executionPlan.concurrentCallers === undefined) this.recordPlan(worker, executionPlan);
+    }
+
+    private recordPlan(worker: LateOnWorker, executionPlan: LateOnExecutionPlan): void {
         const observation = Object.freeze({
             sequence: ++this.executionPlanSequence,
             workerPid: worker.pid ?? null,
-            encoderSessions: initialization.encoderSessions,
-            intraOpThreads: initialization.intraOpThreads,
+            ...executionPlan,
             profileId: this.profile.profileId,
             profileDigest: this.rawProfileDigest,
             modelRevision: this.profile.identity.revision,
@@ -696,7 +708,7 @@ export class LateOnReranker implements Reranker {
         }
     }
 
-    private handleWorkerMessage(worker: ChildProcess, message: unknown): void {
+    private handleWorkerMessage(worker: LateOnWorker, message: unknown, executionPlan: LateOnExecutionPlan): void {
         if (!message || typeof message !== "object" || !("type" in message)) {
             this.failWorker(operationalError(
                 "lateon_invalid_output",
@@ -722,7 +734,8 @@ export class LateOnReranker implements Reranker {
         }
         if (response.type === "ready") {
             if (
-                response.modelRevision !== this.profile.identity.revision
+                (executionPlan.concurrentCallers !== undefined && !isDeepStrictEqual(response.executionPlan, executionPlan))
+                || response.modelRevision !== this.profile.identity.revision
                 || response.projectionVersion !== this.profile.identity.projectionVersion
                 || response.candidateDepth !== this.profile.inference.candidateDepth
             ) {
@@ -734,6 +747,7 @@ export class LateOnReranker implements Reranker {
             }
             if (this.readinessTimer) clearTimeout(this.readinessTimer);
             this.readinessTimer = undefined;
+            if (executionPlan.concurrentCallers !== undefined) this.recordPlan(worker, executionPlan);
             this.workerState = "ready";
             this.hasReachedReady = true;
             this.resolveReadiness();
@@ -923,13 +937,15 @@ export class LateOnReranker implements Reranker {
         const operation = new Promise<LateOnWorkerResponse>((resolve, reject) => {
             this.pending.set(requestId, { resolve, reject });
             try {
-                worker.send({
+                const message = {
                     type: "rerank",
                     requestId,
                     query: request.query,
                     documents: request.documents,
                     identities: request.identities,
-                } satisfies LateOnWorkerRequest, (error) => {
+                } satisfies LateOnWorkerRequest;
+                if ("close" in worker) return worker.send(message);
+                worker.send(message, (error) => {
                     if (!error) return;
                     const pending = this.pending.get(requestId);
                     if (!pending) return;
@@ -1084,13 +1100,7 @@ export class LateOnReranker implements Reranker {
         if (rejectReadiness) this.rejectReadiness(error);
         const pendingRequests = [...this.pending.values()];
         this.pending.clear();
-        const termination = (async () => {
-            if (worker && worker.exitCode === null && worker.signalCode === null) {
-                const exited = new Promise<void>((resolve) => worker.once("exit", () => resolve()));
-                worker.kill("SIGKILL");
-                await exited;
-            }
-        })();
+        const termination = terminateWorker(worker);
         this.termination = termination;
         try {
             await termination;

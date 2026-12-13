@@ -37,6 +37,62 @@ import {
     resolveSessionWorkspaceRoots,
 } from "./shared-runtime.js";
 import { ContextMcpServer } from "./start-server.js";
+import { RuntimeOwnerRegistry } from "../core/runtime-owner.js";
+import { NativeSourceObservationDriver } from "./native-source-observation.js";
+
+test("native startup sweeps once after the tool response or at passive park, and drains on shutdown", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-maintenance-"));
+    const driver = new NativeSourceObservationDriver({ send: async () => {}, onFrame: () => () => {} });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const lock = t.mock.method(RuntimeOwnerRegistry.prototype, "withSoleRegisteredOwnerLock");
+    const cfg = { ...config(), stateRoot: root, vectorDbPath: path.join(root, "vector", "native") };
+    const create = () => new SharedRuntimeHost(cfg, buildRuntimeIndexFingerprint(cfg, 256), "host", { sourceObservation: driver });
+    const host = create();
+    t.after(async () => { await host.shutdown(); driver.close(); fs.rmSync(root, { recursive: true, force: true }); });
+    const { client, session } = await connectClient(host, "maintenance", root);
+    t.after(async () => { await client.close(); await session.shutdown(); });
+    assert.equal(lock.mock.callCount(), 0);
+    t.mock.method(toolRegistry.read_file, "execute", async () => ({ content: [{ type: "text", text: "{}" }] }));
+    const call = () => client.callTool({ name: "read_file", arguments: { path: root, file: "main.ts" } });
+    assert.equal((await call()).isError, undefined);
+    assert.equal(lock.mock.callCount(), 0);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(lock.mock.callCount(), 0);
+    t.mock.timers.tick(900);
+    await call();
+    t.mock.timers.tick(900);
+    assert.equal(lock.mock.callCount(), 0);
+    t.mock.timers.tick(100);
+    assert.equal(lock.mock.callCount(), 1);
+    await call();
+    t.mock.timers.tick(1000);
+    assert.equal(lock.mock.callCount(), 1);
+    await client.close();
+    await session.shutdown();
+    await host.shutdown();
+    const passive = create();
+    try {
+        await Promise.resolve();
+        assert.equal(lock.mock.callCount(), 1);
+        passive.exportNativeCheckpoint();
+        assert.equal(lock.mock.callCount(), 1);
+        lock.mock.mockImplementationOnce(() => false);
+        passive.beginOperation();
+        passive.endOperation();
+        t.mock.timers.tick(1000);
+        assert.equal(lock.mock.callCount(), 2);
+        passive.flushNativeMaintenance();
+        passive.flushNativeMaintenance();
+        assert.equal(lock.mock.callCount(), 3);
+    } finally { await passive.shutdown(); }
+    const stopped = create();
+    stopped.beginOperation();
+    stopped.endOperation();
+    await stopped.shutdown();
+    t.mock.timers.tick(1000);
+    assert.equal(lock.mock.callCount(), 3);
+    assert.equal(stopped.getActivity().operations, 0);
+});
 
 function config(): ContextMcpConfig {
     return {

@@ -20,7 +20,9 @@ function fixture(drain: () => Promise<void> = async () => {}) {
     let operations = 0, shut = 0, snapshots = 0, exits = 0;
     const channel = new Channel();
     const exitCodes: number[] = [];
+    const sweeps: string[] = [];
     const host = {
+        flushNativeMaintenance: () => sweeps.push(channel.frames.at(-1)!.type),
         getActivity: () => ({ sessions: 0, operations }),
         subscribeActivity: () => () => {},
         exportNativeCheckpoint: () => { snapshots += 1; return { body: Buffer.from("opaque"), custodyUntilMs: Date.now() }; },
@@ -30,7 +32,7 @@ function fixture(drain: () => Promise<void> = async () => {}) {
     let watchReady = true;
     const watcher = { isQuiescent: () => watchReady, hasUnacknowledgedRoots: () => !watchReady, beginParkCustody: () => {}, exportState: () => ({ roots: [] }), close: () => {} };
     const engine = new NativeRuntimeEngine(host as never, channel as never, watcher as never, code => { exits += 1; exitCodes.push(code); });
-    return { engine, channel, exitCodes, busy: (count: number) => { operations = count; },
+    return { engine, channel, exitCodes, sweeps, busy: (count: number) => { operations = count; },
         watch: (ready: boolean) => { watchReady = ready; }, counters: () => ({ shut, snapshots, exits }) };
 }
 
@@ -52,6 +54,7 @@ test("engine refuses hibernation while semantic work or watch parity is outstand
     await f.engine.receiveFrame(frame("commit_hibernate", { quiesceId: "q", checkpointId: prepared.checkpointId }));
     assert.equal(f.channel.frames.at(-1)?.type, "hibernate_committed");
     assert.deepEqual(f.channel.frames.at(-1)?.payload, { quiesceId: "q", checkpointId: prepared.checkpointId });
+    assert.deepEqual(f.sweeps, ["hibernate_committed"]);
     assert.deepEqual(f.counters(), { shut: 1, snapshots: 1, exits: 1 });
 });
 
@@ -274,6 +277,7 @@ test("engine never commits an aborted or newly busy prepared snapshot", async ()
     await f.engine.receiveFrame(frame("commit_hibernate", { quiesceId: "q2", checkpointId: second.checkpointId }));
     assert.equal(f.channel.frames.at(-1)?.type, "error");
     assert.equal(f.counters().exits, 0);
+    assert.deepEqual(f.sweeps, []);
 });
 
 

@@ -1,6 +1,6 @@
 # Batch 4 — Implementation plan
 
-13 December 2026 · **B1–B3, A1 and A3 implemented and reviewed on the existing index.** Follow A3 with separate A4 indexing changes, C graph scan reduction and D integrated qualification.
+Updated 14 December 2026 · **B1–B3, A1, A3 and A4 implemented.** C graph scan reduction can proceed independently. D still needs integrated qualification with a rebuilt index.
 
 **Goal.** Get the correct implementation, decisive source and requested relationships to an agent sooner. Count a task as complete only when the answer or edit is correct. A shorter failed investigation is still a failure.
 
@@ -65,7 +65,7 @@ The B1–B3 and A1 report records a passing MCP build and `pnpm run check`, 282/
 
 ## A2 — Select one ranking policy
 
-- [x] **Selection closed.** Use v3’s stricter competitor checks with three LateOn budgets, dense reservation and margin-aware blending. Include v4’s multiline signature handling, coverage-gated enclosing-owner promotion and parallel metadata prefetch in A3. Keep documentation enrichment in A4. A3 is implemented. A4 remains separate.
+- [x] **Selection closed.** Use v3’s stricter competitor checks with three LateOn budgets, dense reservation and margin-aware blending. Include v4’s multiline signature handling, coverage-gated enclosing-owner promotion and parallel metadata prefetch in A3. Keep documentation enrichment in A4. A3 and A4 were qualified separately.
 - [x] **Research closed.** The [frozen comparisons](batch-4-code-intelligence-2026-12-13.md#41a5--final-adaptive-v4-results) favor v4 on diagnostic first places but expose losses on the 36 new questions. The A3 checkpoint below records the selected combination. All 177 questions are now diagnostic. Use one production policy with no runtime variant selector.
 - [x] **Excluded.** Do not port v4’s looser skip rules, executable-first admission, a 36-document tier, a second inference pass or an extra LateOn documentation line. Defer the untested compound-symbol/action-verb heuristic. A1 already owns acronym routing.
 
@@ -86,14 +86,14 @@ Keep each change independently removable. The large execution and coordinator mo
 
 ## A4 — Enrich dense and lexical indexing separately
 
-The [earlier coverage gains](batch-4-code-intelligence-2026-12-13.md#41a4--production-ranking-decision) justify an isolated indexing change. Recheck the reviewed A3 baseline first. Hold that runtime fixed. Compare the same source with and without enrichment using separate, compatible publications.
+[A4 results](batch-4-code-intelligence-2026-12-13.md#a4--production-indexing-qualification-14-december-2026) compare reviewed A3 at `164e734c` with A4 on separate compatible publications and identical queries. Retain A4 for the net gain in exact symbol retrieval. During D, track standard visibility losses, the readiness miss and the delay between an edit and dirty-file detection. Both runtime versions showed the last two issues.
 
-1. [ ] **Associate documentation at indexing time.** In [indexing-pipeline.ts](../../packages/core/src/core/indexing-pipeline.ts), use the source already read for the file. Attach only a declaration’s contiguous leading documentation. Bound it to six lines and 360 characters. Exclude separators, fenced examples and unrelated comments. Stop at blank lines or uncertain ownership. Cover attributes, adjacent declarations, multibyte text and multilingual comments.
-2. [ ] **Change only retrieval inputs.** Pass the summary to [buildSearchProjections](../../packages/core/src/core/search-projections.ts) for embedding and lexical text. Preserve stored source, symbol and chunk identities, spans, ownership, display and LateOn input. Compare against the old path on identical source. Require byte-equivalent projections for ineligible chunks.
-3. [ ] **Prove invalidation.** Trace reuse through both projection versions in [runtime-contract.ts](../../packages/core/src/runtime-contract.ts). Ensure previous artifacts cannot be mistaken for enriched ones. Use the existing version boundaries where invalidation is required. Compare incremental sync against a clean build after adding, editing, detaching and deleting only documentation. Break the reuse witness to confirm the check detects stale projections.
-4. [ ] **Protect publication and rollback.** Check reuse of unchanged files, cancellation before publication and readers pinned to the previous generation. Keep prior compatible state available. Document any required rebuild and obtain approval before an incompatible migration. On failure restore the matched runtime and prior publication, or rebuild compatible state without mixing projection versions.
+1. [x] **Associate documentation at indexing time.** In [indexing-pipeline.ts](../../packages/core/src/core/indexing-pipeline.ts), use the source already read for the file. Attach only a declaration’s contiguous leading documentation. Bound it to six lines and 360 characters. Exclude separators, fenced examples and unrelated comments. Stop at blank lines or uncertain ownership. Cover attributes, adjacent declarations, multibyte text and multilingual comments.
+2. [x] **Change only retrieval inputs.** Pass the summary to [buildSearchProjections](../../packages/core/src/core/search-projections.ts) for embedding and lexical text. Preserve stored source, symbol and chunk identities, spans, ownership, display and LateOn input. Compare against the old path on identical source. Require byte-equivalent projections for ineligible chunks.
+3. [x] **Prove invalidation.** Trace reuse through both projection versions in [runtime-contract.ts](../../packages/core/src/runtime-contract.ts). Ensure previous artifacts cannot be mistaken for enriched ones. Use the existing version boundaries where invalidation is required. Compare incremental sync against a clean build after adding, editing, detaching and deleting only documentation. Break the reuse witness to confirm the check detects stale projections.
+4. [x] **Protect publication and rollback.** Check reuse of unchanged files, cancellation before publication and readers pinned to the previous generation. Keep prior compatible state available. Document any required rebuild and obtain approval before an incompatible migration. On failure restore the matched runtime and prior publication, or rebuild compatible state without mixing projection versions.
 
-**Accept** only for incremental equivalence and a user-visible gain over A3 alone. Measure full and incremental indexing time, peak memory, disk, dense and pool coverage, rerank admission, visible answers and evidence sufficiency. Inspect `g2`, `los2`, `qd6`, `ts2`, `g14`, `qd7` and the dirty paraphrase. If gains stop at pool recall or costs outweigh delivered improvements, retain A3 without enrichment.
+**Deployment gate.** A4 requires a fresh index. Keep the old runtime and its compatible publication together for rollback. The A3 publication failed A4 admission as expected and remained readable with A3. No user deployment or migration has been performed.
 
 ## C — Reduce ordinary call graph scan cost
 
@@ -128,8 +128,10 @@ pnpm --filter @satori-code/core run build:incremental
 
 # A4
 (cd packages/core && node --liftoff-only --import tsx --import ./src/test-state-root.ts --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=1 \
-  src/core/{search-projections,native-search-projections,indexing-pipeline.native-projections,indexing-projection-stream}.test.ts \
-  src/generation/index-equivalence-sync-typescript-warm.test.ts)
+  src/core/{leading-doc-summary,search-projections,native-search-projections,indexing-pipeline.native-projections,indexing-projection-stream}.test.ts \
+  src/generation/{index-equivalence-doc-enrichment,index-equivalence-sync-typescript-warm,index-generation-workflow,parser-process-publication,publication-store-immutable-files,publication-store-incompatible,root-mutation-coordinator}.test.ts)
+pnpm --filter @satori-code/cli run build:incremental
+(cd packages/cli && node --import tsx --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=1 src/{local-runtime-contract,release-smoke}.test.ts)
 
 # C
 (cd packages/mcp && node --import tsx --import ./src/test-state-root.ts --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=8 \

@@ -8,6 +8,7 @@ export { EMBEDDING_PROJECTION_VERSION, LEXICAL_PROJECTION_VERSION };
 export interface SearchProjectionInput {
     readonly chunk: CodeChunk;
     readonly relativePath: string;
+    readonly leadingDocSummary?: string;
 }
 
 const IDENTIFIER_TOKEN_PATTERN = /[\p{L}\p{N}_$]+/gu;
@@ -81,6 +82,7 @@ function buildLexicalIdentifierAliases(
  */
 export function buildSearchProjections(input: SearchProjectionInput): SearchProjections {
     const { chunk } = input;
+    const leadingDocSummary = input.leadingDocSummary?.trim() ? input.leadingDocSummary : undefined;
     const relativePath = validateRepositoryRelativePath(input.relativePath);
     const { metadata } = chunk;
     const metadataValues = [
@@ -94,6 +96,7 @@ export function buildSearchProjections(input: SearchProjectionInput): SearchProj
     const additiveLexicalTerms = buildAdditiveLexicalTerms([
         ...metadataValues,
         chunk.content,
+        ...(leadingDocSummary ? [leadingDocSummary] : []),
     ], split);
     const lexicalIdentifierAliases = buildLexicalIdentifierAliases([
         metadata.symbolLabel ?? '',
@@ -107,6 +110,7 @@ export function buildSearchProjections(input: SearchProjectionInput): SearchProj
         ...(metadata.breadcrumbs?.length ? { breadcrumbs: metadata.breadcrumbs } : {}),
     });
     const contentSection = `content:${chunk.content.length}\n${chunk.content}`;
+    const docSection = leadingDocSummary ? `doc:${leadingDocSummary.length}\n${leadingDocSummary}` : '';
     const semanticIdentifierTerms = buildAdditiveLexicalTerms([
         metadata.symbolLabel ?? '',
         ...(metadata.breadcrumbs ?? []),
@@ -125,8 +129,8 @@ export function buildSearchProjections(input: SearchProjectionInput): SearchProj
     ].join('\n');
 
     return {
-        embeddingText: `search-identity:\n${semanticIdentity}\n${contentSection}`,
-        lexicalText: `${contentSection}\nmetadata:${projectionMetadata}\nidentifier-components:${JSON.stringify(additiveLexicalTerms)}\nidentifier-aliases:${JSON.stringify(lexicalIdentifierAliases)}`,
+        embeddingText: `search-identity:\n${semanticIdentity}\n${docSection ? `${docSection}\n` : ''}${contentSection}`,
+        lexicalText: `${contentSection}${docSection ? `\n${docSection}` : ''}\nmetadata:${projectionMetadata}\nidentifier-components:${JSON.stringify(additiveLexicalTerms)}\nidentifier-aliases:${JSON.stringify(lexicalIdentifierAliases)}`,
         embeddingVersion: EMBEDDING_PROJECTION_VERSION,
         lexicalVersion: LEXICAL_PROJECTION_VERSION,
     };

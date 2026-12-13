@@ -1,6 +1,6 @@
 # Batch 4 — Code intelligence and agent effectiveness
 
-13 December 2026 · **Research complete. B1–B3, A1 and A3 are implemented and reviewed.** The [implementation plan](batch-4-implementation-plan-2026-12-13.md) tracks the remaining A4 indexing enrichment, C ordinary `call_graph` scan reduction and D integrated qualification.
+Updated 14 December 2026 · **B1–B3, A1, A3 and A4 implemented.** The [implementation plan](batch-4-implementation-plan-2026-12-13.md) tracks the remaining C ordinary `call_graph` scan reduction and D integrated qualification.
 
 **Make the first useful answer arrive sooner.** When an agent describes unfamiliar behavior, can Satori show the code that makes the decision, the branch that explains it and the relationship that connects it to the caller in one response? Return only what the question needs. When the evidence is incomplete, say exactly what remains unknown.
 
@@ -14,7 +14,7 @@ The trials exposed two different failures. On exact lookups Satori found the own
 | A1 | Prose acronym routing fixed locally. | Deliberate exact lookups still work. A fixture confirms routing, not final Serde quality. |
 | A2 | Select one adaptive local LateOn policy. | Keep v3’s strict competition checks. A3 records the first combined measurements. |
 | A3 | Adaptive local LateOn ranking implemented and qualified on the existing index. | Preserves other providers and explicit settings. Existing warm-up retained; progressive initialization not adopted. |
-| A4 | Add contiguous documentation to dense and lexical indexing inputs separately. | Check incremental updates, reuse, compatible publication and rollback against A3 alone. |
+| A4 | Retain bounded leading documentation for dense and lexical retrieval. | Strict visibility improved by two answers. Standard visibility fell by three. Rebuild before use. |
 | C | Reduce ordinary `call_graph` scan cost at the existing coverage boundary. | Preserve observational evidence and corruption detection. Changing promised coverage requires a decision. |
 | D | Qualify the accepted changes together in installed shared serving and real agent tasks. | Count correct completions and losses before comparing speed. |
 
@@ -33,7 +33,52 @@ The B1–B3 and A1 report for the working tree based on `59eb6785` records a suc
 
 The reported 91 to 103 Strict@1 change is **13 gains and one loss, net +12**. The same-name wrapper in `lin11` moved the implementation from first to second. The 177-query run and paired 36-query timings used isolated serving. Shared serving covered the four evidence tasks and the client, cancellation and isolation checks.
 
-Review found that dense reserves could exceed Core’s `topK` and local signature demotion could reorder ordinary results. Core now returns its bounded fused cut and supplies reserves separately to eligible LateOn requests. The reviewed code also protects pinned owners, preserves scoped ownership and test-qualified references, and retains graph follow-ups when test callers are capped. The measurements above predate these fixes. Recheck the reviewed build before attributing changes to A4.
+Review found that dense reserves could exceed Core’s `topK` and local signature demotion could reorder ordinary results. Core now returns its bounded fused cut and supplies reserves separately to eligible LateOn requests. The reviewed code also protects pinned owners, preserves scoped ownership and test-qualified references, and retains graph follow-ups when test callers are capped. The measurements above predate these fixes. The A4 comparison below uses the reviewed build.
+
+### A4 — Production indexing qualification, 14 December 2026
+
+The control is reviewed commit `164e734c7539ba527ba7fa099356ec48feacec27`. Both arms used Native storage, Potion 16M v2 (256 dimensions), the same local LateOn v7 profile and the same source revisions. SHA-256 prefixes matched for adaptive policy (`15f1b8d6`), rerank execution (`82414473`) and the Linux x64 projection addon (`36f17f92`). The projection builder changed from `d2221f55` to `42680c67`. The 177 questions are diagnostic. No ranking, scoring or query changes accompanied A4.
+
+| Isolated MCP | Standard @1/3/5 | Standard MRR | Standard visible | Strict @1/3/5 | Strict MRR | Strict visible | LateOn calls / docs |
+|---|---|---:|---:|---|---:|---:|---:|
+| Reviewed A3 | 105/138/148 | 0.6898 | 153 | 103/129/139 | 0.6607 | 143 | 138 / 2,432 |
+| A4 | 105/137/148 | 0.6859 | 150 | 104/131/142 | 0.6696 | 145 | 135 / 2,370 |
+
+**Delivered results.** Strict first places improved on `th7` (reader over peek configuration) and `qd6` (the lock-owning save function over a sync helper). Both moved from second to first. On `g2` the query switched from skipping to reranking 13 documents and `HandlersChain.Last` beat recovery, a first-to-second loss. Standard also lost first on `g5` as a file hit gave way to the correct symbol at rank two. Strict visibility gained `ts2`, `g5`, `serde13` and `qd2`. It lost `g14` (a binding test at seven displaced by other binding results) and `qd7` (the settings resolver at three displaced by related helpers without reranking). Standard additionally lost `serde14` at six. These results show changed competition between plausible candidates. Inspection of the leading comments on the competing helpers found no cross-declaration attachment.
+
+The newest 36 held at 24 strict first places and 34 visible. `ais6`, `th4`, `th5`, `ts6`, `serde6`, `serde7`, `serde10`, `semver2` and `semver3` stayed first. `los2` and `lin11` stayed second, `ais11` third, `serde3` fourth and `opt3` absent.
+
+**Where the gain came from.** On the 30 Rust questions the strict target was indexed 30→30, retrieved by the first dense pass 18→24, by all-term lexical search 0→0 and by lexical fallback 17→19. Merged pool coverage rose 21→26, admission and provider output 13→15, final ordering before grouping 21→26 and visible answers 13→14. The five newly pooled targets all missed the visible page. The gain came from a previously buried target, `serde13`, moving from pool rank 79 to 8 and finishing fifth. `serde4` reached the reranker but fell from fourth to seventh. Only one of six new dense hits became newly visible.
+
+**Evidence.** Both reviewed builds scored **3/4** on the pinned Satori fixture (`64e44052`) through both isolated MCP and the native shared broker. Exact source delivered 7/7 and freshness reuse 8/8 in two calls. The dirty-overlay paraphrase found `runSearchExecution` first. This is a question about edits on a clean checkout. Separate dirty-overlay tests exercise mutations. Both arms ranked `buildIndexFailedSearchPayload` first on the readiness decoy and delivered 1/8. The earlier pre-review 4/4 result did not reproduce. Preserve that failure for D.
+
+**Ownership and compatibility.** [Leading documentation](../../packages/core/src/core/leading-doc-summary.ts) comes from the already-read file at the resolved declaration start. Only the first chunk qualifies. Rust outer docs, Go comments, JS/TS documentation blocks and selected C-family and hash-prefixed comments are recognized by syntax. Blank lines, previous declarations and unsupported shapes stop association. Recognized attributes can intervene. Banners, licenses, fenced examples, inner Rust docs and text already inside the body are excluded. This is an adjacency rule with limited knowledge of author intent. The [projection builder](../../packages/core/src/core/search-projections.ts) adds up to six lines and 360 UTF-16 code units without splitting surrogate pairs. Optional context yields to the provider's hard token limit. The native adapter handles plain chunks with the shipped addon after validating its version pair. Enriched inputs use TypeScript. No display, source or LateOn field was added.
+
+**Rollout requires a rebuild.** Embedding v4 and lexical v3 change publication format and runtime fingerprint. An isolated A4 reader returned `requires_reindex` on an A3 Serde publication. The matching A3 runtime still served that publication. Rebuild into separate state before switching and retain the matched prior runtime and publication for rollback. Never relabel persisted inputs. No installed index was migrated.
+
+**Replay.** A second pass reproduced all 354 ordered hit lists, scores, LateOn calls and submitted document counts. The adaptive policy chose skip / narrow / full on 33 / 60 / 78 A3 queries and 36 / 58 / 77 A4 queries. Six additional questions per arm bypassed adaptive selection without inference, including `qd7`. Total zero-call counts were 39 and 42.
+
+**Index integrity and cost.** Across Serde and SemVer all 3,070 native rows matched by ID, owner, path, lines and source digest. Serde enriched 378 of 2,527 chunks. Both input strings for the remaining 2,149 matched A3 byte for byte. Full dense input grew from 1,125,876 to 1,172,473 bytes, lexical from 1,624,542 to 1,672,393. Total Native index bytes across 14 repositories rose from 428,521,926 to 428,898,559 (+0.088%). Full Serde state occupied 6,135,712 versus 6,146,875 bytes.
+
+The Serde probe alternated three pairs, using the same 74-file source and Potion model. Full runs embedded 2,527 inputs in 40 batches on both arms. An edit to one leading comment re-embedded its 78 file chunks in two batches and reused the other 73 files. An unchanged sync submitted nothing. The table gives medians, with peak process-tree memory sampled per run.
+
+| Phase | A3 ms | A4 ms | A3 PSS / RSS MiB | A4 PSS / RSS MiB |
+|---|---:|---:|---:|---:|
+| Full build | 2,755 | 2,334 | 400 / 408 | 382 / 416 |
+| Documentation edit | 1,090 | 1,088 | 502 / 510 | 500 / 508 |
+| Unchanged | 58 | 55 | 449 / 457 | 463 / 472 |
+
+**Timing limitations.** Median one-minute load during full indexing was 4.12 and 4.03. A competing workspace sync overlapped the initial three 15-question query pairs. Median load was 7.20 and 6.48. A3/A4 cold medians were 2,585/1,275 ms, novel warm p50/p95 were 468/1,142 and 348/739 ms, and repeat p50/p95 were 73/1,296 and 68/113 ms. Median first passes took 8.87/5.84 s. Peak PSS/RSS reached 453/525 and 626/700 MiB. Most of the peak difference came from the LateOn worker in one round. These observations do not establish a speedup or a permanent memory cost.
+
+**Safety.** Clean and incremental builds agreed through eight edits including equal-length replacement, detachment, transfer and removal. An old reader stayed pinned during publication. A cancellation injected during embedding exposed a gap where a writer retained its lease and could still publish. The publication store now checks the active mutation signal inside the lease guard before activation. Both cancellation and embedding failure kept the prior generation current and released the lease.
+
+A repeat of the same three query pairs after the workspace sync showed nearly unchanged latency. At median loads 7.07 and 6.64, cold medians were 1,036/1,041 ms. Novel warm p50/p95 were 224/404 and 223/355 ms, repeat 64/73 and 65/75 ms. First passes took 4.33/4.08 s and both passes 5.30/5.07 s. Peak PSS/RSS was 811/885 versus 797/872 MiB. The earlier memory increase did not repeat. These samples cover Serde alone.
+
+**Live dirty-file limitation.** With a fixed publication, a Serde edit changed documentation and added one body line. The immediate bare `pointer` lookup returned the old span 779–795 marked fresh on both A3 and A4. After dirty detection both returned 779–796 with the warning, and the new comment and body text were searchable. No stale enriched documentation was displayed. This existing detection delay and the readiness decoy remain open for integrated qualification.
+
+**Decision.** Keep A4 for the additional correct implementations and improved strict MRR at small measured storage cost. Standard visibility regressed and the rebuild is operationally significant. The comparison does not establish a general latency or agent-turn improvement. The full installed runtime, multi-client qualification and live agent tasks remain in D. C can proceed independently.
+
+**Verification.** 134 Core tests across 12 files, 11 CLI tests, 2 dirty-overlay tests and 26 unchanged scorer tests passed, as did the MCP build, local installed-layout addon probe and `pnpm run check`. The [implementation plan](batch-4-implementation-plan-2026-12-13.md) lists the focused commands. Raw results, scripts, fingerprints and replay commands are archived outside the checkout under `~/.satori/experiments/batch-4-a4/`.
 
 ## Why start here
 
@@ -122,7 +167,7 @@ V4 runtime gained 14 diagnostic first places without losing a production first p
 
 The combined policy was first measured in the A3 production port. The benefit of parallel prefetch alone is also unknown. Reject v4’s aggressive skips, executable-first displacement of file context, second-pass rescue and extra LateOn documentation line. The latter three regressed tested cases including the dirty paraphrase or `g7`. Defer the additional verb heuristic.
 
-**A4 is a separate indexing change.** Earlier Rust traces showed dense coverage rising from 17 to 24 of 30 and pool coverage from 20 to 25. On the final diagnostic run enriched v4 had 111 visible hits versus 108 for runtime alone, but gave up first place on `g2` and `los2` and gained `qd6`. The two v4 arms tied on new-set strict first places and visible hits. Recorded size increases were at most 0.11% across the three new repositories. One indexing pair per repository cannot establish zero overhead. Verify incremental equivalence and delivered value before adoption.
+**A4 is a separate indexing change.** Earlier Rust traces showed dense coverage rising from 17 to 24 of 30 and pool coverage from 20 to 25. On the final diagnostic run enriched v4 had 111 visible hits versus 108 for runtime alone, but gave up first place on `g2` and `los2` and gained `qd6`. The two v4 arms tied on new-set strict first places and visible hits. Recorded size increases were at most 0.11% across the three new repositories. One indexing pair per repository cannot establish zero overhead. See the A4 production qualification above for the separate decision.
 
 Local archives under `~/Downloads/satori-b412/`, `~/Downloads/satori-b413/` and `~/Downloads/satori-b415/` preserve the earlier traces, frozen patches, manifests and raw results. All 177 questions are diagnostic for the production port.
 

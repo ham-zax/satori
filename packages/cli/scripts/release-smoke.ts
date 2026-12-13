@@ -638,10 +638,10 @@ export async function assertPackedNativeProjectionRuntime(installRoot: string): 
     }
     const nativeModule = await import(pathToFileURL(nativeModulePath).href) as {
         resolveNativeProjectionAddonPath(env: NodeJS.ProcessEnv): string | undefined;
-        loadAddon(addonPath?: string): {
-            buildProjectionBatch(inputs: unknown[]): Promise<Array<unknown>>;
-        } | undefined;
-        flatten(input: unknown): unknown;
+        buildProjectionBatch(inputs: unknown[], options: {
+            addonPath: string;
+            counts: { total: number; native: number; fallback: number; calls: number };
+        }): Promise<unknown[]>;
     };
     const projectionsModule = await import(pathToFileURL(projectionsModulePath).href) as {
         buildSearchProjections(input: unknown): unknown;
@@ -661,11 +661,6 @@ export async function assertPackedNativeProjectionRuntime(installRoot: string): 
             + `received ${JSON.stringify(addonPath ?? null)}.`,
         );
     }
-    const addon = nativeModule.loadAddon(addonPath);
-    if (!addon) {
-        throw new Error(`Packed Core could not load its shipped projection addon at ${addonPath}.`);
-    }
-
     const fixture = {
         chunk: {
             content: "export function parseHeader(value) { return value.trim(); }",
@@ -673,13 +668,16 @@ export async function assertPackedNativeProjectionRuntime(installRoot: string): 
         },
         relativePath: "src/probe.ts",
     };
-    const nativeResults = await addon.buildProjectionBatch([nativeModule.flatten(fixture)]);
-    const nativeProjection = nativeResults[0];
-    if (nativeProjection === null || nativeProjection === undefined) {
-        throw new Error("Packed native projection addon returned no projection for the probe fixture.");
+    // Exercise the production projection boundary and require actual native
+    // execution on the plain chunk, so a silent all-TypeScript fallback fails.
+    const inputs = [fixture, { ...fixture, leadingDocSummary: "Trims a request header." }];
+    const counts = { total: 0, native: 0, fallback: 0, calls: 0 };
+    const nativeResults = await nativeModule.buildProjectionBatch(inputs, { addonPath, counts });
+    if (counts.native < 1 || counts.calls < 1) {
+        throw new Error(`Packed native projection addon did not execute at ${addonPath}.`);
     }
-    const expectedProjection = projectionsModule.buildSearchProjections(fixture);
-    if (!isDeepStrictEqual(nativeProjection, expectedProjection)) {
+    const expected = inputs.map(input => projectionsModule.buildSearchProjections(input));
+    if (!isDeepStrictEqual(nativeResults, expected)) {
         throw new Error(
             "Packed native projection output differs from the packed TypeScript projections "
             + "for the same probe fixture.",

@@ -60,6 +60,59 @@ test('buildSearchProjections produces byte-stable text from canonical chunk inpu
     assert.ok(!first.lexicalText.includes('ignored-relationship-field'));
 });
 
+test('buildSearchProjections enriches embedding and lexical text with leadingDocSummary without mutating chunk content', () => {
+    const chunk: CodeChunk = {
+        content: 'pub fn take(&mut self) -> Value { mem::replace(self, Value::Null) }',
+        metadata: {
+            startLine: 5,
+            endLine: 5,
+            language: 'rust',
+            symbolKind: 'method',
+            symbolLabel: 'Value::take',
+        },
+    };
+    const withoutDoc = buildSearchProjections({ chunk, relativePath: 'src/value.rs' });
+    const withEmptyDoc = buildSearchProjections({ chunk, relativePath: 'src/value.rs', leadingDocSummary: '   ' });
+    assert.deepEqual(withEmptyDoc, withoutDoc);
+
+    const summary = 'Removes the storedJsonValue and replaces it with null.';
+    const withDoc = buildSearchProjections({ chunk, relativePath: 'src/value.rs', leadingDocSummary: summary });
+    assert.equal(chunk.content, 'pub fn take(&mut self) -> Value { mem::replace(self, Value::Null) }');
+    assert.ok(withDoc.embeddingText.includes(`doc:${summary.length}\n${summary}\ncontent:${chunk.content.length}\n${chunk.content}`));
+    assert.ok(withDoc.lexicalText.includes(`content:${chunk.content.length}\n${chunk.content}\ndoc:${summary.length}\n${summary}\nmetadata:`));
+    assert.ok(withDoc.lexicalText.includes('"stored"'));
+    assert.ok(withDoc.lexicalText.includes('"Json"'));
+});
+
+test('buildSearchProjections preserves byte-equivalent output when leadingDocSummary is omitted and enriches when provided', () => {
+    const chunk: CodeChunk = {
+        content: 'pub fn take(&mut self) -> Value { Value::Null }',
+        metadata: {
+            startLine: 10,
+            endLine: 10,
+            language: 'rust',
+            symbolKind: 'function',
+            symbolLabel: 'Value::take',
+        },
+    };
+    const baseline = buildSearchProjections({ chunk, relativePath: 'src/value.rs' });
+    const emptySummary = buildSearchProjections({ chunk, relativePath: 'src/value.rs', leadingDocSummary: '   \n  ' });
+    assert.deepEqual(emptySummary, baseline);
+
+    const docSummary = 'Removes the stored value and replaces it with null.\nPreserves UTF-8 multibyte text: 日本語.';
+    const enriched = buildSearchProjections({
+        chunk,
+        relativePath: 'src/value.rs',
+        leadingDocSummary: docSummary,
+    });
+    assert.equal(enriched.embeddingVersion, EMBEDDING_PROJECTION_VERSION);
+    assert.equal(enriched.lexicalVersion, LEXICAL_PROJECTION_VERSION);
+    assert.match(enriched.embeddingText, /doc:\d+\nRemoves the stored value and replaces it with null\./);
+    assert.match(enriched.lexicalText, /doc:\d+\nRemoves the stored value and replaces it with null\./);
+    assert.ok(enriched.embeddingText.includes('日本語'));
+    assert.ok(enriched.lexicalText.includes('日本語'));
+});
+
 test('buildSearchProjections preserves original source and identifiers in lexical text', () => {
     const content = 'const snake_case = camelCaseIdentifier + HTTPServer2;';
     const projections = buildSearchProjections({

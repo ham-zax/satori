@@ -901,7 +901,7 @@ export class PublicationStore {
         this.publishExclusiveMetadataFile(ownershipPath, `${JSON.stringify(validated, null, 2)}\n`);
     }
 
-    activate(publication: Publication, lease: RootMutationLease): PublicationRef {
+    activate(publication: Publication, lease: RootMutationLease, signal?: AbortSignal): PublicationRef {
         const canonicalRoot = canonicalizeRoot(publication.canonicalRoot);
         if (canonicalRoot !== publication.canonicalRoot) {
             throw new Error(`Publication root '${publication.canonicalRoot}' is not canonical.`);
@@ -920,6 +920,8 @@ export class PublicationStore {
         let pointerDurabilityConfirmed = false;
         try {
             this.mutationCoordinator.publishWhileCurrent(lease, () => {
+                // Cancellation leaves the lease current so the writer can discard its candidate.
+                signal?.throwIfAborted();
                 const publicationRoot = this.publicationRoot(canonicalRoot);
                 const generationsRoot = path.join(publicationRoot, 'generations');
                 const generationRoot = this.generationRoot(canonicalRoot, validated.id);

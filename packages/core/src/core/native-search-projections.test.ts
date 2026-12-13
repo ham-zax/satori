@@ -321,4 +321,57 @@ test('the bundled addon produces the reference projections', { skip: process.pla
     const actual = await buildProjectionBatch(fixtures, { loader: () => addon, counts });
     assert.deepEqual(actual, fixtures.map(buildSearchProjections));
     assert.ok(counts.native > 0 && counts.calls > 0, JSON.stringify(counts));
+
+    // Inputs with leadingDocSummary fall back cleanly to buildSearchProjections and match byte-for-byte.
+    const docFixtures: SearchProjectionInput[] = [
+        input('pub fn take(&mut self) -> Value {}', { language: 'rust', symbolKind: 'method', symbolLabel: 'Value::take' }, 'src/value.rs'),
+        {
+            ...input('pub fn take(&mut self) -> Value {}', { language: 'rust', symbolKind: 'method', symbolLabel: 'Value::take' }, 'src/value.rs'),
+            leadingDocSummary: 'Removes the stored value and replaces it with null.',
+        },
+    ];
+    const docCounts: Counts = { total: 0, native: 0, fallback: 0, calls: 0 };
+    const docActual = await buildProjectionBatch(docFixtures, { loader: () => addon, counts: docCounts });
+    assert.deepEqual(docActual, docFixtures.map(buildSearchProjections));
+    assert.deepEqual(docCounts, { total: 2, native: 1, fallback: 1, calls: 1 });
+});
+
+test('enriched projection inputs bypass native addon and match buildSearchProjections', async () => {
+    let nativeCalls = 0;
+    const addon: NativeAddon = {
+        ProjectionCancellation: class { cancel(): void {} },
+        buildProjectionBatch: async inputs => {
+            nativeCalls++;
+            return inputs.map(reference);
+        },
+    };
+    const plain = input('const plainValue = 1;');
+    const enriched: SearchProjectionInput = {
+        relativePath: 'src/value.rs',
+        leadingDocSummary: 'Removes stored value and replaces with null.',
+        chunk: {
+            content: 'pub fn take() {}',
+            metadata: { startLine: 2, endLine: 2, language: 'rust', symbolKind: 'function', symbolLabel: 'take' },
+        },
+    };
+    const counts: Counts = { total: 0, native: 0, fallback: 0, calls: 0 };
+    const out = await buildProjectionBatch([plain, enriched], { loader: () => addon, counts });
+    assert.equal(nativeCalls, 1);
+    assert.equal(counts.native, 1);
+    assert.equal(counts.fallback, 1);
+    assert.deepEqual(out[0], buildSearchProjections(plain));
+    assert.deepEqual(out[1], buildSearchProjections(enriched));
+});
+
+test('a mixed projection version pair cannot authorize native output', async () => {
+    const fixture = input('const x = 1;');
+    const addon: NativeAddon = {
+        ProjectionCancellation: class { cancel(): void {} },
+        buildProjectionBatch: async () => [{
+            ...buildSearchProjections(fixture),
+            lexicalVersion: 'lexical_projection_v2',
+            embeddingText: 'incompatible',
+        }],
+    };
+    assert.deepEqual(await buildProjectionBatch([fixture], { loader: () => addon }), [buildSearchProjections(fixture)]);
 });

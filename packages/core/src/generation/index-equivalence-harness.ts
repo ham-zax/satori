@@ -194,6 +194,18 @@ async function withContext<T>(
     }
 }
 
+/** Keep the canonical source path identical while isolating each comparison's publication. */
+export function withIsolatedContext<T>(
+    tempRoot: string,
+    run: (context: Context, database: NativeVectorDatabase, embedding: RecordingEmbedding) => Promise<T>,
+    runtime?: RootMutationRuntime,
+): Promise<T> {
+    return withEnv(
+        { SATORI_STATE_ROOT: fs.mkdtempSync(path.join(tempRoot, 'state-')) },
+        () => withContext(tempRoot, run, undefined, undefined, runtime),
+    );
+}
+
 export async function assertParserFailureNoPublication(
     plan: IndexingResourcePlan,
     run: (context: Context, runtime: RootMutationRuntime, root: string, tempRoot: string) => Promise<void>,

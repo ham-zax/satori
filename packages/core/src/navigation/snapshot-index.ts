@@ -109,21 +109,38 @@ export function lookupStructuralEdges(adjacency: RelationshipAdjacency, owner: s
 
 export interface PackedRows { offsets: Uint32Array; bytes: Buffer }
 
-function reader<T>(rows: PackedRows): (id: number) => T {
+function validateRows(rows: PackedRows) {
     const { offsets, bytes } = rows;
     if (!(offsets instanceof Uint32Array) || !Buffer.isBuffer(bytes)
         || offsets[0] !== 0 || offsets[offsets.length - 1] !== bytes.length) throw Error('Invalid navigation rows');
     for (let i = 1; i < offsets.length; i++) {
         if (offsets[i] <= offsets[i - 1]) throw Error('Invalid navigation offset');
     }
-    return id => v8.deserialize(bytes.subarray(offsets[id], offsets[id + 1])) as T;
+}
+
+function symbolReader({ offsets, bytes, shapes, extractorVersion }: PackedSnapshot['symbols']) {
+    if (!Array.isArray(shapes) || shapes.some(keys => !Array.isArray(keys)
+        || keys.some(key => typeof key !== 'string' || key === '__proto__'))) throw Error('Invalid symbol shape');
+    return (id: number): SymbolRecord => {
+        const start = offsets[id];
+        const end = offsets[id + 1];
+        // JSON tuples start with '['. Exceptional rows retain V8's binary header.
+        if (bytes[start] !== 0x5b) return v8.deserialize(bytes.subarray(start, end));
+        const values = JSON.parse(bytes.toString('utf8', start, end));
+        const keys = shapes[values[0]];
+        if (!keys || keys.length + 1 !== values.length) throw Error('Invalid symbol tuple');
+        const row: Record<string, unknown> = {};
+        for (let i = 0; i < keys.length; i++) row[keys[i]] = values[i + 1];
+        if (row.extractorVersion === null) row.extractorVersion = extractorVersion;
+        return row as unknown as SymbolRecord;
+    };
 }
 
 export interface PackedSnapshot {
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyOk;
-    symbols: PackedRows;
+    symbols: PackedRows & { shapes: string[][]; extractorVersion?: string };
     edges: PackedRows;
     directory: Buffer;
 }
@@ -134,8 +151,11 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
     if (!NavigationDirectory) throw Error('Native navigation unavailable');
     const { registry, verification, adjacency, symbols, edges } = packed;
     const directory = new NavigationDirectory(packed.directory, symbols.offsets.length - 1, edges.offsets.length - 1);
-    const readSymbol = reader<SymbolRecord>(symbols);
-    const readEdge = reader<RelationshipRecord>(edges);
+    validateRows(symbols);
+    validateRows(edges);
+    const readSymbol = symbolReader(symbols);
+    const readEdge = (id: number): RelationshipRecord =>
+        v8.deserialize(edges.bytes.subarray(edges.offsets[id], edges.offsets[id + 1]));
     const reg = registry.registry;
     const graph = adjacency.adjacency;
     if (graph.validatedRecordCount !== edges.offsets.length - 1) throw Error('Invalid relationship count');
@@ -181,7 +201,7 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
     }
     snapshotSymbols.set(reg, { edge: false, directory, working, offsets: symbols.offsets, manifestHash: registry.manifestHash, row });
     snapshotEdges.set(graph, { edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
-    return [registry, verification, adjacency];
+    return [registry, verification, adjacency] as const;
 }
 
 const lookupViews = new WeakMap<SymbolRegistry, SymbolRegistry>();

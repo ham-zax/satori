@@ -1,5 +1,5 @@
 import { rankSymbolMetadataBm25 } from './metadata';
-import { lookupStructuralEdges, registryLookupView, snapshotSymbols } from './snapshot-index';
+import { lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -667,4 +667,42 @@ test('retiring shared shards during a cold read rebuilds from a fresh witness', 
     await store.getRelationshipAdjacency(input);
     await store.drainPendingSnapshotWrites();
     assert(await readNavigationSnapshot(input));
+});
+
+test('overlapping snapshot buckets decode each ordinal once per table and publication', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-overlap-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-overlap');
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    const slow = await writer.getManifest(input);
+    assert.equal(slow.status, 'ok');
+    await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    await writer.getRelationshipAdjacency(input);
+    await writer.drainPendingSnapshotWrites();
+    const snapshot = await readNavigationSnapshot(input);
+    assert(snapshot);
+    const reg = registryLookupView(snapshot.registry.registry);
+    const graph = snapshot.adjacency.adjacency;
+    const symbols = t.mock.method(snapshotSymbols.get(reg)!, 'row');
+    const edges = t.mock.method(snapshotEdges.get(graph)!, 'row');
+    const [a, b] = slow.registry.symbols;
+    assert.deepEqual(reg.symbolsByFile.get(a.file), [a]);
+    const expected = [makeEdge(a.file, a.symbolInstanceId, a.symbolKey, b.symbolInstanceId, b.symbolKey)];
+    assert.deepEqual(selectSnapshotEdges(graph, a.symbolInstanceId), expected);
+    assert.deepEqual(selectSnapshotEdges(graph, undefined, b.symbolInstanceId), expected);
+    assert.deepEqual(selectSnapshotEdges(graph, a.symbolInstanceId, b.symbolInstanceId), expected);
+    assert.deepEqual(selectSnapshotEdges(graph, b.symbolInstanceId, a.symbolInstanceId), []);
+    assert.deepEqual(reg.symbolsByName?.get(a.name), [a]);
+    assert.deepEqual(reg.symbolsByInstanceId.get(a.symbolInstanceId), a);
+    assert.equal(edges.mock.callCount(), 1);
+    assert.equal(symbols.mock.callCount(), 1);
+    // An oversized miss bypasses retention. Two smaller misses force eviction.
+    const padding = 'x'.repeat(2 * 1024 * 1024);
+    assert.equal(reg.symbolsByKey.get(padding + padding), undefined);
+    assert.deepEqual(selectSnapshotEdges(graph, a.symbolInstanceId), expected);
+    assert.equal(edges.mock.callCount(), 1);
+    for (const suffix of ['a', 'b']) assert.equal(reg.symbolsByKey.get(padding + suffix), undefined);
+    assert.deepEqual(selectSnapshotEdges(graph, a.symbolInstanceId), expected);
+    assert.equal(edges.mock.callCount(), 2);
 });

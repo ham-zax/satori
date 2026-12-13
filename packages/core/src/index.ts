@@ -169,6 +169,8 @@ export {
     NAVIGATION_SNAPSHOT_FILE_NAME,
     resolveNavigationSnapshotPath,
 } from './navigation/snapshot';
+export { rankSymbolMetadataBm25, splitIdentifierComponents, tokenizeMetadataField } from './navigation/metadata';
+export { registryLookupView, lookupStructuralEdges } from './navigation/snapshot-index';
 export type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './navigation/relationship-adjacency';
 export type {
     NavigationRelationshipAdjacencyState,

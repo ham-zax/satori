@@ -1,3 +1,5 @@
+import { openSnapshotIndex, snapshotSymbols } from './snapshot-index';
+import { packSnapshot, type EdgeShards } from './snapshot-writer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -310,9 +312,10 @@ function validateDecodedPayload(
         || !isRecord(registry.registry.manifest)
         || typeof registry.registry.manifest.normalizedRootPath !== 'string'
         || normalizeRootPath(registry.registry.manifest.normalizedRootPath) !== header.normalizedRootPath
-        || !(registry.registry.symbolsByFile instanceof Map)
-        || !(registry.registry.symbolsByInstanceId instanceof Map)
-        || !(registry.registry.symbolsByKey instanceof Map)
+        || (!snapshotSymbols.has(registry.registry as unknown as SymbolRegistry) && (
+            !(registry.registry.symbolsByFile instanceof Map)
+            || !(registry.registry.symbolsByInstanceId instanceof Map)
+            || !(registry.registry.symbolsByKey instanceof Map)))
     ) {
         return null;
     }
@@ -335,8 +338,9 @@ function validateDecodedPayload(
         || !isRecord(adjacency.manifest)
         || adjacency.manifest.symbolRegistryManifestHash !== header.symbolRegistryManifestHash
         || !isRecord(adjacency.adjacency)
-        || !(adjacency.adjacency.recordsBySourceInstanceId instanceof Map)
-        || !(adjacency.adjacency.recordsByTargetInstanceId instanceof Map)
+        || (!snapshotSymbols.has(registry.registry as unknown as SymbolRegistry) && (
+            !(adjacency.adjacency.recordsBySourceInstanceId instanceof Map)
+            || !(adjacency.adjacency.recordsByTargetInstanceId instanceof Map)))
         || typeof adjacency.adjacency.recordCount !== 'number'
         || typeof adjacency.adjacency.validatedRecordCount !== 'number'
     ) {
@@ -441,7 +445,8 @@ export async function readNavigationSnapshot(input: {
 
     let decoded: unknown;
     try {
-        decoded = v8.deserialize(payloadSlice);
+        const payload = v8.deserialize(payloadSlice);
+        decoded = Array.isArray(payload) ? payload : openSnapshotIndex(payload);
     } catch {
         return null;
     }
@@ -466,6 +471,7 @@ export async function writeNavigationSnapshot(input: {
     publicationId: string;
     navigationRoot: string;
     initialWitness: NavigationDirectoryWitness;
+    edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyOk;
@@ -491,7 +497,9 @@ export async function writeNavigationSnapshot(input: {
 
     let payloadBytes: Buffer;
     try {
-        payloadBytes = v8.serialize([input.registry, input.verification, input.adjacency]);
+        payloadBytes = v8.serialize(input.edgeShards
+            ? packSnapshot(input.registry, input.verification, input.adjacency, input.edgeShards)
+            : [input.registry, input.verification, input.adjacency]);
     } catch {
         return false;
     }

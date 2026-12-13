@@ -1,3 +1,6 @@
+import { rankSymbolMetadataBm25 } from './metadata';
+import { lookupStructuralEdges, registryLookupView, snapshotSymbols } from './snapshot-index';
+import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -574,4 +577,94 @@ test('prefetch bounds speculative reads across publications and drains completed
     assert.deepEqual({ snapshotReads, retained: loadedSnapshots.size }, { snapshotReads: 4, retained: 0 });
     assert.equal((await store.getManifest(publications[4]!.baseInput)).status, 'ok');
     await store.drainPendingSnapshotWrites();
+});
+
+test('reopened snapshot selects relationship endpoints without loading the full graph', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-select-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-select');
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    await writer.getManifest(input);
+    await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    await writer.getRelationshipAdjacency(input);
+    await writer.drainPendingSnapshotWrites();
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    await reader.getManifest(input);
+    for (const direction of ['both', 'callers', 'callees'] as const) {
+        for (const types of [undefined, ['TESTS' as const]]) {
+            const query = { ...input, direction, types, sourceInstanceId: 'inst-alpha-a', targetInstanceId: 'inst-alpha-b' };
+            assert.deepEqual(await getRelationshipsForSymbol({ ...query, navigationStore: reader }),
+                await getRelationshipsForSymbol({ ...query, navigationStore: writer }));
+        }
+    }
+    for (const direction of ['both', 'callers', 'callees'] as const) {
+        const query = { ...input, direction, symbolInstanceId: 'inst-alpha-a', depth: 3 };
+        assert.deepEqual(await getGraphNeighbors({ ...query, navigationStore: reader }),
+            await getGraphNeighbors({ ...query, navigationStore: writer }));
+    }
+    assert.equal(reader.hasResidentRelationships(input), false);
+});
+
+test('indexed lookups and metadata ranking match shards without requesting bulk indexes', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-index-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-ranking');
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    const slow = await writer.getManifest(input);
+    assert.equal(slow.status, 'ok');
+    await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    const adjacency = await writer.getRelationshipAdjacency(input);
+    assert.equal(adjacency.status, 'ok');
+    await writer.drainPendingSnapshotWrites();
+    const snapshot = await readNavigationSnapshot(input);
+    assert(snapshot);
+    const registry = registryLookupView(snapshot.registry.registry);
+    assert(snapshotSymbols.has(registry));
+    const native = snapshotSymbols.get(registry)!;
+    const select = t.mock.method(native.directory, 'select');
+    const first = registry.symbolsByFile.get('src/a.ts');
+    assert.deepEqual(first, slow.registry.symbolsByFile.get('src/a.ts'));
+    assert.equal(registry.symbolsByFile.get('src/a.ts'), first);
+    assert.equal(select.mock.callCount(), 1);
+    assert.deepEqual(registry.symbolsByFile.get('src/b.ts'), slow.registry.symbolsByFile.get('src/b.ts'));
+    assert.equal(select.mock.callCount(), 2);
+    const rank = t.mock.method(native.directory, 'rank');
+    for (const symbol of slow.registry.symbols) {
+        assert.deepEqual(registry.symbolsByInstanceId.get(symbol.symbolInstanceId), symbol);
+        assert.deepEqual(registry.symbolsByName?.get(symbol.name), slow.registry.symbolsByName?.get(symbol.name));
+        assert.deepEqual(lookupStructuralEdges(snapshot.adjacency.adjacency, symbol.symbolInstanceId),
+            lookupStructuralEdges(adjacency.adjacency, symbol.symbolInstanceId));
+    }
+    for (const query of ['ts', 'alphaA alphaA', 'missing', 'src alphaB']) {
+        for (const accepts of [() => true, (symbol: SymbolRecord) => symbol.file === 'src/b.ts']) {
+            const options = { registryManifestHash: fx.symbolManifestHash, query, accepts, limit: 1 };
+            assert.deepEqual(rankSymbolMetadataBm25({ ...options, registry }),
+                rankSymbolMetadataBm25({ ...options, registry: slow.registry }));
+        }
+    }
+    assert.equal(rank.mock.callCount(), 8);
+    // An inconsistent registry/hash pair cannot use native postings.
+    const mismatched = { registryManifestHash: 'changed', query: 'ts', accepts: () => true, limit: 2 };
+    assert.deepEqual(rankSymbolMetadataBm25({ ...mismatched, registry }),
+        rankSymbolMetadataBm25({ ...mismatched, registry: slow.registry }));
+    assert.equal(rank.mock.callCount(), 8);
+});
+
+test('retiring shared shards during a cold read rebuilds from a fresh witness', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-retire-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-retire');
+    const folder = path.join(fx.navigationRoot, 'symbols', 'by-file');
+    const shared = path.join(root, 'previous-shard');
+    fs.linkSync(path.join(folder, fs.readdirSync(folder)[0]!), shared);
+    const store = new JsonNavigationStore({ persistentSnapshots: true });
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    await store.getManifest(input);
+    fs.unlinkSync(shared);
+    await store.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    await store.getRelationshipAdjacency(input);
+    await store.drainPendingSnapshotWrites();
+    assert(await readNavigationSnapshot(input));
 });

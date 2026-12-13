@@ -5,21 +5,21 @@
   "target": "aarch64-unknown-linux-gnu",
   "addon": {
     "sourceRepository": "satori/experiments/napi-search-projections",
-    "sourceRevision": "556165fd31e31161d4000a00b2b1ba1843262197",
-    "rustToolchain": "1.97.1",
-    "build": "napi build --platform --release --target aarch64-unknown-linux-gnu",
+    "rustToolchain": "1.100.0",
+    "build": "cargo build --locked --offline --release",
     "napiVersion": 4,
     "license": "AGPL-3.0-only",
     "dynamicRuntime": [
       "glibc",
       "libgcc_s"
-    ]
+    ],
+    "sourceSha256": "a312d92e148a353ae9c44c76b189d0335dadaf47d1339d5ce6b72865211ee623"
   },
   "files": [
     {
       "path": "projection.node",
-      "bytes": 761848,
-      "sha256": "0876a557589f0f1457c02c4b1980e071866a1f30bc6a4512dac6aa6a44f0314f"
+      "bytes": 790064,
+      "sha256": "3cd9ed5159bfdbc5de52e5ffe24ecc8e1ef510a18e1dc77943c8b34376252369"
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",

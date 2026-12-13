@@ -1,5 +1,6 @@
 // node evals/local-query/journey.mjs ENV_MANIFEST
 // Uses the workspace build with the same local model assets as live.mjs.
+import { createRequire } from 'node:module';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -75,15 +76,27 @@ try {
   fs.mkdirSync(root);
   fs.writeFileSync(join(root, 'caller.js'), 'export function normalizeToken(token) { return token.trim(); }\n');
   edit('verifyOldToken');
+  let synced;
   await session(async ({ publish, search }) => {
     const first = await publish('create');
     await search('verifyOldToken');
     edit('verifyReplacementToken');
     const second = await publish('sync');
     assert.notEqual(first, second);
+    synced = second;
     await search('verifyReplacementToken');
     console.log({ first, second });
   });
+  // A successful search alone could hide a permanent fallback to sidecar reads.
+  const require = createRequire(new URL('../../packages/core/dist/index.js', import.meta.url));
+  const { readNavigationSnapshot } = require('./navigation/snapshot.js');
+  const { snapshotSymbols } = require('./navigation/snapshot-index.js');
+  const generation = fs.readdirSync(stateRoot, { recursive: true })
+    .find(name => name.endsWith('/generations/' + synced));
+  assert(generation);
+  const snapshot = await readNavigationSnapshot({ publicationId: synced, normalizedRootPath: root,
+    navigationRoot: join(stateRoot, generation, 'navigation') });
+  assert(snapshot && snapshotSymbols.has(snapshot.registry.registry), 'sync must produce a readable native index');
   await session(({ search }) => search('verifyReplacementToken'));
   assert(fs.readdirSync(env.SATORI_VECTOR_PATH).some(name => name.endsWith('.sqi')));
   console.log('Native MCP create, search, sync, search and cold reopen passed');

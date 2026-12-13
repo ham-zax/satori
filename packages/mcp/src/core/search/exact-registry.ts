@@ -204,19 +204,15 @@ function sortSymbols(symbols: SymbolRecord[]): SymbolRecord[] {
     });
 }
 
-function exactPathScopedSymbols(input: ExactRegistryLookupInput): {
-    symbols: SymbolRecord[];
-    candidateSet: ExactRegistryLookupCandidateSet;
-} {
+function exactPathScopedSymbols(input: ExactRegistryLookupInput):
+    | { candidateSet: "registry_all" }
+    | { candidateSet: "path_exact_file"; symbols: SymbolRecord[] } {
     const exactPaths = input.operators.path
         .map((pattern) => normalizeRelativePath(pattern))
         .filter((pattern): pattern is string => Boolean(pattern && isExactPathFilter(pattern)));
 
     if (exactPaths.length === 0) {
-        return {
-            symbols: input.registry.symbols,
-            candidateSet: "registry_all",
-        };
+        return { candidateSet: "registry_all" };
     }
 
     const scoped: SymbolRecord[] = [];
@@ -387,10 +383,12 @@ export function findExactRegistryMatch(input: ExactRegistryLookupInput): ExactRe
         }
     }
 
-    const filteredSymbols = applyDeterministicFilters(scoped.symbols, input);
+    // A selective reader can satisfy indexed hits without decoding every symbol.
+    const symbols = scoped.candidateSet === "registry_all" ? input.registry.symbols : scoped.symbols;
+    const filteredSymbols = applyDeterministicFilters(symbols, input);
     const debugBase = {
         candidateSet: scoped.candidateSet,
-        inspectedSymbolCount: scoped.symbols.length,
+        inspectedSymbolCount: symbols.length,
         filteredSymbolCount: filteredSymbols.length,
     };
 

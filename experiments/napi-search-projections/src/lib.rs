@@ -1,3 +1,4 @@
+mod navigation;
 use napi::{bindgen_prelude::*, Task};
 use napi_derive::napi;
 use std::{

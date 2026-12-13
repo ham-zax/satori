@@ -1,3 +1,4 @@
+import { registryLookupView } from "@satori-code/core";
 import type {
     JsonNavigationStore,
     PublicationRef,
@@ -88,7 +89,10 @@ export class PreparedReadCacheOwner {
         if (operations && !this.dependencies.navigationStore.hasResidentRegistry(input)) {
             operations.registryLoads += 1;
         }
-        return this.dependencies.navigationStore.getManifest(input);
+        const state = await this.dependencies.navigationStore.getManifest(input);
+        if (state.status !== "ok") return state;
+        const registry = registryLookupView(state.registry);
+        return registry === state.registry ? state : { ...state, registry };
     }
 
     public async loadPreparedNavigationSymbolsByFile(

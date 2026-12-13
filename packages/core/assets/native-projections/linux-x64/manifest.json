@@ -5,21 +5,21 @@
   "target": "x86_64-unknown-linux-gnu",
   "addon": {
     "sourceRepository": "satori/experiments/napi-search-projections",
-    "sourceRevision": "ee5e91cad264b9bc23482932a10c3623527a2d65",
     "rustToolchain": "1.98.0",
-    "build": "napi build --platform --release",
+    "build": "cargo build --locked --offline --release",
     "napiVersion": 4,
     "license": "AGPL-3.0-only",
     "dynamicRuntime": [
       "glibc",
       "libgcc_s"
-    ]
+    ],
+    "sourceSha256": "a312d92e148a353ae9c44c76b189d0335dadaf47d1339d5ce6b72865211ee623"
   },
   "files": [
     {
       "path": "projection.node",
-      "bytes": 719976,
-      "sha256": "0db6a439725e744c748e6a6a3bc383dc9447eac17bfe4580e21f1da2ccf5ab13"
+      "bytes": 789488,
+      "sha256": "36f17f929070396c357714f00d33f9945a84d42aef04e484e98f67da504942d9"
     },
     {
       "path": "THIRD_PARTY_NOTICES.md",

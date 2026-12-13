@@ -657,6 +657,10 @@ function appendToMap(map: Map<string, SymbolRecord[]>, key: string, symbol: Symb
 
 export function buildSymbolRegistry(input: BuildSymbolRegistryInput): SymbolRegistry {
     const symbols = populateParentKeys(input.symbols).sort(compareSymbols);
+    return indexSortedSymbols(input.manifest, symbols);
+}
+
+export function indexSortedSymbols(manifest: SymbolRegistryManifest, symbols: SymbolRecord[]): SymbolRegistry {
     const symbolsByInstanceId = new Map<string, SymbolRecord>();
     const symbolsByKey = new Map<string, SymbolRecord[]>();
     const symbolsByFile = new Map<string, SymbolRecord[]>();
@@ -678,7 +682,7 @@ export function buildSymbolRegistry(input: BuildSymbolRegistryInput): SymbolRegi
     }
 
     return {
-        manifest: input.manifest,
+        manifest,
         symbols,
         symbolsByInstanceId,
         symbolsByKey,

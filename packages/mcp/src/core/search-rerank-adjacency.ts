@@ -1,3 +1,4 @@
+import { lookupStructuralEdges } from "@satori-code/core";
 import type { RelationshipAdjacency, RelationshipRecord } from "@satori-code/core";
 import { prepareSearchRerankStructuralRelationships } from "./search-rerank-structural-context.js";
 
@@ -7,17 +8,14 @@ export function lookupOwnerStructuralRelationships(
     ownerId: string | undefined,
 ): readonly RelationshipRecord[] {
     if (ownerId === undefined) return [];
-    const incoming = adjacency.recordsByTargetInstanceId.get(ownerId) ?? [];
-    const outgoing = adjacency.recordsBySourceInstanceId.get(ownerId) ?? [];
-    // A self edge belongs to both indexes. Each copy would reach both directions.
-    return [...incoming.filter(edge => edge.sourceInstanceId !== ownerId), ...outgoing];
+    return lookupStructuralEdges(adjacency, ownerId);
 }
 
 export function lookupOutgoingStructuralCalls(
     adjacency: RelationshipAdjacency,
     ownerId: string,
 ): readonly RelationshipRecord[] | undefined {
-    const edges = adjacency.recordsBySourceInstanceId.get(ownerId);
-    if (!edges) return undefined;
+    const edges = lookupStructuralEdges(adjacency, ownerId, true);
+    if (!edges.length) return undefined;
     return prepareSearchRerankStructuralRelationships(edges).outgoingCallsBySourceInstanceId.get(ownerId);
 }

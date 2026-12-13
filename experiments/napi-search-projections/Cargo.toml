@@ -8,6 +8,12 @@ license = "AGPL-3.0-only"
 [lib]
 crate-type = ["cdylib"]
 
+# Evaluation target only. Reuse the locked Node-API toolchain without shipping it.
+[[example]]
+name = "navigation_mapped"
+path = "../../evals/local-query/navigation-mapped.rs"
+crate-type = ["cdylib"]
+
 [features]
 default = []
 test-faults = []

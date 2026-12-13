@@ -1,3 +1,5 @@
+import { selectSnapshotEdges, snapshotEdges } from './snapshot-index';
+import type { RelationshipAdjacency } from './relationship-adjacency';
 import type {
     RelationshipManifest,
     RelationshipRecord,
@@ -26,7 +28,7 @@ export type RelationshipQueryResult = RelationshipQueryOk | RelationshipQueryFai
 type RelationshipNavigationReader = Pick<
     JsonNavigationStore,
     'getManifest' | 'getRelationships'
->;
+> & Partial<Pick<JsonNavigationStore, 'getIndexedAdjacency'>>;
 
 export interface GetRelationshipManifestInput {
     normalizedRootPath: string;
@@ -108,12 +110,16 @@ function getNavigationStore(store?: RelationshipNavigationReader): RelationshipN
     return store || jsonNavigationStore;
 }
 
-async function readCompatibleRelationshipState(input: GetRelationshipManifestInput): Promise<RelationshipQueryResult> {
+async function readCompatibleRelationshipState(input: GetRelationshipManifestInput, selector?: GetRelationshipsForSymbolInput): Promise<RelationshipQueryResult> {
     const result = await getNavigationStore(input.navigationStore).getRelationships({
         normalizedRootPath: input.normalizedRootPath,
         publicationId: input.publicationId,
         navigationRoot: input.navigationRoot,
         expectedSymbolRegistryManifestHash: input.expectedSymbolRegistryManifestHash,
+        ...(selector && {
+            direction: selector.direction, sourceInstanceId: selector.sourceInstanceId, targetInstanceId: selector.targetInstanceId,
+            sourceKey: selector.sourceKey, targetKey: selector.targetKey, types: selector.types,
+        }),
     });
     if (result.status !== 'ok') {
         return result;
@@ -202,8 +208,8 @@ interface RelationshipSupportIndex {
 
 interface PreparedRelationshipIndex {
     support: RelationshipSupportIndex;
-    outgoing: ReadonlyMap<string, readonly RelationshipRecord[]>;
-    incoming: ReadonlyMap<string, readonly RelationshipRecord[]>;
+    outgoing: Pick<ReadonlyMap<string, readonly RelationshipRecord[]>, 'get'>;
+    incoming: Pick<ReadonlyMap<string, readonly RelationshipRecord[]>, 'get'>;
 }
 
 const preparedRelationshipIndexByRecords = new WeakMap<RelationshipRecord[], PreparedRelationshipIndex>();
@@ -228,7 +234,7 @@ interface SymbolSupportIndex {
     instanceIdsByFileAndName: Map<string, Map<string, string[]>>;
 }
 
-function buildRelationshipSupportIndex(records: RelationshipRecord[]): RelationshipSupportIndex {
+function buildRelationshipSupportIndex(records: Iterable<RelationshipRecord>): RelationshipSupportIndex {
     const ownerIdsByFile = new Map<string, Set<string>>();
     const importedOwnerIdsByOwner = new Map<string, Set<string>>();
     const reExportedOwnerIdsByOwner = new Map<string, Set<string>>();
@@ -272,6 +278,35 @@ function buildRelationshipSupportIndex(records: RelationshipRecord[]): Relations
     };
 }
 
+// Bounded traversals must not let test callers crowd out runtime callers.
+function productionFirst(list: RelationshipRecord[]) {
+    if (list.length <= 1) return list;
+    const production: RelationshipRecord[] = [];
+    const tests: RelationshipRecord[] = [];
+    for (const record of list) (isTestOrFixturePath(record.file) ? tests : production).push(record);
+    return production.length && tests.length ? [...production, ...tests] : list;
+}
+
+const indexedGraphs = new WeakMap<RelationshipAdjacency, PreparedRelationshipIndex>();
+
+function indexedGraph(graph: RelationshipAdjacency): PreparedRelationshipIndex {
+    const cached = indexedGraphs.get(graph);
+    if (cached) return cached;
+    const index = snapshotEdges.get(graph)!;
+    function* records() {
+        for (let i = 0; i < graph.validatedRecordCount; i++) yield index.row(i);
+    }
+    let support: RelationshipSupportIndex | undefined;
+    const result: PreparedRelationshipIndex = {
+        // Low-confidence upgrades require publication-wide import/export evidence.
+        get support() { return support ??= buildRelationshipSupportIndex(records()); },
+        outgoing: { get: id => selectSnapshotEdges(graph, id) },
+        incoming: { get: id => productionFirst(selectSnapshotEdges(graph, undefined, id)!) },
+    };
+    indexedGraphs.set(graph, result);
+    return result;
+}
+
 function prepareRelationshipIndex(records: RelationshipRecord[]): PreparedRelationshipIndex {
     const cached = preparedRelationshipIndexByRecords.get(records);
     if (cached) return cached;
@@ -285,23 +320,7 @@ function prepareRelationshipIndex(records: RelationshipRecord[]): PreparedRelati
             appendToMap(incoming, record.targetInstanceId, record);
         }
     }
-    // Keep production callers ahead of test/fixture callers so bounded caller
-    // traversals (including `direction: "both"`) do not crowd out runtime callers.
-    for (const [targetId, list] of incoming) {
-        if (list.length <= 1) continue;
-        const production: RelationshipRecord[] = [];
-        const tests: RelationshipRecord[] = [];
-        for (const record of list) {
-            if (isTestOrFixturePath(record.file)) {
-                tests.push(record);
-            } else {
-                production.push(record);
-            }
-        }
-        if (production.length > 0 && tests.length > 0) {
-            incoming.set(targetId, [...production, ...tests]);
-        }
-    }
+    for (const [target, list] of incoming) incoming.set(target, productionFirst(list));
     const prepared = {
         support: buildRelationshipSupportIndex(records),
         outgoing,
@@ -475,7 +494,7 @@ export async function getRelationshipManifest(input: GetRelationshipManifestInpu
 }
 
 export async function getRelationshipsForSymbol(input: GetRelationshipsForSymbolInput): Promise<RelationshipQueryResult> {
-    const relationshipSidecar = await readCompatibleRelationshipState(input);
+    const relationshipSidecar = await readCompatibleRelationshipState(input, input);
     if (relationshipSidecar.status !== 'ok') {
         return relationshipSidecar;
     }
@@ -522,7 +541,8 @@ export async function getRelationshipsForFile(input: GetRelationshipsForFileInpu
 }
 
 export async function getGraphNeighbors(input: GetGraphNeighborsInput): Promise<GetGraphNeighborsResult> {
-    const relationshipSidecar = await readCompatibleRelationshipState(input);
+    const indexed = await input.navigationStore?.getIndexedAdjacency?.(input);
+    const relationshipSidecar = indexed ?? await readCompatibleRelationshipState(input);
     if (relationshipSidecar.status !== 'ok') {
         return relationshipSidecar;
     }
@@ -560,7 +580,7 @@ export async function getGraphNeighbors(input: GetGraphNeighborsInput): Promise<
 
 async function traverseGraphNeighbors(
     input: GetGraphNeighborsInput,
-    relationshipSidecar: RelationshipQueryOk,
+    relationshipSidecar: RelationshipQueryOk | (Omit<RelationshipQueryOk, 'records'> & { adjacency: RelationshipAdjacency }),
     prioritizeConnectedCallers = false,
 ): Promise<GetGraphNeighborsOk> {
 
@@ -573,8 +593,8 @@ async function traverseGraphNeighbors(
     const allowedConfidences = new Set(input.allowedConfidences && input.allowedConfidences.length > 0
         ? input.allowedConfidences
         : ['high']);
-    const preparedIndex = prepareRelationshipIndex(relationshipSidecar.records);
-    const supportIndex = preparedIndex.support;
+    const preparedIndex = 'adjacency' in relationshipSidecar
+        ? indexedGraph(relationshipSidecar.adjacency) : prepareRelationshipIndex(relationshipSidecar.records);
 
     // Lazy: only load matching registry when Path 2 (import-unique method) may be needed.
     let symbolSupport: SymbolSupportIndex | undefined;
@@ -645,11 +665,11 @@ async function traverseGraphNeighbors(
                     // low-confidence boundary. Current writers omit it on non-proof
                     // CALLS, and those use the import/export support paths.
                     if (!record.resolutionAuthority) {
-                        supported = isExportsBackedLowConfidenceCall(record, supportIndex);
+                        supported = isExportsBackedLowConfidenceCall(record, preparedIndex.support);
                         if (!supported && record.type === 'CALLS' && record.confidence === 'low') {
                             const loaded = await ensureSymbolSupport();
                             if (loaded) {
-                                supported = isImportUniqueMethodLowConfidenceCall(record, supportIndex, loaded);
+                                supported = isImportUniqueMethodLowConfidenceCall(record, preparedIndex.support, loaded);
                             }
                         }
                     }

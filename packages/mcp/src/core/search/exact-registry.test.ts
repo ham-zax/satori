@@ -106,6 +106,29 @@ test("findExactRegistryMatch returns exact symbolInstanceId matches from the cur
     }
 });
 
+test("indexed exact names avoid materializing the full symbol list until fallback", () => {
+    const eager = registry([
+        symbol({ id: "a", name: "buildPlan", qualifiedName: "A.buildPlan" }),
+        symbol({ id: "b", name: "buildPlan", qualifiedName: "B.buildPlan", file: "src/b.ts" }),
+        symbol({ id: "c", name: "readPlan" }),
+    ]);
+    let scans = 0;
+    const selective = { ...eager, get symbols() { scans++; return eager.symbols; } };
+    for (const [semanticQuery, status, expectedScans] of [
+        ["readPlan", "hit", 0],
+        ["buildPlan", "ambiguous", 0],
+        ["B.buildPlan", "hit", 0],
+        ["read_plan", "hit", 1],
+        ["missingPlan", "miss", 2],
+    ] as const) {
+        const input = lookupInput({ registry: eager, semanticQuery });
+        const result = findExactRegistryMatch({ ...input, registry: selective });
+        assert.equal(result.status, status);
+        assert.deepEqual(result, findExactRegistryMatch(input));
+        assert.equal(scans, expectedScans, semanticQuery);
+    }
+});
+
 test("must:buildSnapshot opens a nested callable definition instead of its file owner", async () => {
     const file = "src/bridge.ts";
     const source = [

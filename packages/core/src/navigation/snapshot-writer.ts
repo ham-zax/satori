@@ -1,0 +1,98 @@
+import v8 from 'node:v8';
+import type { RelationshipRecord } from '../symbols';
+import { compareRelationshipRecords } from '../symbols/sidecar-reads';
+import { compareNavigationRelationshipRecords } from './relationship-adjacency';
+import { buildSymbolMetadataCorpus } from './metadata';
+import type { PackedRows, SymbolColumn } from './snapshot-index';
+import type { SnapshotAdjacencyOk, SnapshotRegistryOk, SnapshotVerificationOk } from './snapshot';
+
+type EncodedEdge = { source?: string; target?: string; bytes: Buffer };
+export type EdgeShards = Map<string, EncodedEdge[]>;
+
+/** Preserve both stable sort passes of the full reader without retaining its graph. */
+export function encodeShard(records: readonly RelationshipRecord[]): EncodedEdge[] {
+    return [...records].sort(compareRelationshipRecords).sort(compareNavigationRelationshipRecords)
+        .map(r => ({ source: r.sourceInstanceId, target: r.targetInstanceId, bytes: v8.serialize(r) }));
+}
+
+function pack(rows: Buffer[]): PackedRows {
+    const offsets = new Uint32Array(rows.length + 1);
+    for (let i = 0; i < rows.length; i++) offsets[i + 1] = offsets[i] + rows[i].length;
+    return { offsets, bytes: Buffer.concat(rows) };
+}
+
+function directory(entries: Map<string, Buffer>): Buffer {
+    const sorted = Array.from(entries, ([key, data]) => ({ key: Buffer.from(key), data }))
+        .sort((a, b) => a.key.compare(b.key));
+    const size = sorted.reduce((n, e) => n + 4 + e.key.length + e.data.length, 8 + 4 * sorted.length);
+    const result = Buffer.allocUnsafe(size);
+    result.writeUInt32LE(sorted.length);
+    let offset = 8 + 4 * sorted.length;
+    for (const [i, { key, data }] of sorted.entries()) {
+        result.writeUInt32LE(offset, 4 + 4 * i);
+        offset = result.writeUInt32LE(key.length, offset);
+        offset += key.copy(result, offset);
+        offset += data.copy(result, offset);
+    }
+    result.writeUInt32LE(offset, 4 + 4 * sorted.length);
+    return result;
+}
+
+export function packSnapshot(registry: SnapshotRegistryOk, verification: SnapshotVerificationOk,
+    adjacency: SnapshotAdjacencyOk, shards: EdgeShards) {
+    const reg = registry.registry;
+    const ordinals = new Map(reg.symbols.map((s, i) => [s, i]));
+    const entries = new Map<string, Buffer>();
+    const add = (key: string, ids: number[]) => {
+        const values = Buffer.allocUnsafe(ids.length * 4);
+        ids.forEach((id, i) => values.writeUInt32LE(id, i * 4));
+        entries.set(key, values);
+    };
+    for (const [s, id] of ordinals) add('id:' + s.symbolInstanceId, [id]);
+    const fields: SymbolColumn[] = ['symbolsByKey', 'symbolsByFile', 'symbolsByName', 'symbolsByQualifiedName', 'symbolsByLabel'];
+    for (const field of fields) {
+        for (const [key, rows] of reg[field]!) add(field + ':' + key, rows.map(s => ordinals.get(s)!));
+    }
+    const edges: Buffer[] = [];
+    const endpoints = new Map<string, number[]>();
+    for (const file of [...shards.keys()].sort()) {
+        for (const { source, target, bytes } of shards.get(file)!) {
+            const id = edges.push(bytes) - 1;
+            for (const key of [source && 'out:' + source, target && 'in:' + target]) {
+                if (!key) continue;
+                const list = endpoints.get(key);
+                if (list) list.push(id);
+                else endpoints.set(key, [id]);
+            }
+        }
+    }
+    if (edges.length !== adjacency.adjacency.validatedRecordCount) throw Error('Incomplete navigation snapshot');
+    for (const [key, ids] of endpoints) add(key, ids);
+
+    // Preserve JavaScript Unicode segmentation, Math.log and UTF-16 tie ordering.
+    const corpus = buildSymbolMetadataCorpus(reg, registry.manifestHash);
+    const ties = new Map(corpus.docs.map(s => s.symbolInstanceId).sort().map((id, i) => [id, i]));
+    for (const [term, postings] of corpus.postings) {
+        const bytes = Buffer.allocUnsafe(16 + 16 * postings.length);
+        bytes.writeDoubleLE(corpus.idf.get(term)!);
+        bytes.writeDoubleLE(corpus.averageLength, 8);
+        for (const [i, { doc, tf }] of postings.entries()) {
+            const s = corpus.docs[doc];
+            const p = 16 + 16 * i;
+            bytes.writeUInt32LE(ordinals.get(s)!, p);
+            bytes.writeUInt32LE(ties.get(s.symbolInstanceId)!, p + 4);
+            bytes.writeUInt32LE(tf, p + 8);
+            bytes.writeUInt32LE(corpus.docLengths[doc], p + 12);
+        }
+        entries.set('term:' + term, bytes);
+    }
+    const { recordCount, validatedRecordCount } = adjacency.adjacency;
+    return {
+        registry: { ...registry, registry: { manifest: reg.manifest, warnings: reg.warnings } },
+        verification,
+        adjacency: { ...adjacency, adjacency: { recordCount, validatedRecordCount } },
+        symbols: pack(reg.symbols.map(s => v8.serialize(s))),
+        edges: pack(edges),
+        directory: directory(entries),
+    };
+}

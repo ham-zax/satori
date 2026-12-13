@@ -7,6 +7,8 @@ import {
     resolveOwnerSymbolForChunk,
     verifyRelationshipSidecarChecksums,
 } from '../symbols';
+import { lookupRegistryBucket, lookupRegistrySymbol, NavigationDirectory, selectSnapshotEdges, snapshotEdges } from './snapshot-index';
+import { encodeShard, type EdgeShards } from './snapshot-writer';
 import { PublicationStateCache } from './publication-state-cache';
 import {
     buildRelationshipAdjacency,
@@ -418,6 +420,7 @@ async function readRelationshipState(
 
 async function readRelationshipAdjacencyState(
     input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+    shards?: EdgeShards,
 ): Promise<NavigationRelationshipAdjacencyState> {
     const projectedByFile = new Map<string, readonly RelationshipAdjacencyRecord[]>();
     let validatedRecordCount = 0;
@@ -425,6 +428,7 @@ async function readRelationshipAdjacencyState(
         ...input,
         projectShard: (filePath, records) => {
             validatedRecordCount += records.length;
+            if (shards) shards.set(filePath, encodeShard(records));
             projectedByFile.set(filePath, projectRelationshipAdjacencyShard(records));
         },
     });
@@ -555,6 +559,7 @@ type ColdSnapshotBuildState = {
     registry?: NavigationStoreRegistryOk;
     verification?: Extract<NavigationRelationshipVerificationState, { status: 'ok' }>;
     adjacency?: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>;
+    edgeShards?: EdgeShards;
     persisted: boolean;
     timer?: ReturnType<typeof setTimeout>;
 };
@@ -702,9 +707,11 @@ export class JsonNavigationStore {
                     const fromSnapshot = await this.consumeLoadedSnapshotAdjacency(relationshipInput);
                     if (fromSnapshot) return fromSnapshot;
                     const cold = await this.ensureColdSnapshotBuild(relationshipInput);
-                    const state = await readRelationshipAdjacencyState(relationshipInput);
+                    const shards: EdgeShards | undefined = NavigationDirectory ? new Map() : undefined;
+                    const state = await readRelationshipAdjacencyState(relationshipInput, shards);
                     if (state.status === 'ok') {
                         cold.adjacency = state;
+                        cold.edgeShards = shards;
                         this.maybeScheduleSnapshotWrite(registryIdentity(relationshipInput), cold);
                     }
                     return state;
@@ -747,7 +754,7 @@ export class JsonNavigationStore {
         }
         return {
             ...registryState,
-            symbols: registryState.registry.symbolsByFile.get(normalizeRelativeFilePath(input.file)) || [],
+            symbols: lookupRegistryBucket(registryState.registry, 'symbolsByFile', normalizeRelativeFilePath(input.file)) || [],
         };
     }
 
@@ -758,7 +765,7 @@ export class JsonNavigationStore {
         }
         return {
             ...registryState,
-            symbol: registryState.registry.symbolsByInstanceId.get(input.symbolInstanceId) || null,
+            symbol: lookupRegistrySymbol(registryState.registry, input.symbolInstanceId) || null,
         };
     }
 
@@ -769,7 +776,7 @@ export class JsonNavigationStore {
         }
         return {
             ...registryState,
-            symbols: registryState.registry.symbolsByKey.get(input.symbolKey) || [],
+            symbols: lookupRegistryBucket(registryState.registry, 'symbolsByKey', input.symbolKey) || [],
         };
     }
 
@@ -965,7 +972,35 @@ export class JsonNavigationStore {
         );
     }
 
+    /** Never parse the compact sidecar just to discover that there is no indexed reader. */
+    public async getIndexedAdjacency(input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string }) {
+        if (!this.persistentSnapshots || !NavigationDirectory || this.hasResidentRelationships(input)) return undefined;
+        if (!this.hasResidentRelationshipAdjacency(input)) {
+            const pending = await this.loadSnapshotForPublication(input);
+            if (!pending?.adjacency || pending.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash) return undefined;
+        }
+        const state = await this.getRelationshipAdjacency(input);
+        return state.status === 'ok' && snapshotEdges.has(state.adjacency) ? state : undefined;
+    }
+
     public async getRelationships(input: NavigationRelationshipsQueryInput): Promise<NavigationRelationshipsState> {
+        // Key-only selectors can match edges without resolved endpoints.
+        // Narrow only when every active selector has an indexed instance ID.
+        const source = input.direction === 'callers' ? undefined : input.sourceInstanceId;
+        const target = input.direction === 'callees' ? undefined : input.targetInstanceId;
+        if (this.persistentSnapshots && (source || target) && input.expectedSymbolRegistryManifestHash
+            && !(input.direction !== 'callers' && input.sourceKey && !source)
+            && !(input.direction !== 'callees' && input.targetKey && !target)) {
+            const adjacency = await this.getIndexedAdjacency({ ...input, expectedSymbolRegistryManifestHash: input.expectedSymbolRegistryManifestHash });
+            if (adjacency) {
+                const selected = selectSnapshotEdges(adjacency.adjacency, source, target);
+                if (selected) {
+                    const { rootPath, manifestHash, manifest, warnings } = adjacency;
+                    return { status: 'ok', rootPath, manifestHash, manifest, warnings,
+                        records: selectRelationshipRecords(selected, input) };
+                }
+            }
+        }
         const state = await this.readRelationships(input);
         if (state.status !== 'ok') return state;
         const publicState = publicRelationshipState(state);
@@ -1328,15 +1363,17 @@ export class JsonNavigationStore {
         task = state.initialWitnessPromise
             .then(async (initialWitness) => {
                 if (!initialWitness) return;
-                await writeNavigationSnapshot({
+                const saved = await writeNavigationSnapshot({
                     normalizedRootPath: state.normalizedRootPath,
                     publicationId: state.publicationId,
                     navigationRoot: state.navigationRoot,
                     initialWitness,
+                    edgeShards: state.edgeShards,
                     registry,
                     verification,
                     adjacency,
                 });
+                if (!saved) await rebuildAfterLinkChange(state, initialWitness, registry.manifestHash, verification.manifestHash);
             })
             .catch(() => undefined)
             .finally(() => {
@@ -1433,4 +1470,32 @@ function relationshipVerificationIdentity(
     },
 ): string {
     return `${input.publicationId}\0${input.navigationRoot}\0${input.expectedSymbolRegistryManifestHash}\0${input.expectedRelationshipManifestHash}`;
+}
+
+// Retiring the preceding publication unlinks shared shards. The resulting
+// ctime change invalidates the original read just like a same-size edit.
+// Re-read and reverify once under a new witness, never bless old data.
+async function rebuildAfterLinkChange(
+    input: NavigationStoreInput, before: NavigationDirectoryWitness,
+    expectedSymbolRegistryManifestHash: string, expectedRelationshipManifestHash: string,
+): Promise<void> {
+    const current = await captureNavigationDirectoryWitness(input.navigationRoot);
+    if (!current || current.files.length !== before.files.length) return;
+    let changed = false;
+    for (const [i, file] of current.files.entries()) {
+        const old = before.witnesses[i];
+        const next = current.witnesses[i];
+        if (file !== before.files[i] || old.slice(0, 4).some((value, j) => value !== next[j])) return;
+        if (old[4] !== next[4]) changed = true;
+    }
+    if (!changed) return;
+    const registry = await readRegistryState(input);
+    if (registry.status !== 'ok' || registry.manifestHash !== expectedSymbolRegistryManifestHash) return;
+    const request = { ...input, expectedSymbolRegistryManifestHash };
+    const verification = await verifyRelationshipSidecarChecksums({ ...request, expectedRelationshipManifestHash });
+    if (verification.status !== 'ok') return;
+    const edgeShards: EdgeShards | undefined = NavigationDirectory ? new Map() : undefined;
+    const adjacency = await readRelationshipAdjacencyState(request, edgeShards);
+    if (adjacency.status !== 'ok') return;
+    await writeNavigationSnapshot({ ...input, registry, verification, adjacency, initialWitness: current, edgeShards });
 }

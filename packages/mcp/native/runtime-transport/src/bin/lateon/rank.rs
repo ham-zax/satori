@@ -1,38 +1,8 @@
-use super::ort::Session;
-use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, hash::Hash, path::Path, sync::Arc};
-use tokenizers::Tokenizer;
-
-#[derive(Deserialize)]
-pub struct Profile {
-    inference: Inference,
-    execution: Execution,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Execution {
-    aggregate_request_token_limit: usize,
-}
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Inference {
-    model_path: String,
-    input_ids_name: String,
-    attention_mask_name: String,
-    output_name: String,
-    embedding_dimensions: usize,
-    query_prefix: String,
-    document_prefix: String,
-    lowercase: bool,
-    query_token_limit: usize,
-    document_token_limit: usize,
-    document_skip_token_ids: Vec<u32>,
-    candidate_depth: usize,
-}
-#[derive(Deserialize)]
-struct TokenizerConfig {
-    model_max_length: usize,
-}
+#[path = "model.rs"]
+mod model;
+use model::{Encoding, LateOn, Profile, Tokens};
+use serde::Serialize;
+use std::{collections::HashMap, hash::Hash, sync::Arc};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,15 +13,6 @@ pub struct Row {
 
 type Text = Arc<str>;
 type Result<T> = std::result::Result<T, String>;
-struct Tokens {
-    ids: Vec<i64>,
-    mask: Vec<i64>,
-}
-struct Encoding<T> {
-    rows: Vec<T>,
-    count: usize,
-}
-
 // Keys compare the actual text. Charge key bytes too, so a long input cannot
 // retain unbounded strings in the score cache after vector eviction.
 struct Cache<K, V> {
@@ -101,156 +62,23 @@ impl<K: Eq + Hash + Clone, V> Cache<K, V> {
 }
 
 pub struct Engine {
-    model: Session,
-    tokenizer: Tokenizer,
-    profile: Profile,
+    model: LateOn,
     callers: usize,
     queries: Cache<Text, Arc<Encoding<f64>>>,
     documents: Cache<Text, Encoding<f32>>,
     scores: Cache<(Text, Text), (f64, usize)>,
 }
 
-fn normalize(rows: &[f32], width: usize) -> Result<Vec<f64>> {
-    let mut output = Vec::with_capacity(rows.len());
-    for row in rows.chunks_exact(width) {
-        let mut norm = 0.;
-        for &x in row {
-            let v = f64::from(x);
-            norm += v * v;
-        }
-        let norm = norm.sqrt();
-        if norm == 0. || !norm.is_finite() {
-            return Err("non-normalizable LateOn vector".into());
-        }
-        output.extend(row.iter().map(|&v| f64::from(v) / norm));
-    }
-    Ok(output)
-}
-
-fn score(query: &[f64], doc: &[f32], width: usize) -> Result<f64> {
-    if query.is_empty() || doc.is_empty() {
-        return Ok(0.);
-    }
-    let vectors = normalize(doc, width)?;
-    let mut sum = 0.;
-    for q in query.chunks_exact(width) {
-        let mut best = f64::NEG_INFINITY;
-        for d in vectors.chunks_exact(width) {
-            // Preserve the left-to-right Float64 operations used by MaxSim.
-            let mut dot = 0.;
-            for (a, b) in q.iter().zip(d) {
-                dot += a * b;
-            }
-            best = best.max(dot);
-        }
-        sum += best;
-    }
-    Ok(sum)
-}
-
 impl Engine {
-    pub fn open(
-        directory: &str,
-        library: &str,
-        mut profile: Profile,
-        callers: usize,
-    ) -> Result<Self> {
-        let dir = Path::new(directory);
-        let p = &mut profile.inference;
-        let config: TokenizerConfig = serde_json::from_reader(
-            std::fs::File::open(dir.join("tokenizer_config.json")).map_err(|e| e.to_string())?,
-        )
-        .map_err(|e| e.to_string())?;
-        p.query_token_limit = p.query_token_limit.min(config.model_max_length);
-        p.document_token_limit = p.document_token_limit.min(config.model_max_length);
-        if p.embedding_dimensions != 48
-            || p.candidate_depth > 24
-            || p.query_token_limit > 256
-            || p.document_token_limit > 2048
-            || config.model_max_length == 0
-        {
-            return Err("unsupported LateOn profile".into());
-        }
-        tokenizers::parallelism::set_parallelism(false);
-        let mut tokenizer =
-            Tokenizer::from_file(dir.join("tokenizer.json")).map_err(|e| e.to_string())?;
-        // JS slices after special tokens are inserted. Built-in truncation
-        // reserves the final separator and changes the last retained token.
-        tokenizer.with_truncation(None).map_err(|e| e.to_string())?;
-        tokenizer.with_padding(None);
-        let model = Session::new(
-            library,
-            dir.join(&p.model_path)
-                .to_str()
-                .ok_or("invalid model path")?,
-            &p.input_ids_name,
-            &p.attention_mask_name,
-            &p.output_name,
-            p.embedding_dimensions,
-        )?;
+    pub fn open(directory: &str, library: &str, profile: Profile, callers: usize) -> Result<Self> {
         Ok(Self {
-            model,
-            tokenizer,
-            profile,
+            model: LateOn::open(directory, library, profile)?,
             callers,
             queries: Cache::new(64, 16 << 20),
             documents: Cache::new(usize::MAX, 64 << 20),
             scores: Cache::new(4096, 16 << 20),
         })
     }
-    fn tokens(&self, text: &str, query: bool) -> Result<Tokens> {
-        let p = &self.profile.inference;
-        let (prefix, limit) = if query {
-            (&p.query_prefix, p.query_token_limit)
-        } else {
-            (&p.document_prefix, p.document_token_limit)
-        };
-        let mut input = prefix.clone();
-        if p.lowercase {
-            input.push_str(&text.to_lowercase())
-        } else {
-            input.push_str(text)
-        }
-        let encoded = self
-            .tokenizer
-            .encode_fast(input, true)
-            .map_err(|e| e.to_string())?;
-        let n = encoded.len().min(limit);
-        if n == 0 {
-            return Err("empty LateOn encoding".into());
-        }
-        Ok(Tokens {
-            ids: encoded.get_ids()[..n]
-                .iter()
-                .map(|&x| i64::from(x))
-                .collect(),
-            mask: encoded.get_attention_mask()[..n]
-                .iter()
-                .map(|&x| i64::from(x))
-                .collect(),
-        })
-    }
-
-    fn encode(&self, tokens: &Tokens, query: bool) -> Result<Encoding<f32>> {
-        let p = &self.profile.inference;
-        let mut rows = self.model.run(&tokens.ids, &tokens.mask)?;
-        let width = p.embedding_dimensions;
-        let mut kept = 0;
-        for (i, &id) in tokens.ids.iter().enumerate() {
-            if tokens.mask[i] != 0 && (query || !p.document_skip_token_ids.contains(&(id as u32))) {
-                if i != kept {
-                    rows.copy_within(i * width..(i + 1) * width, kept * width);
-                }
-                kept += 1;
-            }
-        }
-        rows.truncate(kept * width);
-        Ok(Encoding {
-            rows,
-            count: tokens.ids.len(),
-        })
-    }
-
     pub fn rank(
         &mut self,
         query: String,
@@ -258,23 +86,17 @@ impl Engine {
         identities: Vec<String>,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Vec<Row>> {
-        let p = &self.profile.inference;
-        if documents.len() != identities.len() || documents.len() > p.candidate_depth {
+        if documents.len() != identities.len() || documents.len() > self.model.candidate_depth() {
             return Err("invalid candidate set".into());
         }
         if cancelled() {
             return Err("cancelled".into());
         }
         let key: Text = query.into();
-        let width = p.embedding_dimensions;
         let q = if let Some(cached) = self.queries.get(&key) {
             cached.clone()
         } else {
-            let raw = self.encode(&self.tokens(&key, true)?, true)?;
-            Arc::new(Encoding {
-                rows: normalize(&raw.rows, width)?,
-                count: raw.count,
-            })
+            Arc::new(self.model.query(&key)?)
         };
         let mut total = q.count;
         let mut results = vec![0.; documents.len()];
@@ -290,7 +112,7 @@ impl Engine {
                 results[index] = value;
                 total += count;
             } else if let Some(cached) = self.documents.get(&doc) {
-                let value = score(&q.rows, &cached.rows, width)?;
+                let value = self.model.score(&q, cached)?;
                 results[index] = value;
                 total += cached.count;
                 writes.push((doc, value, cached.count, None));
@@ -298,7 +120,7 @@ impl Engine {
                 job.indices.push(index);
                 total += job.tokens.ids.len();
             } else {
-                let tokens = self.tokens(&doc, false)?;
+                let tokens = self.model.document_tokens(&doc)?;
                 total += tokens.ids.len();
                 groups.push(Job {
                     text: doc,
@@ -307,7 +129,7 @@ impl Engine {
                 });
             }
         }
-        if total > self.profile.execution.aggregate_request_token_limit {
+        if total > self.model.token_limit() {
             return Err("LateOn aggregate token limit exceeded".into());
         }
         groups.sort_by_key(|job| std::cmp::Reverse(job.tokens.ids.len()));
@@ -315,13 +137,13 @@ impl Engine {
             if cancelled() {
                 return Err("cancelled".into());
             }
-            let mut wave = next_wave(&mut groups, self.callers);
+            let mut wave = next_wave(&mut groups, self.callers, TOKEN_BUDGET);
             let compute = |job: Job| -> Result<_> {
                 if cancelled() {
                     return Err("cancelled".into());
                 }
-                let doc = self.encode(&job.tokens, false)?;
-                let value = score(&q.rows, &doc.rows, width)?;
+                let doc = self.model.document(&job.tokens)?;
+                let value = self.model.score(&q, &doc)?;
                 Ok((job, doc, value))
             };
             let completed = std::thread::scope(|scope| -> Result<Vec<_>> {
@@ -387,25 +209,24 @@ struct Job {
     indices: Vec<usize>,
 }
 
-// Attention workspace grows roughly quadratically. Four 512-token requests
-// share a budget with one 1024-token request. Longer inputs always run alone.
-const TOKEN_BUDGET: usize = 4 * 512 * 512;
+// Attention workspace grows roughly quadratically. Two 1024-token documents
+// fit together. A document over budget always makes progress on its own.
+const TOKEN_BUDGET: usize = 2 * 1024 * 1024;
 fn cost(tokens: usize) -> usize {
-    (tokens * tokens).min(TOKEN_BUDGET)
+    tokens * tokens
 }
 
-fn next_wave(groups: &mut Vec<Job>, callers: usize) -> Vec<Job> {
-    let mut budget = TOKEN_BUDGET;
+fn next_wave(groups: &mut Vec<Job>, callers: usize, mut budget: usize) -> Vec<Job> {
     let mut wave = Vec::new();
     while wave.len() < callers {
         let Some(i) = groups
             .iter()
-            .position(|j| cost(j.tokens.ids.len()) <= budget)
+            .position(|j| wave.is_empty() || cost(j.tokens.ids.len()) <= budget)
         else {
             break;
         };
         let job = groups.remove(i);
-        budget -= cost(job.tokens.ids.len());
+        budget = budget.saturating_sub(cost(job.tokens.ids.len()));
         wave.push(job);
     }
     wave
@@ -416,6 +237,7 @@ mod tests {
     use super::*;
     #[test]
     fn waves_respect_attention_budget_affinity_and_progress() {
+        const TOKEN_BUDGET: usize = 4 * 512 * 512;
         let mut jobs: Vec<_> = [2047, 1024, 768, 512, 512, 512, 512, 512, 256]
             .into_iter()
             .map(|n| Job {
@@ -428,7 +250,7 @@ mod tests {
             })
             .collect();
         let mut take = |callers| {
-            next_wave(&mut jobs, callers)
+            next_wave(&mut jobs, callers, TOKEN_BUDGET)
                 .into_iter()
                 .map(|j| j.tokens.ids.len())
                 .collect::<Vec<_>>()
@@ -441,6 +263,24 @@ mod tests {
         assert_eq!(cost(512) * 4, TOKEN_BUDGET);
     }
     #[test]
+    fn production_budget_pairs_long_documents_and_serializes_oversized_inputs() {
+        let mut jobs = [2047, 1024, 1024, 1024, 1024, 512, 512, 512, 512]
+            .into_iter()
+            .map(|n| Job {
+                text: "".into(),
+                tokens: Tokens {
+                    ids: vec![0; n],
+                    mask: vec![],
+                },
+                indices: vec![],
+            })
+            .collect();
+        for expected in [1, 2, 2, 4] {
+            assert_eq!(next_wave(&mut jobs, 4, TOKEN_BUDGET).len(), expected);
+        }
+        assert!(jobs.is_empty());
+    }
+    #[test]
     fn cache_evicts_least_recent_key_by_bytes_and_count() {
         let mut cache = Cache::new(2, 10);
         cache.put("a", 1, 4);
@@ -451,11 +291,5 @@ mod tests {
         cache.put("a", 4, 6);
         assert_eq!(cache.get(&"c"), None);
         assert_eq!(cache.get(&"a"), Some(&4));
-    }
-    #[test]
-    fn scores_keep_negative_maxima_and_skip_empty_documents() {
-        assert_eq!(score(&[1., 0.], &[-2., 0.], 2).unwrap(), -1.);
-        assert_eq!(score(&[1., 0.], &[], 2).unwrap(), 0.);
-        assert!(normalize(&[0., 0.], 2).is_err());
     }
 }

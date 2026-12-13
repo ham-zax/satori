@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { normalizeExecutionPlan } from './contracts.mjs';
 
 const hash = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
 const inside = (candidate, root) => candidate === root || candidate.startsWith(root + path.sep);
@@ -99,23 +100,20 @@ export function readExecutionPlanReceipt(receiptPath) {
   if (!text || !text.endsWith('\n')) throw new Error('Plan receipt is missing or incomplete');
   const rows = text.trimEnd().split('\n').map((line) => JSON.parse(line));
   const keys = new Set();
+  const plansByKey = new Map();
   for (const row of rows) {
-    if (!record(row) || !['enginePid', 'workerPid', 'sequence', 'encoderSessions', 'intraOpThreads']
+    const plan = normalizeExecutionPlan(row);
+    if (!record(row) || !plan || !['enginePid', 'workerPid', 'sequence']
       .every((name) => Number.isSafeInteger(row[name]) && row[name] > 0)
-      || !Number.isSafeInteger(row.recordedAtMs) || !/^[a-f0-9]{64}$/.test(row.profileDigest ?? '')
-      || typeof row.profileId !== 'string' || !row.profileId
-      || typeof row.modelRevision !== 'string' || !row.modelRevision) {
+      || !Number.isSafeInteger(row.recordedAtMs)) {
       throw new Error('Invalid actual execution-plan receipt');
     }
     const key = row.enginePid + ':' + row.workerPid + ':' + row.sequence;
     if (keys.has(key)) throw new Error('Duplicate execution-plan observation');
     keys.add(key);
+    plansByKey.set(JSON.stringify(plan), plan);
   }
-  const plans = [...new Map(rows.map((row) => {
-    const plan = { encoderSessions: row.encoderSessions, intraOpThreads: row.intraOpThreads,
-      profileId: row.profileId, profileDigest: row.profileDigest, modelRevision: row.modelRevision };
-    return [JSON.stringify(plan), plan];
-  })).values()].sort((left, right) => JSON.stringify(left).localeCompare(JSON.stringify(right)));
+  const plans = [...plansByKey.keys()].sort((left, right) => left.localeCompare(right)).map(key => plansByKey.get(key));
   return { sha256: hash(text), bytes: stat.size, rows, plans };
 }
 

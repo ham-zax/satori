@@ -44,30 +44,48 @@ export const NATIVE_ENGINE_SINGLE_SESSION_TREATMENT = freeze({
   invariantFields: ['profileId', 'profileDigest', 'modelRevision'],
 });
 
+export const NATIVE_WORKER_SINGLE_SESSION_TREATMENT = freeze({
+  kind: 'native-worker-single-session-v1',
+  baseline: 'adaptive',
+  candidate: {
+    encoderSessions: 1,
+    intraOpThreads: 1,
+    concurrentCallers: { maximum: 4, basis: 'observed-engine-affinity-cpus' },
+    cpuMemArena: true,
+    affinityCpuCount: 'observed-engine-affinity-cpus',
+  },
+  invariantFields: ['profileId', 'profileDigest', 'modelRevision'],
+});
+
 export function validateInferencePlanTreatment(value) {
   if (value === undefined || value === null) return null;
-  if (JSON.stringify(value) !== JSON.stringify(NATIVE_ENGINE_SINGLE_SESSION_TREATMENT)) {
-    throw new Error('Inference-plan treatment declaration is invalid');
+  const serialized = JSON.stringify(value);
+  for (const declaration of [NATIVE_ENGINE_SINGLE_SESSION_TREATMENT, NATIVE_WORKER_SINGLE_SESSION_TREATMENT]) {
+    if (serialized === JSON.stringify(declaration)) return declaration;
   }
-  return value;
+  throw new Error('Inference-plan treatment declaration is invalid');
 }
 
 const finite = (value) => Number.isFinite(value) && value >= 0;
 const positiveInteger = (value) => Number.isSafeInteger(value) && value > 0;
-function planKey(plan) {
+export function normalizeExecutionPlan(plan) {
   if (!plan || !positiveInteger(plan.encoderSessions) || !positiveInteger(plan.intraOpThreads)
       || typeof plan.profileId !== 'string' || !plan.profileId
       || !/^[a-f0-9]{64}$/.test(plan.profileDigest ?? '')
       || typeof plan.modelRevision !== 'string' || !plan.modelRevision) return null;
-  return JSON.stringify({
+  const identity = {
     encoderSessions: plan.encoderSessions, intraOpThreads: plan.intraOpThreads,
     profileId: plan.profileId, profileDigest: plan.profileDigest, modelRevision: plan.modelRevision,
-  });
+  };
+  const { concurrentCallers, cpuMemArena, affinityCpuCount } = plan;
+  if (!['concurrentCallers', 'cpuMemArena', 'affinityCpuCount'].some(field => Object.hasOwn(plan, field))) return identity;
+  if (!positiveInteger(concurrentCallers) || typeof cpuMemArena !== 'boolean' || !positiveInteger(affinityCpuCount)) return null;
+  return { ...identity, concurrentCallers, cpuMemArena, affinityCpuCount };
 }
 function planKeys(plans) {
   if (!Array.isArray(plans) || !plans.length) return null;
-  const keys = plans.map(planKey);
-  return keys.some(key => key === null) ? null : [...new Set(keys)].sort();
+  const normalized = plans.map(normalizeExecutionPlan);
+  return normalized.includes(null) ? null : [...new Set(normalized.map(plan => JSON.stringify(plan)))].sort();
 }
 function modelKeys(plans) {
   return [...new Set(plans.map(plan => JSON.stringify({
@@ -77,7 +95,7 @@ function modelKeys(plans) {
 
 export function assessDeclaredCandidatePlans(trial, declaration) {
   const failures = [];
-  try { validateInferencePlanTreatment(declaration); }
+  try { declaration = validateInferencePlanTreatment(declaration); }
   catch (error) { return [{ code: 'invalid_inference_plan_treatment', reason: error.message }]; }
   if (!declaration) return failures;
   const plans = planKeys(trial.inferencePlans);
@@ -86,11 +104,33 @@ export function assessDeclaredCandidatePlans(trial, declaration) {
   if (!plans || !actual || JSON.stringify(plans) !== JSON.stringify(actual)) {
     return [{ code: 'candidate_initialization_receipt_mismatch' }];
   }
+  const nativeWorker = declaration === NATIVE_WORKER_SINGLE_SESSION_TREATMENT;
   const engines = trial.engineHistory ?? [];
   const enginesByPid = new Map(engines.map(engine => [engine.pid, engine]));
   if (!engines.length || engines.length !== enginesByPid.size
-      || new Set(engines.map(engine => engine.epoch)).size !== engines.length) {
+      || new Set(engines.map(engine => engine.epoch)).size !== engines.length
+      || (nativeWorker && engines.some(engine => !positiveInteger(engine.epoch)))) {
     return [{ code: 'invalid_candidate_engine_history' }];
+  }
+  const processes = (trial.samples ?? []).flatMap(sample => sample.processes ?? []);
+  const sameBirth = (engine, process) =>
+    engine.bootId === process.bootId && engine.processStartTime === process.startTime;
+  if (nativeWorker) {
+    for (const process of processes.filter(process => process.role === 'engine')) {
+      const engine = enginesByPid.get(process.pid);
+      if (!engine || !sameBirth(engine, process)) {
+        return [{ code: 'unattested_candidate_engine_sample', enginePid: process.pid }];
+      }
+    }
+    if (trial.wakes?.length) {
+      const wake = trial.afterWakeStatus?.engine;
+      const engine = enginesByPid.get(wake?.pid);
+      if (!engine || engine.epoch !== wake.epoch || engine.bootId !== wake.bootId
+          || engine.processStartTime !== wake.processStartTime
+          || trial.parkEvidence?.some(park => wake.epoch <= park.previousEngine?.epoch)) {
+        failures.push({ code: 'unattested_candidate_wake_engine' });
+      }
+    }
   }
   const receiptPids = new Set(rows.map(row => row.enginePid));
   for (const engine of engines) {
@@ -107,26 +147,35 @@ export function assessDeclaredCandidatePlans(trial, declaration) {
     // The wake query can finish before the sampler learns the new engine's role.
     // Bind those samples to the broker's attested PID, boot ID and start time.
     const engine = enginesByPid.get(row.enginePid);
-    const observed = (trial.samples ?? []).flatMap(sample => sample.processes ?? [])
+    const observed = processes
       .filter(process => process.pid === row.enginePid && engine && (
         process.role === 'engine'
-        || (process.role === 'other'
-          && engine.bootId === process.bootId && engine.processStartTime === process.startTime)
+        || (process.role === 'other' && sameBirth(engine, process))
       ));
     const cpuCounts = new Set(observed.map(process => process.affinityCpuCount));
     if (!observed.length || cpuCounts.size !== 1
-        || observed.some(process => process.bootId !== engine.bootId || process.startTime !== engine.processStartTime
+        || observed.some(process => !sameBirth(engine, process)
           || typeof process.bootId !== 'string' || !process.bootId
           || typeof process.startTime !== 'string' || !/^\d+$/.test(process.startTime)
           || !positiveInteger(process.affinityCpuCount))) {
       failures.push({ code: 'unattested_candidate_engine_affinity', enginePid: row.enginePid });
       continue;
     }
-    const expectedThreads = Math.min(4, observed[0].affinityCpuCount);
-    if (row.encoderSessions !== 1 || row.intraOpThreads !== expectedThreads) {
+    const { affinityCpuCount } = observed[0];
+    const expected = nativeWorker ? {
+      encoderSessions: declaration.candidate.encoderSessions,
+      intraOpThreads: declaration.candidate.intraOpThreads,
+      concurrentCallers: Math.min(declaration.candidate.concurrentCallers.maximum, affinityCpuCount),
+      cpuMemArena: declaration.candidate.cpuMemArena,
+      affinityCpuCount,
+    } : {
+      encoderSessions: declaration.candidate.encoderSessions,
+      intraOpThreads: Math.min(declaration.candidate.intraOpThreads.maximum, affinityCpuCount),
+    };
+    const actual = Object.fromEntries(Object.keys(expected).map(field => [field, row[field]]));
+    if (Object.keys(expected).some(field => actual[field] !== expected[field])) {
       failures.push({ code: 'candidate_execution_plan_not_declared', enginePid: row.enginePid,
-        expected: { encoderSessions: 1, intraOpThreads: expectedThreads },
-        actual: { encoderSessions: row.encoderSessions, intraOpThreads: row.intraOpThreads } });
+        expected, actual });
     }
   }
   return failures;
@@ -152,6 +201,12 @@ function validRequest(request) {
   return request.ok === true && request.ranked === true && finite(request.elapsedMs);
 }
 
+function verifiedSeed(trial, registration) {
+  if (trial.seedCondition !== registration.seedCondition) return false;
+  if (registration.seedCondition === undefined) return true;
+  return registration.seedCondition === 'valid' && trial.seedSnapshots?.verified === true;
+}
+
 export function assessTrial(trial, registration, { enforceTargets = true } = {}) {
   const failures = [];
   const fail = (code, details) => failures.push({ code, ...(details === undefined ? {} : { details }) });
@@ -160,6 +215,7 @@ export function assessTrial(trial, registration, { enforceTargets = true } = {})
   if (trial.clients !== scenario.clients || trial.roots !== scenario.roots) fail('scenario_scope_changed');
   if (trial.sampleIntervalMs !== ACCEPTANCE.sampleIntervalMs) fail('sample_interval_changed');
   if (trial.workloadDigest !== registration.workloadDigest) fail('workload_changed');
+  if (!verifiedSeed(trial, registration)) fail('not_verified_steady_state');
   if (trial.completed !== true) fail('trial_incomplete');
   if (!Array.isArray(trial.protocolErrors) || trial.protocolErrors.length) fail('protocol_errors', trial.protocolErrors);
   if (!Array.isArray(trial.remainingProcesses) || trial.remainingProcesses.length) fail('owned_processes_remain', trial.remainingProcesses);
@@ -299,6 +355,7 @@ export function compareConcurrency({ baseline, candidate, registration }) {
     const treatment = candidate[index];
     try {
       if (control.pair !== index + 1 || treatment.pair !== index + 1
+          || !verifiedSeed(control, registration) || !verifiedSeed(treatment, registration)
           || control.workloadDigest !== registration.workloadDigest || treatment.workloadDigest !== registration.workloadDigest
           || control.scenario !== 'three' || treatment.scenario !== 'three') {
         throw new Error('Concurrent pair identity or workload changed');

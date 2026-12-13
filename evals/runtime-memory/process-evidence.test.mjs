@@ -316,6 +316,7 @@ test('retirement cannot relax expected boot/start identity, root role, or first 
 
 test('fixed process-role matching emits no raw argument content', () => {
   assert.equal(classifyProcessCommand('node\0/a/lateon-reranker-worker.js\0API_KEY=secret'), 'lateon');
+  assert.equal(classifyProcessCommand('/a/satori-lateon\0secret'), 'lateon');
   assert.equal(classifyProcessCommand('/a/satori-potion\0secret'), 'potion');
   assert.equal(classifyProcessCommand('node\0/a/not-a-worker.js\0--secret=token'), 'other');
 });

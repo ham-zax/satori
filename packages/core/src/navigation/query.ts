@@ -1,9 +1,10 @@
-import { selectSnapshotEdges, snapshotEdges } from './snapshot-index';
+import { lookupRegistryBucket, lookupRegistrySymbol, selectSnapshotEdges, snapshotEdges } from './snapshot-index';
 import type { RelationshipAdjacency } from './relationship-adjacency';
 import type {
     RelationshipManifest,
     RelationshipRecord,
     RelationshipType,
+    SymbolRegistry,
 } from '../symbols';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import { isProofBackedAuthoritativeCall } from '../relationships/resolution';
@@ -198,12 +199,12 @@ function compareRelationshipQueryRecords(a: RelationshipRecord, b: RelationshipR
 }
 
 interface RelationshipSupportIndex {
-    ownerIdsByFile: Map<string, Set<string>>;
-    importedOwnerIdsByOwner: Map<string, Set<string>>;
-    reExportedOwnerIdsByOwner: Map<string, Set<string>>;
-    exportedSymbolIdsByOwner: Map<string, Set<string>>;
+    ownerIdsByFile: Pick<ReadonlyMap<string, Set<string>>, 'get'>;
+    importedOwnerIdsByOwner: Pick<ReadonlyMap<string, Set<string>>, 'get'>;
+    reExportedOwnerIdsByOwner: Pick<ReadonlyMap<string, Set<string>>, 'get'>;
+    exportedSymbolIdsByOwner: Pick<ReadonlyMap<string, Set<string>>, 'get'>;
     /** File-owner instance id → repo-relative file path (from IMPORTS targetPath / file-owner CALLS sites). */
-    fileByOwnerInstanceId: Map<string, string>;
+    fileByOwnerInstanceId: Pick<ReadonlyMap<string, string>, 'get'>;
 }
 
 interface PreparedRelationshipIndex {
@@ -226,13 +227,6 @@ const GENERIC_CALL_NAMES_FOR_UNIQUE_IMPORT_UPGRADE = new Set([
     'size', 'length', 'update', 'create', 'remove', 'insert', 'write', 'read', 'close',
     'open', 'start', 'stop', 'run', 'init', 'load', 'save', 'parse', 'format', 'error',
 ]);
-
-interface SymbolSupportIndex {
-    fileByInstanceId: Map<string, string>;
-    nameByInstanceId: Map<string, string>;
-    /** file → lower(name) → instance ids (non-file symbols only) */
-    instanceIdsByFileAndName: Map<string, Map<string, string[]>>;
-}
 
 function buildRelationshipSupportIndex(records: Iterable<RelationshipRecord>): RelationshipSupportIndex {
     const ownerIdsByFile = new Map<string, Set<string>>();
@@ -287,24 +281,30 @@ function productionFirst(list: RelationshipRecord[]) {
     return production.length && tests.length ? [...production, ...tests] : list;
 }
 
-const indexedGraphs = new WeakMap<RelationshipAdjacency, PreparedRelationshipIndex>();
-
 function indexedGraph(graph: RelationshipAdjacency): PreparedRelationshipIndex {
-    const cached = indexedGraphs.get(graph);
-    if (cached) return cached;
     const index = snapshotEdges.get(graph)!;
-    function* records() {
-        for (let i = 0; i < graph.validatedRecordCount; i++) yield index.row(i);
+    // All evidence for an owner touches one of its endpoints. Merge both
+    // directions in publication order so the last file witness still wins.
+    const owners = new Map<string, RelationshipSupportIndex>();
+    function evidence(id: string) {
+        let support = owners.get(id);
+        if (!support) {
+            support = buildRelationshipSupportIndex(selectSnapshotEdges(graph, id, id)!);
+            owners.set(id, support);
+        }
+        return support;
     }
-    let support: RelationshipSupportIndex | undefined;
-    const result: PreparedRelationshipIndex = {
-        // Low-confidence upgrades require publication-wide import/export evidence.
-        get support() { return support ??= buildRelationshipSupportIndex(records()); },
+    return {
+        support: {
+            ownerIdsByFile: index.importersByFile,
+            importedOwnerIdsByOwner: { get: id => evidence(id).importedOwnerIdsByOwner.get(id) },
+            reExportedOwnerIdsByOwner: { get: id => evidence(id).reExportedOwnerIdsByOwner.get(id) },
+            exportedSymbolIdsByOwner: { get: id => evidence(id).exportedSymbolIdsByOwner.get(id) },
+            fileByOwnerInstanceId: { get: id => evidence(id).fileByOwnerInstanceId.get(id) },
+        },
         outgoing: { get: id => selectSnapshotEdges(graph, id) },
         incoming: { get: id => productionFirst(selectSnapshotEdges(graph, undefined, id)!) },
     };
-    indexedGraphs.set(graph, result);
-    return result;
 }
 
 function prepareRelationshipIndex(records: RelationshipRecord[]): PreparedRelationshipIndex {
@@ -328,39 +328,6 @@ function prepareRelationshipIndex(records: RelationshipRecord[]): PreparedRelati
     };
     preparedRelationshipIndexByRecords.set(records, prepared);
     return prepared;
-}
-
-function buildSymbolSupportIndex(symbols: Iterable<{
-    symbolInstanceId: string;
-    file: string;
-    name: string;
-    kind: string;
-}>): SymbolSupportIndex {
-    const fileByInstanceId = new Map<string, string>();
-    const nameByInstanceId = new Map<string, string>();
-    const instanceIdsByFileAndName = new Map<string, Map<string, string[]>>();
-
-    for (const symbol of symbols) {
-        if (symbol.kind === 'file') {
-            continue;
-        }
-        fileByInstanceId.set(symbol.symbolInstanceId, symbol.file);
-        const nameKey = symbol.name.toLowerCase();
-        nameByInstanceId.set(symbol.symbolInstanceId, nameKey);
-        let byName = instanceIdsByFileAndName.get(symbol.file);
-        if (!byName) {
-            byName = new Map();
-            instanceIdsByFileAndName.set(symbol.file, byName);
-        }
-        const existing = byName.get(nameKey);
-        if (existing) {
-            existing.push(symbol.symbolInstanceId);
-        } else {
-            byName.set(nameKey, [symbol.symbolInstanceId]);
-        }
-    }
-
-    return { fileByInstanceId, nameByInstanceId, instanceIdsByFileAndName };
 }
 
 function collectImportedOwnerFrontier(
@@ -406,48 +373,25 @@ function collectImportedOwnerFrontier(
  * Path 2 does NOT prove receiver binding (e.g. `other.checkMutation()` may still match a unique
  * `checkMutation` in an imported file). It only reduces name-ambiguity enough for medium, never high.
  */
-function isExportsBackedLowConfidenceCall(
-    record: RelationshipRecord,
-    index: RelationshipSupportIndex,
-): boolean {
-    if (record.type !== 'CALLS' || record.confidence !== 'low' || !record.targetInstanceId) {
-        return false;
-    }
-    const importedOwners = collectImportedOwnerFrontier(record, index);
-    if (importedOwners.length === 0) {
-        return false;
-    }
-    for (const ownerId of importedOwners) {
-        if (index.exportedSymbolIdsByOwner.get(ownerId)?.has(record.targetInstanceId)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 function isImportUniqueMethodLowConfidenceCall(
-    record: RelationshipRecord,
+    targetId: string,
+    importedOwners: string[],
     index: RelationshipSupportIndex,
-    symbolSupport: SymbolSupportIndex,
+    registry: SymbolRegistry,
 ): boolean {
-    if (record.type !== 'CALLS' || record.confidence !== 'low' || !record.targetInstanceId) {
-        return false;
-    }
-    const importedOwners = collectImportedOwnerFrontier(record, index);
-    if (importedOwners.length === 0) {
-        return false;
-    }
-    // Path 2 does not prove the call receiver came from the import — only file-level uniqueness.
-    const targetFile = symbolSupport.fileByInstanceId.get(record.targetInstanceId);
-    const targetName = symbolSupport.nameByInstanceId.get(record.targetInstanceId);
+    const target = lookupRegistrySymbol(registry, targetId);
+    if (!target || target.kind === 'file') return false;
+    const targetFile = target.file;
+    const targetName = target.name.toLowerCase();
     if (!targetFile || !targetName) {
         return false;
     }
     if (GENERIC_CALL_NAMES_FOR_UNIQUE_IMPORT_UPGRADE.has(targetName)) {
         return false;
     }
-    const sameNameIds = symbolSupport.instanceIdsByFileAndName.get(targetFile)?.get(targetName) || [];
-    if (sameNameIds.length !== 1 || sameNameIds[0] !== record.targetInstanceId) {
+    const sameName = lookupRegistryBucket(registry, 'symbolsByFile', targetFile)
+        ?.filter(symbol => symbol.kind !== 'file' && symbol.name.toLowerCase() === targetName);
+    if (sameName?.length !== 1 || sameName[0].symbolInstanceId !== targetId) {
         return false;
     }
     for (const ownerId of importedOwners) {
@@ -463,13 +407,13 @@ function isImportUniqueMethodLowConfidenceCall(
  * Load symbol registry only when needed for Path 2 (import-unique method) upgrades.
  * Uniqueness evidence must come from the same Publication navigation as the relationship JSON.
  */
-async function loadMatchingSymbolSupportIndex(input: {
+async function loadMatchingSymbolRegistry(input: {
     normalizedRootPath: string;
     publicationId: string;
     navigationRoot: string;
     navigationStore?: RelationshipNavigationReader;
     relationshipSymbolRegistryManifestHash: string;
-}): Promise<SymbolSupportIndex | undefined> {
+}): Promise<SymbolRegistry | undefined> {
     try {
         const registryState = await getNavigationStore(input.navigationStore).getManifest({
             normalizedRootPath: input.normalizedRootPath,
@@ -483,7 +427,7 @@ async function loadMatchingSymbolSupportIndex(input: {
             // Stale/mismatched registry must not prove uniqueness for this relationship generation.
             return undefined;
         }
-        return buildSymbolSupportIndex(registryState.registry.symbols);
+        return registryState.registry;
     } catch {
         return undefined;
     }
@@ -597,13 +541,13 @@ async function traverseGraphNeighbors(
         ? indexedGraph(relationshipSidecar.adjacency) : prepareRelationshipIndex(relationshipSidecar.records);
 
     // Lazy: only load matching registry when Path 2 (import-unique method) may be needed.
-    let symbolSupport: SymbolSupportIndex | undefined;
+    let symbolSupport: SymbolRegistry | undefined;
     let symbolSupportLoadState: 'unloaded' | 'loaded' | 'unavailable' = 'unloaded';
-    const ensureSymbolSupport = async (): Promise<SymbolSupportIndex | undefined> => {
+    const ensureSymbolSupport = async (): Promise<SymbolRegistry | undefined> => {
         if (symbolSupportLoadState !== 'unloaded') {
             return symbolSupport;
         }
-        symbolSupport = await loadMatchingSymbolSupportIndex({
+        symbolSupport = await loadMatchingSymbolRegistry({
             normalizedRootPath: input.normalizedRootPath,
             publicationId: input.publicationId,
             navigationRoot: input.navigationRoot,
@@ -664,12 +608,14 @@ async function traverseGraphNeighbors(
                     // Categorical proof authority lets a proof-backed edge cross the
                     // low-confidence boundary. Current writers omit it on non-proof
                     // CALLS, and those use the import/export support paths.
-                    if (!record.resolutionAuthority) {
-                        supported = isExportsBackedLowConfidenceCall(record, preparedIndex.support);
-                        if (!supported && record.type === 'CALLS' && record.confidence === 'low') {
+                    if (!record.resolutionAuthority && record.type === 'CALLS' && record.confidence === 'low' && record.targetInstanceId) {
+                        const targetId = record.targetInstanceId;
+                        const owners = collectImportedOwnerFrontier(record, preparedIndex.support);
+                        supported = owners.some(id => preparedIndex.support.exportedSymbolIdsByOwner.get(id)?.has(targetId));
+                        if (!supported && owners.length) {
                             const loaded = await ensureSymbolSupport();
                             if (loaded) {
-                                supported = isImportUniqueMethodLowConfidenceCall(record, preparedIndex.support, loaded);
+                                supported = isImportUniqueMethodLowConfidenceCall(targetId, owners, preparedIndex.support, loaded);
                             }
                         }
                     }

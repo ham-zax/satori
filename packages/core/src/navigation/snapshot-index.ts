@@ -62,7 +62,7 @@ interface Index<T> {
     row(id: number): T;
 }
 export const snapshotSymbols = new WeakMap<SymbolRegistry, Index<SymbolRecord>>();
-export const snapshotEdges = new WeakMap<RelationshipAdjacency, Index<RelationshipRecord>>();
+export const snapshotEdges = new WeakMap<RelationshipAdjacency, Index<RelationshipRecord> & { claims: Directory; importersByFile: Map<string, Set<string>> }>();
 
 export type SymbolColumn = 'symbolsByKey' | 'symbolsByFile' | 'symbolsByName' | 'symbolsByQualifiedName' | 'symbolsByLabel';
 
@@ -142,6 +142,8 @@ export interface PackedSnapshot {
     adjacency: SnapshotAdjacencyOk;
     symbols: PackedRows & { shapes: string[][]; extractorVersion?: string };
     edges: PackedRows;
+    importersByFile: Map<string, Set<string>>;
+    claims: Buffer;
     directory: Buffer;
 }
 
@@ -153,6 +155,13 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
     const directory = new NavigationDirectory(packed.directory, symbols.offsets.length - 1, edges.offsets.length - 1);
     validateRows(symbols);
     validateRows(edges);
+    const claims = new NavigationDirectory(packed.claims, adjacency.manifest.files.length, 0);
+    const { importersByFile } = packed;
+    if (!(importersByFile instanceof Map)) throw Error('Invalid import directory');
+    for (const [file, owners] of importersByFile) {
+        if (typeof file !== 'string' || !(owners instanceof Set)) throw Error('Invalid import bucket');
+        for (const owner of owners) if (typeof owner !== 'string') throw Error('Invalid import owner');
+    }
     const readSymbol = symbolReader(symbols);
     const readEdge = (id: number): RelationshipRecord =>
         v8.deserialize(edges.bytes.subarray(edges.offsets[id], edges.offsets[id + 1]));
@@ -200,7 +209,7 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
         Object.defineProperty(graph, field, { enumerable: true, get: () => bulkEdges()[field] });
     }
     snapshotSymbols.set(reg, { edge: false, directory, working, offsets: symbols.offsets, manifestHash: registry.manifestHash, row });
-    snapshotEdges.set(graph, { edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
+    snapshotEdges.set(graph, { claims, importersByFile, edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
     return [registry, verification, adjacency] as const;
 }
 

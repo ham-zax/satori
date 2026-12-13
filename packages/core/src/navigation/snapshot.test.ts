@@ -8,7 +8,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/contracts';
-import type { RelationshipRecord, SymbolRecord } from '../symbols/contracts';
+import type { RelationshipRecord, SymbolRecord, SymbolRegistryManifest } from '../symbols/contracts';
 import { buildSymbolRegistry, indexSortedSymbols } from '../symbols/registry';
 import { writeRelationshipSidecar, writeSymbolRegistrySidecar } from '../symbols/sidecar-writes';
 import {
@@ -59,12 +59,31 @@ function makeEdge(
 }
 
 async function createPublicationFixture(rootDir: string, publicationId: string, label = 'alpha') {
+    const symA = makeSymbol('src/a.ts', `${label}A`, `inst-${label}-a`, `ha-${label}`);
+    const symB = makeSymbol('src/b.ts', `${label}B`, `inst-${label}-b`, `hb-${label}`);
+    return writePublicationFixture(rootDir, publicationId, label, [symA, symB], [
+        makeEdge(symA.file, symA.symbolInstanceId, symA.symbolKey, symB.symbolInstanceId, symB.symbolKey),
+    ]);
+}
+
+async function writePublicationFixture(
+    rootDir: string,
+    publicationId: string,
+    label: string,
+    symbols: SymbolRecord[],
+    records: RelationshipRecord[],
+    analysisByFile?: Parameters<typeof writeRelationshipSidecar>[0]['analysisByFile'],
+) {
     const repoRoot = path.join(rootDir, 'repo');
     fs.mkdirSync(repoRoot, { recursive: true });
     const generationDir = path.join(rootDir, 'state', 'generations', publicationId);
     const navigationRoot = path.join(generationDir, 'navigation');
-    const symA = makeSymbol('src/a.ts', `${label}A`, `inst-${label}-a`, `ha-${label}`);
-    const symB = makeSymbol('src/b.ts', `${label}B`, `inst-${label}-b`, `hb-${label}`);
+    const files = new Map<string, SymbolRegistryManifest['files'][number]>();
+    for (const { file, fileHash, language } of symbols) {
+        const entry = files.get(file);
+        if (entry) entry.symbolCount += 1;
+        else files.set(file, { path: file, hash: fileHash, language, symbolCount: 1, definitionStatus: 'definitions_present' });
+    }
     const registry = buildSymbolRegistry({
         manifest: {
             schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
@@ -75,12 +94,9 @@ async function createPublicationFixture(rootDir: string, publicationId: string, 
             extractorVersion: 'extractor-v1',
             relationshipVersion: 'rel-v1',
             builtAt: new Date(0).toISOString(),
-            files: [
-                { path: 'src/a.ts', hash: `ha-${label}`, language: 'typescript', symbolCount: 1, definitionStatus: 'definitions_present' },
-                { path: 'src/b.ts', hash: `hb-${label}`, language: 'typescript', symbolCount: 1, definitionStatus: 'definitions_present' },
-            ],
+            files: [...files.values()],
         },
-        symbols: [symA, symB],
+        symbols,
     });
     const symbolResult = await writeSymbolRegistrySidecar({ navigationRoot, registry });
     const relationshipResult = await writeRelationshipSidecar({
@@ -90,7 +106,7 @@ async function createPublicationFixture(rootDir: string, publicationId: string, 
         relationshipVersion: 'rel-v1',
         builtAt: new Date(0).toISOString(),
         files: registry.manifest.files,
-        records: [makeEdge('src/a.ts', symA.symbolInstanceId, symA.symbolKey, symB.symbolInstanceId, symB.symbolKey)],
+        records, analysisByFile,
     });
     return {
         repoRoot,
@@ -603,6 +619,159 @@ test('reopened snapshot selects relationship endpoints without loading the full 
         const query = { ...input, direction, symbolInstanceId: 'inst-alpha-a', depth: 3 };
         assert.deepEqual(await getGraphNeighbors({ ...query, navigationStore: reader }),
             await getGraphNeighbors({ ...query, navigationStore: writer }));
+    }
+    assert.equal(reader.hasResidentRelationships(input), false);
+});
+
+test('reopened snapshot qualifies low-confidence calls like shards using selective evidence', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-call-support-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const caller = makeSymbol('src/caller.ts', 'invoke', 'caller', 'caller-hash');
+    const callerOwner = { ...makeSymbol(caller.file, 'caller.ts', 'caller-owner', caller.fileHash), kind: 'file' as const };
+    const imported = { ...makeSymbol('src/imported.ts', 'imported.ts', 'imported-owner', 'imported-hash'), kind: 'file' as const };
+    const unique = makeSymbol(imported.file, 'checkMutation', 'unique', imported.fileHash);
+    const ambiguous = makeSymbol(imported.file, 'reconcileItem', 'ambiguous', imported.fileHash);
+    const collision = makeSymbol(imported.file, 'ReconcileItem', 'collision', imported.fileHash);
+    const unrelated = makeSymbol('src/unrelated.ts', 'unrelated', 'unrelated', 'unrelated-hash');
+    const unrelatedTargets = Array.from({ length: 8 }, (_, i) =>
+        makeSymbol(unrelated.file, `other${i}`, `other-${i}`, unrelated.fileHash));
+    const edge = (source: SymbolRecord, target: SymbolRecord) =>
+        makeEdge(source.file, source.symbolInstanceId, source.symbolKey, target.symbolInstanceId, target.symbolKey);
+    const lowCall = (target: SymbolRecord): RelationshipRecord => ({
+        ...edge(caller, target), confidence: 'low', resolutionAuthority: undefined,
+    });
+    const fx = await writePublicationFixture(root, 'pub-call-support', 'call-support',
+        [caller, callerOwner, imported, unique, ambiguous, collision, unrelated, ...unrelatedTargets], [
+            lowCall(unique),
+            lowCall(ambiguous),
+            { ...edge(callerOwner, imported), type: 'IMPORTS', targetPath: imported.file, resolutionAuthority: undefined },
+            ...unrelatedTargets.map(target => edge(unrelated, target)),
+        ]);
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    assert.equal((await writer.getManifest(input)).status, 'ok');
+    assert.equal((await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash })).status, 'ok');
+    assert.equal((await writer.getRelationshipAdjacency(input)).status, 'ok');
+    await writer.drainPendingSnapshotWrites();
+
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    const registryState = await reader.getManifest(input);
+    const graphState = await reader.getIndexedAdjacency(input);
+    assert.equal(registryState.status, 'ok');
+    assert.equal(graphState?.status, 'ok');
+    const symbolIndex = snapshotSymbols.get(registryState.registry);
+    const edgeIndex = snapshotEdges.get(graphState.adjacency);
+    assert(symbolIndex && edgeIndex);
+    const symbolRows = t.mock.method(symbolIndex, 'row');
+    const edgeRows = t.mock.method(edgeIndex, 'row');
+
+    // The packed views have nonconfigurable bulk getters. Observe access through
+    // proxies that share the reopened publication's native indexes.
+    const bulkReads: string[] = [];
+    function trackBulkReads<T extends object>(target: T): T {
+        return new Proxy(target, {
+            get(target, key, receiver) {
+                if (Object.getOwnPropertyDescriptor(target, key)?.get) bulkReads.push(String(key));
+                return Reflect.get(target, key, receiver);
+            },
+        });
+    }
+    const registry = trackBulkReads(registryState.registry);
+    const graph = trackBulkReads(graphState.adjacency);
+    snapshotSymbols.set(registry, symbolIndex);
+    snapshotEdges.set(graph, edgeIndex);
+    t.mock.method(reader, 'getManifest', async () => ({ ...registryState, registry }));
+    t.mock.method(reader, 'getIndexedAdjacency', async () => ({ ...graphState, adjacency: graph }));
+
+    const query = { ...input, symbolInstanceId: caller.symbolInstanceId, direction: 'callees' as const, depth: 1 };
+    const shardStore = new JsonNavigationStore({ persistentSnapshots: false });
+    const expected = await getGraphNeighbors({ ...query, navigationStore: shardStore, allowedTypes: ['CALLS'] });
+    assert.equal(expected.status, 'ok');
+    assert.deepEqual(expected.records.map(record => [record.targetInstanceId, record.confidence, record.strategy]),
+        [[unique.symbolInstanceId, 'medium', 'rule']]);
+    assert.deepEqual(expected.suppressedLowConfidenceRecords.map(record => [record.targetInstanceId, record.confidence]),
+        [[ambiguous.symbolInstanceId, 'low']]);
+    const actual = await getGraphNeighbors({ ...query, navigationStore: reader, allowedTypes: ['CALLS'] });
+    assert.deepEqual(actual, expected);
+    assert.deepEqual({
+        bulkReads,
+        unrelatedEdges: edgeRows.mock.calls.filter(call => call.result?.file === unrelated.file).length,
+        unrelatedSymbols: symbolRows.mock.calls.filter(call => call.result?.file === unrelated.file).length,
+        fullGraphResident: reader.hasResidentRelationships(input),
+    }, { bulkReads: [], unrelatedEdges: 0, unrelatedSymbols: 0, fullGraphResident: false });
+});
+
+test('indexed proof follows cyclic re-exports and honors the last incoming file witness', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-reexport-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const symbol = (file: string, id: string) => makeSymbol(file, id, id, file + '-hash');
+    const caller = symbol('a.ts', 'caller');
+    const barrel = symbol('b.ts', 'barrel');
+    const owner = symbol('c.ts', 'owner');
+    const exported = symbol(owner.file, 'run'); // Generic names require export proof.
+    const method = symbol('d.ts', 'specificMethod');
+    const witness = symbol('z.ts', 'witness');
+    function edge(from: SymbolRecord, to: SymbolRecord, type: RelationshipRecord['type'], targetPath?: string): RelationshipRecord {
+        return {
+            ...makeEdge(from.file, from.symbolInstanceId, from.symbolKey, to.symbolInstanceId, to.symbolKey),
+            type, confidence: type === 'CALLS' ? 'low' : 'high', resolutionAuthority: undefined, targetPath,
+        };
+    }
+    const fx = await writePublicationFixture(root, 'pub-barrel', 'barrel',
+        [caller, barrel, owner, exported, method, witness], [
+            edge(caller, exported, 'CALLS'), edge(caller, method, 'CALLS'),
+            edge(caller, barrel, 'IMPORTS', barrel.file),
+            edge(barrel, owner, 'EXPORTS', owner.file), edge(owner, barrel, 'EXPORTS', barrel.file),
+            edge(owner, exported, 'EXPORTS'),
+            // The last incoming import overrides the owner's earlier file evidence.
+            edge(witness, owner, 'IMPORTS', method.file),
+        ]);
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    await writer.getManifest(input);
+    await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    await writer.getRelationshipAdjacency(input);
+    await writer.drainPendingSnapshotWrites();
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    assert(await reader.getIndexedAdjacency(input));
+    const query = { ...input, symbolInstanceId: caller.symbolInstanceId, direction: 'callees' as const, depth: 1,
+        allowedTypes: ['CALLS' as const], recordFilter: (record: RelationshipRecord) => record.file === caller.file };
+    const expected = await getGraphNeighbors({ ...query, navigationStore: writer });
+    assert.equal(expected.status, 'ok');
+    assert.deepEqual(expected.records.map(r => r.targetInstanceId).sort(), ['run', 'specificMethod']);
+    assert.deepEqual(await getGraphNeighbors({ ...query, navigationStore: reader }), expected);
+});
+
+test('indexed resolution evidence finds target and source claims without loading relationships', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-claims-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const a = makeSymbol('a.ts', 'caller', 'caller', 'a-hash');
+    const b = makeSymbol('b.ts', 'target', 'target', 'b-hash');
+    const claim = {
+        providerId: 'fixture', providerVersion: 'fixture', environmentConfigId: 'fixture',
+        sourceFile: a.file, sourceInstanceId: a.symbolInstanceId,
+        callSpan: { startLine: 1, endLine: 1, startColumn: 1, endColumn: 5, startByte: 0, endByte: 4 },
+        observation: { kind: 'call', calleeName: 'target', calleeText: 'target', construct: 'direct_call', candidates: [] },
+        targetInstanceId: b.symbolInstanceId, targetSymbol: b.name, decision: 'resolved', relationshipType: 'CALLS',
+        resolutionAuthority: 'direct_binding', proofSteps: [
+            { kind: 'call_site', subject: 'target()' }, { kind: 'exact_target_definition', subject: 'target' },
+        ], dependencyKeys: [], flowHops: 0,
+    } satisfies import('../relationships/resolution').ResolutionClaim;
+    const fx = await writePublicationFixture(root, 'pub-claims', 'claims', [a, b], [],
+        new Map([[a.file, { moduleBindings: [], callSites: [], receiverTypeBindings: [], resolutionClaims: [claim] }]]));
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    await writer.getManifest(input);
+    await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    await writer.getRelationshipAdjacency(input);
+    await writer.drainPendingSnapshotWrites();
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    assert(await reader.getIndexedAdjacency(input));
+    for (const selector of [{ sourceInstanceId: 'caller' }, { symbolInstanceId: 'target' }, { symbolQualifiedName: 'target' }]) {
+        const expected = await writer.getResolutionEvidence({ ...input, ...selector });
+        assert.equal(expected.status, 'ok');
+        assert.equal(expected.matches.length, 1);
+        assert.deepEqual(await reader.getResolutionEvidence({ ...input, ...selector }), expected);
     }
     assert.equal(reader.hasResidentRelationships(input), false);
 });

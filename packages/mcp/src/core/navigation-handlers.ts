@@ -390,6 +390,10 @@ type NavigationHandlersHost = {
     ): ReturnType<JsonNavigationStore["getManifest"]>;
 
 
+    loadTraversalRelationships(
+        preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
+        expectedSymbolRegistryManifestHash: string,
+    ): ReturnType<JsonNavigationStore["verifyRelationships"]>;
     loadPreparedNavigationCompatibility(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
         expectedSymbolRegistryManifestHash: string,
@@ -2648,17 +2652,17 @@ export class NavigationHandlers {
                 return { payload };
             }
 
-            const compatibility = await this.host.loadPreparedNavigationCompatibility(
+            const relationships = await this.host.loadTraversalRelationships(
                 leasedRootState,
                 registryState.manifestHash,
             );
-            if (compatibility.relationships.status !== "ok") {
-                const reason = compatibility.relationships.status === "missing"
+            if (relationships.status !== "ok") {
+                const reason = relationships.status === "missing"
                     ? "missing_relationship_navigation"
                     : "incompatible_relationship_navigation";
                 const payload = this.host.withProofDebugHint(this.host.toolResponseBuilders.buildRequiresReindexCallGraphPayload(
                     effectiveRoot,
-                    `Relationship navigation is ${compatibility.relationships.status}: ${compatibility.relationships.reason}`,
+                    `Relationship navigation is ${relationships.status}: ${relationships.reason}`,
                     {
                         path: absolutePath,
                         symbolRef: canonicalSymbolRef,
@@ -2763,8 +2767,8 @@ export class NavigationHandlers {
             signal?.throwIfAborted();
             const navigationAuthority = resolveCallGraphNavigationAuthority({
                 publicationId: servingNavigation.publicationId,
-                relationshipManifestHash: compatibility.relationships.manifestHash,
-                relationshipBuiltAt: compatibility.relationships.manifest.builtAt,
+                relationshipManifestHash: relationships.manifestHash,
+                relationshipBuiltAt: relationships.manifest.builtAt,
                 publicationCompletedAt: lease.publication.createdAt,
             });
             const fullPayload = withNavigationFreshness(this.host.withProofDebugHint({

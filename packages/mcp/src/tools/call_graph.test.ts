@@ -464,7 +464,7 @@ test("call_graph cancellation stops source scanning and releases the publication
         isPartialIndexNavigationUnavailable: () => false,
         isCallGraphLanguageSupported: () => true,
         loadPreparedNavigationSymbolsByFile: async () => ({ status: "ok", registry, symbols: [target] }),
-        loadPreparedNavigationCompatibility: async () => ({ relationships: { status: "ok" } }),
+        loadTraversalRelationships: async () => ({ status: "ok" }),
         getRegistryFileFreshness: () => ({ status: "fresh" }),
         getPublicationNavigationAddress: () => ({ publicationId: lease.id, navigationRoot: root }),
         buildRelationshipBackedCallGraph: async (input: { findExactSourceReferences: (symbol: SymbolRecord) => Promise<unknown> }) => {
@@ -578,8 +578,8 @@ test("call_graph resolves unique symbolLabel (bare name and formatted label) and
             symbols: [targetSymbol],
             manifestHash: "manifest-hash-1",
         }),
-        loadPreparedNavigationCompatibility: async () => ({
-            relationships: { status: "ok", manifestHash: "rel-hash-1", manifest: { builtAt: "2026-01-01T00:00:00.000Z" } },
+        loadTraversalRelationships: async () => ({
+            status: "ok", manifestHash: "rel-hash-1", manifest: { builtAt: "2026-01-01T00:00:00.000Z" },
         }),
         getRegistryFileFreshness: () => ({ status: "fresh" }),
         getPublicationNavigationAddress: () => ({ publicationId: lease.id, navigationRoot: canonicalRoot }),

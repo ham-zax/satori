@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { LanceDbVectorDatabase } from './lancedb-vectordb.js';
+import { NativeVectorDatabase } from './native-vectordb.js';
 
-test('LanceDB backend exposes the current atomic publication capability boundary', () => {
+test('Native backend exposes the current atomic publication capability boundary', () => {
     assert.deepEqual(
-        LanceDbVectorDatabase.prototype.getPublicationCapabilities.call({} as LanceDbVectorDatabase),
+        NativeVectorDatabase.prototype.getPublicationCapabilities.call({} as NativeVectorDatabase),
         { atomicCandidatePublication: 'collection_fork' },
     );
 });

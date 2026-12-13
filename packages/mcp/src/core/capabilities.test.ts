@@ -15,8 +15,8 @@ function baseConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig
         stateRoot: path.join(os.tmpdir(), 'satori-test-state-root'),
         executionProfile: 'offline',
         networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
+        vectorStoreProvider: 'Native',
+        vectorDbPath: '/tmp/satori-native',
         encoderProvider: 'Potion',
         encoderModel: POTION_MODEL_ID,
         encoderOutputDimension: POTION_DIMENSION,
@@ -92,7 +92,7 @@ test('qualified LateOn enables local reranking without cloud credentials', () =>
     assert.equal(resolver.hasReranker(), true);
 });
 
-test('capability resolver requires a resolved LanceDB path to be vector-ready', () => {
-    assert.equal(new CapabilityResolver(baseConfig({ lanceDbPath: undefined })).hasVectorStore(), false);
-    assert.equal(new CapabilityResolver(baseConfig({ lanceDbPath: '/tmp/satori-lancedb' })).hasVectorStore(), true);
+test('capability resolver requires a resolved Native vector path to be vector-ready', () => {
+    assert.equal(new CapabilityResolver(baseConfig({ vectorDbPath: undefined })).hasVectorStore(), false);
+    assert.equal(new CapabilityResolver(baseConfig({ vectorDbPath: '/tmp/satori-native' })).hasVectorStore(), true);
 });

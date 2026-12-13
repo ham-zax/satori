@@ -77,7 +77,7 @@ export async function openLocalSession({ stateRoot, roots, home = os.homedir() }
         ...explicitRuntimeEnvironment(),
         SATORI_STATE_ROOT: stateRoot,
         SATORI_SESSION_ROOTS_JSON: JSON.stringify(roots),
-        LANCEDB_PATH: path.join(stateRoot, 'vector', 'lancedb'),
+        SATORI_VECTOR_PATH: path.join(stateRoot, 'vector', 'native'),
         POTION_HELPER_PATH: path.join(workspaceRoot, 'packages/mcp/assets/potion/linux-x64/satori-potion'),
     };
     const transport = new StdioClientTransport({

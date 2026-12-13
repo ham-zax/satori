@@ -31,8 +31,8 @@ const COLLECTION_FAMILY_PREFIXES = ['code_chunks_', 'hybrid_code_chunks_'] as co
 const ROOT_KEY_RE = /^[a-f0-9]{64}$/;
 
 export interface StorageInspectionOptions {
-    vectorStoreProvider?: 'LanceDB';
-    /** Resolved LanceDB directory path; `null` disables LanceDB inspection/sweeping. */
+    vectorStoreProvider?: 'Native';
+    /** Resolved Native directory path; `null` disables Native inspection/sweeping. */
     vectorDbPath?: string | null;
 }
 
@@ -87,8 +87,8 @@ export interface StorageMaintenanceOptions {
     /** Re-verified before destructive sole-owner actions so stale snapshots cannot race. */
     verifySoleOwner?: () => boolean;
     /** Active vector store provider. */
-    vectorStoreProvider?: 'LanceDB';
-    /** Resolved LanceDB directory path; `null` disables LanceDB sweeping/budgeting. */
+    vectorStoreProvider?: 'Native';
+    /** Resolved Native directory path; `null` disables Native sweeping/budgeting. */
     vectorDbPath?: string | null;
     /** Evict idle Git worktree publications older than this many days (default: 3; 0 disables). */
     worktreeIdleDays?: number;
@@ -284,7 +284,7 @@ function resolveVectorDbState(
     if (options?.vectorDbPath === null) {
         return { kind: 'disabled' };
     }
-    const dbPath = path.resolve(options?.vectorDbPath ?? path.join(stateRoot, 'vector', 'lancedb'));
+    const dbPath = path.resolve(options?.vectorDbPath ?? path.join(stateRoot, 'vector', 'native'));
     const insideStateRoot = isInsideDirectory(stateRoot, dbPath);
     if (hasSymlinkComponent(dbPath)) {
         return { kind: 'unowned', dbPath, reason: `Vector database path '${dbPath}' contains or is a symbolic link.` };
@@ -323,18 +323,18 @@ function resolveVectorDbState(
     for (const entry of entries) {
         const isSatoriTable = entry.isDirectory()
             && !entry.isSymbolicLink()
-            && entry.name.endsWith('.lance')
-            && isSatoriCollectionName(entry.name.slice(0, -'.lance'.length));
+            && entry.name.endsWith('.sqi')
+            && isSatoriCollectionName(entry.name.slice(0, -'.sqi'.length));
         if (!isSatoriTable) hasForeignEntry = true;
     }
     if (!insideStateRoot && hasForeignEntry) {
         return {
             kind: 'unowned',
             dbPath,
-            reason: `External LanceDB path '${dbPath}' contains non-Satori entries; refusing to sweep or budget it.`,
+            reason: `External Native path '${dbPath}' contains non-Satori entries; refusing to sweep or budget it.`,
         };
     }
-    // External/shared LanceDB paths lack single-namespace ownership proof for arbitrary unreferenced-table sweeps.
+    // External/shared Native paths lack single-namespace ownership proof for arbitrary unreferenced-table sweeps.
     const allowOrphanSweep = insideStateRoot;
     return { kind: 'owned', dbPath, allowOrphanSweep, insideStateRoot };
 }
@@ -479,8 +479,8 @@ function inspectSatoriStorageWithTracker(
         try {
             const dbEntries = fs.readdirSync(vectorDb.dbPath, { withFileTypes: true });
             for (const entry of dbEntries) {
-                if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.endsWith('.lance')) continue;
-                const collectionName = entry.name.slice(0, -'.lance'.length);
+                if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.endsWith('.sqi')) continue;
+                const collectionName = entry.name.slice(0, -'.sqi'.length);
                 if (!isSatoriCollectionName(collectionName)) continue;
                 breakdown.vectorCollectionCount += 1;
                 breakdown.vectorBytes += tracker.addPath(path.join(vectorDb.dbPath, entry.name), 'vector');
@@ -936,22 +936,22 @@ export function runPublicationStorageMaintenance(
         if (!isSatoriCollectionName(collectionName) || referenced.has(collectionName) || removedCollections.has(collectionName)) {
             return 0;
         }
-        const lanceDir = path.join(vectorDb.dbPath, `${collectionName}.lance`);
+        const collectionDir = path.join(vectorDb.dbPath, `${collectionName}.sqi`);
         let stat: fs.Stats;
         try {
-            stat = fs.lstatSync(lanceDir);
+            stat = fs.lstatSync(collectionDir);
         } catch {
             return 0;
         }
         if (!stat.isDirectory() || stat.isSymbolicLink()) return 0;
         const allowedVectorBase = vectorDb.insideStateRoot ? stateRoot : vectorDb.dbPath;
-        if (!isSafeDeletionTargetWithin(allowedVectorBase, lanceDir)) {
-            warnings.push(`Refused to delete vector collection outside owned boundary: '${lanceDir}'.`);
+        if (!isSafeDeletionTargetWithin(allowedVectorBase, collectionDir)) {
+            warnings.push(`Refused to delete vector collection outside owned boundary: '${collectionDir}'.`);
             return 0;
         }
         removedCollections.add(collectionName);
         projectedVectorCollectionCount = Math.max(0, projectedVectorCollectionCount - 1);
-        return removeTarget(lanceDir, true, allowedVectorBase);
+        return removeTarget(collectionDir, true, allowedVectorBase);
     };
 
     const tsDir = path.join(stateRoot, 'typescript-resolution');
@@ -1122,7 +1122,7 @@ export function runPublicationStorageMaintenance(
         }
     }
 
-    // Phase D: Sweep unreferenced LanceDB tables and orphaned typescript-resolution files.
+    // Phase D: Sweep unreferenced Native tables and orphaned typescript-resolution files.
     if (isSoleOwnerNow()) {
         if (hasAnyActiveLease()) {
             warnings.push('Skipped unreferenced collection/cache sweep because an active or unverifiable mutation lease exists.');
@@ -1134,8 +1134,8 @@ export function runPublicationStorageMaintenance(
                     vectorEntries = fs.readdirSync(vectorDb.dbPath, { withFileTypes: true });
                 } catch { /* ENOENT */ }
                 for (const entry of vectorEntries.sort((a, b) => a.name.localeCompare(b.name))) {
-                    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.endsWith('.lance')) continue;
-                    const collectionName = entry.name.slice(0, -'.lance'.length);
+                    if (!entry.isDirectory() || entry.isSymbolicLink() || !entry.name.endsWith('.sqi')) continue;
+                    const collectionName = entry.name.slice(0, -'.sqi'.length);
                     if (!isSatoriCollectionName(collectionName)) continue;
                     if (referencedCollections.has(collectionName) || removedCollections.has(collectionName)) continue;
                     if (!isSoleOwnerNow() || hasAnyActiveLease()) break;

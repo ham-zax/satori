@@ -21,7 +21,7 @@ export function resolveExecutionPolicy(value: string | undefined): ResolvedExecu
     if (value === undefined || value === 'offline') return OFFLINE_POLICY;
     if (value === 'connected') {
         throw new Error(
-            "SATORI_RUNTIME_PROFILE='connected' is no longer supported; Satori uses local Potion embeddings with LanceDB. Reinstall with `satori install`.",
+            "SATORI_RUNTIME_PROFILE='connected' is no longer supported; Satori uses local Potion embeddings with native storage. Reinstall with `satori install`.",
         );
     }
 

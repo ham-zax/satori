@@ -115,6 +115,7 @@ process.stdout.write(JSON.stringify({ loaded, moduleLoadList: process.moduleLoad
     );
     const loadedFiles = loaded.join('\n');
     assert.doesNotMatch(loadedFiles, /node_modules[\\/](?:typescript|@lancedb|web-tree-sitter|oxc-parser)/i);
+    assert.doesNotMatch(loadedFiles, /native\.js$/m);
     assert.doesNotMatch(loadedFiles, /\.node$/m);
     assert.deepEqual(
         moduleLoadList.filter((entry) => /^node_modules[\\/]/.test(entry)),

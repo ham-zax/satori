@@ -45,7 +45,6 @@
   "satoriManagedRuntime": {
     "mcp": "0.18.0",
     "core": "0.17.0",
-    "lanceDb": "0.40.0",
     "oxcParser": "0.155.0",
     "typescript": "7.1.0-beta",
     "lateOn": {

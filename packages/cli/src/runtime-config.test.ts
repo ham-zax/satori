@@ -57,8 +57,8 @@ test("static runtime config rejects invalid Potion output dimensions", () => {
 test("static runtime config accepts the installer-owned Potion offline identity", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: "/tmp/satori-lancedb",
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: "/tmp/satori-native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -73,7 +73,7 @@ test("static runtime config accepts the installer-owned Potion offline identity"
 test("static runtime config accepts an absolute shared LateOn model path", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -103,7 +103,7 @@ test("static runtime config rejects an unbound LateOn selection", () => {
 test("static runtime config exposes the bound LateOn activation policy", () => {
     const bound = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -119,7 +119,7 @@ test("static runtime config exposes the bound LateOn activation policy", () => {
 
     const unbound = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -136,7 +136,7 @@ test("static runtime config exposes the bound LateOn activation policy", () => {
 test("static runtime config rejects an invalid LateOn activation policy", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -159,7 +159,7 @@ test("static runtime config ignores a LateOn activation policy without the lateo
         ]) {
             const checks = evaluateStaticRuntimeConfig({
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
                 EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -180,7 +180,7 @@ test("static runtime config ignores a LateOn activation policy without the lateo
 test("static runtime config rejects the context-v3 policy without the activated profile", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -202,7 +202,7 @@ test("static runtime config rejects the context-v3 policy without the activated 
 test("static runtime config rejects a non-current activation policy with reinstall guidance", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -225,7 +225,7 @@ test("static runtime config rejects a non-current activation policy with reinsta
 test("static runtime config rejects a changed Potion model identity", () => {
     const checks = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@mutable",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -238,10 +238,10 @@ test("static runtime config rejects a changed Potion model identity", () => {
     assert.match(model?.message || "", /requires the pinned model identity/);
 });
 
-test("static runtime config enforces the local Potion + LanceDB policy", () => {
+test("static runtime config enforces the local Potion + Native policy", () => {
     const complete = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -253,27 +253,29 @@ test("static runtime config enforces the local Potion + LanceDB policy", () => {
 
     const invalidEmbedding = evaluateStaticRuntimeConfig({
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "VoyageAI",
         VOYAGEAI_API_KEY: "pa-test",
     });
     assert.equal(invalidEmbedding[0]?.name, "embedding_provider");
     assert.equal(invalidEmbedding[0]?.status, "error");
 
-    const invalidVector = evaluateStaticRuntimeConfig({
-        SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "Milvus",
-        EMBEDDING_PROVIDER: "Potion",
-        MILVUS_ADDRESS: "localhost:19530",
-    });
-    assert.equal(invalidVector[0]?.name, "vector_store_provider");
-    assert.equal(invalidVector[0]?.status, "error");
+    for (const retiredStore of ["Milvus", "LanceDB"]) {
+        const invalidVector = evaluateStaticRuntimeConfig({
+            SATORI_RUNTIME_PROFILE: "offline",
+            VECTOR_STORE_PROVIDER: retiredStore,
+            EMBEDDING_PROVIDER: "Potion",
+            ...(retiredStore === "Milvus" ? { MILVUS_ADDRESS: "localhost:19530" } : {}),
+        });
+        assert.equal(invalidVector[0]?.name, "vector_store_provider");
+        assert.equal(invalidVector[0]?.status, "error");
+    }
 });
 
 test("static runtime config accepts offline Voyage reranking and reports a missing key", () => {
     const base = {
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",

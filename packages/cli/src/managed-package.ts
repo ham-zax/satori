@@ -11,7 +11,6 @@ const EXACT_PRERELEASE_VERSION = /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/;
 export interface ManagedRuntimeRelease {
     mcp: string;
     core: string;
-    lanceDb: string;
     oxcParser: string;
     typescript: string;
     lateOn: {
@@ -72,7 +71,6 @@ export function readManagedRuntimeRelease(): ManagedRuntimeRelease {
     return Object.freeze({
         mcp: exactVersion(release.mcp, "mcp"),
         core: exactVersion(release.core, "core"),
-        lanceDb: exactVersion(release.lanceDb, "lanceDb"),
         oxcParser: exactVersion(release.oxcParser, "oxcParser"),
         typescript: exactVersionWithPrerelease(release.typescript, "typescript"),
         lateOn: Object.freeze({

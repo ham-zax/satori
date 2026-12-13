@@ -48,6 +48,7 @@ import {
 } from "../core/session-workspace-policy.js";
 import { MissingProviderConfigIssue, ProviderBackedOperation, ToolContext } from "../tools/types.js";
 import { startSupervisedSyncWorker } from "./supervised-sync-worker.js";
+import type { NativeConfig } from "@satori-code/core/native";
 import type { LateOnRuntimeProfileId } from "./lateon-reranker-protocol.js";
 
 /**
@@ -105,7 +106,7 @@ type ResolvedProviderRuntimeBootstrap = Readonly<{
         }
     >;
     vectorBackend: Readonly<{
-        kind: 'lancedb';
+        kind: 'native';
         databasePath: string;
     }>;
     reranker: Readonly<
@@ -189,7 +190,7 @@ class MetadataOnlyEmbedding extends Embedding {
 
 class UnconfiguredVectorDatabase implements VectorDatabase {
     private throwMissing(): never {
-        throw new Error("MISSING_PROVIDER_CONFIG LANCEDB_PATH is not configured");
+        throw new Error("MISSING_PROVIDER_CONFIG SATORI_VECTOR_PATH is not configured");
     }
 
     async createCollection(): Promise<void> { this.throwMissing(); }
@@ -460,8 +461,8 @@ export class ProviderRuntime {
             }
         }
 
-        if (!this.config.lanceDbPath) {
-            missing.push("LANCEDB_PATH");
+        if (!this.config.vectorDbPath) {
+            missing.push("SATORI_VECTOR_PATH");
         }
 
         return missing.length > 0 ? createMissingConfigIssue(missing) : null;
@@ -742,14 +743,14 @@ export class ProviderRuntime {
     private async resolveRuntimeBootstrap(
         requireEmbedding: boolean,
     ): Promise<ResolvedProviderRuntimeBootstrap> {
-        const vectorBackend = this.config.lanceDbPath
+        const vectorBackend = this.config.vectorDbPath
             ? Object.freeze({
-                kind: 'lancedb' as const,
-                databasePath: this.config.lanceDbPath,
+                kind: 'native' as const,
+                databasePath: this.config.vectorDbPath,
             })
             : null;
         if (!vectorBackend) {
-            throw new Error('MISSING_PROVIDER_CONFIG LANCEDB_PATH is not configured');
+            throw new Error('MISSING_PROVIDER_CONFIG SATORI_VECTOR_PATH is not configured');
         }
         const rerankerProvider = resolveRerankerProvider(this.config);
         const reranker = !requireEmbedding || !this.capabilities.hasReranker()
@@ -824,22 +825,22 @@ export class ProviderRuntime {
     private async createVectorBackend(
         bootstrap: ResolvedProviderRuntimeBootstrap,
     ): Promise<VectorDatabase> {
-        const moduleSpecifier = '@satori-code/core/lancedb';
+        const moduleSpecifier = '@satori-code/core/native';
         // Core deliberately publishes this native boundary as CommonJS.
         // Requiring it lazily avoids Node's synthetic ESM named-export
         // module namespace object, which can observe getter-backed exports as undefined
         // in a detached compiled host.
-        let LanceDbVectorDatabase: new (
-            config: { databasePath: string },
+        let NativeVectorDatabase: new (
+            config: NativeConfig,
         ) => VectorDatabase;
         try {
             const resolvedModule = fs.realpathSync(
                 requireFromProviderRuntime.resolve(moduleSpecifier),
             );
             const requireFromResolvedModule = createRequire(resolvedModule);
-            ({ LanceDbVectorDatabase } = requireFromResolvedModule(resolvedModule) as {
-                LanceDbVectorDatabase: new (
-                    config: { databasePath: string },
+            ({ NativeVectorDatabase } = requireFromResolvedModule(resolvedModule) as {
+                NativeVectorDatabase: new (
+                    config: NativeConfig,
                 ) => VectorDatabase;
             });
         } catch (error) {
@@ -849,7 +850,7 @@ export class ProviderRuntime {
                 { cause: error },
             );
         }
-        return new LanceDbVectorDatabase({
+        return new NativeVectorDatabase({
             databasePath: bootstrap.vectorBackend.databasePath,
         });
     }

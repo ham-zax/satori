@@ -10,7 +10,7 @@ import { Embedding, EMBEDDING_NORMALIZATION_POLICY_VERSION } from '../embedding'
 import { LazyTypeScriptSemanticProjectAnalyzer } from '../relationships/lazy-typescript-semantic-analyzer';
 import { TypeScriptSemanticProjectAnalyzer } from '../relationships/typescript-semantic-analyzer';
 import { readRelationshipSidecar, readSymbolRegistrySidecar } from '../symbols';
-import { LanceDbVectorDatabase } from '../vectordb/lancedb-vectordb';
+import { NativeVectorDatabase } from '../vectordb/native-vectordb';
 import type { IndexingResourcePlan } from '../indexing/resources';
 import { RootMutationRuntime } from './root-mutation-runtime';
 
@@ -141,7 +141,7 @@ function stableJson(value: unknown): unknown {
 }
 
 /** Everything a publication exposes, with run-specific identities replaced. */
-async function snapshotPublication(context: Context, database: LanceDbVectorDatabase, root: string) {
+async function snapshotPublication(context: Context, database: NativeVectorDatabase, root: string) {
     const current = context.getCurrentPublication(root);
     assert.ok(current, 'expected a publication');
     const navigation = context.getPublicationNavigationAddress(current);
@@ -177,13 +177,13 @@ async function snapshotPublication(context: Context, database: LanceDbVectorData
 
 async function withContext<T>(
     tempRoot: string,
-    run: (context: Context, database: LanceDbVectorDatabase, embedding: RecordingEmbedding) => Promise<T>,
+    run: (context: Context, database: NativeVectorDatabase, embedding: RecordingEmbedding) => Promise<T>,
     databasePath = fs.mkdtempSync(path.join(tempRoot, 'vectors-')),
     resourcePlan?: IndexingResourcePlan,
     rootMutationRuntime?: RootMutationRuntime,
 ): Promise<T> {
     const embedding = new RecordingEmbedding();
-    const database = new LanceDbVectorDatabase({ databasePath });
+    const database = new NativeVectorDatabase({ databasePath });
     const context = new Context({ embedding, vectorDatabase: database, rootMutationRuntime,
         indexingResourcePlanner: resourcePlan ? { createPlan: () => resourcePlan } : undefined });
     try {
@@ -425,7 +425,7 @@ export async function assertSyncMatchesFullIndex(
         for (const setting of settings) {
             writeTree(root, initial);
             const databasePath = fs.mkdtempSync(path.join(tempRoot, 'vectors-'));
-            const open = <T>(run: (context: Context, database: LanceDbVectorDatabase) => Promise<T>) => (
+            const open = <T>(run: (context: Context, database: NativeVectorDatabase) => Promise<T>) => (
                 withContext(tempRoot, run, databasePath)
             );
             const assertMatchesFullIndex = async (description: string, synced: string) => {

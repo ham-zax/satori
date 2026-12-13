@@ -94,12 +94,12 @@ Individual searchable files are capped at 8 MiB. Structural analysis has separat
 
 ## Runtime choices
 
-Satori runs a single local-first runtime: **Potion Code 16M v2** embeddings and **LanceDB** storage, with **LateOn** local reranking enabled by default on qualified Linux hosts (`x64` and `arm64` glibc).
+Satori runs a single local-first runtime: **Potion Code 16M v2** embeddings and **Native** vector storage, with **LateOn** local reranking enabled by default on qualified Linux hosts (`x64` and `arm64` glibc).
 
 | Capability | Default | Alternatives |
 | --- | --- | --- |
 | Embeddings | Potion Code 16M v2 (local) | None |
-| Vector storage | LanceDB (local) | None |
+| Vector storage | Native (local) | None |
 | Reranking | LateOn (local) | `voyage` (explicit HTTP API), `none` |
 | Network inference | Disabled | Explicit `satori reranker use voyage` |
 
@@ -114,7 +114,7 @@ For a standalone MCP process, set runtime options in its environment.
 | Settings | Environment variables |
 | --- | --- |
 | Runtime and embeddings | `SATORI_RUNTIME_PROFILE`, `EMBEDDING_PROVIDER`, `EMBEDDING_MODEL`, `EMBEDDING_OUTPUT_DIMENSION`, `POTION_HELPER_PATH`, `POTION_MODEL_PATH` |
-| Vector storage | `VECTOR_STORE_PROVIDER`, `LANCEDB_PATH` |
+| Vector storage | `VECTOR_STORE_PROVIDER`, `SATORI_VECTOR_PATH` |
 | Reranking | `SATORI_RERANKER_PROVIDER`, `VOYAGEAI_API_KEY`, `VOYAGEAI_RERANKER_MODEL`, `SATORI_LATEON_MODEL_PATH`, `SATORI_LATEON_PROFILE`, `SATORI_LATEON_ACTIVATION_POLICY` |
 
 ### Choosing a reranker

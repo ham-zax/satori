@@ -184,22 +184,22 @@ export function parseVectorStoreLiteral(value: unknown, source: string): Install
         return undefined;
     }
     if (typeof value !== "string") {
-        throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be LanceDB.`, 2);
+        throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be Native.`, 2);
     }
     if (/^\$\{|^\{env:/.test(value.trim())) {
         return undefined;
     }
-    if (value === "LanceDB") {
+    if (value === "Native") {
         return value;
     }
-    if (value === "Milvus") {
+    if (value === "Milvus" || value === "LanceDB") {
         throw new CliError(
             "E_USAGE",
-            `${source} VECTOR_STORE_PROVIDER=Milvus is no longer supported; Satori uses local LanceDB. Reinstall and reindex.`,
+            `${source} VECTOR_STORE_PROVIDER=${value} is no longer supported; Satori uses the native vector store. Reinstall and reindex.`,
             2,
         );
     }
-    throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be LanceDB.`, 2);
+    throw new CliError("E_USAGE", `${source} VECTOR_STORE_PROVIDER must be Native.`, 2);
 }
 
 export function readCodexVectorStore(filePath: string): InstallVectorStore | undefined {
@@ -292,14 +292,14 @@ export function runtimeEnvironmentWithManagedFallbacks(
     const fallbacks: NodeJS.ProcessEnv = {};
     // These non-secret location values are installer-owned runtime identity.
     // Provider credentials and tokens must never be recovered from a launcher.
-    for (const key of ["LANCEDB_PATH"] as const) {
+    for (const key of ["SATORI_VECTOR_PATH"] as const) {
         if (typeof managed[key] === "string" && managed[key].length > 0) {
             fallbacks[key] = managed[key];
         }
     }
     for (const [key, value] of Object.entries(env)) {
         if (value !== undefined) {
-            if (key === "LANCEDB_PATH" && value.trim().length === 0) {
+            if (key === "SATORI_VECTOR_PATH" && value.trim().length === 0) {
                 continue;
             }
             fallbacks[key] = value;

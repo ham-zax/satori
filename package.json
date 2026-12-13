@@ -9,7 +9,7 @@
     "build:core": "pnpm --filter @satori-code/core build",
     "build:mcp": "pnpm --filter @satori-code/mcp build",
     "native-runtime:build": "node scripts/build-native-runtime.mjs",
-    "native-runtime:verify": "node scripts/build-native-runtime.mjs --verify",
+    "native-runtime:verify": "node scripts/build-native-runtime.mjs --verify && node scripts/build-local-query.mjs --verify",
     "dev": "pnpm -r dev",
     "dev:cli": "pnpm --filter @satori-code/cli dev",
     "dev:core": "pnpm --filter @satori-code/core dev",

@@ -121,8 +121,8 @@ function buildConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfi
         stateRoot: path.join(os.tmpdir(), 'satori-test-state-root'),
         executionProfile: 'offline',
         networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
+        vectorStoreProvider: 'Native',
+        vectorDbPath: '/tmp/satori-native',
         encoderProvider: 'Potion',
         encoderModel: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
         encoderOutputDimension: 256,
@@ -487,8 +487,8 @@ test('search_codebase accepts a large logical total on Potion while independentl
     const capabilities = new CapabilityResolver(buildConfig({
         executionProfile: 'offline',
         networkPolicy: { kind: 'local-only' },
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
+        vectorStoreProvider: 'Native',
+        vectorDbPath: '/tmp/satori-native',
         encoderProvider: 'Potion',
         encoderModel: 'pinned-potion',
     }));

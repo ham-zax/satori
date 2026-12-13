@@ -6,7 +6,7 @@ import {
     readManagedRuntimeEnvironment,
     runtimeEnvironmentWithManagedFallbacks,
 } from "./client-config-inspection.js";
-import { resolveLanceDbPath } from "./install-preflight.js";
+import { resolveVectorDbPath } from "./install-preflight.js";
 import { resolveSatoriStateRoot } from "./local-runtime-contract.js";
 import { parseManagedLauncherDescriptor } from "./managed-launcher-script.mjs";
 import { resolveLauncherPath } from "./managed-runtime-paths.js";
@@ -298,10 +298,10 @@ export async function runGcCommand(options: GcCommandOptions = {}): Promise<GcRe
             : {}),
         ...runtimeEnvironmentWithManagedFallbacks(managedEnv, env),
     };
-    const vectorStoreProvider = "LanceDB" as const;
-    const hasExplicitLanceDbPath = Boolean(env.LANCEDB_PATH?.trim());
-    const vectorDbPath = (usesDefaultStateRoot || hasExplicitLanceDbPath)
-        ? resolveLanceDbPath(homeDir, effectiveVectorEnv)
+    const vectorStoreProvider = "Native" as const;
+    const hasExplicitVectorDbPath = Boolean(env.SATORI_VECTOR_PATH?.trim());
+    const vectorDbPath = (usesDefaultStateRoot || hasExplicitVectorDbPath)
+        ? resolveVectorDbPath(homeDir, effectiveVectorEnv)
         : null;
 
     let ownerCheck = inspectRuntimeOwners(homeDir, env, stateRoot);

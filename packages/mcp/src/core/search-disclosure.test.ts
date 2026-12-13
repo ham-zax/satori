@@ -62,7 +62,7 @@ function buildEnvelope(
 test("default disclosure shows eight groups and retains the rest for custom continuation pages", () => {
     const capabilities = new CapabilityResolver({
         name: "test", version: "1", stateRoot: os.tmpdir(), executionProfile: "offline", networkPolicy: { kind: "local-only" },
-        vectorStoreProvider: "LanceDB", encoderProvider: "Potion", encoderModel: "pinned-potion",
+        vectorStoreProvider: "Native", encoderProvider: "Potion", encoderModel: "pinned-potion",
     });
     const policy = resolveSearchPolicy({ resultLimit: capabilities.getDefaultSearchLimit(), hasMustOperators: false });
     const orderedResults = Array.from({ length: 60 }, (_, index) => result(index));

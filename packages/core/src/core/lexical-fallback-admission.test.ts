@@ -81,7 +81,7 @@ test('Sparse lexical fallback fusion reports RRF scores only when fallback rows 
     const lexicalRequests: Array<{ query: string; matchMode?: string }> = [];
     const vectorDatabase = {
         getBackendInfo: () => ({
-            provider: 'lancedb',
+            provider: 'native',
             transport: 'embedded',
             address: 'test',
             lexicalMatchModes: ['all_terms', 'any_terms'],

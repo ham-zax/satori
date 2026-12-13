@@ -9,7 +9,7 @@ npx -y @satori-code/cli@latest install
 npx -y @satori-code/cli@latest doctor
 ```
 
-The installer configures supported clients to run a stable launcher. It sets up the default offline Potion, BM25, LateOn, and LanceDB stack on qualified Linux x64 and ARM64 with glibc, including WSL2. See the [client setup reference](https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md#client-setup) for client selectors and manual registration.
+The installer configures supported clients to run a stable launcher. It sets up the default offline Potion, BM25, LateOn, and Native vector stack on qualified Linux x64 and ARM64 with glibc, including WSL2. See the [client setup reference](https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md#client-setup) for client selectors and manual registration.
 
 For a standalone deployment, inspect the runtime options with `npx -y @satori-code/mcp@latest --help`. Use an installed runtime entry or the stable managed launcher as the resident stdio command. Package resolution through `npx` can exceed client startup timeouts.
 

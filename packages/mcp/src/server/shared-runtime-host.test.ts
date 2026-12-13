@@ -45,8 +45,8 @@ function config(root: string): ContextMcpConfig {
         stateRoot: root,
         executionProfile: "offline",
         networkPolicy: { kind: "local-only" },
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: path.join(root, "lancedb"),
+        vectorStoreProvider: "Native",
+        vectorDbPath: path.join(root, "native"),
         encoderProvider: "Potion",
         encoderModel: `${POTION_MODEL_ID}+${POTION_SEMANTIC_VERSION}`,
         encoderOutputDimension: POTION_DIMENSION,
@@ -67,8 +67,8 @@ function env(root: string): NodeJS.ProcessEnv {
         POTION_HELPER_PATH: path.join(root, "helper"),
         POTION_MODEL_PATH: path.join(root, "model"),
         POTION_REQUEST_TIMEOUT_MS: "5000",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(root, "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(root, "native"),
         MCP_ENABLE_WATCHER: "false",
     };
 }

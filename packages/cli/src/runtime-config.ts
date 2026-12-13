@@ -27,7 +27,7 @@ export interface RuntimeConfigSelection {
 }
 
 const SUPPORTED_EMBEDDING_PROVIDERS = new Set(["Potion"]);
-const SUPPORTED_VECTOR_STORES = new Set(["LanceDB"]);
+const SUPPORTED_VECTOR_STORES = new Set(["Native"]);
 const RERANKER_PROVIDER_NAMES = Object.keys(RERANKER_PROVIDERS);
 const SUPPORTED_RERANKER_PROVIDERS = new Set(RERANKER_PROVIDER_NAMES);
 
@@ -36,7 +36,7 @@ function selectedExecutionProfile(env: NodeJS.ProcessEnv): string {
 }
 
 export function selectedVectorStore(env: NodeJS.ProcessEnv): string {
-    return env.VECTOR_STORE_PROVIDER?.trim() || "LanceDB";
+    return env.VECTOR_STORE_PROVIDER?.trim() || "Native";
 }
 
 function selectedProvider(env: NodeJS.ProcessEnv): string {
@@ -89,7 +89,7 @@ export function evaluateStaticRuntimeConfig(
             name: "runtime_profile",
             status: "error",
             message: executionProfile === "connected"
-                ? "SATORI_RUNTIME_PROFILE=connected is no longer supported; Satori uses local Potion embeddings with LanceDB."
+                ? "SATORI_RUNTIME_PROFILE=connected is no longer supported; Satori uses local Potion embeddings with the native vector store."
                 : `Unsupported runtime profile: ${executionProfile}. Use offline.`,
             nextStep: `Reinstall with \`${satoriCliCommand("install")}\` and reindex.`,
         }];
@@ -111,9 +111,9 @@ export function evaluateStaticRuntimeConfig(
         return [{
             name: "vector_store_provider",
             status: "error",
-            message: vectorStore === "Milvus"
-                ? "VECTOR_STORE_PROVIDER=Milvus is no longer supported; Satori uses local LanceDB."
-                : `Unsupported vector store provider: ${vectorStore}. Use LanceDB.`,
+            message: vectorStore === "Milvus" || vectorStore === "LanceDB"
+                ? `VECTOR_STORE_PROVIDER=${vectorStore} is no longer supported; Satori uses the native vector store.`
+                : `Unsupported vector store provider: ${vectorStore}. Use Native.`,
             nextStep: `Reinstall with \`${satoriCliCommand("install")}\` and reindex.`,
         }];
     }
@@ -122,7 +122,7 @@ export function evaluateStaticRuntimeConfig(
         return [{
             name: "vector_store_provider",
             status: "error",
-            message: "MILVUS_ADDRESS is no longer supported; Satori uses local LanceDB.",
+            message: "MILVUS_ADDRESS is no longer supported; Satori uses the native vector store.",
             nextStep: `Unset MILVUS_ADDRESS, reinstall with \`${satoriCliCommand("install")}\`, and reindex.`,
         }];
     }
@@ -264,21 +264,21 @@ export function evaluateStaticRuntimeConfig(
         message: "Potion does not require an API key.",
     });
 
-    const lanceDbPath = env.LANCEDB_PATH?.trim();
-    if (lanceDbPath && !path.isAbsolute(lanceDbPath)) {
+    const vectorPath = env.SATORI_VECTOR_PATH?.trim();
+    if (vectorPath && !path.isAbsolute(vectorPath)) {
         checks.push({
-            name: "lancedb_path",
+            name: "vector_path",
             status: "error",
-            message: "LANCEDB_PATH must be absolute when configured.",
-            nextStep: "Set LANCEDB_PATH to an absolute installer-owned directory or remove it to use the default.",
+            message: "SATORI_VECTOR_PATH must be absolute when configured.",
+            nextStep: "Set SATORI_VECTOR_PATH to an absolute installer-owned directory or remove it to use the default.",
         });
     } else {
         checks.push({
-            name: "lancedb_path",
+            name: "vector_path",
             status: "ok",
-            message: lanceDbPath
-                ? `LanceDB path: ${lanceDbPath}.`
-                : "LanceDB path uses the installer-owned default.",
+            message: vectorPath
+                ? `Vector path: ${vectorPath}.`
+                : "Vector path uses the installer-owned default.",
         });
     }
 

@@ -39,15 +39,15 @@ test("relative state root is rejected", () => {
     );
 });
 
-test("two LanceDB state roots produce different owner directories", () => {
+test("two Native state roots produce different owner directories", () => {
     const alpha = resolveRuntimeOwnerStateDir({
         stateRoot: "/state/alpha",
-        vectorStoreProvider: "LanceDB",
+        vectorStoreProvider: "Native",
         homeDir: HOME,
     });
     const beta = resolveRuntimeOwnerStateDir({
         stateRoot: "/state/beta",
-        vectorStoreProvider: "LanceDB",
+        vectorStoreProvider: "Native",
         homeDir: HOME,
     });
     assert.notEqual(alpha, beta);

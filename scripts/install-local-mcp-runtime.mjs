@@ -21,7 +21,7 @@ function usage() {
   return [
     'Usage: pnpm run dev:install-local-mcp [-- [options]]',
     '',
-    'Builds, preflights, and activates the local Potion + LanceDB MCP runtime',
+    'Builds, preflights, and activates the local Potion + native vector MCP runtime',
     'through the same installer owner used by the CLI. Managed client configs',
     'are updated without installing or replacing the globally published Satori CLI.',
     '',
@@ -89,7 +89,7 @@ export function parseArgs(argv) {
     if (arg === '--runtime') {
       const value = readOptionValue(argv, i, arg);
       if (value !== 'offline') {
-        throw new Error('--runtime only supports offline (local Potion embeddings + LanceDB). Use --reranker voyage for optional Voyage reranking.');
+        throw new Error('--runtime only supports offline (local Potion embeddings + native vector store). Use --reranker voyage for optional Voyage reranking.');
       }
       i += 1;
       continue;
@@ -105,8 +105,8 @@ export function parseArgs(argv) {
     }
     if (arg === '--vector-store') {
       const value = readOptionValue(argv, i, arg).toLowerCase();
-      if (value !== 'lancedb') {
-        throw new Error('--vector-store only supports lancedb.');
+      if (value !== 'native') {
+        throw new Error('--vector-store only supports native.');
       }
       i += 1;
       continue;
@@ -155,7 +155,7 @@ function createLocalInstallCommand(options) {
     kind: 'install',
     client: options.client,
     runtime: 'offline',
-    vectorStore: 'LanceDB',
+    vectorStore: 'Native',
     ...(options.reranker ? { reranker: options.reranker } : {}),
     ...skill,
     dryRun: false,

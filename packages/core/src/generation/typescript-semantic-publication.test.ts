@@ -22,7 +22,7 @@ import {
     type RelationshipRecord,
     type SymbolRecord,
 } from '../symbols';
-import { LanceDbVectorDatabase } from '../vectordb/lancedb-vectordb';
+import { NativeVectorDatabase } from '../vectordb/native-vectordb';
 
 class FixtureEmbedding extends Embedding {
     protected maxTokens = 8192;
@@ -54,7 +54,7 @@ async function createFixture(
         fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
         fs.writeFileSync(absolutePath, source);
     }
-    const database = new LanceDbVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
+    const database = new NativeVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
     const context = new Context({
         embedding: new FixtureEmbedding(),
         vectorDatabase: database,

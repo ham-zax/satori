@@ -45,8 +45,8 @@ function config(): ContextMcpConfig {
         stateRoot: path.join(os.tmpdir(), "satori-test-state-root"),
         executionProfile: "offline",
         networkPolicy: { kind: "local-only" },
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: path.join(os.tmpdir(), "satori-test-lancedb"),
+        vectorStoreProvider: "Native",
+        vectorDbPath: path.join(os.tmpdir(), "satori-test-native"),
         encoderProvider: "Potion",
         encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         encoderOutputDimension: 256,
@@ -334,7 +334,7 @@ test("disconnecting one session does not cancel shared provider bootstrap", asyn
     process.env.SATORI_STATE_ROOT = stateRoot;
     const runtimeConfig = {
         ...config(),
-        lanceDbPath: path.join(stateRoot, "vector", "lancedb"),
+        vectorDbPath: path.join(stateRoot, "vector", "native"),
     };
     const host = new SharedRuntimeHost(
         runtimeConfig,
@@ -959,7 +959,7 @@ test("aborting a session waiting on shared provider bootstrap settles immediatel
     process.env.SATORI_STATE_ROOT = stateRoot;
     const runtimeConfig = {
         ...config(),
-        lanceDbPath: path.join(stateRoot, "vector", "lancedb"),
+        vectorDbPath: path.join(stateRoot, "vector", "native"),
     };
     const host = new SharedRuntimeHost(
         runtimeConfig,

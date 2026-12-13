@@ -39,7 +39,7 @@ export interface IndexedVectorDocument {
 }
 
 export type RetrievalMode = 'dense' | 'lexical' | 'hybrid';
-export type VectorStoreProviderIdentity = 'LanceDB';
+export type VectorStoreProviderIdentity = 'Native';
 
 export type ScorePolicy =
     | { kind: 'dense_similarity_min'; min: number }
@@ -118,7 +118,7 @@ export interface CollectionDetails {
 }
 
 export type VectorStoreBackendInfo = {
-    provider: 'lancedb';
+    provider: 'native';
     transport: 'embedded';
     address: string;
     lexicalMatchModes: readonly ('all_terms' | 'any_terms')[];

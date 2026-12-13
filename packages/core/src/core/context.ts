@@ -14,7 +14,6 @@ import {
     type VectorWriteMetricsSnapshot,
     type VectorStoreProviderIdentity,
 } from '../vectordb';
-import { LANCEDB_LEXICAL_ANALYZER_VERSION } from '../vectordb/lancedb-lexical-analyzer';
 import { NAVIGATION_SHARD_ENCODING } from '../symbols/sidecar-reads';
 import {
     SemanticSearchRequest,
@@ -380,17 +379,17 @@ export class Context {
         }
         this.vectorDatabase = config.vectorDatabase;
         const backendInfo = config.vectorDatabase.getBackendInfo?.();
-        if (backendInfo !== undefined && backendInfo.provider !== 'lancedb') {
+        if (backendInfo !== undefined && backendInfo.provider !== 'native') {
             throw new Error(
-                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'lancedb'.`,
+                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'native'.`,
             );
         }
-        if (config.vectorStoreProvider !== undefined && config.vectorStoreProvider !== 'LanceDB') {
+        if (config.vectorStoreProvider !== undefined && config.vectorStoreProvider !== 'Native') {
             throw new Error(
-                `Unsupported vector-store provider '${String(config.vectorStoreProvider)}'. Expected 'LanceDB'.`,
+                `Unsupported vector-store provider '${String(config.vectorStoreProvider)}'. Expected 'Native'.`,
             );
         }
-        this.vectorStoreProvider = config.vectorStoreProvider ?? 'LanceDB';
+        this.vectorStoreProvider = config.vectorStoreProvider ?? 'Native';
         this.rootMutationRuntime = config.rootMutationRuntime ?? new RootMutationRuntime();
         this.publicationStore = config.publicationRuntime
             ? getSharedPublicationStore(config.publicationRuntime, this.rootMutationRuntime)
@@ -1008,11 +1007,6 @@ export class Context {
 
     private buildPublicationFormat(): Publication['format'] {
         const embeddingIdentity = this.assertEmbeddingIdentityCurrent();
-        // Derived from the configured provider, never the live adapter, so contexts
-        // without an open vector store validate the same format the writer publishes.
-        const lexicalAnalyzerVersion = this.vectorStoreProvider === 'LanceDB'
-            ? LANCEDB_LEXICAL_ANALYZER_VERSION
-            : undefined;
         return Object.freeze({
             indexFormatVersion: JSON.stringify({
                 vectorSchemaVersion: this.getIsHybrid() === true ? 'hybrid_v3' : 'dense_v3',
@@ -1021,7 +1015,7 @@ export class Context {
                 extractorVersion: SYMBOL_EXTRACTOR_VERSION,
                 embeddingProjectionVersion: EMBEDDING_PROJECTION_VERSION,
                 lexicalProjectionVersion: LEXICAL_PROJECTION_VERSION,
-                ...(lexicalAnalyzerVersion !== undefined ? { lexicalAnalyzerVersion } : {}),
+                lexicalAnalyzerVersion: 1,
                 packageOwnershipVersion: PACKAGE_OWNERSHIP_SCHEMA_VERSION,
                 navigationShardEncoding: NAVIGATION_SHARD_ENCODING,
             }),
@@ -1594,14 +1588,14 @@ export class Context {
      */
     updateVectorDatabase(vectorDatabase: VectorDatabase): void {
         const backendInfo = vectorDatabase.getBackendInfo?.();
-        if (backendInfo !== undefined && backendInfo.provider !== 'lancedb') {
+        if (backendInfo !== undefined && backendInfo.provider !== 'native') {
             throw new Error(
-                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'lancedb'.`,
+                `Unsupported vector-store adapter provider '${String((backendInfo as { provider?: unknown }).provider)}'. Expected 'native'.`,
             );
         }
         this.vectorDatabase = vectorDatabase;
         this.indexGenerationWorkflow.refreshVectorDatabase(vectorDatabase);
-        this.vectorStoreProvider = 'LanceDB';
+        this.vectorStoreProvider = 'Native';
         console.log(`[Context] 🔄 Updated vector database`);
     }
 

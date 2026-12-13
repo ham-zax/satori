@@ -421,7 +421,7 @@ function buildHelpPayload() {
     return {
         usage: "satori <command>",
         commands: [
-            "install [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--reranker lateon|voyage|none] [--reranker-model <model>] [--no-verify] [--profile default|minimal|all-text] [--no-skill] [--index|--no-index] [--dry-run] (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, and Windsurf; agy is opt-in; local Potion embeddings with LanceDB and LateOn D24 reranking on Linux x64 and Linux ARM64 with glibc)",
+            "install [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--reranker lateon|voyage|none] [--reranker-model <model>] [--no-verify] [--profile default|minimal|all-text] [--no-skill] [--index|--no-index] [--dry-run] (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, and Windsurf; agy is opt-in; local Potion embeddings with the native vector store and LateOn D24 reranking on Linux x64 and Linux ARM64 with glibc)",
             "version (-v, --version)",
             "upgrade",
             "terminate",

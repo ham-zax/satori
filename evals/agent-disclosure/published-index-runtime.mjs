@@ -51,19 +51,19 @@ function blockAsync(prototype, method, operation) {
 
 const requireFromRuntime = createRequire(entryPath);
 const coreEntry = requireFromRuntime.resolve("@satori-code/core");
-const lanceEntry = requireFromRuntime.resolve("@satori-code/core/lancedb");
+const nativeEntry = requireFromRuntime.resolve("@satori-code/core/native");
 const syncEntry = path.join(path.dirname(entryPath), "core", "sync.js");
 const resultSetCacheEntry = path.join(path.dirname(entryPath), "core", "search-result-set-cache.js");
 const lateOnRerankerEntry = path.join(path.dirname(entryPath), "server", "lateon-reranker.js");
 const [
     { Context, PotionEmbedding, VoyageAIReranker },
-    { LanceDbVectorDatabase },
+    { NativeVectorDatabase },
     { SyncManager },
     { SearchResultSetCache },
     { LateOnReranker },
 ] = await Promise.all([
     import(pathToFileURL(coreEntry).href),
-    import(pathToFileURL(lanceEntry).href),
+    import(pathToFileURL(nativeEntry).href),
     import(pathToFileURL(syncEntry).href),
     import(pathToFileURL(resultSetCacheEntry).href),
     import(pathToFileURL(lateOnRerankerEntry).href),
@@ -115,10 +115,10 @@ const rerankerDetails = ([, documents]) => ({
 wrapAsync(LateOnReranker.prototype, "rerank", "reranker", rerankerDetails);
 wrapAsync(VoyageAIReranker.prototype, "rerank", "reranker", rerankerDetails);
 
-wrapAsync(LanceDbVectorDatabase.prototype, "retrieveDense", "dense_retrieval");
-wrapAsync(LanceDbVectorDatabase.prototype, "retrieveLexical", "lexical_retrieval");
+wrapAsync(NativeVectorDatabase.prototype, "retrieveDense", "dense_retrieval");
+wrapAsync(NativeVectorDatabase.prototype, "retrieveLexical", "lexical_retrieval");
 for (const method of ["hasCollection", "listCollections", "listCollectionDetails", "countDocuments", "queryDocuments"]) {
-    wrapAsync(LanceDbVectorDatabase.prototype, method, `storage_read:${method}`);
+    wrapAsync(NativeVectorDatabase.prototype, method, `storage_read:${method}`);
 }
 for (const method of [
     "createCollection",
@@ -129,7 +129,7 @@ for (const method of [
     "writeDocuments",
     "deleteDocuments",
 ]) {
-    blockAsync(LanceDbVectorDatabase.prototype, method, `storage_mutation:${method}`);
+    blockAsync(NativeVectorDatabase.prototype, method, `storage_mutation:${method}`);
 }
 blockAsync(Context.prototype, "reindexByChange", "reindex");
 

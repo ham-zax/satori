@@ -45,7 +45,7 @@ function baseConfig(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig
         stateRoot: path.join(os.tmpdir(), "satori-test-state-root"),
         executionProfile: "offline",
         networkPolicy: { kind: "local-only" },
-        vectorStoreProvider: "LanceDB",
+        vectorStoreProvider: "Native",
         encoderProvider: "Potion",
         encoderModel: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         encoderOutputDimension: 256,
@@ -90,7 +90,7 @@ function startupFixture(t: TestContext, injectCoordinator = true) {
     const config = baseConfig({
         potionHelperPath: process.execPath,
         potionModelPath: os.tmpdir(),
-        lanceDbPath: "/tmp/satori-lancedb",
+        vectorDbPath: "/tmp/satori-native",
     });
     const coordinator = new SearchContinuationCoordinator();
     const runtime = new ProviderRuntime({
@@ -266,7 +266,7 @@ test("sync-only context preserves provider and artifact validation", async () =>
             baseConfig({
                 potionHelperPath: process.execPath,
                 potionModelPath: os.tmpdir(),
-                lanceDbPath: "/tmp/satori-lancedb",
+                vectorDbPath: "/tmp/satori-native",
                 rerankerProvider: "lateon",
                 lateOnModelPath: path.join(root, "missing-lateon"),
             }),
@@ -432,12 +432,12 @@ test("earlier provider construction failures unwind only successfully acquired r
     }
 });
 
-test("embedding/vector operations require Potion paths, LANCEDB_PATH, and explicit reranker requirements", () => {
+test("embedding/vector operations require Potion paths, SATORI_VECTOR_PATH, and explicit reranker requirements", () => {
     const cases: Array<{ config: ContextMcpConfig; expected: string[] }> = [
-        { config: baseConfig(), expected: ["POTION_HELPER_PATH", "POTION_MODEL_PATH", "LANCEDB_PATH"] },
-        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model" }), expected: ["LANCEDB_PATH"] },
-        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", lanceDbPath: "/tmp/satori-lancedb", rerankerProvider: "lateon" }), expected: ["SATORI_LATEON_MODEL_PATH"] },
-        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", lanceDbPath: "/tmp/satori-lancedb", rerankerProvider: "voyage" }), expected: ["VOYAGEAI_API_KEY"] },
+        { config: baseConfig(), expected: ["POTION_HELPER_PATH", "POTION_MODEL_PATH", "SATORI_VECTOR_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model" }), expected: ["SATORI_VECTOR_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", vectorDbPath: "/tmp/satori-native", rerankerProvider: "lateon" }), expected: ["SATORI_LATEON_MODEL_PATH"] },
+        { config: baseConfig({ potionHelperPath: "/tmp/satori-potion", potionModelPath: "/tmp/satori-model", vectorDbPath: "/tmp/satori-native", rerankerProvider: "voyage" }), expected: ["VOYAGEAI_API_KEY"] },
     ];
 
     for (const item of cases) {
@@ -452,8 +452,8 @@ test("a configured runtime file that does not exist is reported as setup before 
         const helper = path.join(root, "satori-potion");
         fs.writeFileSync(helper, "");
         const runtime = createRuntime(baseConfig({
-            vectorStoreProvider: "LanceDB",
-            lanceDbPath: path.join(root, "lancedb"),
+            vectorStoreProvider: "Native",
+            vectorDbPath: path.join(root, "native"),
             encoderProvider: "Potion",
             encoderModel: "pinned-potion",
             encoderOutputDimension: 256,
@@ -485,25 +485,33 @@ test("runtime fingerprint invalidates indexes built before Flow and callback ext
     assert.notEqual(summarizeIndexFingerprint(current), summarizeIndexFingerprint(previous));
 });
 
-test("vector-store configuration defaults to LanceDB and rejects retired Milvus", () => {
+test("vector-store configuration defaults to Native and rejects retired Milvus and LanceDB", () => {
     assert.deepEqual(resolveVectorStoreConfig({ homeDir: "/home/test" }), {
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: path.resolve("/home/test/.satori/vector/lancedb"),
+        vectorStoreProvider: "Native",
+        vectorDbPath: path.resolve("/home/test/.satori/vector/native"),
+    });
+    assert.deepEqual(resolveVectorStoreConfig({ homeDir: "/home/test", stateRoot: "/tmp/satori-state" }), {
+        vectorStoreProvider: "Native",
+        vectorDbPath: path.resolve("/tmp/satori-state/vector/native"),
     });
     assert.throws(() => resolveVectorStoreConfig({
         provider: "Milvus",
         homeDir: "/home/test",
     }), /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
-    assert.deepEqual(resolveVectorStoreConfig({
-        provider: "LanceDB",
-        homeDir: "/home/test",
-    }), {
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: path.resolve("/home/test/.satori/vector/lancedb"),
-    });
     assert.throws(() => resolveVectorStoreConfig({
         provider: "LanceDB",
-        lanceDbPath: "relative/database",
+        homeDir: "/home/test",
+    }), /VECTOR_STORE_PROVIDER='LanceDB' is no longer supported/);
+    assert.deepEqual(resolveVectorStoreConfig({
+        provider: "Native",
+        homeDir: "/home/test",
+    }), {
+        vectorStoreProvider: "Native",
+        vectorDbPath: path.resolve("/home/test/.satori/vector/native"),
+    });
+    assert.throws(() => resolveVectorStoreConfig({
+        provider: "Native",
+        vectorDbPath: "relative/database",
         homeDir: "/home/test",
     }), /must be absolute/);
     assert.throws(() => resolveVectorStoreConfig({
@@ -512,16 +520,16 @@ test("vector-store configuration defaults to LanceDB and rejects retired Milvus"
     }), /Invalid VECTOR_STORE_PROVIDER/);
 });
 
-test("LanceDB runtime selection seals backend identity", async (t) => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), "satori-provider-lancedb-"));
+test("Native runtime selection seals backend identity", async (t) => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), "satori-provider-native-"));
     t.after(() => fs.rmSync(databasePath, { recursive: true, force: true }));
     const config = baseConfig({
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: databasePath,
+        vectorStoreProvider: "Native",
+        vectorDbPath: databasePath,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const fingerprint = buildRuntimeIndexFingerprint(config, 1024);
-    assert.equal(fingerprint.vectorStoreProvider, "LanceDB");
+    assert.equal(fingerprint.vectorStoreProvider, "Native");
 
     const searchContinuationCoordinator = new SearchContinuationCoordinator();
     const runtime = createRuntime(config, searchContinuationCoordinator);
@@ -532,7 +540,7 @@ test("LanceDB runtime selection seals backend identity", async (t) => {
 
     const vectorStore = toolContext.context.getVectorStore();
     assert.deepEqual(vectorStore.getBackendInfo?.(), {
-        provider: "lancedb",
+        provider: "native",
         transport: "embedded",
         address: databasePath,
         lexicalMatchModes: ["all_terms", "any_terms"],
@@ -572,8 +580,8 @@ test("raw provider contexts carry the deny-all workspace policy", async (t) => {
     const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), "satori-provider-unbound-"));
     t.after(() => fs.rmSync(databasePath, { recursive: true, force: true }));
     const config = baseConfig({
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: databasePath,
+        vectorStoreProvider: "Native",
+        vectorDbPath: databasePath,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const runtime = createRuntime(config);
@@ -598,12 +606,12 @@ test("raw provider contexts carry the deny-all workspace policy", async (t) => {
     );
 });
 
-test("local-only context derives the LanceDB provider's Publication format", async (t) => {
+test("local-only context derives the Native provider's Publication format", async (t) => {
     const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), "satori-local-format-"));
     t.after(() => fs.rmSync(databasePath, { recursive: true, force: true }));
     const config = baseConfig({
-        vectorStoreProvider: "LanceDB",
-        lanceDbPath: databasePath,
+        vectorStoreProvider: "Native",
+        vectorDbPath: databasePath,
         embeddingArtifactDigest: "a".repeat(64),
     });
     const runtime = createRuntime(config);
@@ -633,9 +641,9 @@ test("vector-only context preserves the configured embedding identity", () => {
     assert.equal(identity.artifactDigest, "b".repeat(64));
 });
 
-test("clear only requires LANCEDB_PATH, not Potion paths", () => {
+test("clear only requires SATORI_VECTOR_PATH, not Potion paths", () => {
     const issue = createRuntime(baseConfig({
-        lanceDbPath: "/tmp/satori-lancedb",
+        vectorDbPath: "/tmp/satori-native",
     })).validate("vector_only");
 
     assert.equal(issue, null);
@@ -645,7 +653,7 @@ test("vector-only operations reuse an existing embedding-capable context", async
     const runtime = createRuntime(baseConfig({
         potionHelperPath: process.execPath,
         potionModelPath: os.tmpdir(),
-        lanceDbPath: "/tmp/satori-lancedb",
+        vectorDbPath: "/tmp/satori-native",
     }));
     const embeddingContext = {} as ToolContext;
     const vectorContext = {} as ToolContext;
@@ -888,7 +896,7 @@ test("getPreparedReadObservation prefers an available result over an unavailable
 });
 
 test("local publication validation accepts the exact legacy plain-shard format", async (t) => {
-    const context = createLocalOnlyContext(baseConfig({ vectorStoreProvider: "LanceDB" }));
+    const context = createLocalOnlyContext(baseConfig({ vectorStoreProvider: "Native" }));
     t.after(() => context.dispose());
     type Format = { indexFormatVersion: string; embeddingIdentity: string; relationshipVersion: string };
     const internals = context as unknown as {
@@ -991,7 +999,7 @@ test("vector-only reads finish while an embedding bootstrap is unresolved", { ti
     const runtime = createRuntime(baseConfig({
         potionHelperPath: process.execPath,
         potionModelPath: os.tmpdir(),
-        lanceDbPath: "/tmp/satori-lancedb",
+        vectorDbPath: "/tmp/satori-native",
     }));
     const gate = deferred();
     const started = deferred();

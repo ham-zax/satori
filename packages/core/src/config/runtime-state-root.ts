@@ -17,7 +17,7 @@ export function resolveSatoriStateRoot(input: {
 
 export function resolveRuntimeOwnerStateDir(input: {
     stateRoot: string;
-    vectorStoreProvider?: "LanceDB";
+    vectorStoreProvider?: "Native";
     homeDir?: string;
 }): string {
     return path.join(input.stateRoot, "runtime-owner");

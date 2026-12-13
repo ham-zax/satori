@@ -24,6 +24,7 @@ test('retired reranker application mode fails clearly before MCP configuration i
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'SATORI_RERANK_APPLICATION_MODE',
@@ -33,8 +34,8 @@ test('retired reranker application mode fails clearly before MCP configuration i
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-rerank-mode',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-rerank-mode',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',
@@ -58,6 +59,7 @@ test('MILVUS_ADDRESS and retired providers fail with actionable local guidance',
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
         'MILVUS_ADDRESS',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'EMBEDDING_MODEL',
@@ -66,8 +68,8 @@ test('MILVUS_ADDRESS and retired providers fail with actionable local guidance',
     try {
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-removed-env',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-removed-env',
         });
         assert.equal(createMcpConfig().encoderProvider, 'Potion');
 
@@ -78,6 +80,14 @@ test('MILVUS_ADDRESS and retired providers fail with actionable local guidance',
         delete process.env.MILVUS_ADDRESS;
         process.env.VECTOR_STORE_PROVIDER = 'Milvus';
         assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
+
+        process.env.VECTOR_STORE_PROVIDER = 'LanceDB';
+        assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='LanceDB' is no longer supported/);
+
+        delete process.env.VECTOR_STORE_PROVIDER;
+        delete process.env.SATORI_VECTOR_PATH;
+        process.env.LANCEDB_PATH = '/tmp/satori-retired-lance';
+        assert.throws(createMcpConfig, /LANCEDB_PATH is no longer supported/);
     } finally {
         for (const key of keys) {
             const value = previous[key];
@@ -97,8 +107,8 @@ function config(overrides: Partial<ContextMcpConfig> = {}): ContextMcpConfig {
         encoderProvider: 'Potion',
         encoderModel: POTION_MODEL_ID,
         encoderOutputDimension: POTION_DIMENSION,
-        vectorStoreProvider: 'LanceDB',
-        lanceDbPath: '/tmp/satori-lancedb',
+        vectorStoreProvider: 'Native',
+        vectorDbPath: '/tmp/satori-native',
         ...overrides,
     };
 }
@@ -138,6 +148,7 @@ test('Potion is selected only through explicit offline configuration', () => {
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'EMBEDDING_MODEL',
@@ -151,8 +162,8 @@ test('Potion is selected only through explicit offline configuration', () => {
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-potion-experimental',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-potion-experimental',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',
@@ -181,6 +192,7 @@ test('offline config selects the shared LateOn model without machine-speed overr
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'POTION_HELPER_PATH',
@@ -193,8 +205,8 @@ test('offline config selects the shared LateOn model without machine-speed overr
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-lancedb',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-native',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',
@@ -220,6 +232,7 @@ test('LateOn config selects the current profile and rejects any other profile or
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'POTION_HELPER_PATH',
@@ -234,8 +247,8 @@ test('LateOn config selects the current profile and rejects any other profile or
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-lancedb',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-native',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',
@@ -322,6 +335,7 @@ test('VOYAGEAI_RERANKER_MODEL is passed through as typed; unset or blank uses th
     const keys = [
         'SATORI_RUNTIME_PROFILE',
         'VECTOR_STORE_PROVIDER',
+        'SATORI_VECTOR_PATH',
         'LANCEDB_PATH',
         'EMBEDDING_PROVIDER',
         'POTION_HELPER_PATH',
@@ -333,8 +347,8 @@ test('VOYAGEAI_RERANKER_MODEL is passed through as typed; unset or blank uses th
         for (const key of keys) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-lancedb',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-native',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',
@@ -363,6 +377,7 @@ test('VOYAGEAI_RERANKER_MODEL is passed through as typed; unset or blank uses th
 const OFFLINE_VOYAGE_CONFIG_ENV_KEYS = [
     'SATORI_RUNTIME_PROFILE',
     'VECTOR_STORE_PROVIDER',
+    'SATORI_VECTOR_PATH',
     'LANCEDB_PATH',
     'EMBEDDING_PROVIDER',
     'EMBEDDING_MODEL',
@@ -392,8 +407,8 @@ function withOfflinePotionConfig(
         for (const key of OFFLINE_VOYAGE_CONFIG_ENV_KEYS) delete process.env[key];
         Object.assign(process.env, {
             SATORI_RUNTIME_PROFILE: 'offline',
-            VECTOR_STORE_PROVIDER: 'LanceDB',
-            LANCEDB_PATH: '/tmp/satori-lancedb',
+            VECTOR_STORE_PROVIDER: 'Native',
+            SATORI_VECTOR_PATH: '/tmp/satori-native',
             EMBEDDING_PROVIDER: 'Potion',
             POTION_HELPER_PATH: '/opt/satori/potion-helper',
             POTION_MODEL_PATH: '/opt/satori/potion-model',

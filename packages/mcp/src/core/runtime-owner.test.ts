@@ -22,7 +22,7 @@ const FINGERPRINT: IndexFingerprint = {
     embeddingProvider: 'Potion',
     embeddingModel: 'voyage-4-large',
     embeddingDimension: 1024,
-    vectorStoreProvider: 'LanceDB',
+    vectorStoreProvider: 'Native',
     schemaVersion: 'hybrid_v3',
     embeddingNormalizationPolicy: 'test_normalization_v1',
     parserVersion: 'test_parser_v1',
@@ -77,7 +77,7 @@ function ownerRecord(
             embeddingProvider: 'Potion',
             embeddingModel: 'voyage-4-large',
             embeddingDimension: 1024,
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             schemaVersion: 'hybrid_v3',
             rankerModel: 'rerank-2.5',
         }
@@ -116,7 +116,7 @@ test('runtime owner startup registers current owner and prunes dead owner', asyn
                     embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'LanceDB',
+                    vectorStoreProvider: 'Native',
                     schemaVersion: 'hybrid_v3',
                     rankerModel: 'rerank-2.5',
                 }
@@ -146,7 +146,7 @@ test('same runtime owner identity does not block mutation', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -179,7 +179,7 @@ test('current owner startedAt stays stable while lastSeenAt updates', async () =
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -219,7 +219,7 @@ test('different runtime fingerprint blocks create reindex sync and clear', async
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-code-3',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -232,7 +232,7 @@ test('different runtime fingerprint blocks create reindex sync and clear', async
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -274,7 +274,7 @@ test('getLiveOwnersSummary prunes dead and reports multi-version', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             },
@@ -287,7 +287,7 @@ test('getLiveOwnersSummary prunes dead and reports multi-version', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             },
@@ -344,7 +344,7 @@ test('getLiveOwnersSummary returns null when owners registry cannot be locked', 
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             },
@@ -414,7 +414,7 @@ test('different Satori version blocks mutation', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -427,7 +427,7 @@ test('different Satori version blocks mutation', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -461,8 +461,8 @@ test('different config identity blocks mutation even with matching fingerprint',
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
-                lanceDbPath: '/tmp/satori-db-a',
+                vectorStoreProvider: 'Native',
+                vectorDbPath: '/tmp/satori-db-a',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -475,8 +475,8 @@ test('different config identity blocks mutation even with matching fingerprint',
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
-                lanceDbPath: '/tmp/satori-db-b',
+                vectorStoreProvider: 'Native',
+                vectorDbPath: '/tmp/satori-db-b',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -498,22 +498,22 @@ test('different config identity blocks mutation even with matching fingerprint',
     });
 });
 
-test('LanceDB runtime-owner identity binds the resolved local database path', () => {
-    const lanceFingerprint = {
+test('Native runtime-owner identity binds the resolved local database path', () => {
+    const nativeFingerprint = {
         ...FINGERPRINT,
-        vectorStoreProvider: 'LanceDB' as const,
+        vectorStoreProvider: 'Native' as const,
     };
-    const identityForPath = (lanceDbPath: string) => buildRuntimeOwnerIdentity({
+    const identityForPath = (vectorDbPath: string) => buildRuntimeOwnerIdentity({
         satoriVersion: CURRENT_SATORI_VERSION,
-        runtimeFingerprint: lanceFingerprint,
+        runtimeFingerprint: nativeFingerprint,
         configSource: 'env',
         configSummary: {
             embeddingProvider: 'Potion',
             embeddingModel: 'voyage-4-large',
             embeddingDimension: 1024,
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             schemaVersion: 'hybrid_v3',
-            lanceDbPath,
+            vectorDbPath,
             rankerModel: 'rerank-2.5',
         },
     });
@@ -547,7 +547,7 @@ test('PID reuse is pruned instead of treated as a live Satori owner', async () =
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -586,7 +586,7 @@ test('PID existence alone is not enough fallback identity evidence', async () =>
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -599,7 +599,7 @@ test('PID existence alone is not enough fallback identity evidence', async () =>
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -642,7 +642,7 @@ test('matching fallback command evidence keeps live owner when processStartTime 
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -655,7 +655,7 @@ test('matching fallback command evidence keeps live owner when processStartTime 
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -700,7 +700,7 @@ test('matching processStartTime keeps live owner despite cmd formatting drift', 
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -713,7 +713,7 @@ test('matching processStartTime keeps live owner despite cmd formatting drift', 
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -751,7 +751,7 @@ test('stale owner records are pruned and do not block mutation', async () => {
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-code-3',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -770,7 +770,7 @@ test('stale owner records are pruned and do not block mutation', async () => {
                     embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'LanceDB',
+                    vectorStoreProvider: 'Native',
                     schemaVersion: 'hybrid_v3',
                     rankerModel: 'rerank-2.5',
                 }
@@ -802,7 +802,7 @@ test('corrupt owners file is quarantined during startup registration', async () 
                     embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'LanceDB',
+                    vectorStoreProvider: 'Native',
                     schemaVersion: 'hybrid_v3',
                     rankerModel: 'rerank-2.5',
                 }
@@ -835,7 +835,7 @@ test('corrupt owners file fails closed during mutation check', async () => {
                     embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'LanceDB',
+                    vectorStoreProvider: 'Native',
                     schemaVersion: 'hybrid_v3',
                     rankerModel: 'rerank-2.5',
                 }
@@ -872,7 +872,7 @@ test('metadata-less stale lock is not broken at the normal stale threshold', asy
                     embeddingProvider: 'Potion',
                     embeddingModel: 'voyage-4-large',
                     embeddingDimension: 1024,
-                    vectorStoreProvider: 'LanceDB',
+                    vectorStoreProvider: 'Native',
                     schemaVersion: 'hybrid_v3',
                     rankerModel: 'rerank-2.5',
                 }
@@ -899,7 +899,7 @@ test('two startup simulations keep owners.json valid and preserve both live owne
                 embeddingProvider: 'Potion',
                 embeddingModel: 'voyage-4-large',
                 embeddingDimension: 1024,
-                vectorStoreProvider: 'LanceDB',
+                vectorStoreProvider: 'Native',
                 schemaVersion: 'hybrid_v3',
                 rankerModel: 'rerank-2.5',
             }
@@ -939,18 +939,18 @@ function scopedIdentity(embeddingModel: string) {
             embeddingProvider: 'Potion',
             embeddingModel,
             embeddingDimension: 1024,
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             schemaVersion: 'hybrid_v3',
             rankerModel: 'rerank-2.5',
         },
     });
 }
 
-test('same LanceDB state root with differing identity blocks mutation', async () => {
+test('same Native state root with differing identity blocks mutation', async () => {
     await withTempState((stateDir) => {
         const ownerDir = resolveRuntimeOwnerStateDir({
             stateRoot: path.join(stateDir, 'state-root'),
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             homeDir: path.join(stateDir, 'home'),
         });
         const first = snapshot(101);
@@ -979,17 +979,17 @@ test('same LanceDB state root with differing identity blocks mutation', async ()
     });
 });
 
-test('separate LanceDB state roots isolate registries from each other', async () => {
+test('separate Native state roots isolate registries from each other', async () => {
     await withTempState((stateDir) => {
         const homeDir = path.join(stateDir, 'home');
         const alphaDir = resolveRuntimeOwnerStateDir({
             stateRoot: path.join(stateDir, 'alpha'),
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             homeDir,
         });
         const betaDir = resolveRuntimeOwnerStateDir({
             stateRoot: path.join(stateDir, 'beta'),
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
             homeDir,
         });
         assert.notEqual(alphaDir, betaDir);

@@ -1,10 +1,11 @@
 // Run against the same packed environment and frozen seed manifests as bench.mjs.
-// node evals/local-query/live.mjs "$ENV_MANIFEST" "$SEEDS_MANIFEST" "$scratch/data" lance mixed bm25 identifiers
+// node evals/local-query/live.mjs "$ENV_MANIFEST" "$SEEDS_MANIFEST" "$scratch/data" lance native
 // Each arm uses a fresh direct MCP engine with private publication copies. No installed files are edited.
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
+import { ensureIndexed, settleSync } from '../reranker-benchmark/run.mjs';
 import { project, terms } from './publication.mjs';
 import { loadavg } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -15,7 +16,7 @@ import { createRegistration } from '../runtime-memory/workload.mjs';
 import { scoreRankedHits } from '../reranker-benchmark/qualify.mjs';
 
 const [environment, seeds, data, ...arms] = process.argv.slice(2);
-assert(arms.length && arms.every(a => ['lance', 'mixed', 'bm25', 'identifiers'].includes(a)));
+assert(arms.length && arms.every(a => ['native', 'lance', 'mixed', 'bm25', 'identifiers'].includes(a)));
 const read = file => JSON.parse(fs.readFileSync(file));
 const envManifest = read(environment);
 const { repos } = read(seeds);
@@ -73,8 +74,10 @@ async function restore(seed, stateRoot, arm) {
 
 async function run(arm, dir) {
   const stateRoot = join(dir, 'state');
-  for (const { name } of cases) await restore(repos[name], stateRoot, arm);
-  await rebuildValidInPlaceSnapshots({ envManifest, stateRoot, names: cases.map(c => c.name) });
+  if (arm !== 'native') {
+    for (const { name } of cases) await restore(repos[name], stateRoot, arm);
+    await rebuildValidInPlaceSnapshots({ envManifest, stateRoot, names: cases.map(c => c.name) });
+  }
   const config = join(dir, 'config.json');
   const log = join(dir, 'calls.jsonl');
   const { runtimeEntry, coreEntry } = envManifest;
@@ -83,14 +86,25 @@ async function run(arm, dir) {
     stateRoot, roots: cases.map(({ name }) => repos[name].path), managedEnv: {}, runtimeEnv: envManifest.managedEnv,
     baseProcessEnv: { PATH: process.env.PATH, HOME: envManifest.homeDir, LANG: 'C.UTF-8', LOCAL_QUERY_CONFIG: config },
   });
+  const args = ['--import', join(import.meta.dirname, 'live-adapter.mjs'), runtimeEntry];
+  if (arm === 'native') {
+    delete env.LANCEDB_PATH;
+    delete env.LOCAL_QUERY_CONFIG;
+    env.VECTOR_STORE_PROVIDER = 'Native';
+    env.SATORI_VECTOR_PATH = join(stateRoot, 'vector/native');
+    args.splice(0, args.length, resolve('packages/mcp/dist/index.js'));
+    await indexNative(env, args);
+  }
   const transport = new StdioClientTransport({
-    command: process.execPath, args: ['--import', join(import.meta.dirname, 'live-adapter.mjs'), runtimeEntry],
+    command: process.execPath, args,
     env, stderr: 'pipe',
   });
   let errors = '';
   transport.stderr.on('data', chunk => { errors = (errors + chunk).slice(-2500); });
   const client = new Client({ name: 'local-query-eval', version: '1.0.0' });
   const rows = [];
+  const store = join(stateRoot, 'vector', arm === 'native' ? 'native' : 'lancedb');
+  const vectorBytes = Number(execFileSync('du', ['-sb', store], { encoding: 'utf8' }).split('\t')[0]);
   const load = loadavg();
   const ledger = new LinuxProcessLedger();
   let sampler;
@@ -127,17 +141,18 @@ async function run(arm, dir) {
     assert.deepEqual(samplingErrors, []);
     assert.deepEqual(samples.flatMap(sample => sample.errors), []);
     const peakTreePssMiB = Math.max(...samples.map(sample => sample.pssMiB));
-    const requests = fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const requests = arm === 'native' ? [] : fs.readFileSync(log, 'utf8').trim().split('\n').map(line => JSON.parse(line));
     const calls = {};
     for (const { op } of requests) calls[op] = (calls[op] ?? 0) + 1;
     const first = rows.filter(x => x.pass === 0);
     const count = k => first.filter(x => x.strictRank && x.strictRank <= k).length;
-    const summary = { arm, load, peakTreePssMiB, calls, first: count(1), top5: count(5), top10: count(10),
+    const summary = { arm, load, vectorBytes, peakTreePssMiB, calls, first: count(1), top5: count(5), top10: count(10),
       mrr: first.reduce((s, x) => s + (x.strictRank ? 1 / x.strictRank : 0), 0) / first.length };
     console.log(JSON.stringify(summary));
     fs.writeFileSync(join(data, arm + '.json'), JSON.stringify({ ...summary, rows, requests }));
     assert(!calls.error);
-    if (arm !== 'lance') assert(calls.dense && calls.nav, 'native path was not exercised');
+    if (arm === 'native') assert(fs.readdirSync(env.SATORI_VECTOR_PATH).filter(f => f.endsWith('.sqi')).length >= cases.length);
+    else if (arm !== 'lance') assert(calls.dense && calls.nav, 'native path was not exercised');
     if (arm === 'bm25' || arm === 'identifiers') {
       for (const mode of ['all_terms', 'any_terms']) {
         assert(requests.some(r => r.op === 'lex' && r.match === mode), 'missing native ' + mode);
@@ -156,7 +171,35 @@ async function run(arm, dir) {
   }
 }
 
-if (arms.some(a => a !== 'lance')) {
+// Build through the normal MCP publication workflow, then measure in a fresh engine.
+async function indexNative(env, args) {
+  for (const { name } of cases) {
+    const repo = repos[name];
+    assert.equal(execFileSync('git', ['-C', repo.path, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), repo.sourceHead);
+    const client = new Client({ name: 'native-seed', version: '1.0.0' });
+    const transport = new StdioClientTransport({ command: process.execPath, args,
+      env: { ...env, SATORI_SESSION_ROOTS_JSON: JSON.stringify([repo.path]) }, stderr: 'pipe' });
+    let tail = '';
+    transport.stderr.on('data', chunk => { tail = (tail + chunk).slice(-1800); });
+    try {
+      await client.connect(transport);
+      const session = { async call(tool, input) {
+        const result = await client.callTool({ name: tool, arguments: input }, { timeout: 600_000 });
+        const text = result.content[0].text;
+        return { text, json: JSON.parse(text), isError: !!result.isError };
+      } };
+      const start = performance.now();
+      await ensureIndexed(session, repo.path, { timeoutMs: 900_000 });
+      await settleSync(session, repo.path, { timeoutMs: 300_000 });
+      console.log('indexed', name, Math.round(performance.now() - start), 'ms');
+    } catch (error) {
+      console.error(tail);
+      throw error;
+    } finally { await client.close(); }
+  }
+}
+
+if (arms.some(a => a !== 'lance' && a !== 'native')) {
   execFileSync('rustc', ['--edition=2021', '-O', '-Dwarnings', '-C', 'target-cpu=native', join(import.meta.dirname, 'rust.rs'), '-o', binary]);
 }
 for (const arm of arms) {

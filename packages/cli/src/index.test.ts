@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -33,10 +34,10 @@ const [CLI_MAJOR, CLI_MINOR] = CLI_PACKAGE_VERSION.split(".").map((part) => Numb
 const FUTURE_CLI_VERSION = `${CLI_MAJOR}.${CLI_MINOR + 1}.0`;
 const SOURCE_SERVER_ENTRY = path.resolve(PACKAGE_ROOT, "..", "mcp", "src", "index.ts");
 const RUN_LIVE_SERVER_SMOKE = process.env.SATORI_RUN_LIVE_SERVER_SMOKE === "1";
-const BLOCK_LANCEDB_NATIVE_FIXTURE = path.resolve(
+const BLOCK_NATIVE_VECTOR_FIXTURE = path.resolve(
     path.dirname(fileURLToPath(import.meta.url)),
     "test-fixtures",
-    "block-lancedb-native.cjs",
+    "block-native-vector.cjs",
 );
 
 function captureIo() {
@@ -200,7 +201,8 @@ function writeFakeManagedRuntimePackage(runtimeRoot: string): void {
         bin: { satori: "dist/index.js" },
     }), "utf8");
     fs.writeFileSync(path.join(packageRoot, "dist", "index.js"), "", "utf8");
-    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+    writeQueryAssetFixture(runtimeRoot);
+    for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "Native" }).expectedDependencies) {
         const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
         fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
         fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
@@ -225,7 +227,7 @@ function prepareReusableManagedRuntime(homeDir: string): void {
         FAKE_MANAGED_RUNTIME_SPECIFIER,
         fakeManagedRuntimeInstaller(),
         undefined,
-        { vectorStore: "LanceDB" },
+        { vectorStore: "Native" },
     );
 }
 
@@ -648,7 +650,7 @@ test("runCli install reports progress and the first repository action", async ()
             installPreflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     SATORI_RERANKER_PROVIDER: "lateon",
                     SATORI_LATEON_MODEL_PATH: lateOnModelPath,
@@ -675,7 +677,7 @@ test("runCli install reports progress and the first repository action", async ()
         const { stdout, stderr } = io.read();
         assert.equal(exitCode, 0);
         assert.match(stdout, /^Satori installed/m);
-        assert.match(stdout, /Runtime: Offline · Potion · LanceDB/);
+        assert.match(stdout, /Runtime: Offline · Potion · Native/);
         assert.match(stdout, /Reranker: LateOn · LateOn-Code-edge/);
         assert.match(stdout, /Client: Codex/);
         assert.match(stdout, /Verification: passed \(1 check\)/);
@@ -700,7 +702,7 @@ test("managed runtime install reports npm and prune progress before each step", 
             FAKE_MANAGED_RUNTIME_SPECIFIER,
             fakeManagedRuntimeInstaller(() => events.push("ran:npm")),
             undefined,
-            { vectorStore: "LanceDB" },
+            { vectorStore: "Native" },
             (step) => events.push(`step:${step}`),
         );
 
@@ -730,7 +732,7 @@ test("runCli install prints the first-install runtime estimate and prune progres
             installPreflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     SATORI_RERANKER_PROVIDER: "none",
                 }),
@@ -1028,7 +1030,7 @@ test("runCli install preserves the structured receipt when JSON is requested", a
     }
 });
 
-test("runCli install dry-run performs no package, LanceDB, Potion model, or filesystem work", async () => {
+test("runCli install dry-run performs no package, vector store, Potion model, or filesystem work", async () => {
     for (const commandArgv of [
         ["install", "--client", "all", "--dry-run"],
         ["install", "--runtime", "offline", "--dry-run"],
@@ -1091,15 +1093,15 @@ test("runCli offline dry-run rejects an invalid static vector-store selection", 
         assert.equal(exitCode, 2);
         assert.equal(preflightCalls, 0);
         const output = io.read();
-        assert.match(`${output.stdout}\n${output.stderr}`, /VECTOR_STORE_PROVIDER=Typo is no longer supported; Satori uses local LanceDB/);
+        assert.match(`${output.stdout}\n${output.stderr}`, /VECTOR_STORE_PROVIDER=Typo is no longer supported; Satori uses the native vector store/);
         assert.deepEqual(fs.readdirSync(homeDir), []);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
 });
 
-test("non-LanceDB CLI commands start when the native module is unavailable", () => {
-    const homeDir = fs.mkdtempSync(path.join(PACKAGE_ROOT, ".tmp-no-lancedb-native-home-"));
+test("non-vector CLI commands start when the native vector module is unavailable", () => {
+    const homeDir = fs.mkdtempSync(path.join(PACKAGE_ROOT, ".tmp-no-native-vector-home-"));
     const indexUrl = pathToFileURL(path.join(PACKAGE_ROOT, "src", "index.ts")).href;
     const script = `
         const { runCli } = await import(${JSON.stringify(indexUrl)});
@@ -1122,7 +1124,7 @@ test("non-LanceDB CLI commands start when the native module is unavailable", () 
     try {
         const result = spawnSync(process.execPath, [
             "--require",
-            BLOCK_LANCEDB_NATIVE_FIXTURE,
+            BLOCK_NATIVE_VECTOR_FIXTURE,
             "--import",
             "tsx",
             "--input-type=module",
@@ -1134,7 +1136,7 @@ test("non-LanceDB CLI commands start when the native module is unavailable", () 
             env: { ...process.env, HOME: homeDir },
         });
         assert.equal(result.status, 0, `${result.stdout}\n${result.stderr}`);
-        assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /SATORI_TEST_LANCEDB_NATIVE_UNAVAILABLE/);
+        assert.doesNotMatch(`${result.stdout}\n${result.stderr}`, /SATORI_TEST_NATIVE_VECTOR_UNAVAILABLE/);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
@@ -1199,7 +1201,7 @@ test("runCli doctor renders configured client runtimes instead of one global def
             packageVersions: [],
             packageVersionNote: "independent package versions",
             checks: [
-                { name: "client_runtime_codex", status: "ok", message: "Codex: offline · Potion / potion-code · LanceDB." },
+                { name: "client_runtime_codex", status: "ok", message: "Codex: offline · Potion / potion-code · Native." },
                 { name: "client_runtime_opencode", status: "ok", message: "OpenCode: connected · VoyageAI / voyage-code-3 · Milvus." },
                 { name: "embedding_provider_env", status: "ok", message: "Configured client credentials are present." },
             ],
@@ -1949,7 +1951,7 @@ if (RUN_LIVE_SERVER_SMOKE) {
             serverArgs: ["--import", "tsx", SOURCE_SERVER_ENTRY],
             serverEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: "/tmp/satori-potion/satori-potion",
                 POTION_MODEL_PATH: "/tmp/satori-potion/model",
@@ -1983,7 +1985,7 @@ if (RUN_LIVE_SERVER_SMOKE) {
             writeStderr: io.writeStderr,
             serverEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: "/tmp/satori-potion/satori-potion",
                 POTION_MODEL_PATH: "/tmp/satori-potion/model",
@@ -2043,7 +2045,7 @@ test("runCli install --index indexes the target repository after postflight", as
             installPreflightRunner: async () => ({
                 status: "ok",
                 runtime: "offline",
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
                 warnings: [],
             } as never),
             installPostflightRunner: async () => ({
@@ -2099,7 +2101,7 @@ test("runCli install --index detects Git root from a subdirectory and errors out
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2137,7 +2139,7 @@ test("runCli install --index detects Git root from a subdirectory and errors out
             writeStderr: (text) => outsideStderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2176,7 +2178,7 @@ test("runCli --format json install --index executes manage_index silently and em
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2216,7 +2218,7 @@ test("runCli --format json install --index executes manage_index silently and em
             writeStderr: (text) => failStderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2258,7 +2260,7 @@ test("runCli interactive install never prompts for index confirmation and prints
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2299,7 +2301,7 @@ test("runCli --format json install --index emits valid JSON error envelope when 
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB", SATORI_RERANKER_PROVIDER: "lateon" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native", SATORI_RERANKER_PROVIDER: "lateon" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",
@@ -2344,7 +2346,7 @@ test("runCli install --profile writes satori.toml at the enclosing Git root when
             writeStderr: (text) => stderr.push(text),
             installabilityVerifier: () => "@satori-code/mcp@0.12.0",
             installPreflightRunner: async () => ({
-                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "LanceDB" },
+                runtimeEnvironment: { SATORI_RUNTIME_PROFILE: "offline", EMBEDDING_PROVIDER: "Potion", VECTOR_STORE_PROVIDER: "Native" },
             } as never),
             installPostflightRunner: async () => ({
                 status: "ok",

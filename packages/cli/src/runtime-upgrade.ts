@@ -91,17 +91,17 @@ export function upgradeRuntimeSelection(
             : `unsupported SATORI_RUNTIME_PROFILE=${profile}`;
         throw new CliError(
             "E_USAGE",
-            `Managed launcher has ${description}; Satori now uses local Potion embeddings with LanceDB. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
+            `Managed launcher has ${description}; Satori now uses local Potion embeddings with the native vector store. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
             2,
         );
     }
     if (
         managedEnvironment.VECTOR_STORE_PROVIDER !== undefined
-        && managedEnvironment.VECTOR_STORE_PROVIDER !== "LanceDB"
+        && managedEnvironment.VECTOR_STORE_PROVIDER !== "Native"
     ) {
         throw new CliError(
             "E_USAGE",
-            `Managed launcher uses unsupported VECTOR_STORE_PROVIDER=${managedEnvironment.VECTOR_STORE_PROVIDER}; Satori uses local LanceDB. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
+            `Managed launcher uses unsupported VECTOR_STORE_PROVIDER=${managedEnvironment.VECTOR_STORE_PROVIDER}; Satori uses the native vector store. Reinstall with \`${satoriCliCommand("install")}\` and reindex your repositories.`,
             2,
         );
     }
@@ -127,7 +127,7 @@ export function upgradeRuntimeSelection(
         : undefined;
     return {
         runtime: "offline",
-        vectorStore: "LanceDB",
+        vectorStore: "Native",
         reranker,
         ...(rerankerModel ? { rerankerModel } : {}),
         ...(lateOnModelPath ? { lateOnModelPath } : {}),

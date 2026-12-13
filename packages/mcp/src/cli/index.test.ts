@@ -324,7 +324,7 @@ if (RUN_LIVE_SERVER_SMOKE) {
             serverEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
                 EMBEDDING_PROVIDER: "Potion",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 POTION_HELPER_PATH: "/tmp/satori-potion/satori-potion",
                 POTION_MODEL_PATH: "/tmp/satori-potion/model",
                 MCP_ENABLE_WATCHER: "false",
@@ -358,7 +358,7 @@ if (RUN_LIVE_SERVER_SMOKE) {
             serverEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
                 EMBEDDING_PROVIDER: "Potion",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 POTION_HELPER_PATH: "/tmp/satori-potion/satori-potion",
                 POTION_MODEL_PATH: "/tmp/satori-potion/model",
                 MCP_ENABLE_WATCHER: "false",

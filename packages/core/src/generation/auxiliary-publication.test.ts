@@ -7,7 +7,7 @@ import * as crypto from 'node:crypto';
 import { Context } from '../core/context';
 import { IndexingPipeline } from '../core/indexing-pipeline';
 import { Embedding, EMBEDDING_NORMALIZATION_POLICY_VERSION } from '../embedding';
-import { LanceDbVectorDatabase } from '../vectordb/lancedb-vectordb';
+import { NativeVectorDatabase } from '../vectordb/native-vectordb';
 import { readSymbolRegistrySidecar } from '../symbols';
 
 class FixtureEmbedding extends Embedding {
@@ -30,7 +30,7 @@ async function createFixture() {
     fs.writeFileSync(path.join(root, 'settings.toml'), 'enabled = true\n');
     fs.writeFileSync(path.join(root, 'Cargo.toml'), '[package]\nname = "fixture"\nversion = "0.1.0"\n');
     fs.writeFileSync(path.join(root, 'nested/Cargo.toml'), '[package]\nname = "nested"\nversion = "0.1.0"\n');
-    const database = new LanceDbVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
+    const database = new NativeVectorDatabase({ databasePath: path.join(tempRoot, 'vectors') });
     const semanticCalls: string[][] = [];
     const context = new Context({
         embedding: new FixtureEmbedding(),

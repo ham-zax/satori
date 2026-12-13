@@ -1,3 +1,4 @@
+import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
 import test from "node:test";
 import { parseCliArgs } from "./args.js";
 import assert from "node:assert/strict";
@@ -76,7 +77,7 @@ function executeInstallCommand(
         preflightRunner: async () => ({
             runtimeEnvironment: Object.freeze({
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 EMBEDDING_PROVIDER: "Potion",
                 SATORI_RERANKER_PROVIDER: "none",
             }),
@@ -222,7 +223,7 @@ async function assertLauncherReapsChild(
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     SATORI_RERANKER_PROVIDER: "none",
                     SATORI_SHARED_RUNTIME_DISABLE: "1",
@@ -284,6 +285,7 @@ function installRuntimePackageStub(
         if (writeCorePackage) {
             const corePackageRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "core");
             fs.mkdirSync(corePackageRoot, { recursive: true });
+            writeQueryAssetFixture(runtimeRoot);
             fs.writeFileSync(path.join(corePackageRoot, "package.json"), JSON.stringify({
                 name: "@satori-code/core",
                 version: installedCoreVersion,
@@ -298,7 +300,7 @@ function installRuntimePackageStub(
         const destPotionRoot = path.join(packageRoot, "assets", "potion", targetDir);
         fs.mkdirSync(destPotionRoot, { recursive: true });
         fs.copyFileSync(path.join(sourcePotionRoot, "manifest.json"), path.join(destPotionRoot, "manifest.json"));
-        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "Native" }).expectedDependencies) {
             const depPkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
             fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
             fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
@@ -371,8 +373,8 @@ test("Oxc native target resolution failure leaves no candidate runtime directory
     }
 });
 
-test("LanceDB native target resolution failure leaves no candidate runtime directory", async () => {
-    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-lancedb-resolution-failure-"));
+test("unsupported target resolution failure leaves no candidate runtime directory", async () => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-resolution-failure-"));
     const runtimeRoot = path.join(homeDir, ".satori", "mcp-runtime", "@satori-code-mcp@6.8.1");
     let installCalls = 0;
     try {
@@ -382,7 +384,7 @@ test("LanceDB native target resolution failure leaves no candidate runtime direc
                 client: "codex",
                 dryRun: false,
                 runtime: "offline", reranker: "none",
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
             }, {
                 homeDir,
                 env: {},
@@ -394,7 +396,7 @@ test("LanceDB native target resolution failure leaves no candidate runtime direc
                     return "";
                 }) as never,
             }),
-            /Potion offline installation supports Linux x64 and Linux arm64|LanceDB managed runtime is unsupported on linux\/s390x\/gnu/,
+            /Potion offline installation supports Linux x64 and Linux arm64|Satori managed runtime is unsupported on linux\/s390x\/gnu/,
         );
         assert.equal(installCalls, 0);
         assert.equal(fs.existsSync(runtimeRoot), false);
@@ -413,7 +415,7 @@ function brokenRuntimePackageStub(
         const result = install(command, args);
         const prefix = args[args.indexOf("--prefix") + 1];
         installedPrefixes.push(prefix);
-        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "LanceDB" }).expectedDependencies) {
+        for (const dep of resolveManagedRuntimeDependencyClosure({ vectorStore: "Native" }).expectedDependencies) {
             const depPkgPath = path.join(prefix, "node_modules", ...dep.name.split("/"), "package.json");
             fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
             fs.writeFileSync(depPkgPath, JSON.stringify({ name: dep.name, version: dep.version }), "utf8");
@@ -488,7 +490,7 @@ async function runOfflineUpgradeWithProductionPreflight(
 ): Promise<Readonly<Record<string, string>>> {
     await installUpgradeSourceRuntime(homeDir, {
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         EMBEDDING_PROVIDER: "Potion",
         SATORI_RERANKER_PROVIDER: "none",
     });
@@ -507,7 +509,7 @@ async function runOfflineUpgradeWithProductionPreflight(
             UPGRADE_TARGET.coreVersion,
         ) as never,
         preflightDependencies: {
-            probeLanceDb: async () => {},
+            probeNativeVectorDb: async () => {},
             probeCandidateRuntime: async () => {},
         },
     });
@@ -598,7 +600,7 @@ test("Linux arm64 glibc offline install selects the packaged ARM helper with --r
                 return "";
             }) as never,
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 probeCandidateRuntime: async () => undefined,
             },
         });
@@ -732,7 +734,7 @@ test("managed runtime upgrade selects the packaged ARM helper on Linux arm64 gli
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         });
@@ -754,7 +756,7 @@ test("managed runtime upgrade selects the packaged ARM helper on Linux arm64 gli
                 return "";
             }) as never,
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 probeCandidateRuntime: async () => undefined,
             },
         });
@@ -814,7 +816,7 @@ test("an ARM64 asset root on a simulated x64 host is rejected before activation"
             potionAssetsRoot: ARM64_POTION_ASSETS_ROOT,
             potionModelPath: path.join(ARM64_POTION_ASSETS_ROOT, "model"),
             preflightDependencies: {
-                probeLanceDb: async () => undefined,
+                probeNativeVectorDb: async () => undefined,
                 verifyPotionRuntime: (assetsRoot, modelPath, target) => verifyBundledPotionRuntime(
                     assetsRoot,
                     modelPath,
@@ -853,7 +855,7 @@ test("install writes managed Codex config and the canonical Satori skill without
         assert.equal(content.includes("env_vars = ["), true);
         assert.equal(content.includes("\"VOYAGEAI_API_KEY\""), true);
         assert.equal(content.includes("\"EMBEDDING_OUTPUT_DIMENSION\""), true);
-        assert.equal(content.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(content.includes("\"SATORI_VECTOR_PATH\""), true);
         assert.equal(content.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(content.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(content.includes("# [mcp_servers.satori.env]"), false);
@@ -1149,10 +1151,12 @@ test("successful runtime upgrade switches the launcher only after candidate pref
             const install = installRuntimePackageStub(entry, specifier);
             return ((command: string, args: string[]) => {
                 assert.equal(
-                    args.some((argument) => (
-                        argument === "@lancedb/lancedb-linux-x64-gnu@0.40.0"
-                    )),
+                    args.some((argument) => argument.startsWith("@oxc-parser/binding-linux-x64-gnu@")),
                     true,
+                );
+                assert.equal(
+                    args.some((argument) => argument.includes("@lancedb/lancedb")),
+                    false,
                 );
                 installedPrefixes.push(args[args.indexOf("--prefix") + 1]);
                 return install(command, args);
@@ -1230,7 +1234,7 @@ test("managed runtime upgrade replaces MCP and Core without rewriting client con
             coreVersion: "3.1.0",
         }, {
             homeDir,
-            env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+            env: { VECTOR_STORE_PROVIDER: "Native" },
             packageSpecifier: newSpecifier,
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
@@ -1244,7 +1248,7 @@ test("managed runtime upgrade replaces MCP and Core without rewriting client con
                 return {
                     runtimeEnvironment: Object.freeze({
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                     }),
                 };
@@ -1289,7 +1293,7 @@ test("managed runtime upgrade reads a Voyage key from the private env file", asy
     await withTempHome(async (homeDir) => {
         const managedEnvironment = {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
@@ -1302,7 +1306,7 @@ test("managed runtime upgrade reads a Voyage key from the private env file", asy
         let preflightKey: string | undefined;
         await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
             homeDir,
-            env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+            env: { VECTOR_STORE_PROVIDER: "Native" },
             platform: "linux",
             architecture: "x64",
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
@@ -1332,8 +1336,8 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
         const sourceSpecifier = "@satori-code/mcp@6.1.0";
         const managedEnvironment = {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
             EMBEDDING_OUTPUT_DIMENSION: "256",
             SATORI_RERANKER_PROVIDER: "voyage",
@@ -1360,7 +1364,7 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
         let fetchCalls = 0;
         const result = await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
             homeDir,
-            env: { VOYAGEAI_API_KEY: "upgrade-test-api-key", VECTOR_STORE_PROVIDER: "LanceDB" },
+            env: { VOYAGEAI_API_KEY: "upgrade-test-api-key", VECTOR_STORE_PROVIDER: "Native" },
             platform: "linux",
             architecture: "x64",
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
@@ -1375,7 +1379,7 @@ test("managed runtime upgrade skips Voyage reranker verification", async () => {
                 UPGRADE_TARGET.coreVersion,
             ) as never,
             preflightDependencies: {
-                probeLanceDb: async () => {},
+                probeNativeVectorDb: async () => {},
                 verifyPotionRuntime: async () => {},
                 probeCandidateRuntime: async () => {},
             },
@@ -1425,7 +1429,7 @@ test("failed managed runtime upgrade preserves the previous launcher and removes
                 coreVersion: "3.1.0",
             }, {
                 homeDir,
-                env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+                env: { VECTOR_STORE_PROVIDER: "Native" },
                 potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub(
                     "dist/new-runtime.mjs",
@@ -1478,7 +1482,7 @@ test("managed runtime upgrade refuses to overwrite a launcher changed during pre
                 coreVersion: "3.1.0",
             }, {
                 homeDir,
-                env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+                env: { VECTOR_STORE_PROVIDER: "Native" },
                 potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
                 execFileSyncImpl: installRuntimePackageStub(
                     "dist/new-runtime.mjs",
@@ -1491,7 +1495,7 @@ test("managed runtime upgrade refuses to overwrite a launcher changed during pre
                     return {
                         runtimeEnvironment: Object.freeze({
                             SATORI_RUNTIME_PROFILE: "offline",
-                            VECTOR_STORE_PROVIDER: "LanceDB",
+                            VECTOR_STORE_PROVIDER: "Native",
                         }),
                     };
                 },
@@ -1597,7 +1601,7 @@ test("managed runtime upgrade replaces a current legacy closure without the slim
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                 }),
             }),
             preflightDependencies: {
@@ -1621,15 +1625,15 @@ test("managed runtime upgrade preserves offline Potion selection and rejects ret
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: "/managed/potion-lance",
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: "/managed/potion-native",
             EMBEDDING_PROVIDER: "Potion",
         });
         writeLateOnModelDirectory(path.join(homeDir, "lateon-model"), LATEON_FIXTURE_ARTIFACTS);
         let observedSelection: {
             runtime: string;
             vectorStore?: string;
-            lancedbPath?: string;
+            vectorDbPath?: string;
         } | undefined;
 
         await executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
@@ -1650,12 +1654,12 @@ test("managed runtime upgrade preserves offline Potion selection and rejects ret
                 observedSelection = {
                     runtime: input.runtime,
                     vectorStore: input.vectorStore,
-                    lancedbPath: input.env.LANCEDB_PATH,
+                    vectorDbPath: input.env.SATORI_VECTOR_PATH,
                 };
                 return {
                     runtimeEnvironment: Object.freeze({
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                     }),
                 };
             },
@@ -1666,8 +1670,8 @@ test("managed runtime upgrade preserves offline Potion selection and rejects ret
 
         assert.deepEqual(observedSelection, {
             runtime: "offline",
-            vectorStore: "LanceDB",
-            lancedbPath: "/managed/potion-lance",
+            vectorStore: "Native",
+            vectorDbPath: "/managed/potion-native",
         });
     });
 
@@ -1678,13 +1682,18 @@ test("managed runtime upgrade preserves offline Potion selection and rejects ret
             /unsupported SATORI_RUNTIME_PROFILE=connected.*Reinstall/,
         ],
         [
+            "retired LanceDB backend",
+            { SATORI_RUNTIME_PROFILE: "offline", VECTOR_STORE_PROVIDER: "LanceDB", EMBEDDING_PROVIDER: "Potion" },
+            /unsupported VECTOR_STORE_PROVIDER=LanceDB.*Reinstall/,
+        ],
+        [
             "legacy launcher without profile",
-            { VECTOR_STORE_PROVIDER: "LanceDB", EMBEDDING_PROVIDER: "VoyageAI" },
+            { VECTOR_STORE_PROVIDER: "Native", EMBEDDING_PROVIDER: "VoyageAI" },
             /missing SATORI_RUNTIME_PROFILE.*Reinstall/,
         ],
         [
             "unknown profile",
-            { SATORI_RUNTIME_PROFILE: "experimental", VECTOR_STORE_PROVIDER: "LanceDB" },
+            { SATORI_RUNTIME_PROFILE: "experimental", VECTOR_STORE_PROVIDER: "Native" },
             /unsupported SATORI_RUNTIME_PROFILE=experimental/,
         ],
     ] as const) {
@@ -1709,8 +1718,8 @@ test("managed runtime upgrade acquisition failure leaves the managed installatio
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "lateon",
             SATORI_LATEON_PROFILE: LATEON_PROFILE_ID,
@@ -1760,8 +1769,8 @@ test("legacy no-provider upgrade defaults to LateOn D24", async () => {
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
         });
         let observedReranker: string | undefined;
@@ -1801,7 +1810,7 @@ test("legacy no-provider upgrade defaults to LateOn D24", async () => {
                 return {
                     runtimeEnvironment: Object.freeze({
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                         SATORI_RERANKER_PROVIDER: input.reranker ?? "",
                         SATORI_LATEON_MODEL_PATH: input.lateOnModelPath ?? "",
@@ -1832,7 +1841,7 @@ test("managed runtime upgrade rejects Core resolved outside the owned runtime", 
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         });
@@ -1869,7 +1878,7 @@ test("managed runtime upgrade rejects Core resolved outside the owned runtime", 
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         });
@@ -1908,7 +1917,7 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         }, {
@@ -1928,7 +1937,7 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
             preflightRunner: async () => ({
                 runtimeEnvironment: Object.freeze({
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     SATORI_RERANKER_PROVIDER: "none",
                 }),
@@ -1947,7 +1956,7 @@ test("managed runtime upgrade repairs an older Core but refuses to downgrade a n
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         }, {
@@ -1985,7 +1994,7 @@ test("managed runtime upgrade rejects launcher command shapes it does not own", 
         await withTempHome(async (homeDir) => {
             await installUpgradeSourceRuntime(homeDir, {
                 SATORI_RUNTIME_PROFILE: "connected",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
             });
             const descriptor = parseManagedLauncherDescriptor(readFile(launcherPath(homeDir)));
             const invalidLauncher = buildLauncherScript({
@@ -2254,8 +2263,8 @@ test("managed offline launchers attach independent sessions to one shared runtim
     const stateRoot = path.join(homeDir, ".satori");
     const managedEnv = {
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(stateRoot, "vector", "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(stateRoot, "vector", "native"),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -2411,8 +2420,8 @@ test("eligible shared launcher failure does not execute a direct runtime fallbac
             args: [runtimeEntry],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(root, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(root, "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_MODEL: "potion-test",
                 EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -2490,8 +2499,8 @@ test("managed connected Voyage launcher preserves the direct runtime lifecycle",
             args: [runtimeEntry],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "connected",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(root, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(root, "native"),
                 EMBEDDING_PROVIDER: "VoyageAI",
                 EMBEDDING_MODEL: "voyage-code-3",
                 EMBEDDING_OUTPUT_DIMENSION: "1024",
@@ -2618,7 +2627,7 @@ test("install updates managed Codex launcher wiring and preserves user options",
         assert.equal(content.includes(launcherPath(homeDir).replace(/\\/g, "\\\\")), true);
         assert.equal(content.includes("env_vars = ["), true);
         assert.equal(content.includes("\"VOYAGEAI_API_KEY\""), true);
-        assert.equal(content.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(content.includes("\"SATORI_VECTOR_PATH\""), true);
         assert.equal(content.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(content.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(content.includes("VoyageAI"), false);
@@ -3538,7 +3547,7 @@ test("install all smoke writes launcher-backed config for every supported client
         assert.equal(codexConfig.includes("env_vars = ["), true);
         assert.equal(codexConfig.includes("\"VOYAGEAI_API_KEY\""), true);
         assert.equal(codexConfig.includes("\"EMBEDDING_OUTPUT_DIMENSION\""), true);
-        assert.equal(codexConfig.includes("\"LANCEDB_PATH\""), true);
+        assert.equal(codexConfig.includes("\"SATORI_VECTOR_PATH\""), true);
         assert.equal(codexConfig.includes("\"MILVUS_ADDRESS\""), false);
         assert.equal(codexConfig.includes("# Runtime selection is installer-owned by ~/.satori/bin/satori-mcp.js."), true);
         assert.equal(codexConfig.includes("# [mcp_servers.satori.env]"), false);
@@ -3824,7 +3833,7 @@ test("auto install revalidates client detection after preflight and removes its 
                 kind: "install",
                 client: "auto",
                 runtime: "offline", reranker: "none",
-                vectorStore: "LanceDB",
+                vectorStore: "Native",
                 dryRun: false,
             }, {
                 homeDir,
@@ -3844,7 +3853,7 @@ test("auto install revalidates client detection after preflight and removes its 
                     return {
                         runtimeEnvironment: Object.freeze({
                             SATORI_RUNTIME_PROFILE: "offline",
-                            VECTOR_STORE_PROVIDER: "LanceDB",
+                            VECTOR_STORE_PROVIDER: "Native",
                         }),
                     };
                 },
@@ -4323,8 +4332,8 @@ test("managed runtime upgrades preserve Voyage reranker provider and model", asy
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
-            LANCEDB_PATH: path.join(homeDir, "lancedb"),
+            VECTOR_STORE_PROVIDER: "Native",
+            SATORI_VECTOR_PATH: path.join(homeDir, "native"),
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "voyage",
             VOYAGEAI_RERANKER_MODEL: "rerank-3-lite",
@@ -4619,7 +4628,7 @@ test("managed runtime upgrade retains the active candidate when post-activation 
     await withTempHome(async (homeDir) => {
         await installUpgradeSourceRuntime(homeDir, {
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             SATORI_RERANKER_PROVIDER: "none",
         });
@@ -4627,14 +4636,14 @@ test("managed runtime upgrade retains the active candidate when post-activation 
         let sweeps = 0;
         await assert.rejects(executeManagedRuntimeUpgrade(UPGRADE_TARGET, {
             homeDir,
-            env: { VECTOR_STORE_PROVIDER: "LanceDB" },
+            env: { VECTOR_STORE_PROVIDER: "Native" },
             potionModelPath: path.join(POTION_ASSETS_ROOT, "model"),
             execFileSyncImpl: installRuntimePackageStub(
                 "dist/target-runtime.mjs", UPGRADE_TARGET.mcpPackageSpecifier,
                 UPGRADE_TARGET.mcpVersion, UPGRADE_TARGET.coreVersion,
             ) as never,
             preflightRunner: async () => ({ runtimeEnvironment: Object.freeze({
-                SATORI_RUNTIME_PROFILE: "offline", VECTOR_STORE_PROVIDER: "LanceDB", EMBEDDING_PROVIDER: "Potion", SATORI_RERANKER_PROVIDER: "none",
+                SATORI_RUNTIME_PROFILE: "offline", VECTOR_STORE_PROVIDER: "Native", EMBEDDING_PROVIDER: "Potion", SATORI_RERANKER_PROVIDER: "none",
             }) }),
             preflightDependencies: { probeCandidateRuntime: async () => {} },
             terminateRunner: async () => {

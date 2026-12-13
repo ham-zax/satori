@@ -411,8 +411,8 @@ async function main(): Promise<void> {
     writeFixture(fixtureRoot);
     const managedEnv = {
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(stateRoot, "vector", "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(stateRoot, "vector", "native"),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",

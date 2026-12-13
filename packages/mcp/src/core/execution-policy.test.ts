@@ -2,18 +2,18 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { assertExecutionPolicyAllowsRuntime } from '../config.js';
 
-test('offline profile accepts only Potion with LanceDB', () => {
+test('offline profile accepts only Potion with Native', () => {
     assert.doesNotThrow(() => assertExecutionPolicyAllowsRuntime({
         executionProfile: 'offline',
         encoderProvider: 'Potion',
-        vectorStoreProvider: 'LanceDB',
+        vectorStoreProvider: 'Native',
     }));
 
     assert.throws(
         () => assertExecutionPolicyAllowsRuntime({
             executionProfile: 'offline',
             encoderProvider: 'VoyageAI' as unknown as 'Potion',
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
         }),
         /Unsupported EMBEDDING_PROVIDER/,
     );
@@ -21,7 +21,7 @@ test('offline profile accepts only Potion with LanceDB', () => {
         () => assertExecutionPolicyAllowsRuntime({
             executionProfile: 'offline',
             encoderProvider: 'Potion',
-            vectorStoreProvider: 'Milvus' as unknown as 'LanceDB',
+            vectorStoreProvider: 'Milvus' as unknown as 'Native',
         }),
         /Unsupported VECTOR_STORE_PROVIDER/,
     );
@@ -29,7 +29,7 @@ test('offline profile accepts only Potion with LanceDB', () => {
         () => assertExecutionPolicyAllowsRuntime({
             executionProfile: 'connected' as unknown as 'offline',
             encoderProvider: 'Potion',
-            vectorStoreProvider: 'LanceDB',
+            vectorStoreProvider: 'Native',
         }),
         /Unsupported SATORI_RUNTIME_PROFILE/,
     );

@@ -39,9 +39,9 @@ test("satori gc inspects without authority, fails closed on apply, and reclaims 
         path.join(stateRoot, "publications", key, "current.json"),
         JSON.stringify({ version: 1, publicationId: "gen-1" }),
     );
-    const lanceDir = path.join(stateRoot, "vector", "lancedb", `${collection}.lance`);
-    fs.mkdirSync(lanceDir, { recursive: true });
-    fs.writeFileSync(path.join(lanceDir, "data.lance"), Buffer.alloc(4096, 0x78));
+    const nativeDir = path.join(stateRoot, "vector", "native", `${collection}.sqi`);
+    fs.mkdirSync(nativeDir, { recursive: true });
+    fs.writeFileSync(path.join(nativeDir, "vectors.bin"), Buffer.alloc(4096, 0x78));
 
     const env = { ...process.env, HOME: tmp, SATORI_STATE_ROOT: stateRoot };
     const dryResult = await runGcCommand({ homeDir: tmp, env, dryRun: true });
@@ -53,7 +53,7 @@ test("satori gc inspects without authority, fails closed on apply, and reclaims 
     const failClosed = await runGcCommand({ homeDir: tmp, env, dryRun: false });
     assert.equal(failClosed.removedRoots.length, 0);
     assert.equal(fs.existsSync(genDir), true);
-    assert.equal(fs.existsSync(lanceDir), true);
+    assert.equal(fs.existsSync(nativeDir), true);
 
     // Install a managed runtime fixture pointing to the worktree's built @satori-code/core.
     const worktreeCoreRoot = path.resolve(import.meta.dirname, "..", "..", "core");
@@ -100,5 +100,5 @@ test("satori gc inspects without authority, fails closed on apply, and reclaims 
     assert.equal(payload.soleOwner, true);
     assert.equal(payload.removedRoots.length, 1);
     assert.equal(fs.existsSync(path.join(stateRoot, "publications", key)), false);
-    assert.equal(fs.existsSync(lanceDir), false);
+    assert.equal(fs.existsSync(nativeDir), false);
 });

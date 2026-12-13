@@ -4,11 +4,11 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { buildSearchProjections } from '../core/search-projections.js';
-import { LanceDbVectorDatabase } from './lancedb-vectordb.js';
+import { NativeVectorDatabase } from './native-vectordb.js';
 
-test('LanceDB lexical retrieval folds case and stems, so lowercase terms match camelCase identifiers and word forms', async () => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-lexical-'));
-    const database = new LanceDbVectorDatabase({ databasePath });
+test('Native lexical retrieval folds case and stems, so lowercase terms match camelCase identifiers and word forms', async () => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-lexical-'));
+    const database = new NativeVectorDatabase({ databasePath });
     try {
         const content = 'function commitHookEffectListUnmount(flags) {\n  // Skips re-rendering.\n  useEffect(destroy);\n}';
         const chunk = {
@@ -41,9 +41,9 @@ test('LanceDB lexical retrieval folds case and stems, so lowercase terms match c
     }
 });
 
-test('LanceDB retrieves identifier prefixes and joined compounds without requiring an exact whole token', async () => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-prefix-'));
-    const database = new LanceDbVectorDatabase({ databasePath });
+test('Native retrieves identifier prefixes and joined compounds without requiring an exact whole token', async () => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-prefix-'));
+    const database = new NativeVectorDatabase({ databasePath });
     try {
         await database.createHybridCollection('prefix_compound', 2);
         const content = 'function bailoutOnAlreadyFinishedWork() { return keep_alive; }';
@@ -68,9 +68,9 @@ test('LanceDB retrieves identifier prefixes and joined compounds without requiri
     }
 });
 
-test('LanceDB applies a scoped file filter before limiting dense and lexical candidates', async () => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-scope-'));
-    const database = new LanceDbVectorDatabase({ databasePath });
+test('Native applies a scoped file filter before limiting dense and lexical candidates', async () => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-scope-'));
+    const database = new NativeVectorDatabase({ databasePath });
     try {
         await database.createHybridCollection('scoped', 2);
         await database.writeDocuments('scoped', ['src/cache.ts', 'docs/cache.md'].map((relativePath, index) => {
@@ -96,9 +96,9 @@ test('LanceDB applies a scoped file filter before limiting dense and lexical can
     }
 });
 
-test('LanceDB scopes with large path lists return the same candidates as the pushed-down filter', async () => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-post-filter-'));
-    const database = new LanceDbVectorDatabase({ databasePath });
+test('Native scopes with large path lists return the same candidates as equivalent small filters', async () => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-post-filter-'));
+    const database = new NativeVectorDatabase({ databasePath });
     try {
         await database.createHybridCollection('post_filter', 2);
         const words = ['cache', 'invalidation', 'render', 'effect', 'hook'];
@@ -132,7 +132,7 @@ test('LanceDB scopes with large path lists return the same candidates as the pus
                         ? { kind: 'and' as const, operands: [paths, { kind: 'comparison' as const, field: 'fileExtension' as const, operator: 'ne' as const, value: '.md' }] }
                         : paths;
                 };
-                // The padded list crosses the in-memory threshold; the bare list is pushed down.
+                // Adding absent paths must not change the accepted rows or their order.
                 const pushedDown = filterFor(scope);
                 const postFiltered = filterFor([...absent, ...scope]);
                 for (const limit of [1, 3, 10, 80]) {
@@ -162,9 +162,9 @@ test('LanceDB scopes with large path lists return the same candidates as the pus
     }
 });
 
-test('LanceDB falls back to the pushed-down filter when a large scope is too selective for the in-memory window', async () => {
-    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lancedb-post-filter-fallback-'));
-    const database = new LanceDbVectorDatabase({ databasePath });
+test('Native paginates across worker pages when a large scope is too selective for the initial window', async () => {
+    const databasePath = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-post-filter-fallback-'));
+    const database = new NativeVectorDatabase({ databasePath });
     try {
         await database.createHybridCollection('post_filter_fallback', 2);
         // Dense score falls as the index rises; the scope holds only the lowest-scoring files.

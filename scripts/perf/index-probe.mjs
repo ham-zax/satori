@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Full-index probe: indexes one repository through the built MCP server (offline
-// Potion + LanceDB + LateOn, isolated HOME), optionally edits one file and syncs,
+// Potion + Native + LateOn, isolated HOME), optionally edits one file and syncs,
 // and prints Satori's own timing records (SATORI_PERF_TRACE) plus wall time.
 //
 //   node scripts/perf/index-probe.mjs <repo> [--edit <relative file>] [--log <file>] [--cpu-prof <dir>]
@@ -106,8 +106,8 @@ function probeEnv(home, cpuProf) {
         HOME: home,
         SATORI_PERF_TRACE: '1',
         SATORI_RUNTIME_PROFILE: 'offline',
-        VECTOR_STORE_PROVIDER: 'LanceDB',
-        LANCEDB_PATH: path.join(home, '.satori/vector/lancedb'),
+        VECTOR_STORE_PROVIDER: 'Native',
+        SATORI_VECTOR_PATH: path.join(home, '.satori/vector/native'),
         EMBEDDING_PROVIDER: 'Potion',
         EMBEDDING_MODEL: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
         EMBEDDING_OUTPUT_DIMENSION: '256',

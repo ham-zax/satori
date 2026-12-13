@@ -14,6 +14,7 @@ function withEnv(vars: Record<string, string | undefined>, fn: () => void): void
         "EMBEDDING_MODEL",
         "EMBEDDING_OUTPUT_DIMENSION",
         "VECTOR_STORE_PROVIDER",
+        "SATORI_VECTOR_PATH",
         "LANCEDB_PATH",
         "MILVUS_ADDRESS",
         "SATORI_RERANKER_PROVIDER",
@@ -62,7 +63,8 @@ test("configuration exports the state root from the home env file for readers an
     assert.equal(config.encoderProvider, "Potion");
     assert.equal(config.encoderModel, POTION_MODEL_ID);
     assert.equal(config.encoderOutputDimension, POTION_DIMENSION);
-    assert.equal(config.vectorStoreProvider, "LanceDB");
+    assert.equal(config.vectorStoreProvider, "Native");
+    assert.equal(config.vectorDbPath, path.join(configuredRoot, "vector", "native"));
 });
 
 test("VOYAGEAI_API_KEY alone never implicitly enables remote reranking", (t) => {
@@ -96,6 +98,12 @@ test("retired connected providers and vector stores fail with actionable guidanc
     withEnv({ VECTOR_STORE_PROVIDER: "Milvus" }, () => {
         assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='Milvus' is no longer supported/);
     });
+    withEnv({ VECTOR_STORE_PROVIDER: "LanceDB" }, () => {
+        assert.throws(createMcpConfig, /VECTOR_STORE_PROVIDER='LanceDB' is no longer supported/);
+    });
+    withEnv({ LANCEDB_PATH: "/tmp/old-lancedb" }, () => {
+        assert.throws(createMcpConfig, /LANCEDB_PATH is no longer supported/);
+    });
     withEnv({ MILVUS_ADDRESS: "localhost:19530" }, () => {
         assert.throws(createMcpConfig, /MILVUS_ADDRESS is no longer supported/);
     });
@@ -104,7 +112,7 @@ test("retired connected providers and vector stores fail with actionable guidanc
     });
 });
 
-test("configuration summary logs local Potion and LanceDB fields without leaking secrets", (t) => {
+test("configuration summary logs local Potion and Native fields without leaking secrets", (t) => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-config-summary-"));
     t.after(() => fs.rmSync(home, { recursive: true, force: true }));
     t.mock.method(os, "homedir", () => home);
@@ -115,7 +123,8 @@ test("configuration summary logs local Potion and LanceDB fields without leaking
         const config = createMcpConfig();
         logConfigurationSummary(config);
         assert.equal(messages.includes("[MCP]   Embedding Provider: Potion"), true);
-        assert.equal(messages.includes("[MCP]   Vector Store: LanceDB"), true);
+        assert.equal(messages.includes("[MCP]   Vector Store: Native"), true);
+        assert.equal(messages.includes(`[MCP]   Vector DB Path: ${config.vectorDbPath}`), true);
         assert.equal(messages.includes("[MCP]   Reranker Provider: voyage"), true);
         assert.equal(messages.some((line) => line.includes("pa-super-secret")), false);
     });

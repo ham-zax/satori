@@ -1,6 +1,6 @@
 # Multi-Repo Offline Reranker Benchmark & Qualification Harness
 
-Evaluates Satori's offline runtime (`Potion` + `LanceDB`) across 45 natural-language behavioral queries spanning three non-Satori repositories:
+Evaluates Satori's offline runtime (`Potion` + `Native`) across 45 natural-language behavioral queries spanning three non-Satori repositories:
 
 - `trufflehog` (Go)
 - `tessera` (TypeScript/TSX)

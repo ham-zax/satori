@@ -48,7 +48,7 @@ test('parseArgs supports local install options', () => {
     '--client', 'opencode',
     '--runtime', 'offline',
     '--reranker', 'none',
-    '--vector-store', 'lancedb',
+    '--vector-store', 'native',
     '--home', '/tmp/satori-home',
     '--node', '/usr/bin/node',
   ]);
@@ -62,7 +62,8 @@ test('parseArgs supports local install options', () => {
   assert.equal(parseArgs(['--no-skill']).skill, false);
   assert.equal(parseArgs(['--no-skill', '--skill']).skill, true);
   assert.throws(() => parseArgs(['--runtime', 'voyage']), /only supports offline/);
-  assert.throws(() => parseArgs(['--vector-store', 'milvus']), /only supports lancedb/);
+  assert.throws(() => parseArgs(['--vector-store', 'milvus']), /only supports native/);
+  assert.throws(() => parseArgs(['--vector-store', 'lancedb']), /only supports native/);
 
   for (const client of ['auto', 'all', 'claude', 'codex', 'opencode', 'cursor', 'vscode', 'windsurf', 'agy', 'pi']) {
     assert.equal(parseArgs(['--client', client]).client, client);
@@ -218,7 +219,7 @@ test('installLocalMcpRuntime injects exact-runtime preflight dependencies for th
   const runtimeEnvironment = { SATORI_RUNTIME_PROFILE: 'offline' };
   const activationOwner = createActivationOwner(runtimeEnvironment);
   const expectedDependencies = {
-    probeLanceDb: async () => {},
+    probeNativeVectorDb: async () => {},
     verifyPotionRuntime: async () => {},
   };
   activationOwner.exactRuntimePreflightDependencies = (runtimeCommand) => {
@@ -255,7 +256,7 @@ test('installLocalMcpRuntime delegates exact local selection and preflights befo
   const { repoRoot, homeDir, runtimeEntry } = createLocalRuntimeFixture();
   const runtimeEnvironment = {
     SATORI_RUNTIME_PROFILE: 'offline',
-    VECTOR_STORE_PROVIDER: 'LanceDB',
+    VECTOR_STORE_PROVIDER: 'Native',
     EMBEDDING_PROVIDER: 'Potion',
     SATORI_RERANKER_PROVIDER: 'none',
   };
@@ -285,7 +286,7 @@ test('installLocalMcpRuntime delegates exact local selection and preflights befo
       kind: 'install',
       client: 'opencode',
       runtime: 'offline',
-      vectorStore: 'LanceDB',
+      vectorStore: 'Native',
       reranker: 'none',
       skill: true,
       dryRun: false,
@@ -308,7 +309,7 @@ test('installLocalMcpRuntime delegates exact local selection and preflights befo
   }
 });
 
-test('installLocalMcpRuntime always targets offline LanceDB even when replacing a legacy connected launcher', async () => {
+test('installLocalMcpRuntime always targets offline Native even when replacing a legacy connected launcher', async () => {
   const { repoRoot, homeDir } = createLocalRuntimeFixture();
   const managedEnv = {
     SATORI_RUNTIME_PROFILE: 'connected',
@@ -317,7 +318,7 @@ test('installLocalMcpRuntime always targets offline LanceDB even when replacing 
   };
   const activationOwner = createActivationOwner({
     SATORI_RUNTIME_PROFILE: 'offline',
-    VECTOR_STORE_PROVIDER: 'LanceDB',
+    VECTOR_STORE_PROVIDER: 'Native',
     EMBEDDING_PROVIDER: 'Potion',
   });
 
@@ -340,7 +341,7 @@ test('installLocalMcpRuntime always targets offline LanceDB even when replacing 
     });
 
     assert.equal(result.command.runtime, 'offline');
-    assert.equal(result.command.vectorStore, 'LanceDB');
+    assert.equal(result.command.vectorStore, 'Native');
     assert.equal(result.command.client, 'opencode');
     assert.equal(result.command.skill, true);
 

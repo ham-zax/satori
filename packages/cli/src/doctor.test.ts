@@ -86,7 +86,7 @@ function healthyEnv(): NodeJS.ProcessEnv {
     return {
         SATORI_RUNTIME_PROFILE: "offline",
         EMBEDDING_PROVIDER: "Potion",
-        VECTOR_STORE_PROVIDER: "LanceDB",
+        VECTOR_STORE_PROVIDER: "Native",
         POTION_HELPER_PATH: "/tmp/satori-potion",
         POTION_MODEL_PATH: "/tmp/satori-model",
     };
@@ -107,7 +107,7 @@ function runtimeOwner(overrides: Record<string, unknown>): Record<string, unknow
     };
 }
 
-test("runDoctor reports local Potion + LanceDB defaults and missing Potion artifact paths", async () => {
+test("runDoctor reports local Potion + Native defaults and missing Potion artifact paths", async () => {
     const result = await runDoctor(baseDoctorOptions({
         nodeVersion: "v22.22.0",
         env: {},
@@ -117,8 +117,8 @@ test("runDoctor reports local Potion + LanceDB defaults and missing Potion artif
     assert.equal(result.checks.find((check) => check.name === "embedding_provider")?.message, "Codex: Embedding provider: Potion.");
     assert.equal(result.checks.find((check) => check.name === "embedding_dimension")?.message, "Codex: Embedding output dimension: 256.");
     assert.equal(result.checks.find((check) => check.name === "embedding_provider_env")?.status, "ok");
-    assert.equal(result.checks.find((check) => check.name === "vector_store_provider")?.message, "Codex: Vector store provider: LanceDB.");
-    assert.equal(result.checks.find((check) => check.name === "lancedb_path")?.status, "ok");
+    assert.equal(result.checks.find((check) => check.name === "vector_store_provider")?.message, "Codex: Vector store provider: Native.");
+    assert.equal(result.checks.find((check) => check.name === "vector_path")?.status, "ok");
     assert.equal(result.checks.find((check) => check.name === "potion_artifacts")?.status, "error");
 });
 
@@ -172,7 +172,7 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 usesManagedLauncher: false,
                 runtimeEnvironment: {
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
                     EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -188,7 +188,7 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 usesManagedLauncher: false,
                 runtimeEnvironment: {
                     SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "LanceDB",
+                    VECTOR_STORE_PROVIDER: "Native",
                     EMBEDDING_PROVIDER: "Potion",
                     EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
                     EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -231,7 +231,7 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 model: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
                 dimension: "256",
                 reranker: "none",
-                store: "LanceDB",
+                store: "Native",
             },
             {
                 client: "claude",
@@ -253,7 +253,7 @@ test("runDoctor validates each configured client runtime instead of a shell-defa
                 model: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
                 dimension: "256",
                 reranker: "voyage",
-                store: "LanceDB",
+                store: "Native",
             },
             {
                 client: "agy",
@@ -366,7 +366,7 @@ test("runDoctor excludes path-shaped model values and controls from structured r
             usesManagedLauncher: false,
             runtimeEnvironment: {
                 SATORI_RUNTIME_PROFILE: "offline\n",
-                VECTOR_STORE_PROVIDER: "LanceDB\u001b[31m",
+                VECTOR_STORE_PROVIDER: "Native\u001b[31m",
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_MODEL: "/home/test/models/private-model.onnx",
                 EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -383,7 +383,7 @@ test("runDoctor excludes path-shaped model values and controls from structured r
     assert.equal(configuration?.embeddingProvider, "Potion");
     assert.equal(configuration?.embeddingModel, null);
     assert.equal(configuration?.embeddingDimension, "256");
-    assert.equal(configuration?.vectorStore, "LanceDB");
+    assert.equal(configuration?.vectorStore, "Native");
     const serializedConfiguration = JSON.stringify(configuration);
     assert.doesNotMatch(serializedConfiguration, /private-model/);
     assert.equal(serializedConfiguration.includes("\u001b"), false);
@@ -468,7 +468,7 @@ test("runDoctor treats whitespace-only Voyage reranker key as incomplete", async
         env: {
             SATORI_RUNTIME_PROFILE: "offline",
             EMBEDDING_PROVIDER: "Potion",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             POTION_HELPER_PATH: "/tmp/satori-potion",
             POTION_MODEL_PATH: "/tmp/satori-model",
             SATORI_RERANKER_PROVIDER: "voyage",
@@ -489,7 +489,7 @@ test("runDoctor proves the selected offline backend and execution invariant", as
         env: {
             HOME: "/tmp/satori-offline-doctor",
             SATORI_RUNTIME_PROFILE: "offline",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
             EMBEDDING_PROVIDER: "Potion",
             EMBEDDING_OUTPUT_DIMENSION: "256",
             POTION_HELPER_PATH: "/tmp/satori-offline-doctor/potion/satori-potion",
@@ -510,7 +510,7 @@ test("ordinary doctor leaves an empty home directory unchanged", async () => {
             env: {
                 HOME: homeDir,
                 SATORI_RUNTIME_PROFILE: "connected",
-                VECTOR_STORE_PROVIDER: "LanceDB",
+                VECTOR_STORE_PROVIDER: "Native",
                 EMBEDDING_PROVIDER: "VoyageAI",
                 VOYAGEAI_API_KEY: "test-only",
             },
@@ -543,8 +543,8 @@ test("runDoctor uses installer-owned launcher settings over stale ambient provid
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_OUTPUT_DIMENSION: "256",
                 POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
@@ -561,13 +561,13 @@ test("runDoctor uses installer-owned launcher settings over stale ambient provid
             },
             managedLauncherPath: launcherPath,
             inspectManagedClients: () => [managedLauncherClientProof()],
-            loadManagedLanceDb: async () => undefined,
+            loadManagedNativeVectorDb: async () => undefined,
             execFileSyncImpl: () => { throw new Error("npm should not be queried for an installed runtime"); },
         }));
 
         assert.equal(result.status, "ok");
         assert.equal(result.checks.find((check) => check.name === "runtime_profile")?.message, "OpenCode: Runtime profile: offline.");
-        assert.equal(result.checks.find((check) => check.name === "vector_store_provider")?.message, "OpenCode: Vector store provider: LanceDB.");
+        assert.equal(result.checks.find((check) => check.name === "vector_store_provider")?.message, "OpenCode: Vector store provider: Native.");
         assert.equal(result.checks.find((check) => check.name === "embedding_provider")?.message, "OpenCode: Embedding provider: Potion.");
         assert.equal(result.checks.find((check) => check.name === "offline_execution_invariant")?.status, "ok");
         assert.equal(result.checks.find((check) => check.name === "npm_package_access"), undefined);
@@ -598,8 +598,8 @@ test("runDoctor surfaces the installer-bound LateOn activation policy", async ()
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
                 POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
@@ -617,7 +617,7 @@ test("runDoctor surfaces the installer-bound LateOn activation policy", async ()
             },
             managedLauncherPath: launcherPath,
             inspectManagedClients: () => [managedLauncherClientProof()],
-            loadManagedLanceDb: async () => undefined,
+            loadManagedNativeVectorDb: async () => undefined,
         }));
 
         assert.equal(result.status, "ok");
@@ -654,8 +654,8 @@ test("runDoctor flags a managed launcher whose LateOn activation policy contradi
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
                 POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
@@ -673,7 +673,7 @@ test("runDoctor flags a managed launcher whose LateOn activation policy contradi
             },
             managedLauncherPath: launcherPath,
             inspectManagedClients: () => [managedLauncherClientProof()],
-            loadManagedLanceDb: async () => undefined,
+            loadManagedNativeVectorDb: async () => undefined,
         }));
 
         const policy = result.checks.find((check) => check.name === "lateon_activation_policy");
@@ -714,8 +714,8 @@ test("runDoctor accepts an active v6 D128 managed runtime when its installed MCP
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "native"),
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
                 POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
@@ -734,8 +734,8 @@ test("runDoctor accepts an active v6 D128 managed runtime when its installed MCP
             usesManagedLauncher: false,
             runtimeEnvironment: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "lancedb-direct"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "native-direct"),
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: path.join(tempDir, "potion", "satori-potion"),
                 POTION_MODEL_PATH: path.join(tempDir, "potion", "model"),
@@ -749,7 +749,7 @@ test("runDoctor accepts an active v6 D128 managed runtime when its installed MCP
             env: { HOME: tempDir },
             managedLauncherPath: launcherPath,
             inspectManagedClients: () => [managedLauncherClientProof(), directD24Proof],
-            loadManagedLanceDb: async () => undefined,
+            loadManagedNativeVectorDb: async () => undefined,
         }));
 
         const policy = result.checks.find((check) => check.name === "lateon_activation_policy");
@@ -805,7 +805,7 @@ test("runDoctor rejects unsupported embedding providers", async () => {
         env: {
             EMBEDDING_PROVIDER: "Typo",
             VOYAGEAI_API_KEY: "pa-test",
-            VECTOR_STORE_PROVIDER: "LanceDB",
+            VECTOR_STORE_PROVIDER: "Native",
         },
     }));
 
@@ -991,19 +991,19 @@ test("runDoctor errors on same-version runtime identity conflicts", async () => 
     }
 });
 
-test("runDoctor inspects the LanceDB runtime-owner registry cleanly", async () => {
+test("runDoctor inspects the Native runtime-owner registry cleanly", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-owner-domains-"));
-    const lanceOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
+    const ownerRegistryPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
     try {
-        fs.mkdirSync(path.dirname(lanceOwnersPath), { recursive: true });
-        fs.writeFileSync(lanceOwnersPath, JSON.stringify({
+        fs.mkdirSync(path.dirname(ownerRegistryPath), { recursive: true });
+        fs.writeFileSync(ownerRegistryPath, JSON.stringify({
             formatVersion: "v1",
             owners: [runtimeOwner({
-                ownerId: "lance",
+                ownerId: "native",
                 pid: 111,
                 processStartTime: "start-111",
-                runtimeFingerprint: { schemaVersion: "hybrid_v3", vectorStoreProvider: "LanceDB" },
-                runtimeOwnerIdentityHash: "lance-hash",
+                runtimeFingerprint: { schemaVersion: "hybrid_v3", vectorStoreProvider: "Native" },
+                runtimeOwnerIdentityHash: "native-hash",
             })],
         }));
 
@@ -1016,7 +1016,7 @@ test("runDoctor inspects the LanceDB runtime-owner registry cleanly", async () =
         const ownerChecks = result.checks.filter((entry) => entry.name === "runtime_owners");
         assert.equal(ownerChecks.length, 1);
         assert.equal(ownerChecks[0]?.status, "ok");
-        assert.equal(ownerChecks[0]?.message.includes(lanceOwnersPath), true);
+        assert.equal(ownerChecks[0]?.message.includes(ownerRegistryPath), true);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
@@ -1024,10 +1024,10 @@ test("runDoctor inspects the LanceDB runtime-owner registry cleanly", async () =
 
 test("runDoctor reports a corrupt runtime-owner registry", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-owner-corrupt-domain-"));
-    const lanceOwnersPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
+    const ownerRegistryPath = path.join(tempDir, ".satori", "runtime-owner", "owners.json");
     try {
-        fs.mkdirSync(path.dirname(lanceOwnersPath), { recursive: true });
-        fs.writeFileSync(lanceOwnersPath, "{not-json", "utf8");
+        fs.mkdirSync(path.dirname(ownerRegistryPath), { recursive: true });
+        fs.writeFileSync(ownerRegistryPath, "{not-json", "utf8");
 
         const result = await runDoctor(baseDoctorOptions({
             env: { ...healthyEnv(), HOME: tempDir },
@@ -1210,8 +1210,8 @@ test("runDoctor accepts a managed launcher targeting the installed MCP package",
     }
 });
 
-test("runDoctor reports an exact-runtime LanceDB native load failure independently of provider credentials", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-lancedb-native-"));
+test("runDoctor reports an exact-runtime native vector load failure independently of provider credentials", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-native-vector-"));
     const packageRoot = path.join(tempDir, ".satori", "mcp-runtime", "node_modules", "@satori-code", "mcp");
     const coreRoot = path.join(tempDir, ".satori", "mcp-runtime", "node_modules", "@satori-code", "core");
     const target = path.join(packageRoot, "dist", "index.js");
@@ -1227,11 +1227,11 @@ test("runDoctor reports an exact-runtime LanceDB native load failure independent
         fs.writeFileSync(path.join(coreRoot, "package.json"), JSON.stringify({
             name: "@satori-code/core",
             version: "1.6.12",
-            exports: { "./lancedb": "./lancedb.cjs" },
+            exports: { "./native": "./native.cjs" },
         }), "utf8");
         fs.writeFileSync(
-            path.join(coreRoot, "lancedb.cjs"),
-            'throw new Error("blocked exact-runtime LanceDB native binding");\n',
+            path.join(coreRoot, "native.cjs"),
+            'throw new Error("blocked exact-runtime native vector binding");\n',
             "utf8",
         );
         fs.writeFileSync(launcherPath, buildLauncherScript({
@@ -1239,8 +1239,8 @@ test("runDoctor reports an exact-runtime LanceDB native load failure independent
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "vector"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "vector"),
                 EMBEDDING_PROVIDER: "Potion",
                 EMBEDDING_OUTPUT_DIMENSION: "256",
             },
@@ -1252,9 +1252,9 @@ test("runDoctor reports an exact-runtime LanceDB native load failure independent
             inspectManagedClients: () => [managedLauncherClientProof()],
         }));
 
-        const check = result.checks.find((entry) => entry.name === "lancedb_native_load");
+        const check = result.checks.find((entry) => entry.name === "native_vector_load");
         assert.equal(check?.status, "error");
-        assert.match(check?.message || "", /blocked exact-runtime LanceDB native binding/);
+        assert.match(check?.message || "", /blocked exact-runtime native vector binding/);
         assert.equal(result.checks.find((entry) => entry.name === "potion_artifacts")?.status, "error");
         assert.equal(fs.existsSync(path.join(tempDir, "vector")), false);
     } finally {
@@ -1461,8 +1461,8 @@ test("doctor reports the effective environment from a repository-backed managed 
             args: [target],
             managedEnv: {
                 SATORI_RUNTIME_PROFILE: "offline",
-                VECTOR_STORE_PROVIDER: "LanceDB",
-                LANCEDB_PATH: path.join(tempDir, "custom-lancedb"),
+                VECTOR_STORE_PROVIDER: "Native",
+                SATORI_VECTOR_PATH: path.join(tempDir, "custom-native"),
                 EMBEDDING_PROVIDER: "Potion",
                 POTION_HELPER_PATH: "/tmp/satori-potion",
                 POTION_MODEL_PATH: "/tmp/satori-model",
@@ -1481,11 +1481,11 @@ test("doctor reports the effective environment from a repository-backed managed 
             }],
         }));
         assert.equal(result.managedRuntime?.status, "outside_store");
-        const storeCheck = result.checks.find((entry) => entry.name === "lancedb_path");
-        assert.match(storeCheck?.message || "", /custom-lancedb/);
+        const storeCheck = result.checks.find((entry) => entry.name === "vector_path");
+        assert.match(storeCheck?.message || "", /custom-native/);
         assert.equal(
             result.runtimeConfigurations?.find((configuration) => configuration.client === "opencode")?.vectorStore,
-            "LanceDB",
+            "Native",
         );
         assert.equal(
             result.runtimeConfigurations?.find((configuration) => configuration.client === "opencode")?.source,
@@ -1829,7 +1829,7 @@ test("runDoctor errors when the active managed MCP cannot resolve Core", async (
         const result = await runDoctor(baseDoctorOptions({
             env: { HOME: tempDir },
             managedLauncherPath: launcherPath,
-            loadManagedLanceDb: async () => undefined,
+            loadManagedNativeVectorDb: async () => undefined,
         }));
         assert.equal(result.managedRuntime?.status, "active");
         assert.equal(result.managedRuntime?.coreVersion, null);
@@ -1917,7 +1917,7 @@ test("runDoctor lists all 8 supported clients when not installed and validates c
                     usesManagedLauncher: false,
                     runtimeEnvironment: {
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                         POTION_HELPER_PATH: "/tmp/potion-helper",
                         POTION_MODEL_PATH: "/tmp/potion-model",
@@ -1931,7 +1931,7 @@ test("runDoctor lists all 8 supported clients when not installed and validates c
                     usesManagedLauncher: false,
                     runtimeEnvironment: {
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                         POTION_HELPER_PATH: "/tmp/potion-helper",
                         POTION_MODEL_PATH: "/tmp/potion-model",
@@ -1945,7 +1945,7 @@ test("runDoctor lists all 8 supported clients when not installed and validates c
                     usesManagedLauncher: false,
                     runtimeEnvironment: {
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                         POTION_HELPER_PATH: "/tmp/potion-helper",
                         POTION_MODEL_PATH: "/tmp/potion-model",
@@ -1959,7 +1959,7 @@ test("runDoctor lists all 8 supported clients when not installed and validates c
                     usesManagedLauncher: false,
                     runtimeEnvironment: {
                         SATORI_RUNTIME_PROFILE: "offline",
-                        VECTOR_STORE_PROVIDER: "LanceDB",
+                        VECTOR_STORE_PROVIDER: "Native",
                         EMBEDDING_PROVIDER: "Potion",
                         POTION_HELPER_PATH: "/tmp/potion-helper",
                         POTION_MODEL_PATH: "/tmp/potion-model",

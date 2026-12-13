@@ -1,4 +1,4 @@
-import type { VectorFilter, VectorFilterField, VectorFilterValue } from './types';
+import type { VectorFilter, VectorFilterField } from './types';
 
 const VECTOR_FILTER_FIELDS = new Set<VectorFilterField>([
     'id',
@@ -86,47 +86,7 @@ export function validateVectorFilter(value: unknown): VectorFilter {
     return validateVectorFilterNode(value, 1, { nodes: 0 });
 }
 
-/** Escape one DataFusion SQL string literal without accepting caller SQL. */
-export function escapeLanceDbStringLiteral(value: string): string {
-    return value.replace(/'/g, "''");
-}
-
-function serializeLanceDbFilterValue(value: VectorFilterValue): string {
-    return `'${escapeLanceDbStringLiteral(value)}'`;
-}
-
-function serializeValidatedLanceDbFilter(filter: VectorFilter): string {
-    switch (filter.kind) {
-        case 'comparison':
-            return `${filter.field} ${filter.operator === 'eq' ? '=' : '!='} ${serializeLanceDbFilterValue(filter.value)}`;
-        case 'in':
-            return `${filter.field} IN (${filter.values.map(serializeLanceDbFilterValue).join(', ')})`;
-        case 'and': {
-            const operands = filter.operands.map(serializeValidatedLanceDbFilter);
-            return operands.length === 1
-                ? operands[0]
-                : operands.map((operand) => `(${operand})`).join(' AND ');
-        }
-    }
-}
-
-export function serializeLanceDbFilter(filter?: VectorFilter): string {
-    return filter ? serializeValidatedLanceDbFilter(validateVectorFilter(filter)) : '';
-}
-
-/** Number of literal values a filter carries; large literal lists are costly for engines to plan. */
-export function countVectorFilterLiterals(filter: VectorFilter): number {
-    switch (filter.kind) {
-        case 'comparison':
-            return 1;
-        case 'in':
-            return filter.values.length;
-        case 'and':
-            return filter.operands.reduce((total, operand) => total + countVectorFilterLiterals(operand), 0);
-    }
-}
-
-/** Build an in-memory predicate with the same semantics as the serialized engine filters. */
+/** Compile a validated filter once per request. */
 export function compileVectorFilterPredicate(
     filter: VectorFilter,
 ): (fields: Readonly<Record<VectorFilterField, string>>) => boolean {

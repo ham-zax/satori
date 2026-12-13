@@ -22,15 +22,15 @@ import {
     readLateOnAcquisitionAuthority,
 } from "../src/lateon-model-store.js";
 import { assertPackedDoctorReport } from "../src/release-smoke-report.js";
-import { probeLanceDbRuntime } from "../src/install-preflight.js";
+import { probeNativeVectorDbRuntime } from "../src/install-preflight.js";
 import { assertReleaseWorkspaceLinks } from "../../../scripts/release-workspace.mjs";
 
 const STABLE_VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
-// Optional native packages remain omitted; required host-native LanceDB,
-// oxc-parser, TypeScript, and LateOn/Sharp packages are installed explicitly
-// and measured by the gate below. The temporary 960 MiB budget covers the
-// measured 919 MiB closure after the TypeScript compiler addition; the
-// deferred size investigation is in docs/RELEASING.md.
+// Optional native packages remain omitted; required host-native oxc-parser,
+// TypeScript, and LateOn packages are installed explicitly and measured by the
+// gate below. The temporary 960 MiB budget covers the measured closure after the
+// TypeScript compiler addition; the deferred size investigation is in
+// docs/RELEASING.md.
 const MAX_SUPPORTED_LINUX_MANAGED_RUNTIME_BYTES = 960 * 1024 * 1024;
 
 /**
@@ -139,7 +139,7 @@ async function installAndVerifyPackedReleaseClosure(
     const sourceMcp = readManifest(path.join(sourceRoots.mcp, "package.json"));
     const sourceCore = readManifest(path.join(sourceRoots.core, "package.json"));
     const runtimeClosure = {
-        vectorStore: "LanceDB" as const,
+        vectorStore: "Native" as const,
     };
     const dependencyClosure = resolveManagedRuntimeDependencyClosure(runtimeClosure);
     execFileSync("npm", [
@@ -436,7 +436,7 @@ export function assertPackedLateOnNativeRuntime(packedMcpRoot: string): void {
     if (!fs.existsSync(runtimeEntry)) {
         throw new Error(`Packed LateOn runtime cannot resolve direct tokenizer and ONNX dependencies on Linux ${process.arch}: Cannot find module '${runtimeEntry}'.`);
     }
-    verifyManagedRuntimeDependencyClosure(installRoot, runtimeEntry, { vectorStore: "LanceDB" });
+    verifyManagedRuntimeDependencyClosure(installRoot, runtimeEntry, { vectorStore: "Native" });
 }
 
 function assertPackedCliLateOnAcquisition(packedCliRoot: string): void {
@@ -539,8 +539,8 @@ export function packedPotionSmokeEnv(
     return {
         ...baseEnv,
         SATORI_RUNTIME_PROFILE: "offline",
-        VECTOR_STORE_PROVIDER: "LanceDB",
-        LANCEDB_PATH: path.join(smokeHomeDir, ".satori", "vector", "lancedb"),
+        VECTOR_STORE_PROVIDER: "Native",
+        SATORI_VECTOR_PATH: path.join(smokeHomeDir, ".satori", "vector", "native"),
         EMBEDDING_PROVIDER: "Potion",
         EMBEDDING_MODEL: "minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b",
         EMBEDDING_OUTPUT_DIMENSION: "256",
@@ -1145,8 +1145,8 @@ async function main(): Promise<void> {
         );
         assertManagedRuntimeSizeBudget(smokeExecDir);
         const packedCoreRequire = createRequire(path.join(smokeExecDir, "node_modules", "@satori-code", "core", "package.json"));
-        await probeLanceDbRuntime(path.join(smokeExecDir, "preflight-db"), {
-            loadLanceDb: async () => packedCoreRequire("@satori-code/core/lancedb"),
+        await probeNativeVectorDbRuntime(path.join(smokeExecDir, "preflight-db"), {
+            loadNativeVectorDb: async () => packedCoreRequire("@satori-code/core/native"),
         });
         assertPackedLateOnAcquisitionAuthority(packed.packedMcpRoot, packed.packedCliRoot);
         assertPackedLateOnNativeRuntime(packed.packedMcpRoot);

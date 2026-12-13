@@ -31,7 +31,7 @@ const { pathToFileURL } = require('node:url');
         operationId: 'bootstrap-regression', workerPath: wrapper,
         workerArgs: [JSON.stringify({ path: root })],
         env: { HOME: root, SATORI_STATE_ROOT: path.join(root, 'state'), READ_FILE_MAX_LINES: '100',
-            EMBEDDING_PROVIDER: 'Potion', VECTOR_STORE_PROVIDER: 'LanceDB' },
+            EMBEDDING_PROVIDER: 'Potion', VECTOR_STORE_PROVIDER: 'Native' },
     });
     try {
         await worker.ready;

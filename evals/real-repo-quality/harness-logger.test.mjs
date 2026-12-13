@@ -289,8 +289,8 @@ test('historical records without a provenance field are still summarized', () =>
 // second means the run's numbers are meaningless and must still abort.
 // ---------------------------------------------------------------------------
 
-const lancedb = await import(pathToFileURL(
-    path.resolve('packages/core/node_modules/@lancedb/lancedb/dist/index.js'),
+const { NativeVectorDatabase } = await import(pathToFileURL(
+    path.resolve('packages/core/dist/native.js'),
 ).href);
 
 const REPO_DIR = '/tmp/satori-harness-test-repo';
@@ -301,23 +301,27 @@ const REPO_DIR = '/tmp/satori-harness-test-repo';
  */
 async function makeIndexWithRows() {
     const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-harness-index-'));
-    const db = await lancedb.connect(path.join(stateRoot, 'vector', 'lancedb'));
-    await db.createTable('chunks', [
+    const db = new NativeVectorDatabase({ databasePath: path.join(stateRoot, 'vector', 'native') });
+    await db.createHybridCollection('chunks', 2);
+    await db.writeDocuments('chunks', [
         {
             id: 'chunk-a',
             relativePath: 'src/found.ts',
             startLine: 1,
             endLine: 40,
-            metadataJson: JSON.stringify({ codebasePath: REPO_DIR, symbolLabel: 'function foundSymbol' }),
+            metadata: { codebasePath: REPO_DIR, symbolLabel: 'function foundSymbol' },
         },
         {
             id: 'chunk-b',
             relativePath: 'src/other.ts',
             startLine: 1,
             endLine: 40,
-            metadataJson: JSON.stringify({ codebasePath: REPO_DIR, symbolLabel: 'function otherSymbol' }),
+            metadata: { codebasePath: REPO_DIR, symbolLabel: 'function otherSymbol' },
         },
-    ], { mode: 'create' });
+    ].map(row => ({
+        document: { ...row, vector: [1, 0], content: '', fileExtension: '.ts' }, projections: { lexicalText: '' },
+    })));
+    await db.close();
     return stateRoot;
 }
 
@@ -371,7 +375,7 @@ test('target resolution still fails hard when the index cannot be read', async (
     const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-harness-broken-'));
     t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
     fs.mkdirSync(path.join(stateRoot, 'vector'), { recursive: true });
-    fs.writeFileSync(path.join(stateRoot, 'vector', 'lancedb'), 'not a database');
+    fs.writeFileSync(path.join(stateRoot, 'vector', 'native'), 'not a database');
 
     await assert.rejects(
         () => resolveRepoTargetChunkIds(stateRoot, REPO_DIR, [{ id: 'q1', acceptable: [] }]),
@@ -382,7 +386,7 @@ test('target resolution still fails hard when the index cannot be read', async (
 test('target resolution still fails hard when no index table covers the repo', async (t) => {
     const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-harness-empty-'));
     t.after(() => fs.rmSync(stateRoot, { recursive: true, force: true }));
-    await lancedb.connect(path.join(stateRoot, 'vector', 'lancedb'));
+    fs.mkdirSync(path.join(stateRoot, 'vector', 'native'), { recursive: true });
 
     await assert.rejects(
         () => resolveRepoTargetChunkIds(stateRoot, REPO_DIR, [{ id: 'q1', acceptable: [] }]),

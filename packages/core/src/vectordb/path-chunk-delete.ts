@@ -1,14 +1,8 @@
 import type { VectorDatabase, VectorFilter } from './types';
 
-// LanceDB commits one delete version per deleteDocuments call, so a per-file
-// loop turns a large delta into hundreds of versions. Batch paths into one
-// query and one delete, but keep the batch small: the backend plans every
-// filter literal in the generated SQL, so a huge `relativePath IN (...)`
-// costs more to plan than the delete itself.
+// Bound each mutation step so the writer can check its lease between batches.
 export const DELETED_PATH_BATCH_SIZE = 200;
 
-// The same literal-planning cost applies to the `id IN (...)` delete filter,
-// and bounding each query page keeps Milvus below its maxQueryResultWindow.
 export const DELETED_ID_BATCH_SIZE = 500;
 
 export interface DeleteIndexedChunksOptions {
@@ -18,8 +12,7 @@ export interface DeleteIndexedChunksOptions {
 
 /**
  * Delete indexed chunks for a list of repository-relative paths in bounded
- * path batches and bounded ID pages so neither LanceDB SQL planning nor Milvus
- * `maxQueryResultWindow` limits are exceeded.
+ * path batches and bounded ID pages for cancellation and lease checks.
  */
 export async function deleteIndexedChunksForRelativePaths(
     vectorDatabase: Pick<VectorDatabase, 'queryDocuments' | 'deleteDocuments'>,

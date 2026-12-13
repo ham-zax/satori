@@ -3,7 +3,7 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { Worker } from "node:worker_threads";
-import { maxSimScore } from "./lateon-reranker-encoder.js";
+import { createDocumentScorer } from "./lateon-reranker-encoder.js";
 import type {
     LateOnEncoderRequest,
     LateOnEncoderResponse,
@@ -24,7 +24,7 @@ export type QueryEncoding = Readonly<{
 }>;
 
 export type DocumentEncoding = Readonly<{
-    vectors: Float64Array;
+    vectors: Float32Array | Float64Array;
     dimensions: number;
     tokenCount: number;
 }>;
@@ -38,9 +38,8 @@ export type DocumentScore = Readonly<{
 // a stale projection can never outlive the process that produced it.
 export const QUERY_CACHE_LIMIT = 64;
 export const SCORE_CACHE_LIMIT = 4096;
-// 64 MiB retains ~500-900 encoded ColBERT document projections (~70-130 KiB each
-// in Float64) so follow-up queries with overlapping candidates skip ONNX encoding
-// while staying bit-identical and strictly bounded within the worker's RAM budget.
+// Charge the normalized footprint to preserve LRU capacity and eviction
+// order even when the retained model rows occupy half as many bytes.
 export const DOCUMENT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 export const DOCUMENT_CACHE_ENTRY_OVERHEAD_BYTES = 256;
 
@@ -143,7 +142,7 @@ export class ByteBoundedCache<Value> {
 }
 
 export function estimateDocumentEncodingBytes(encoding: DocumentEncoding): number {
-    return encoding.vectors.byteLength + DOCUMENT_CACHE_ENTRY_OVERHEAD_BYTES;
+    return encoding.vectors.length * Float64Array.BYTES_PER_ELEMENT + DOCUMENT_CACHE_ENTRY_OVERHEAD_BYTES;
 }
 
 // The worker is bound to one verified model directory and profile for its
@@ -337,6 +336,7 @@ export async function scoreDocuments(
     // Cached documents still contribute their token count, so the aggregate
     // request budget is enforced exactly as it was before caching existed.
     let tokenCount = 0;
+    const scoreCached = createDocumentScorer();
     const pendingByDocKey = new Map<string, number[]>();
     for (let index = 0; index < documents.length; index++) {
         const cachedScore = state.scoreCache.get(scoreKeys[index]);
@@ -348,12 +348,7 @@ export async function scoreDocuments(
         const docKey = documentCacheKey(documents[index]);
         const cachedDoc = state.documentCache.get(docKey);
         if (cachedDoc && cachedDoc.dimensions === queryEncoding.dimensions) {
-            const relevanceScore = maxSimScore(
-                queryEncoding.vectors,
-                queryEncoding.dimensions,
-                cachedDoc.vectors,
-                cachedDoc.dimensions,
-            );
+            const relevanceScore = scoreCached(queryEncoding, cachedDoc.vectors, cachedDoc.dimensions);
             scores[index] = relevanceScore;
             tokenCount += cachedDoc.tokenCount;
             state.scoreCache.set(scoreKeys[index], {
@@ -416,7 +411,7 @@ export async function scoreDocuments(
                 if (
                     response.type !== "scored"
                     || response.dimensions !== queryEncoding.dimensions
-                    || !(response.vectors instanceof Float64Array)
+                    || !(response.vectors instanceof Float32Array || response.vectors instanceof Float64Array)
                     || response.vectors.length % response.dimensions !== 0
                 ) {
                     throw new Error("LateOn encoder emitted an unexpected response.");

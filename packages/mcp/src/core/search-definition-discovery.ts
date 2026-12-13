@@ -6,7 +6,8 @@ import type { SearchAnswerFocus } from "./search-rerank-context.js";
 import { tokenizeMetadataField } from "./search-symbol-metadata-bm25.js";
 
 /** Definition evidence is independent of chunk-body fluency and provider score scales. */
-export type DefinitionDiscoveryMetadata = Pick<SymbolRecord, "name" | "qualifiedName" | "file" | "kind">;
+export type DefinitionDiscoveryMetadata = Pick<SymbolRecord, "name" | "qualifiedName" | "file" | "kind">
+    & Partial<Pick<SymbolRecord, "span">>;
 
 const DEFINITION_KINDS = new Set(["function", "method", "constructor", "class", "struct", "enum", "interface", "type", "trait", "file"]);
 const QUERY_STOP_WORDS = new Set("the a an and or of to in for is are be does do where when how what which current against".split(" "));

@@ -195,3 +195,82 @@ test('writer-seeking pin needs an identifier-shaped token, not a capitalised wor
         assert.equal(plan.exactMatchPinningEnabled, pinned, query);
     }
 });
+
+test('capitalization alone in prose does not extract an implicit exactIdentifierTarget (A1)', () => {
+    const proseQueries = [
+        'Where is a JSON value moved out and replaced with null',
+        'where does the JSON binding decode a request body into a Go struct',
+        'where does Flask parse cookies',
+        'where is the React fiber created',
+        'where is Value replaced with null',
+        'where are JSON and HTTP headers validated',
+    ];
+    for (const query of proseQueries) {
+        const plan = buildSearchQueryPlan(query, true);
+        assert.equal(plan.exactIdentifierTarget, undefined, query);
+        assert.notEqual(plan.route.kind, 'ownership', query);
+        assert.notEqual(plan.route.kind, 'exact_identifier', query);
+        assert.equal(plan.rerankAllowed, true, query);
+    }
+});
+
+test('a scoped ownership question does not bind the language name as a symbol', () => {
+    const plan = buildSearchQueryPlan('In the Kotlin runtime, where is a buffer allocated?', true);
+    assert.equal(plan.route.kind, 'ownership');
+    assert.equal(plan.exactIdentifierTarget, undefined);
+    assert.equal(plan.rerankAllowed, true);
+});
+
+test('intentional acronym, qualified, code-shaped, and explicit reference queries preserve exactIdentifierTarget (A1)', () => {
+    const preserved = [
+        ['JSON', 'JSON', 'exact_identifier', undefined],
+        ['HTTP', 'HTTP', 'exact_identifier', undefined],
+        ['callers of JSON', 'JSON', 'references', 'callers'],
+        ['who calls JSON tests', 'JSON', 'references', 'callers'],
+        ['callers of Foo tests', 'Foo', 'references', 'callers'],
+        ['who calls JSON?', 'JSON', 'references', 'callers'],
+        ['what does JSON call', 'JSON', 'references', 'callees'],
+        ['references to HTTP', 'HTTP', 'references', 'callers'],
+        ['where is JSON called', 'JSON', 'references', 'both'],
+        ['who owns JSON', 'JSON', 'ownership', undefined],
+        ['where is JSON.parse called', 'JSON.parse', 'references', 'both'],
+        ['where is JSON.parse implemented', 'JSON.parse', 'ownership', undefined],
+        ['where is Value::take implemented', 'Value::take', 'ownership', undefined],
+        ['where is FlatBufferBuilder created', 'FlatBufferBuilder', 'ownership', undefined],
+        ['where is MAX_DEPTH updated', 'MAX_DEPTH', 'ownership', undefined],
+        ['where is snake_case_fn handled', 'snake_case_fn', 'ownership', undefined],
+        ['In Flask where is rankCandidates handled', 'rankCandidates', 'ownership', undefined],
+    ] as const;
+    for (const [query, expectedTarget, expectedRoute, expectedDirection] of preserved) {
+        const plan = buildSearchQueryPlan(query, true);
+        assert.equal(plan.exactIdentifierTarget, expectedTarget, query);
+        assert.equal(plan.route.kind, expectedRoute, query);
+        assert.equal(plan.referenceDirection, expectedDirection, query);
+    }
+
+    // Long multi-concept behavioral questions mentioning one code-shaped subject
+    // must reach normal behavioral retrieval instead of exact-registry shortcutting.
+    const behavioralSubjectQueries = [
+        'Where is a CreateDecision RPC request encoded into array wire format along with the proof byte offset?',
+        'Where is a Gemini countTokens request path and JSON payload encoded for Build proxy calls?',
+    ];
+    for (const query of behavioralSubjectQueries) {
+        const plan = buildSearchQueryPlan(query, true);
+        assert.equal(plan.exactIdentifierTarget, undefined, query);
+        assert.notEqual(plan.route.kind, 'ownership', query);
+    }
+
+    // Multiple plausible code identifiers stay ambiguous (no single exact target).
+    const multiCode = buildSearchQueryPlan('where is parseJSON or stringifyJSON handled', true);
+    assert.equal(multiCode.exactIdentifierTarget, undefined);
+    const multiAcronymRef = buildSearchQueryPlan('callers of JSON and HTTP', true);
+    assert.equal(multiAcronymRef.exactIdentifierTarget, undefined);
+
+    // Quoted literals and operator-scoped acronym lookups stay intact.
+    const quoted = buildSearchQueryPlan('"JSON" value moved out', true);
+    assert.equal(quoted.route.kind, 'literal');
+    const opScoped = parseSearchOperators('path:src/json.rs JSON');
+    const opPlan = buildSearchQueryPlan(opScoped.semanticQuery, true, opScoped);
+    assert.equal(opPlan.exactIdentifierTarget, 'JSON');
+    assert.equal(opPlan.route.kind, 'exact_path');
+});

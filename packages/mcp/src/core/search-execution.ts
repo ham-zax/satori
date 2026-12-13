@@ -81,7 +81,7 @@ import {
 import type { ResolvedSearchPolicy } from './search-policy.js';
 import { sortNativeRetrievalCandidates } from "./search-retrieval-order.js";
 import type { SearchRerankProjectionResult } from "./search-rerank-projection-result.js";
-import { rerankSearchCandidates } from "./search-rerank-execution.js";
+import { rerankSearchCandidates, resolveSearchRerankPolicy } from "./search-rerank-execution.js";
 import { resolveSearchFlags } from "./search-flags.js";
 // Re-exported so the built dist keeps a single stable import path for this
 // predicate (scripts/offline-prf-ladder.mjs imports it from here).
@@ -96,6 +96,7 @@ import {
     reservePrimaryCandidateSlots,
 } from "./search-expansion-reservation.js";
 import { resolveSearchAltTerms, type ResolvedSearchAltTerms } from "./search-expansion-terms.js";
+import { isLikelyAdaptiveSkip } from "./search-adaptive-rerank-policy.js";
 
 type SearchPassId = "primary" | "expanded";
 type BackendScoreKind = "dense_similarity" | "lexical_rank" | "rrf_fusion" | "unknown";
@@ -448,6 +449,7 @@ function buildSearchMustCoverage(
 export type SearchExecutionHost = {
     searchQuerySupport: SearchQuerySupport;
     semanticSearch: (request: {
+        onDenseReserves?: import("@satori-code/core").SemanticSearchRequest["onDenseReserves"];
         signal?: AbortSignal;
         codebasePath: string;
         query: string;
@@ -462,6 +464,9 @@ export type SearchExecutionHost = {
     supplementCandidates?: (candidates: readonly SearchResultLike[]) => Promise<SearchResultLike[]>;
     symbolMetadataSearch?: (query?: string) => Promise<SearchResultLike[]>;
     definitionMetadata?: (result: SearchResultLike) => DefinitionDiscoveryMetadata | undefined;
+    hasAttachedDeclaration?: (result: SearchResultLike) => boolean;
+    /** Internal callback wired by runSearchExecution when adaptive local LateOn defers enrichment. */
+    runDeferredEnrichment?: () => Promise<void>;
     buildRerankDocument?: (
         rerankQuery: string,
         result: SearchResultLike,
@@ -590,6 +595,9 @@ export async function runSearchExecution(
     const passesUsed = new Set<string>();
     const backendScoreKinds = new Set<BackendScoreKind>();
     let scored: SearchCandidate[] = [];
+    let runDeferredEnrichment: (() => Promise<void>) | undefined;
+    const rerankPolicy = resolveSearchRerankPolicy(input, host);
+    const { adaptiveLocalLateOn } = rerankPolicy;
     let mustConstraintRetrievalOutcome: MustConstraintRetrievalOutcome | null = null;
     let mustLaneSkippedByPrimaryLimit = false;
     let exactMatchPinningApplied = false;
@@ -637,6 +645,7 @@ export async function runSearchExecution(
         const primaryDescriptor = { id: "primary" as const, query: input.semanticQuery };
         const primarySettled = await runSemanticSearchPasses({
             host,
+            preserveDenseReserves: adaptiveLocalLateOn,
             diagnostics: searchDiagnostics,
             codebasePath: input.effectiveRoot,
             retrievalMode: input.queryPlan.retrievalMode,
@@ -730,23 +739,34 @@ export async function runSearchExecution(
 
         const passDescriptors: Array<{ id: SearchPassId; query: string }> = [primaryDescriptor];
         const passSettled = [...primarySettled];
+        const likelyAdaptiveSkip = adaptiveLocalLateOn
+            && isLikelyAdaptiveSkip({
+                primaryResults,
+                semanticQuery: input.semanticQuery,
+                hasAttachedDeclaration: host.hasAttachedDeclaration,
+            });
+        const shouldPrefetchSymbolMetadata = shouldRunSymbolMetadata
+            && (!adaptiveLocalLateOn || !likelyAdaptiveSkip);
         let prefetchedTrackedLexical:
             | Promise<Awaited<ReturnType<typeof runTrackedLexicalPass>>>
             | undefined;
-        let prefetchedSymbolMetadata:
-            | Promise<Awaited<ReturnType<typeof runSymbolMetadataPasses>>>
+        let prefetchedSymbolMetadataSettled:
+            | PromiseSettledResult<Awaited<ReturnType<typeof runSymbolMetadataPasses>>>
             | undefined;
         if (shouldExpand) {
             input.signal?.throwIfAborted();
             const expandedDescriptor = { id: "expanded" as const, query: expandedQuery };
             passDescriptors.push(expandedDescriptor);
             // When primary already succeeded, all_semantic_passes_failed is
-            // impossible, so tracked-lexical and symbol-metadata passes can
-            // overlap with the expanded semantic pass without altering call
-            // counts on failure or fusion order.
+            // impossible, so tracked-lexical and eligible symbol-metadata passes
+            // can overlap with the expanded semantic pass without altering call
+            // counts on failure or fusion order. All started promises settle
+            // inside Promise.allSettled before continuing, preventing unhandled
+            // rejections or dangling work on skip/abort/error.
             if (primaryResult.status === "fulfilled") {
                 const expandedPromise = runSemanticSearchPasses({
                     host,
+                    preserveDenseReserves: adaptiveLocalLateOn,
                     diagnostics: searchDiagnostics,
                     codebasePath: input.effectiveRoot,
                     retrievalMode: input.queryPlan.retrievalMode,
@@ -769,7 +789,7 @@ export async function runSearchExecution(
                         signal: input.signal,
                     })
                     : undefined;
-                prefetchedSymbolMetadata = shouldRunSymbolMetadata
+                const prefetchedSymbolMetadata = shouldPrefetchSymbolMetadata
                     ? runSymbolMetadataPasses({
                         host,
                         signal: input.signal,
@@ -778,16 +798,23 @@ export async function runSearchExecution(
                             : {}),
                     })
                     : undefined;
-                const [expandedSettled] = await Promise.allSettled([
+                const settledPromises = await Promise.allSettled([
                     expandedPromise,
                     ...(prefetchedTrackedLexical ? [prefetchedTrackedLexical] : []),
                     ...(prefetchedSymbolMetadata ? [prefetchedSymbolMetadata] : []),
                 ]);
+                const expandedSettled = settledPromises[0] as PromiseSettledResult<Awaited<typeof expandedPromise>>;
+                if (prefetchedSymbolMetadata) {
+                    prefetchedSymbolMetadataSettled = settledPromises[
+                        prefetchedTrackedLexical ? 2 : 1
+                    ] as PromiseSettledResult<Awaited<ReturnType<typeof runSymbolMetadataPasses>>>;
+                }
                 if (expandedSettled.status === "rejected") throw expandedSettled.reason;
                 passSettled.push(...expandedSettled.value);
             } else {
                 passSettled.push(...await runSemanticSearchPasses({
                     host,
+                    preserveDenseReserves: adaptiveLocalLateOn,
                     diagnostics: searchDiagnostics,
                     codebasePath: input.effectiveRoot,
                     retrievalMode: input.queryPlan.retrievalMode,
@@ -1153,16 +1180,22 @@ export async function runSearchExecution(
             mustConstraintRetrievalOutcome = mustLane.outcome;
         }
 
-        if (shouldRunSymbolMetadata) {
-            const symbolMetadata = prefetchedSymbolMetadata
-                ? await prefetchedSymbolMetadata
-                : await runSymbolMetadataPasses({
+        const consumeSymbolMetadata = async (): Promise<void> => {
+            let symbolMetadata: Awaited<ReturnType<typeof runSymbolMetadataPasses>>;
+            if (prefetchedSymbolMetadataSettled) {
+                if (prefetchedSymbolMetadataSettled.status === "rejected") {
+                    throw prefetchedSymbolMetadataSettled.reason;
+                }
+                symbolMetadata = prefetchedSymbolMetadataSettled.value;
+            } else {
+                symbolMetadata = await runSymbolMetadataPasses({
                     host,
                     signal: input.signal,
                     ...(flags.definition_alt_terms && callerAltTerms.length > 0
                         ? { altQuery: callerAltTerms.join(" ") }
                         : {}),
                 });
+            }
             const metadataResults = symbolMetadata.metadataResults;
             if (candidateSurvival) {
                 appendSearchCandidatePass(candidateSurvival, metadataResults,
@@ -1183,6 +1216,10 @@ export async function runSearchExecution(
             }
             attemptFilterSummary = buildEmptyFilterSummary();
             evaluateAllCandidates();
+        };
+
+        if (shouldRunSymbolMetadata && !adaptiveLocalLateOn) {
+            await consumeSymbolMetadata();
         }
 
         const beforeFilter = byChunkKey.size;
@@ -1221,9 +1258,12 @@ export async function runSearchExecution(
             || scored.length >= input.retrievalPolicy.retrievalResultLimit
             || attempt === maxAttempts - 1
             || candidateLimit >= retrievalPolicy.maxCandidateLimit;
-        if (finishAttempt && host.supplementCandidates && host.reranker
-            && input.queryPlan.rerankAllowed && input.answerFocus === "implementation"
-            && !publicationOnlyStaleRead) {
+        const mergeFileSymbolSupplements = async (): Promise<void> => {
+            if (!host.supplementCandidates || !host.reranker
+                || !input.queryPlan.rerankAllowed || input.answerFocus !== "implementation"
+                || publicationOnlyStaleRead) {
+                return;
+            }
             const supplements = await host.measureSearchPhase("trackedLexical", () => (
                 host.supplementCandidates!(scored.map((candidate) => candidate.result))
             ));
@@ -1248,6 +1288,40 @@ export async function runSearchExecution(
             }
             searchDiagnostics.resultsBeforeFilter += supplements.length;
             searchDiagnostics.resultsAfterFilter = scored.length;
+        };
+
+        if (finishAttempt && adaptiveLocalLateOn) {
+            let enrichmentCompleted = false;
+            runDeferredEnrichment = async () => {
+                if (enrichmentCompleted) return;
+                enrichmentCompleted = true;
+                input.signal?.throwIfAborted();
+                if (shouldRunSymbolMetadata) {
+                    await consumeSymbolMetadata();
+                    searchDiagnostics.resultsBeforeFilter = byChunkKey.size;
+                    searchDiagnostics.resultsAfterFilter = scoredAttempt.length;
+                    filterSummary = attemptFilterSummary;
+                    scored.splice(0, scored.length, ...scoredAttempt);
+                    if (shouldRunCallerExpansion) {
+                        sortNativeRetrievalCandidates(scored, {
+                            exactMatchFirst: input.queryPlan.exactMatchPinningEnabled,
+                            mustMatchesFirst: input.parsedOperators.must.length > 0,
+                        });
+                        const reserved = reservePrimaryCandidateSlots(scored, candidateLimit, reservationPolicy);
+                        scored.splice(0, scored.length, ...reserved);
+                    }
+                    const enrichedOrder = sortNativeRetrievalCandidates(scored, {
+                        exactMatchFirst: input.queryPlan.exactMatchPinningEnabled,
+                        mustMatchesFirst: input.parsedOperators.must.length > 0,
+                    });
+                    exactMatchPinningApplied = enrichedOrder.exactMatchPinningApplied || exactMatchPinningApplied;
+                    rankingProvenance.exactMatchPinningApplied = exactMatchPinningApplied;
+                }
+                input.signal?.throwIfAborted();
+                await mergeFileSymbolSupplements();
+            };
+        } else if (finishAttempt) {
+            await mergeFileSymbolSupplements();
         }
         if (candidateSurvival) {
             appendSearchCandidateStage(
@@ -1357,6 +1431,15 @@ export async function runSearchExecution(
         candidateLimit = resolveNextSearchCandidateLimit(candidateLimit);
     }
 
+    input.signal?.throwIfAborted();
+    const rerankPhase = await rerankSearchCandidates(
+        input,
+        runDeferredEnrichment ? { ...host, runDeferredEnrichment } : host,
+        searchDiagnostics,
+        scored,
+        rerankPolicy,
+        candidateSurvival,
+    );
     const searchWarnings = Array.from(searchWarningsSet);
     if (dirtyFilesNotFreshened) {
         searchWarnings.push(WARNING_CODES.SEARCH_DIRTY_WORKTREE_NOT_SYNCED);
@@ -1365,16 +1448,6 @@ export async function runSearchExecution(
         searchWarnings.push(WARNING_CODES.SEARCH_DIRTY_FILE_EVIDENCE_UNAVAILABLE);
     }
 
-    input.signal?.throwIfAborted();
-    const rerankPhase = await rerankSearchCandidates(
-        input,
-        host,
-        searchDiagnostics,
-        scored,
-        exactMatchPinningApplied,
-        candidateSurvival,
-    );
-    exactMatchPinningApplied = rerankPhase.exactMatchPinningApplied;
     searchWarnings.push(...rerankPhase.warnings);
     const {
         rerankerAttempted,

@@ -2,7 +2,19 @@ import path from "node:path";
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
 import { prepareInspectableSource } from "./inspectable-source.js";
 import { CURRENT_SOURCE_MAX_BYTES } from "./current-source-symbols.js";
-import type { SearchGroupedResponseEnvelope, SearchGroupedResultV2, SearchSourceExcerpt, SearchSpan } from "./search-types.js";
+import type {
+    SearchGroupedResponseEnvelope,
+    SearchGroupedResultV2,
+    SearchRecommendedNextAction,
+    SearchSourceExcerpt,
+    SearchSpan,
+} from "./search-types.js";
+
+export interface SearchValidatedReferenceTarget {
+    file: string;
+    symbolId: string;
+    span?: SearchSpan;
+}
 
 export const SEARCH_EXCERPT_MAX_SOURCE_BYTES = CURRENT_SOURCE_MAX_BYTES;
 export const SEARCH_EXCERPT_MAX_LINES = 60;
@@ -183,55 +195,103 @@ export function attachSearchEvidence(input: {
     sourceExcerpt?: SearchSourceExcerpt;
     referenceSeeking: boolean;
     referenceDirection?: "callers" | "callees" | "both";
+    referenceTarget?: SearchValidatedReferenceTarget;
     maxResponseBytes: number;
 }): SearchGroupedResponseEnvelope {
     const envelope = input.envelope;
     if (envelope.status !== "ok" || !envelope.results[0]) return envelope;
     const top = envelope.results[0];
     const hydrated = envelope.hydratedExactSource;
-    const excerpt = hydrated ? undefined : input.sourceExcerpt;
-    if (!hydrated && !excerpt) return envelope;
-    const source = hydrated ?? excerpt!;
-    if (!top.target.symbolId || source.file !== top.target.file
-        || source.symbolId !== top.target.symbolId) return envelope;
-    const candidate: SearchGroupedResponseEnvelope = excerpt
-        ? { ...envelope, results: [{ ...top, sourceExcerpt: excerpt }, ...envelope.results.slice(1)] }
-        : { ...envelope };
-    const action = candidate.recommendedNextAction;
-    const context = (action?.args.open_symbol as { context?: { preset?: string; query?: string } } | undefined)?.context;
-    if (source.truncated && !source.completeSymbolReturned && !input.referenceSeeking
-        && action?.tool === "read_file" && action.resultIndex === 0
-        && (context?.preset === "definition" || (context?.preset === "implementation" && !context.query))
-        && source.returnedSpan.startLine === source.span.startLine && source.returnedSpan.endLine < source.span.endLine) {
-        const start = source.returnedSpan.endLine + 1;
-        const args = { ...action.args };
-        delete args.open_symbol;
-        candidate.recommendedNextAction = {
-            ...action,
-            args: { ...args, start_line: start, end_line: Math.min(source.span.endLine, start + source.returnedSpan.endLine - source.returnedSpan.startLine) },
-            reason: "Continue reading the symbol after the source already shown.",
-        };
-    } else if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
-        if (!input.referenceSeeking) {
-            delete candidate.recommendedNextAction;
-        } else if (top.navigation?.graph === "ready") {
-            candidate.recommendedNextAction = {
-                resultIndex: 0,
-                tool: "call_graph",
-                args: {
-                    path: path.resolve(envelope.codebaseRoot ?? envelope.path),
-                    symbolRef: {
-                        file: top.target.file,
-                        symbolId: top.target.symbolId,
-                        ...(top.target.span ? { span: top.target.span } : {}),
-                    },
-                    direction: input.referenceDirection ?? "both",
+    const rawExcerpt = hydrated ? undefined : input.sourceExcerpt;
+    const hasMatchingTopSource = (candidate: SearchSourceExcerpt | undefined): candidate is SearchSourceExcerpt => Boolean(
+        candidate
+        && top.target.symbolId
+        && candidate.file === top.target.file
+        && candidate.symbolId === top.target.symbolId,
+    );
+    const validHydrated = hasMatchingTopSource(hydrated) ? hydrated : undefined;
+    const validExcerpt = hasMatchingTopSource(rawExcerpt) ? rawExcerpt : undefined;
+    const source = validHydrated ?? validExcerpt;
+
+    const referenceTargetAction: SearchRecommendedNextAction | undefined = (() => {
+        if (!input.referenceSeeking || !input.referenceTarget) return undefined;
+        const symbolId = input.referenceTarget.symbolId?.trim();
+        const file = input.referenceTarget.file?.trim();
+        if (!symbolId || !file) return undefined;
+        if (input.referenceTarget.span && !validSpan(input.referenceTarget.span)) return undefined;
+        const targetIndex = envelope.results.findIndex(
+            (result) => result.target.symbolId === symbolId && result.target.file === file,
+        );
+        return {
+            ...(targetIndex >= 0 ? { resultIndex: targetIndex } : {}),
+            tool: "call_graph",
+            args: {
+                path: path.resolve(envelope.codebaseRoot ?? envelope.path),
+                symbolRef: {
+                    file,
+                    symbolId,
+                    ...(input.referenceTarget.span ? { span: input.referenceTarget.span } : {}),
                 },
-                reason: "Top symbol source is already inline. Inspect its call graph for relationship evidence.",
+                direction: input.referenceDirection ?? "both",
+            },
+            reason: "Inspect the call graph for the requested symbol to verify relationship evidence.",
+        };
+    })();
+
+    if (!source && !referenceTargetAction) return envelope;
+    const candidate: SearchGroupedResponseEnvelope = validExcerpt
+        ? { ...envelope, results: [{ ...top, sourceExcerpt: validExcerpt }, ...envelope.results.slice(1)] }
+        : { ...envelope };
+    if (referenceTargetAction) {
+        candidate.recommendedNextAction = referenceTargetAction;
+    } else if (source) {
+        const action = candidate.recommendedNextAction;
+        const context = (action?.args.open_symbol as { context?: { preset?: string; query?: string } } | undefined)?.context;
+        if (source.truncated && !source.completeSymbolReturned && !input.referenceSeeking
+            && action?.tool === "read_file" && action.resultIndex === 0
+            && (context?.preset === "definition" || (context?.preset === "implementation" && !context.query))
+            && source.returnedSpan.startLine === source.span.startLine && source.returnedSpan.endLine < source.span.endLine) {
+            const start = source.returnedSpan.endLine + 1;
+            const args = { ...action.args };
+            delete args.open_symbol;
+            candidate.recommendedNextAction = {
+                ...action,
+                args: { ...args, start_line: start, end_line: Math.min(source.span.endLine, start + source.returnedSpan.endLine - source.returnedSpan.startLine) },
+                reason: "Continue reading the symbol after the source already shown.",
             };
+        } else if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
+            if (!input.referenceSeeking) {
+                delete candidate.recommendedNextAction;
+            } else if (top.navigation?.graph === "ready") {
+                candidate.recommendedNextAction = {
+                    resultIndex: 0,
+                    tool: "call_graph",
+                    args: {
+                        path: path.resolve(envelope.codebaseRoot ?? envelope.path),
+                        symbolRef: {
+                            file: top.target.file,
+                            symbolId: top.target.symbolId,
+                            ...(top.target.span ? { span: top.target.span } : {}),
+                        },
+                        direction: input.referenceDirection ?? "both",
+                    },
+                    reason: "Top symbol source is already inline. Inspect its call graph for relationship evidence.",
+                };
+            }
         }
     }
-    // Keep the original action and response when the excerpt exceeds the budget.
-    return Buffer.byteLength(JSON.stringify(candidate), "utf8") <= input.maxResponseBytes
-        ? candidate : envelope;
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= input.maxResponseBytes) {
+        return candidate;
+    }
+    // If adding an optional peer excerpt overflowed the budget, still preserve the validated target graph action.
+    if (validExcerpt && referenceTargetAction) {
+        const actionOnlyCandidate: SearchGroupedResponseEnvelope = {
+            ...envelope,
+            recommendedNextAction: referenceTargetAction,
+        };
+        if (Buffer.byteLength(JSON.stringify(actionOnlyCandidate), "utf8") <= input.maxResponseBytes) {
+            return actionOnlyCandidate;
+        }
+    }
+    return envelope;
 }

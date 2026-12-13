@@ -795,8 +795,31 @@ export type SearchMustCoverage = Readonly<{
     moreMayExist: boolean;
 }>;
 
+export interface SearchRelationshipCoverage {
+    authority: "publication_graph_1hop";
+    targetSymbolId: string;
+    direction: CallGraphDirection;
+    freshness: "verified" | "partial_dirty_omitted";
+    /** Direct 1-hop attachment never proves whole-repository exhaustiveness. */
+    exhaustive: false;
+    counts: {
+        totalCallers: number;
+        totalCallees: number;
+        returnedCallers: number;
+        returnedCallees: number;
+        returnedTestReferences?: number;
+        testCallersOmitted?: number;
+        dirtyPeersOmitted?: number;
+        scopeFilteredOmitted?: number;
+        suppressedLowConfidence?: number;
+        truncated: boolean;
+    };
+    warnings?: string[];
+}
+
 export interface SearchResponseHints extends Record<string, unknown> {
     literalCoverage?: SearchLiteralCoverage;
+    relationshipCoverage?: SearchRelationshipCoverage;
     version?: 1;
     mustConstraint?: SearchMustConstraintHint;
     mustCoverage?: SearchMustCoverage;
@@ -951,6 +974,10 @@ export interface SearchGroupedResponseEnvelope extends SearchBaseResponseEnvelop
     pagination?: SearchPaginationEvidence;
     /** Optional bounded source body for a clean, unique, hash-matched exact symbol hit when opted in. */
     hydratedExactSource?: SearchHydratedExactSource;
+    /** Optional compact verified 1-hop graph nodes/edges on explicit relationship queries. */
+    nodes?: CallGraphNodeResult[];
+    edges?: CallGraphEdgeResult[];
+    testReferences?: CallGraphTestReferenceResult[];
     /** Results are already in authoritative relevance order. */
     results: SearchGroupedResultV2[];
 }
@@ -1211,6 +1238,7 @@ export interface CallGraphEdgeResult {
         startLine: number;
         endLine?: number;
     };
+    siteProvenance?: CallGraphTestSiteProvenance;
     confidence: number;
 }
 

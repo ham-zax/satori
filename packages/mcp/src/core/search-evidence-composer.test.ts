@@ -223,3 +223,100 @@ test("unfocused implementation reads advance past a verified container prefix", 
     assert.equal(next.recommendedNextAction?.args.start_line, sourceExcerpt.returnedSpan.endLine + 1);
     assert.equal(next.recommendedNextAction?.args.open_symbol, undefined);
 });
+
+test("referenceTarget binds call_graph recommendation to requested target without reordering peers", () => {
+    const peerSym = { ...record(source), symbolInstanceId: "peer-1", file: "peer.ts", name: "peerCaller" };
+    const reqSym = { ...record(source, { startLine: 20, endLine: 45 }), symbolInstanceId: "req-1", file: "target.ts", name: "requestedTarget" };
+    const peerRes = result(peerSym);
+    const reqRes = result(reqSym);
+    const peerExcerpt = selectVerifiedSymbolExcerpt({
+        symbol: peerSym,
+        sourceContent: "function calculate() {\n    return 'café';\n}",
+        terms: [],
+    })!;
+    const referenceTarget = { file: reqSym.file, symbolId: reqSym.symbolInstanceId, span: reqSym.span };
+
+    // Case 1: Target present at index 1 (after peer at index 0) -> resultIndex=1, peer excerpt kept on results[0].
+    const withTargetOnPage = {
+        status: "ok", resultMode: "grouped", path: "/repo", codebaseRoot: "/repo",
+        results: [peerRes, reqRes],
+        recommendedNextAction: {
+            tool: "read_file", resultIndex: 0,
+            args: { path: "/repo/peer.ts", open_symbol: { symbolId: peerSym.symbolInstanceId, context: { preset: "call_context" } } },
+            reason: "Open peer",
+        },
+    } as unknown as SearchGroupedResponseEnvelope;
+    const boundOnPage = attachSearchEvidence({
+        envelope: withTargetOnPage,
+        sourceExcerpt: peerExcerpt,
+        referenceSeeking: true,
+        referenceDirection: "callers",
+        referenceTarget,
+        maxResponseBytes: 48 * 1024,
+    });
+    assert.deepEqual(boundOnPage.results.map((r) => r.target.symbolId), ["peer-1", "req-1"]);
+    assert.deepEqual(boundOnPage.results[0]?.sourceExcerpt, peerExcerpt);
+    assert.equal(boundOnPage.results[1]?.sourceExcerpt, undefined);
+    assert.equal(boundOnPage.recommendedNextAction?.tool, "call_graph");
+    assert.equal(boundOnPage.recommendedNextAction?.resultIndex, 1);
+    assert.deepEqual(callGraphInputSchema.parse(boundOnPage.recommendedNextAction?.args), {
+        path: "/repo",
+        symbolRef: referenceTarget,
+        direction: "callers",
+    });
+
+    // Case 2: Target outside the visible page -> resultIndex omitted, symbolRef still bound to requested target.
+    const targetOffPage = {
+        ...withTargetOnPage,
+        results: [peerRes],
+    } as unknown as SearchGroupedResponseEnvelope;
+    const boundOffPage = attachSearchEvidence({
+        envelope: targetOffPage,
+        sourceExcerpt: peerExcerpt,
+        referenceSeeking: true,
+        referenceDirection: "callees",
+        referenceTarget,
+        maxResponseBytes: 48 * 1024,
+    });
+    assert.equal(boundOffPage.recommendedNextAction?.tool, "call_graph");
+    assert.equal(boundOffPage.recommendedNextAction?.resultIndex, undefined);
+    assert.deepEqual(callGraphInputSchema.parse(boundOffPage.recommendedNextAction?.args), {
+        path: "/repo",
+        symbolRef: referenceTarget,
+        direction: "callees",
+    });
+
+    // Case 3: No sourceExcerpt (or truncated peer excerpt) still binds call_graph to requested target.
+    const noExcerptBound = attachSearchEvidence({
+        envelope: targetOffPage,
+        referenceSeeking: true,
+        referenceDirection: "callers",
+        referenceTarget,
+        maxResponseBytes: 48 * 1024,
+    });
+    assert.equal(noExcerptBound.recommendedNextAction?.tool, "call_graph");
+    assert.equal(noExcerptBound.recommendedNextAction?.resultIndex, undefined);
+    assert.deepEqual(callGraphInputSchema.parse(noExcerptBound.recommendedNextAction?.args), {
+        path: "/repo",
+        symbolRef: referenceTarget,
+        direction: "callers",
+    });
+
+    // Case 4: Tight budget drops optional peer excerpt first while keeping corrected target graph action.
+    const actionOnlyBytes = Buffer.byteLength(JSON.stringify(noExcerptBound), "utf8");
+    const tightBound = attachSearchEvidence({
+        envelope: targetOffPage,
+        sourceExcerpt: peerExcerpt,
+        referenceSeeking: true,
+        referenceDirection: "callers",
+        referenceTarget,
+        maxResponseBytes: actionOnlyBytes,
+    });
+    assert.equal(tightBound.results[0]?.sourceExcerpt, undefined);
+    assert.equal(tightBound.recommendedNextAction?.tool, "call_graph");
+    assert.deepEqual(callGraphInputSchema.parse(tightBound.recommendedNextAction?.args), {
+        path: "/repo",
+        symbolRef: referenceTarget,
+        direction: "callers",
+    });
+});

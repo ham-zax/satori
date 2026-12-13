@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import type { PublicationRef } from '../generation/contracts';
+import { SemanticSearchService } from './semantic-search-service';
 
-import type { VectorCandidate, VectorDocument } from '../vectordb';
+import type { VectorCandidate, VectorDatabase, VectorDocument } from '../vectordb';
 import {
+    annotateAndPreserveTopDenseCandidates,
     fuseVectorCandidatesWithRrf,
     VECTOR_CANDIDATE_RRF_K_V1,
 } from './vector-candidate-fusion';
@@ -213,4 +216,66 @@ test('Core RRF fusion keeps the fallback rank of an owner the fallback arm alrea
     assert.throws(() => fuseVectorCandidatesWithRrf({
         dense: [], lexical: [], lexicalFallbackLimit: 0, k: VECTOR_CANDIDATE_RRF_K_V1, limit: 1,
     }), /fallback limit/);
+});
+
+test('annotateAndPreserveTopDenseCandidates assigns deterministic dense ranks and reinserts buried top dense hits', () => {
+    const dense = [
+        candidate('dense-1', 0.95),
+        candidate('dense-1', 0.94), // duplicate ID must keep first rank (1)
+        candidate('dense-2', 0.90),
+        candidate('dense-3', 0.90), // equal score ties deterministically by ID ('dense-2' < 'dense-3')
+        candidate('dense-4', 0.85),
+    ];
+    const fused = [
+        candidate('lexical-only', 0.02),
+        candidate('dense-2', 0.015),
+    ];
+    const annotated = annotateAndPreserveTopDenseCandidates({
+        fused,
+        dense,
+        k: VECTOR_CANDIDATE_RRF_K_V1,
+        topK: 10,
+        reinsertLimit: 3,
+    });
+
+    assert.deepEqual(
+        annotated.map((item) => [item.document.id, item.denseTopRank]),
+        [
+            ['lexical-only', undefined],
+            ['dense-2', 2],
+            ['dense-1', 1],
+            ['dense-3', 3],
+        ],
+    );
+    const floorScore = 1 / (VECTOR_CANDIDATE_RRF_K_V1 + 10 + 1);
+    assert.equal(annotated.find((item) => item.document.id === 'dense-1')?.score, floorScore);
+    assert.equal(annotated.find((item) => item.document.id === 'dense-2')?.score, 0.015);
+    assert.equal(annotated.some((item) => item.document.id === 'dense-4'), false);
+});
+
+test('hybrid search keeps the public topK cut when a dense candidate falls outside it', async () => {
+    const service = new SemanticSearchService({
+        getVectorDatabase: () => ({
+            retrieveDense: async () => [candidate('z')],
+            retrieveLexical: async () => [candidate('a')],
+        }) as unknown as VectorDatabase,
+        embeddingAccess: { getEmbedding: () => ({ embedQuery: async () => ({ vector: [1], dimension: 1 }) }) as never, assertEmbeddingIdentityCurrent: () => undefined },
+        authority: { acquireCurrentRead: () => null, isReadAdmitted: async () => true },
+        isHybridEnabled: () => true,
+        canonicalizeCodebasePath: (path) => path,
+    });
+    const publication = { publication: { canonicalRoot: '/repo', vector: { collectionName: 'test' } } } as PublicationRef;
+    const request = { codebasePath: '/repo', query: 'query', retrievalMode: 'hybrid' as const, topK: 1 };
+    const results = await service.searchInPublication(publication, request);
+    assert.deepEqual(results.map((result) => result.relativePath), ['src/a.ts']);
+    let reservesReceived = false;
+    const traced = await service.searchWithCandidateTraceInPublication(publication, {
+        ...request,
+        onDenseReserves: (items) => {
+            assert.deepEqual(items.map((item) => [item.relativePath, item.denseTopRank]), [['src/z.ts', 1]]);
+            reservesReceived = true;
+        },
+    }, 10);
+    assert.equal(reservesReceived, true);
+    assert.deepEqual(traced.results, results);
 });

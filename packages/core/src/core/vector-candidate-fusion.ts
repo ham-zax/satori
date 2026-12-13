@@ -11,6 +11,13 @@ type RankedCandidate = {
 /** Backend-arm RRF constant. MCP multi-pass fusion has a separate constant. */
 export const VECTOR_CANDIDATE_RRF_K_V1 = 100;
 
+/** Top dense candidates preserved across RRF fusion when buried below topK. */
+export const VECTOR_CANDIDATE_DENSE_REINSERT_LIMIT = 6;
+
+export type DenseRankedVectorCandidate = VectorCandidate & {
+    denseTopRank?: number;
+};
+
 function assertValidCandidate(candidate: VectorCandidate): void {
     if (candidate.document.id.length === 0) {
         throw new Error('Vector candidate document ID must be non-empty.');
@@ -181,4 +188,59 @@ export function fuseVectorCandidatesWithRrf(input: {
         ))
         .slice(0, input.limit)
         .map(({ document, score }) => ({ document, score }));
+}
+
+/**
+ * Annotates fused hybrid candidates with their deterministic 1-based pre-fusion
+ * dense rank (by first document identity) and preserves top dense candidates
+ * that RRF truncation omitted at a bounded floor score below the topK cut.
+ */
+export function annotateAndPreserveTopDenseCandidates(input: {
+    readonly fused: readonly VectorCandidate[];
+    readonly dense: readonly VectorCandidate[];
+    readonly k: number;
+    readonly topK: number;
+    readonly reinsertLimit?: number;
+}): DenseRankedVectorCandidate[] {
+    if (!Number.isFinite(input.k) || input.k <= 0) {
+        throw new Error('RRF k must be a positive finite number.');
+    }
+    if (!Number.isSafeInteger(input.topK) || input.topK < 0) {
+        throw new Error('Dense preservation topK must be a non-negative safe integer.');
+    }
+    const reinsertLimit = input.reinsertLimit ?? VECTOR_CANDIDATE_DENSE_REINSERT_LIMIT;
+    if (!Number.isSafeInteger(reinsertLimit) || reinsertLimit < 0) {
+        throw new Error('Dense reinsert limit must be a non-negative safe integer.');
+    }
+
+    const orderedDense = orderVectorCandidateArm(input.dense.slice(0, input.topK));
+    const denseRankById = new Map<string, number>();
+    const uniqueOrderedDense: VectorCandidate[] = [];
+    for (const candidate of orderedDense) {
+        if (denseRankById.has(candidate.document.id)) continue;
+        denseRankById.set(candidate.document.id, uniqueOrderedDense.length + 1);
+        uniqueOrderedDense.push(candidate);
+    }
+
+    const existingResultIds = new Set<string>();
+    const annotated: DenseRankedVectorCandidate[] = input.fused.map((candidate) => {
+        existingResultIds.add(candidate.document.id);
+        const denseTopRank = denseRankById.get(candidate.document.id);
+        return denseTopRank !== undefined
+            ? { ...candidate, denseTopRank }
+            : { ...candidate };
+    });
+
+    const floorScore = 1 / (input.k + input.topK + 1);
+    for (const denseCandidate of uniqueOrderedDense.slice(0, reinsertLimit)) {
+        if (existingResultIds.has(denseCandidate.document.id)) continue;
+        annotated.push({
+            document: denseCandidate.document,
+            score: floorScore,
+            denseTopRank: denseRankById.get(denseCandidate.document.id),
+        });
+        existingResultIds.add(denseCandidate.document.id);
+    }
+
+    return annotated;
 }

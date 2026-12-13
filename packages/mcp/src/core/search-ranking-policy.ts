@@ -1,6 +1,8 @@
 import { STALENESS_THRESHOLDS_MS, type PathCategory, type SearchScope } from "./search-constants.js";
-import type { SearchQueryPlan } from "./search-lexical-scoring.js";
+import type { SearchQueryPlan, SearchResultLike } from "./search-lexical-scoring.js";
 import type { SearchAnswerFocus } from "./search-rerank-context.js";
+import { extractIdentifierFromSymbolLabel } from "./search-response-helpers.js";
+import { splitIdentifierComponents } from "./search-symbol-metadata-bm25.js";
 import type { StalenessBucket } from "./search-types.js";
 
 type SearchCandidateLike = {
@@ -320,4 +322,227 @@ export function preferImplementationCandidates<T>(input: {
         ...partitioned.adapters,
         ...partitioned.supporting,
     ];
+}
+
+const RUNTIME_PATH_CATEGORIES = new Set<PathCategory>([
+    "entrypoint",
+    "core",
+    "srcRuntime",
+    "adapter",
+    "neutral",
+]);
+
+const EXECUTABLE_OWNER_SYMBOL_KINDS = new Set([
+    "function",
+    "method",
+    "constructor",
+]);
+
+const ADAPTIVE_QUERY_STOPWORDS = new Set([
+    "the", "a", "an", "and", "or", "of", "to", "in", "for", "is", "are", "be",
+    "does", "do", "where", "when", "how", "what", "which", "current", "against",
+    "from", "with", "by", "on", "at", "into", "as", "its", "that", "this", "their",
+]);
+
+const BODYLESS_SIGNATURE_MAX_LINES = 12;
+const BODYLESS_STATEMENT_PREFIX = /^(?:return|throw|const|let|var|await|yield)\b/;
+const ENCLOSING_OWNER_SCAN_LIMIT = 8;
+
+export function isRuntimePathCategory(category: PathCategory): boolean {
+    return RUNTIME_PATH_CATEGORIES.has(category);
+}
+
+export function isExecutableSymbolKind(kind: string | undefined): boolean {
+    return typeof kind === "string" && EXECUTABLE_OWNER_SYMBOL_KINDS.has(kind.trim().toLowerCase());
+}
+
+/**
+ * Identifies single-line or multiline bodyless declarations (e.g. TypeScript
+ * interface methods, C/C++ prototypes, abstract signatures) while preserving
+ * short executable bodies (`{`, `=>`) and ordinary statements.
+ */
+export function isBodylessSignatureCandidate(
+    result: Pick<SearchResultLike, "startLine" | "endLine" | "content"> | undefined,
+): boolean {
+    if (!result) return false;
+    const spanLines = (Number.isInteger(result.startLine) && Number.isInteger(result.endLine))
+        ? (result.endLine! - result.startLine! + 1)
+        : 1;
+    if (spanLines < 1 || spanLines > BODYLESS_SIGNATURE_MAX_LINES) return false;
+    const text = String(result.content ?? "").trim();
+    if (!text || !text.endsWith(";")) return false;
+    if (text.includes("{") || text.includes("=>")) return false;
+    if (!text.includes("(") || !text.includes(")")) return false;
+    if (BODYLESS_STATEMENT_PREFIX.test(text)) return false;
+    return true;
+}
+
+export function extractAdaptiveQueryTokens(query: string): string[] {
+    return [...new Set(
+        String(query ?? "")
+            .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+            .toLowerCase()
+            .match(/[a-z0-9]{3,}/g)
+            ?.filter((token) => !ADAPTIVE_QUERY_STOPWORDS.has(token)) ?? [],
+    )];
+}
+
+export function adaptiveTokenMatches(left: string, right: string): boolean {
+    return left === right
+        || (left.length >= 4 && right.startsWith(left))
+        || (right.length >= 4 && left.startsWith(right));
+}
+
+export type ExecutableIdentifierCoverage = Readonly<{
+    exec: boolean;
+    covered: number;
+    total: number;
+    ratio: number;
+    identifier: string;
+}>;
+
+export function computeExecutableIdentifierCoverage(
+    result: Pick<SearchResultLike, "symbolKind" | "symbolLabel" | "startLine" | "endLine" | "content"> | undefined,
+    queryTokens: readonly string[],
+): ExecutableIdentifierCoverage {
+    if (!result || !isExecutableSymbolKind(result.symbolKind) || isBodylessSignatureCandidate(result)) {
+        return { exec: false, covered: 0, total: 0, ratio: 0, identifier: "" };
+    }
+    const identifier = extractIdentifierFromSymbolLabel(result.symbolLabel);
+    if (!identifier) {
+        return { exec: true, covered: 0, total: 0, ratio: 0, identifier: "" };
+    }
+    const parts = [...new Set(
+        splitIdentifierComponents(identifier)
+            .map((part) => part.toLowerCase())
+            .filter((part) => part.length >= 3 && !ADAPTIVE_QUERY_STOPWORDS.has(part)),
+    )];
+    if (parts.length === 0) {
+        return { exec: true, covered: 0, total: 0, ratio: 0, identifier };
+    }
+    let covered = 0;
+    for (const part of parts) {
+        if (queryTokens.some((queryToken) => adaptiveTokenMatches(part, queryToken))) {
+            covered += 1;
+        }
+    }
+    return { exec: true, covered, total: parts.length, ratio: covered / parts.length, identifier };
+}
+
+function allowsImplementationBodyPreference(input: {
+    answerFocus: SearchAnswerFocus;
+    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking">
+        & Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>;
+    hasPathConstraint: boolean;
+    neutralPrefersImplementation?: boolean;
+}): boolean {
+    const plan = input.queryPlan;
+    const prefersImplementation = input.answerFocus === "implementation"
+        || (input.neutralPrefersImplementation === true && input.answerFocus === "neutral");
+    if (!prefersImplementation || input.hasPathConstraint
+        || isExplicitDeclarationSeekingQuery(plan)
+        || plan.testSeeking || plan.documentationSeeking || plan.referenceSeeking
+        || plan.route.kind === "exact_path" || plan.route.kind === "configuration"
+        || plan.route.kind === "references") {
+        return false;
+    }
+    return true;
+}
+
+/**
+ * Stably demotes bodyless signature declarations behind executable bodies on
+ * implementation-seeking queries while leaving declaration/interface queries,
+ * tests, docs, references, and path-constrained searches untouched.
+ */
+export function demoteBodylessSignatureCandidates<T>(input: {
+    candidates: readonly T[];
+    candidateResult: (candidate: T) => Pick<SearchResultLike, "startLine" | "endLine" | "content"> | undefined;
+    answerFocus: SearchAnswerFocus;
+    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking">
+        & Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>;
+    hasPathConstraint: boolean;
+    neutralPrefersImplementation?: boolean;
+}): T[] {
+    if (!allowsImplementationBodyPreference(input)) {
+        return [...input.candidates];
+    }
+    const normal: T[] = [];
+    const signatureOnly: T[] = [];
+    for (const candidate of input.candidates) {
+        if (isBodylessSignatureCandidate(input.candidateResult(candidate))) {
+            signatureOnly.push(candidate);
+        } else {
+            normal.push(candidate);
+        }
+    }
+    return [...normal, ...signatureOnly];
+}
+
+export type DefinitionSpanMetadata = {
+    span?: { startLine: number; endLine: number };
+};
+
+/**
+ * Promotes a same-file enclosing executable owner over a nested helper at
+ * rank 1 when the enclosing owner covers strictly more query tokens than the
+ * nested helper. Preserves source identity and leaves non-implementation or
+ * declaration queries untouched.
+ */
+export function promoteCoveringEnclosingOwner<T>(input: {
+    candidates: readonly T[];
+    candidateResult: (candidate: T) => SearchResultLike;
+    semanticQuery: string;
+    answerFocus: SearchAnswerFocus;
+    queryPlan: Pick<SearchQueryPlan, "route" | "testSeeking" | "documentationSeeking" | "referenceSeeking">
+        & Partial<Pick<SearchQueryPlan, "declarationSeeking" | "semanticQuery">>;
+    hasPathConstraint: boolean;
+    neutralPrefersImplementation?: boolean;
+    definitionMetadata?: (result: SearchResultLike) => DefinitionSpanMetadata | undefined;
+}): T[] {
+    if (input.candidates.length < 2 || !allowsImplementationBodyPreference(input)) {
+        return [...input.candidates];
+    }
+    const resolveSpan = (result: SearchResultLike): { startLine: number; endLine: number } | null => {
+        const metaSpan = input.definitionMetadata?.(result)?.span;
+        if (metaSpan && Number.isInteger(metaSpan.startLine) && Number.isInteger(metaSpan.endLine)) {
+            return metaSpan;
+        }
+        if (Number.isInteger(result.startLine) && Number.isInteger(result.endLine)) {
+            return { startLine: result.startLine!, endLine: result.endLine! };
+        }
+        return null;
+    };
+
+    const top = input.candidateResult(input.candidates[0]!);
+    if (!isExecutableSymbolKind(top.symbolKind)) {
+        return [...input.candidates];
+    }
+    const topSpan = resolveSpan(top);
+    if (!topSpan) {
+        return [...input.candidates];
+    }
+    const queryTokens = extractAdaptiveQueryTokens(input.semanticQuery);
+    const topCoverage = computeExecutableIdentifierCoverage(top, queryTokens);
+    const scanEnd = Math.min(input.candidates.length, ENCLOSING_OWNER_SCAN_LIMIT);
+    for (let index = 1; index < scanEnd; index += 1) {
+        const candidateResult = input.candidateResult(input.candidates[index]!);
+        if (candidateResult.relativePath !== top.relativePath) continue;
+        if (!isExecutableSymbolKind(candidateResult.symbolKind)) continue;
+        const candidateSpan = resolveSpan(candidateResult);
+        if (
+            !candidateSpan
+            || candidateSpan.startLine >= topSpan.startLine
+            || candidateSpan.endLine < topSpan.endLine
+        ) {
+            continue;
+        }
+        const candidateCoverage = computeExecutableIdentifierCoverage(candidateResult, queryTokens);
+        if (candidateCoverage.exec && candidateCoverage.covered > topCoverage.covered) {
+            const promoted = [...input.candidates];
+            const [owner] = promoted.splice(index, 1);
+            promoted.unshift(owner!);
+            return promoted;
+        }
+    }
+    return [...input.candidates];
 }

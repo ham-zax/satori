@@ -419,7 +419,7 @@ test("clean unique non-oversized exact hit with hydrateExact=true returns comple
     });
 });
 
-test("clean unique oversized 434-line exact hit with hydrateExact=true returns bounded excerpt and preserves open_symbol action", async () => {
+test("clean unique 434-line exact hit within 600-line/24KiB complete budget returns complete hydratedExactSource", async () => {
     await withTempRepo(async (root) => {
         const relFile = "src/search-exact-fast-path.ts";
         const prelude = Array.from({ length: 226 }, (_, i) => `// prelude ${i + 1}`);
@@ -469,8 +469,70 @@ test("clean unique oversized 434-line exact hit with hydrateExact=true returns b
         assert.equal(env.hydratedExactSource.file, relFile);
         assert.equal(env.hydratedExactSource.symbolId, sym.symbolInstanceId);
         assert.deepEqual(env.hydratedExactSource.span, { startLine: 227, endLine: 660 });
+        assert.deepEqual(env.hydratedExactSource.returnedSpan, { startLine: 227, endLine: 660 });
+        assert.equal(env.hydratedExactSource.completeSymbolReturned, true);
+        assert.equal(env.hydratedExactSource.truncated, false);
+        assert.equal(env.hydratedExactSource.sourceAuthority, "publication_hash_matched");
+        assert.match(env.hydratedExactSource.content, /^export async function runExactRegistryFastPath/);
+        assert.match(env.hydratedExactSource.content, /const step432 = 432;/);
+
+        const delivered = attachSearchEvidence({ envelope: env, referenceSeeking: false, maxResponseBytes: 48 * 1024 });
+        assert.equal(delivered.recommendedNextAction, undefined);
+    });
+});
+
+test("clean unique oversized 650-line exact hit with hydrateExact=true returns bounded excerpt and preserves open_symbol action", async () => {
+    await withTempRepo(async (root) => {
+        const relFile = "src/search-request-coordinator.ts";
+        const prelude = Array.from({ length: 226 }, (_, i) => `// prelude ${i + 1}`);
+        const symbolBody = Array.from({ length: 650 }, (_, i) => (
+            i === 0
+                ? "export async function executeSearchAttempt(): Promise<void> {"
+                : i === 649
+                    ? "}"
+                    : `    const step${i} = ${i};`
+        ));
+        const fileText = [...prelude, ...symbolBody].join("\n");
+        fs.mkdirSync(path.join(root, "src"), { recursive: true });
+        fs.writeFileSync(path.join(root, relFile), fileText, "utf8");
+
+        const sym: SymbolRecord = {
+            symbolKey: `${relFile}:227:876:function:executeSearchAttempt`,
+            symbolInstanceId: "syminst_execute_search_attempt",
+            name: "executeSearchAttempt",
+            qualifiedName: "executeSearchAttempt",
+            parentQualifiedNamePath: [],
+            kind: "function",
+            file: relFile,
+            label: "function executeSearchAttempt()",
+            span: { startLine: 227, endLine: 876 },
+            language: "typescript",
+            fileHash: sha256(fileText),
+            extractorVersion: "1.0.0",
+        };
+        const registry = makeRegistry([sym]);
+        registry.manifest.files = [{ path: relFile, hash: sym.fileHash, language: sym.language, symbolCount: 1,
+            definitionStatus: "definitions_present", structuralStatus: "complete" }];
+        const host = makeHost(registry);
+
+        const outcome = await runExactRegistryFastPath(
+            makeInput(root, "executeSearchAttempt", { hydrateExact: true }),
+            host,
+        );
+
+        assert.equal(outcome.kind, "handled");
+        if (outcome.kind !== "handled" || outcome.finalized.kind !== "ok") return;
+        assert.equal(outcome.finalized.envelope.resultMode, "grouped");
+        if (outcome.finalized.envelope.resultMode !== "grouped") return;
+        const env = attachHydratedExactSource(outcome.finalized.envelope, outcome.hydratedExactSource, 48 * 1024);
+
+        assert.ok(env.hydratedExactSource);
+        assert.equal(env.structuralAnalysis?.completeFiles, 1);
+        assert.equal(env.hydratedExactSource.file, relFile);
+        assert.equal(env.hydratedExactSource.symbolId, sym.symbolInstanceId);
+        assert.deepEqual(env.hydratedExactSource.span, { startLine: 227, endLine: 876 });
         assert.equal(env.hydratedExactSource.returnedSpan.startLine, 227);
-        assert.ok(env.hydratedExactSource.returnedSpan.endLine < 660);
+        assert.ok(env.hydratedExactSource.returnedSpan.endLine < 876);
         assert.equal(
             env.hydratedExactSource.returnedSpan.endLine - env.hydratedExactSource.returnedSpan.startLine + 1,
             EXACT_HYDRATION_MAX_LINES,
@@ -479,7 +541,7 @@ test("clean unique oversized 434-line exact hit with hydrateExact=true returns b
         assert.equal(env.hydratedExactSource.truncated, true);
         assert.equal(env.hydratedExactSource.sourceAuthority, "publication_hash_matched");
         assert.ok(Buffer.byteLength(env.hydratedExactSource.content, "utf8") <= EXACT_HYDRATION_MAX_SOURCE_BYTES);
-        assert.match(env.hydratedExactSource.content, /^export async function runExactRegistryFastPath/);
+        assert.match(env.hydratedExactSource.content, /^export async function executeSearchAttempt/);
 
         const delivered = attachSearchEvidence({ envelope: env, referenceSeeking: false, maxResponseBytes: 48 * 1024 });
         assert.equal(delivered.recommendedNextAction?.args.start_line, 427);
@@ -728,4 +790,191 @@ test("search_codebase tool forwards optional hydrateExact and rejects non-boolea
     assert.equal(calls.length, 2);
     assert.equal(Object.prototype.hasOwnProperty.call(calls[0] ?? {}, "hydrateExact"), false);
     assert.equal(calls[1]?.hydrateExact, true);
+});
+
+test("reference queries carry validated referenceTarget across peers, off-page disclosure, and fail-closed guards", async () => {
+    await withTempRepo(async (root) => {
+        const targetFile = "src/target.ts";
+        const targetText = "export function targetFn() {\n    return callee0();\n}\n";
+        fs.mkdirSync(path.join(root, "src"), { recursive: true });
+        fs.writeFileSync(path.join(root, targetFile), targetText, "utf8");
+
+        const targetSym: SymbolRecord = {
+            symbolKey: `${targetFile}:1:3:function:targetFn`,
+            symbolInstanceId: "syminst_target_fn",
+            name: "targetFn",
+            qualifiedName: "targetFn",
+            parentQualifiedNamePath: [],
+            kind: "function",
+            file: targetFile,
+            label: "function targetFn()",
+            span: { startLine: 1, endLine: 3 },
+            language: "typescript",
+            fileHash: sha256(targetText),
+            extractorVersion: "1.0.0",
+        };
+        const peers: SymbolRecord[] = Array.from({ length: 4 }, (_, i) => {
+            const pFile = `src/callee-${i}.ts`;
+            const pText = `export function callee${i}() {\n    return ${i};\n}\n`;
+            fs.writeFileSync(path.join(root, pFile), pText, "utf8");
+            return {
+                symbolKey: `${pFile}:1:3:function:callee${i}`,
+                symbolInstanceId: `syminst_callee_${i}`,
+                name: `callee${i}`,
+                qualifiedName: `callee${i}`,
+                parentQualifiedNamePath: [],
+                kind: "function",
+                file: pFile,
+                label: `function callee${i}()`,
+                span: { startLine: 1, endLine: 3 },
+                language: "typescript",
+                fileHash: sha256(pText),
+                extractorVersion: "1.0.0",
+            };
+        });
+        const registry = makeRegistry([targetSym, ...peers]);
+        const graphHost = makeHost(registry, {
+            buildRelationshipBackedCallGraph: async () => ({
+                supported: true,
+                direction: "callees",
+                depth: 1,
+                limit: 10,
+                nodes: [targetSym, ...peers].map((s) => ({
+                    symbolId: s.symbolInstanceId,
+                    symbolLabel: s.label,
+                    file: s.file,
+                    language: s.language,
+                    span: s.span,
+                })),
+                edges: peers.map((p) => ({
+                    srcSymbolId: targetSym.symbolInstanceId,
+                    dstSymbolId: p.symbolInstanceId,
+                    kind: "call" as const,
+                    site: { file: targetSym.file, startLine: 2 },
+                    confidence: 1,
+                })),
+                notes: [],
+                notesTruncated: false,
+                totalNoteCount: 0,
+                returnedNoteCount: 0,
+                graph: { builtAt: "2026-11-24T00:00:00.000Z", nodeCount: 5, edgeCount: 4 },
+            }),
+        });
+
+        // Target is off-page when disclosureLimit=2 (4 peers precede target).
+        const offPage = await runExactRegistryFastPath(
+            makeInput(root, "what does targetFn call", { disclosureLimit: 2, sourceExcerpts: true }),
+            graphHost,
+        );
+        assert.equal(offPage.kind, "handled");
+        if (offPage.kind !== "handled" || offPage.finalized.kind !== "ok") return;
+        assert.equal(offPage.finalized.envelope.resultMode, "grouped");
+        if (offPage.finalized.envelope.resultMode !== "grouped") return;
+        assert.deepEqual(offPage.referenceTarget, {
+            file: targetFile,
+            symbolId: targetSym.symbolInstanceId,
+            span: targetSym.span,
+        });
+        const attachedOffPage = attachSearchEvidence({
+            envelope: offPage.finalized.envelope,
+            sourceExcerpt: offPage.sourceExcerpt,
+            referenceSeeking: true,
+            referenceDirection: "callees",
+            referenceTarget: offPage.referenceTarget,
+            maxResponseBytes: 48 * 1024,
+        });
+        assert.equal(attachedOffPage.results[0]?.target.symbolId, "syminst_callee_0");
+        assert.equal(attachedOffPage.results[0]?.sourceExcerpt?.symbolId, "syminst_callee_0");
+        assert.equal(attachedOffPage.recommendedNextAction?.tool, "call_graph");
+        assert.equal(attachedOffPage.recommendedNextAction?.resultIndex, undefined);
+        assert.deepEqual(attachedOffPage.recommendedNextAction?.args.symbolRef, {
+            file: targetFile,
+            symbolId: targetSym.symbolInstanceId,
+            span: targetSym.span,
+        });
+        assert.equal(attachedOffPage.recommendedNextAction?.args.direction, "callees");
+
+        // Dirty target, missing navigation, invalid authority, and ambiguous names must NOT emit referenceTarget.
+        const dirtyOut = await runExactRegistryFastPath(
+            makeInput(root, "what does targetFn call", {
+                dirtyFilesNotFreshened: true,
+                observedChangedFilesState: { available: true, files: new Set([targetFile]) },
+            }),
+            graphHost,
+        );
+        assert.equal(dirtyOut.kind, "continue");
+        assert.equal(dirtyOut.referenceTarget, undefined);
+
+        const missingNavOut = await runExactRegistryFastPath(
+            makeInput(root, "what does targetFn call"),
+            makeHost(registry, {
+                loadRegistryValidatedRelationshipNavigation: async () => ({
+                    relationshipReady: false,
+                    relationshipUnavailableReason: "missing_relationship_navigation",
+                }),
+            }),
+        );
+        assert.equal(missingNavOut.kind, "continue");
+        assert.equal(missingNavOut.referenceTarget, undefined);
+
+        const invalidAuthOut = await runExactRegistryFastPath(
+            makeInput(root, "what does targetFn call", { navigationAuthority: "unavailable" }),
+            graphHost,
+        );
+        assert.equal(invalidAuthOut.kind, "continue");
+        assert.equal(invalidAuthOut.referenceTarget, undefined);
+
+        const dupTarget: SymbolRecord = {
+            ...targetSym,
+            symbolKey: "src/dup-target.ts:1:3:function:targetFn",
+            symbolInstanceId: "syminst_target_fn_dup",
+            file: "src/dup-target.ts",
+        };
+        const ambigOut = await runExactRegistryFastPath(
+            makeInput(root, "what does targetFn call"),
+            makeHost(makeRegistry([targetSym, dupTarget, ...peers])),
+        );
+        assert.equal(ambigOut.kind, "continue");
+        assert.equal(ambigOut.referenceTarget, undefined);
+    });
+});
+
+test("prose acronym query bypasses exact registry fast path even when colliding JSON symbol exists (A1)", async () => {
+    await withTempRepo(async (root) => {
+        const relFile = "src/macros.rs";
+        const fileText = "macro_rules! JSON {\n    ($v:expr) => { $v };\n}\n";
+        fs.mkdirSync(path.join(root, "src"), { recursive: true });
+        fs.writeFileSync(path.join(root, relFile), fileText, "utf8");
+
+        const jsonMacro: SymbolRecord = {
+            symbolKey: `${relFile}:1:3:macro:JSON`,
+            symbolInstanceId: "syminst_json_macro",
+            name: "JSON",
+            qualifiedName: "JSON",
+            parentQualifiedNamePath: [],
+            kind: "macro",
+            file: relFile,
+            label: "macro JSON",
+            span: { startLine: 1, endLine: 3 },
+            language: "rust",
+            fileHash: sha256(fileText),
+            extractorVersion: "1.0.0",
+        };
+        const host = makeHost(makeRegistry([jsonMacro]));
+
+        // Behavioral prose query must continue to normal retrieval, never match the JSON macro.
+        const proseOutcome = await runExactRegistryFastPath(
+            makeInput(root, "Where is a JSON value moved out and replaced with null"),
+            host,
+        );
+        assert.equal(proseOutcome.kind, "continue");
+        assert.equal(proseOutcome.exactRegistryDebug, undefined);
+
+        // Bare acronym query still hits the exact registry fast path.
+        const bareOutcome = await runExactRegistryFastPath(
+            makeInput(root, "JSON"),
+            host,
+        );
+        assert.equal(bareOutcome.kind, "handled");
+    });
 });

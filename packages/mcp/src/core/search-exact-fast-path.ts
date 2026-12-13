@@ -1,6 +1,24 @@
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
-import { hasFaithfulUtf8, selectVerifiedSymbolExcerpt } from "./search-evidence-composer.js";
-import { perfSpan, summarizePublishedStructuralAnalysis, type SymbolRecord, type SymbolRegistry } from "@satori-code/core";
+import {
+    hasFaithfulUtf8,
+    selectVerifiedSymbolExcerpt,
+    type SearchValidatedReferenceTarget,
+} from "./search-evidence-composer.js";
+import { buildExactRegistryGroupResult } from "./search-group-results.js";
+import {
+    perfSpan,
+    summarizePublishedStructuralAnalysis,
+    type JsonNavigationStore,
+    type SymbolRecord,
+    type SymbolRegistry,
+} from "@satori-code/core";
+import {
+    buildVerifiedRelationshipAttachment,
+    isRelationshipEligibleSymbolKind,
+    queryExplicitSearchRelationships,
+    queryFastReferencePeers,
+    type SearchRelationshipEvidenceAttachment,
+} from "./search-relationship-evidence.js";
 import {
     SEARCH_CHANGED_FIRST_MAX_CHANGED_FILES,
     SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES,
@@ -124,6 +142,8 @@ type SearchExactFastPathHandled = {
     finalized: FinalizedSearchResults;
     hydratedExactSource?: ReturnType<typeof buildHydratedExactSource>;
     sourceExcerpt?: ReturnType<typeof selectVerifiedSymbolExcerpt>;
+    referenceTarget?: SearchValidatedReferenceTarget;
+    relationshipEvidence?: SearchRelationshipEvidenceAttachment;
     resultsBeforeFilter: number;
     resultsAfterFilter: number;
 };
@@ -134,6 +154,7 @@ type SearchExactFastPathContinue = {
     searchSymbolRegistry?: SymbolRegistry;
     searchSymbolRegistryManifestHash?: string;
     exactRegistryFallbackForTrackedLexical: boolean;
+    referenceTarget?: SearchValidatedReferenceTarget;
     warning?: string;
 };
 
@@ -158,6 +179,8 @@ export type SearchExactFastPathHost = {
     buildRelationshipBackedCallGraph: (
         input: Omit<RelationshipBackedCallGraphInput, 'publicationId' | 'navigationRoot'>,
     ) => Promise<RelationshipBackedCallGraphResult | null>;
+    getNavigationStore?: () => JsonNavigationStore | undefined;
+    navigationAddress?: { publicationId: string; navigationRoot: string } | null;
     buildChangedCodeDebug: (
         codebaseRoot: string,
         changedFilesState: ChangedFilesState,
@@ -354,6 +377,9 @@ export async function runExactRegistryFastPath(
 
     let resultSymbols = ambiguousDeclarations ?? [exactRegistrySymbol];
     let relationshipPassUsed = false;
+    let validatedReferenceTarget: SearchValidatedReferenceTarget | undefined;
+    let fastReferencePeers: Awaited<ReturnType<typeof queryFastReferencePeers>> | undefined;
+    const dirtyFilesSet = input.dirtyFilesNotFreshened ? input.observedChangedFilesState.files : undefined;
     if (input.queryPlan.route.kind === "references") {
         const direction = input.queryPlan.referenceDirection;
         if (!direction || !callGraphNavigationState.relationshipReady || exactTargetWasDirty) {
@@ -365,48 +391,101 @@ export async function runExactRegistryFastPath(
                 exactRegistryFallbackForTrackedLexical: true,
             };
         }
-        const relationshipGraph = await host.measureSearchPhase(
-            "navigationValidation",
-            () => host.buildRelationshipBackedCallGraph({
-                codebaseRoot: input.effectiveRoot,
-                registry: registryState.registry,
-                registryManifestHash: registryState.manifestHash,
-                resolvedSymbol: exactRegistrySymbol,
-                direction,
-                depth: 1,
-                limit: frozenResultLimit,
-            }),
-        );
-        if (!relationshipGraph) {
-            return {
-                kind: "continue",
-                exactRegistryDebug,
-                searchSymbolRegistry: registryState.registry,
-                searchSymbolRegistryManifestHash: registryState.manifestHash,
-                exactRegistryFallbackForTrackedLexical: true,
-            };
+        const navStore = host.getNavigationStore?.();
+        const navAddress = host.navigationAddress;
+        fastReferencePeers = navStore && navAddress
+            ? await host.measureSearchPhase(
+                "navigationValidation",
+                () => queryFastReferencePeers({
+                    codebaseRoot: input.effectiveRoot,
+                    publicationId: navAddress.publicationId,
+                    navigationRoot: navAddress.navigationRoot,
+                    registry: registryState.registry,
+                    registryManifestHash: registryState.manifestHash,
+                    navigationStore: navStore,
+                    targetSymbol: exactRegistrySymbol,
+                    direction,
+                    limit: frozenResultLimit,
+                    filterSymbol,
+                    testSeeking: input.queryPlan.testSeeking,
+                }),
+            )
+            : null;
+        let peerSymbols: SymbolRecord[];
+        if (fastReferencePeers) {
+            peerSymbols = fastReferencePeers.peerSymbols;
+        } else {
+            const relationshipGraph = await host.measureSearchPhase(
+                "navigationValidation",
+                () => host.buildRelationshipBackedCallGraph({
+                    codebaseRoot: input.effectiveRoot,
+                    registry: registryState.registry,
+                    registryManifestHash: registryState.manifestHash,
+                    resolvedSymbol: exactRegistrySymbol,
+                    direction,
+                    depth: 1,
+                    limit: frozenResultLimit,
+                }),
+            );
+            if (!relationshipGraph) {
+                return {
+                    kind: "continue",
+                    exactRegistryDebug,
+                    searchSymbolRegistry: registryState.registry,
+                    searchSymbolRegistryManifestHash: registryState.manifestHash,
+                    exactRegistryFallbackForTrackedLexical: true,
+                };
+            }
+
+            const peerIds = new Set<string>();
+            for (const edge of relationshipGraph.edges) {
+                if (
+                    (direction === "callers" || direction === "both")
+                    && edge.dstSymbolId === exactRegistrySymbol.symbolInstanceId
+                ) {
+                    peerIds.add(edge.srcSymbolId);
+                }
+                if (
+                    (direction === "callees" || direction === "both")
+                    && edge.srcSymbolId === exactRegistrySymbol.symbolInstanceId
+                ) {
+                    peerIds.add(edge.dstSymbolId);
+                }
+            }
+            peerSymbols = relationshipGraph.nodes.flatMap((node) => {
+                if (!peerIds.has(node.symbolId)) return [];
+                const symbol = registryState.registry.symbolsByInstanceId.get(node.symbolId);
+                return symbol && filterSymbol(symbol) ? [symbol] : [];
+            });
         }
 
-        const peerIds = new Set<string>();
-        for (const edge of relationshipGraph.edges) {
-            if (
-                (direction === "callers" || direction === "both")
-                && edge.dstSymbolId === exactRegistrySymbol.symbolInstanceId
-            ) {
-                peerIds.add(edge.srcSymbolId);
-            }
-            if (
-                (direction === "callees" || direction === "both")
-                && edge.srcSymbolId === exactRegistrySymbol.symbolInstanceId
-            ) {
-                peerIds.add(edge.dstSymbolId);
+        if (host.isPublishedSource(exactRegistrySymbol)) {
+            const targetGroup = buildExactRegistryGroupResult({
+                symbol: exactRegistrySymbol,
+                indexedAt: registryState.registry.manifest.builtAt || null,
+                navigationState: callGraphNavigationState,
+                graphUnavailableReasonOverride: input.partialIndexSearchWarnings.includes(
+                    "SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE",
+                )
+                    ? "partial_index_navigation_unavailable"
+                    : undefined,
+                debugMode: "none",
+                now: host.now,
+                previewMaxBytes: 0,
+                navigationHelpers: host.getSearchNavigationHelpers(),
+            });
+            if (targetGroup?.navigation.graph === "ready" && targetGroup.target.symbolId) {
+                validatedReferenceTarget = {
+                    file: targetGroup.target.file,
+                    symbolId: targetGroup.target.symbolId,
+                    span: {
+                        startLine: targetGroup.target.span.startLine,
+                        endLine: targetGroup.target.span.endLine,
+                    },
+                };
             }
         }
-        const peerSymbols = relationshipGraph.nodes.flatMap((node) => {
-            if (!peerIds.has(node.symbolId)) return [];
-            const symbol = registryState.registry.symbolsByInstanceId.get(node.symbolId);
-            return symbol && filterSymbol(symbol) ? [symbol] : [];
-        });
+
         const relationshipTouchesDirtySource = input.dirtyFilesNotFreshened
             && peerSymbols.some((symbol) => input.observedChangedFilesState.files.has(
                 symbol.file.replace(/\\/g, "/").replace(/^\/+/, ""),
@@ -418,6 +497,7 @@ export async function runExactRegistryFastPath(
                 searchSymbolRegistry: registryState.registry,
                 searchSymbolRegistryManifestHash: registryState.manifestHash,
                 exactRegistryFallbackForTrackedLexical: true,
+                ...(validatedReferenceTarget ? { referenceTarget: validatedReferenceTarget } : {}),
             };
         }
 
@@ -428,9 +508,20 @@ export async function runExactRegistryFastPath(
         relationshipPassUsed = true;
     }
 
-    const readExactSource = (file: string) => readCurrentSourceEvidence(input.effectiveRoot, file, {
-        validatePreparedAuthority: host.validatePreparedAuthority,
-    });
+    // Memoize per-file source reads within this request so exact source previews
+    // and relationship endpoint freshness checks never read the same file twice.
+    const sourceEvidenceCache = new Map<string, ReturnType<typeof readCurrentSourceEvidence>>();
+    const readExactSource = (file: string) => {
+        const normalized = file.replace(/\\/g, "/").replace(/^\/+/, "");
+        let pending = sourceEvidenceCache.get(normalized);
+        if (!pending) {
+            pending = readCurrentSourceEvidence(input.effectiveRoot, file, {
+                validatePreparedAuthority: host.validatePreparedAuthority,
+            });
+            sourceEvidenceCache.set(normalized, pending);
+        }
+        return pending;
+    };
     const exactMatches = await perfSpan('search.exact_source_preview', () => Promise.all(resultSymbols.map(async (symbol) => {
         const sourceEvidence = publicationOnlyStaleRead || !host.isPublishedSource(symbol)
             ? undefined
@@ -682,6 +773,67 @@ export async function runExactRegistryFastPath(
         terms: input.queryPlan.lexicalTerms.map(term => term.value),
         evidenceSpan: top?.evidenceSpan,
     });
+    let relationshipEvidence: SearchRelationshipEvidenceAttachment | undefined;
+    if (
+        relationshipPassUsed
+        && fastReferencePeers
+        && validatedReferenceTarget
+        && !publicationOnlyStaleRead
+        && input.queryPlan.referenceDirection
+    ) {
+        relationshipEvidence = await host.measureSearchPhase(
+            "navigationValidation",
+            () => buildVerifiedRelationshipAttachment({
+                codebaseRoot: input.effectiveRoot,
+                targetSymbol: exactRegistrySymbol,
+                registry: registryState.registry,
+                neighbors: fastReferencePeers!.neighbors,
+                direction: input.queryPlan.referenceDirection!,
+                dirtyFiles: dirtyFilesSet,
+                testRecords: fastReferencePeers!.testRecords,
+                filterSymbol,
+                isPublishedSource: host.isPublishedSource,
+                validatePreparedAuthority: host.validatePreparedAuthority,
+                readSourceEvidence: readExactSource,
+            }),
+        );
+    } else if (
+        !relationshipPassUsed
+        && (input.queryPlan.referenceSeeking || input.queryPlan.testSeeking)
+        && exactRegistryMatch.status === "hit"
+        && resultSymbols.length === 1
+        && exactMatches.length === 1
+        && !exactTargetWasDirty
+        && !publicationOnlyStaleRead
+        && callGraphNavigationState.relationshipReady
+        && host.isPublishedSource(exactMatches[0].symbol)
+        && isRelationshipEligibleSymbolKind(exactMatches[0].symbol.kind)
+        && !(hydratedExactSource?.truncated || sourceExcerpt?.truncated)
+    ) {
+        const navStore = host.getNavigationStore?.();
+        const navAddress = host.navigationAddress;
+        if (navStore && navAddress) {
+            relationshipEvidence = await host.measureSearchPhase(
+                "navigationValidation",
+                () => queryExplicitSearchRelationships({
+                    codebaseRoot: input.effectiveRoot,
+                    publicationId: navAddress.publicationId,
+                    navigationRoot: navAddress.navigationRoot,
+                    registry: registryState.registry,
+                    registryManifestHash: registryState.manifestHash,
+                    navigationStore: navStore,
+                    targetSymbol: exactMatches[0].symbol,
+                    direction: input.queryPlan.referenceDirection ?? (input.queryPlan.testSeeking ? "callers" : "both"),
+                    testSeeking: input.queryPlan.testSeeking,
+                    dirtyFiles: dirtyFilesSet,
+                    filterSymbol,
+                    isPublishedSource: host.isPublishedSource,
+                    validatePreparedAuthority: host.validatePreparedAuthority,
+                    readSourceEvidence: readExactSource,
+                }),
+            );
+        }
+    }
     return {
         kind: "handled",
         exactRegistryDebug,
@@ -691,6 +843,8 @@ export async function runExactRegistryFastPath(
         finalized,
         ...(hydratedExactSource ? { hydratedExactSource } : {}),
         ...(sourceExcerpt ? { sourceExcerpt } : {}),
+        ...(validatedReferenceTarget ? { referenceTarget: validatedReferenceTarget } : {}),
+        ...(relationshipEvidence ? { relationshipEvidence } : {}),
         resultsBeforeFilter: exactRegistryMatch.debug.inspectedSymbolCount,
         resultsAfterFilter: resultSymbols.length,
     };

@@ -7,6 +7,8 @@ export interface SearchQuery {
 }
 
 export interface SemanticSearchRequest {
+    /** @internal Opt into dense ranks and receive bounded rerank reserves outside the public topK. */
+    onDenseReserves?: (reserves: SemanticSearchResult[]) => void;
     codebasePath: string;
     query: string;
     signal?: AbortSignal;
@@ -54,6 +56,8 @@ export interface SemanticSearchResult {
     ownerSymbolInstanceId?: string;
     backendScore?: number;
     backendScoreKind?: BackendScoreKind;
+    /** Internal 1-based pre-fusion dense rank for rerank admission; never projected to public envelopes. */
+    denseTopRank?: number;
 }
 
 export type SemanticSearchCandidateTraceStageName =

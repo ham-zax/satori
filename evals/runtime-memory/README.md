@@ -81,9 +81,11 @@ seed roots, and the exact installed artifact inventory. It has this shape:
 
 Use a complete frozen inventory, not the abbreviated illustration above.
 The runner creates a new state root, copies only publication/vector/resolution
-data, pins offline Potion/LanceDB/LateOn and production watcher behavior, and
+data, pins offline Potion and LateOn with production watchers, and
 checks the real managed-env precedence. It refuses an installed launcher that
 redirects these settings. It never changes the user's installed state.
+Use separate compatible seeds for each arm. The historical baseline uses LanceDB
+under `vector/lancedb`. The candidate uses Native under `vector/native`.
 
 The PSS observer follows children created by every thread and retains identities
 of reparented children. It counts each process once, rejects missing counters,

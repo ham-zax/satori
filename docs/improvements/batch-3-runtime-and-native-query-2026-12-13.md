@@ -1,6 +1,6 @@
 # Batch 3 — Runtime simplification and native queries
 
-Updated 13 December 2026 against `d229e6ed`. **Next is 3.7, combined managed-runtime qualification.** Stage 3.3 passed focused retention checks. The remaining retention question is whether the installed worker and parent reproduce the same lifecycle with live clients. No production change was needed in this pass.
+Updated 13 December 2026 against runtime `d229e6ed` and plan `64e44052`. **3.7 is open. The first single-root candidate failed three performance limits.** Stage 3.3 passed focused retention checks. The remaining retention question is whether the installed worker and parent reproduce the same lifecycle with live clients. No production code changed in the initial qualification.
 
 ## Plan and decision record
 
@@ -19,7 +19,7 @@ The goal is a smaller offline installation and less work per query while preserv
 | 3.5B Direct mapping | Reject mapping mutable snapshot files in the engine. Experiment removed. | Verified bytes changed after overwrite. Truncation caused SIGBUS. |
 | 3.5C Navigation consolidation | Reject the tested index-only reader. Keep per-file contributions and the derived indexed snapshot. Experiment removed. | Smaller files came with much higher first-read latency and peak RSS. |
 | 3.6 Broader storage consolidation | Defer. No new database, shared storage service or merged native process planned. | Reopen only if a measured cost justifies replacing an owner and its recovery path. SQLite and specialized binary trials covered query layouts only. `rkyv` remains untested. |
-| 3.7 Production qualification | Pending. Run the combined build through the installed launcher. | Acceptance, rollback and stopping conditions below. |
+| 3.7 Production qualification | In progress. Packed smoke tests passed. The first x64 trial missed active memory, warm latency and wake latency limits. | Acceptance, rollback and stopping conditions below. |
 
 ## Ownership and invariants
 
@@ -79,7 +79,38 @@ All 12 trials matched. Atomic replacement preserved the old reader in both arms.
 
 All 18 trials matched. The prototype retained indexes and row locations, checked shard digests, decompressed when necessary and parsed whole files on demand. The larger per-table, per-root cache still required 1,930 shard reads across the workload. The [alternative query layouts](../../evals/local-query/navigation-index.mjs) occupied 43.78 MiB for specialized binary and 59.09 MiB for SQLite. These sizes exclude authoritative shards. They do not establish how a redesigned authoritative database would perform.
 
-## 3.7 — Remaining delivery plan
+## 3.7 — First candidate result, 13 December
+
+**Hold qualification.** The registered single-root candidate run completed and exited with failed acceptance. This is one trial, with no paired baseline. It establishes a miss against the registered limits. It cannot establish a regression attributable to Batch 3. Preserve the failed observation and diagnose it before tuning.
+
+| Registered measure | Single-root candidate | Limit | Result |
+|---|---:|---:|---|
+| Active process tree peak PSS | 763.0 MiB | 650 MiB | Fail |
+| Clean search p50, 15 queries | 565.5 ms | 500 ms | Fail |
+| First ranked answer after parking | 3,012 ms | 2,000 ms | Fail |
+| Connected idle PSS after 120 seconds, maximum | 7.08 MiB | 40 MiB | Pass |
+
+Peak RSS was 869.0 MiB. PSS peaked after the burst, before parking. The engine accounted for 423.6 MiB, LateOn 266.7, Potion 38.5, other processes 30.0 and native transport 4.2. The engine and LateOn alone exceeded the entire limit. Process attribution does not identify which allocations can be removed. Bootstrap already reached 657.6 MiB. Clean p95 was 767.3 ms. The engine parked, woke with unchanged repeated-query semantics and exited cleanly. No stale reads, failed queries, reranker timeouts, cleanup errors or surviving processes were recorded.
+
+TruffleHog at bcfcf73aaf4759d4dadc2783177c245a02792318 produced 3,454 indexed files and 26,140 chunks in 27.76 seconds including sync. The Native collection used 68.10 MiB. Clean and debug ranks matched, with 11/15 first hits, 13/15 top-ten hits and 0.7833 MRR. All queries ranked first except th7 (2), th14 (4), th13 and th15 (outside ten).
+
+### Reproduction and scope
+
+- Linux x64, WSL2, Ryzen 7 3800X, Node 24.19.0, initial load averages 6.26 / 3.17 / 1.74. CLI 0.15.0, Core 0.17.0, MCP 0.18.0. Potion revision e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b. LateOn revision 07ef20f406c86badca122464808f4cac2f6e4b25, D24, one encoder session and four intra-op threads.
+- Both pnpm release:smoke:cli and release:smoke:mcp passed, including two offline clients with LateOn and with reranking disabled. The CLI smoke reported 232,735,929 bytes for its packed installation. The separate pruned test installation measured 231,837,810 apparent bytes with du -sb. Core and MCP tarballs were 18,488,391 and 5,093,536 bytes respectively. Model directories were external. The 39 CLI checks covered dependency closure, reuse, repair and reranker selection with simulated Voyage verification. No live Voyage request was made.
+- The previous harness rejected the candidate by forcing LanceDB. Preparation, seed accounting and both candidate launch paths now use Native. The historical baseline keeps its own LanceDB path. Workload and acceptance rules are unchanged. The registered workload digest was 536b2214c3eb9a5a3dd7bd94e9a3355dc9cab804c765b4e537c2d14e2956d4eb.
+- Use the [configuration format](../../evals/runtime-memory/README.md) with candidate, single, pair 1. Hash every installed file, the launcher and frozen model files. Bind the pinned checkout to its own seed. The following commands use a fresh temporary directory D and frozen repository parent REPOS. The disposable trial files were removed after recording the result.
+
+```sh
+node evals/runtime-memory/workload.mjs --out "$D/registration.json"
+node evals/runtime-memory/prepare-stage32-env.mjs --work-dir "$D/candidate" --skip-build
+node evals/runtime-memory/seed-stage32-indexes.mjs --env-manifest "$D/candidate/env-manifest.json" \
+  --repos-dir "$REPOS" --repos trufflehog --out "$D/seed"
+# Supply the registered config and full inventory before starting the trial.
+HOME="$D/candidate/home" node evals/runtime-memory/run.mjs --config "$D/config.json" --out "$D/t1"
+```
+
+## 3.7 — Delivery checklist and remaining gates
 
 Run one heavy job at a time. Use isolated state and pinned inputs. Keep the active installation and indexes untouched.
 

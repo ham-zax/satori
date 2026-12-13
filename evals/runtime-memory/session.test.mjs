@@ -11,6 +11,20 @@ const envInput = {
   stateRoot: '/tmp/owned-state', roots: ['/tmp/owned-repo'], managedEnv: {}, baseProcessEnv: {},
 };
 
+test('candidate and historical baseline isolate their incompatible vector stores', () => {
+  const { effective } = buildIsolatedEnvironment({ ...envInput, baseProcessEnv: { LANCEDB_PATH: '/external' } });
+  assert.equal(effective.VECTOR_STORE_PROVIDER, 'Native');
+  assert.equal(effective.SATORI_VECTOR_PATH, '/tmp/owned-state/vector/native');
+  assert.equal(effective.LANCEDB_PATH, undefined);
+  assert.throws(() => buildIsolatedEnvironment({
+    ...envInput, managedEnv: { SATORI_VECTOR_PATH: '/external' },
+  }), /defeats.*SATORI_VECTOR_PATH/);
+  const legacy = buildIsolatedEnvironment({ ...envInput, arm: 'baseline', baseProcessEnv: { SATORI_VECTOR_PATH: '/external' } });
+  assert.equal(legacy.effective.VECTOR_STORE_PROVIDER, 'LanceDB');
+  assert.equal(legacy.effective.LANCEDB_PATH, '/tmp/owned-state/vector/lancedb');
+  assert.equal(legacy.effective.SATORI_VECTOR_PATH, undefined);
+});
+
 test('actual launcher merge cannot silently redirect an acceptance run to another provider or state root', () => {
   assert.throws(() => buildIsolatedEnvironment({
     ...envInput, managedEnv: { SATORI_RERANKER_PROVIDER: 'voyage' },

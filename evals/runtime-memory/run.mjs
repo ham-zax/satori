@@ -75,7 +75,7 @@ export async function runTrial({ configPath, outputDirectory }) {
     const runtimeEnv = { ...config.runtimeEnv, SATORI_LATEON_PLAN_RECEIPT_PATH: planReceiptPath };
     const settings = buildIsolatedEnvironment({
       stateRoot, roots: names.map((name) => config.workspaces[name].path),
-      managedEnv: launcher.managedEnv, runtimeEnv,
+      arm: config.arm, managedEnv: launcher.managedEnv, runtimeEnv,
     });
     report.recordedSettings = settings.recordedSettings;
     ports = await loadRuntimePorts(launcher.runtimeEntry);
@@ -133,7 +133,7 @@ export async function runTrial({ configPath, outputDirectory }) {
     for (const name of names) {
       const workspace = config.workspaces[name];
       const session = await openInstalledSession({
-        launcherPath: config.launcherPath, stateRoot, roots: [workspace.path], runtimeEnv,
+        arm: config.arm, launcherPath: config.launcherPath, stateRoot, roots: [workspace.path], runtimeEnv,
         sdkPackageJson: config.sdkPackageJson, name: 'satori-runtime-memory-' + config.arm + '-' + name,
         onSpawn(pid) {
           ledger.addRoot(pid, config.arm === 'candidate' ? 'native-relay' : 'legacy-relay');

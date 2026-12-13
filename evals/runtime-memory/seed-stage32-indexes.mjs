@@ -36,7 +36,7 @@ function dirSizeBytes(dir) {
 
 function inspectPublicationArtifacts(seedDir) {
   const pubRoot = path.join(seedDir, 'publications');
-  const vecRoot = path.join(seedDir, 'vector', 'lancedb');
+  const vecRoot = path.join(seedDir, 'vector', 'native');
   const tsRoot = path.join(seedDir, 'typescript-resolution');
   let publicationId = null;
   let indexedFiles = null;

@@ -33,7 +33,7 @@ export function inspectInstalledLauncher(launcherPath) {
 }
 
 export function buildIsolatedEnvironment({
-  stateRoot, roots, managedEnv, runtimeEnv = {}, baseProcessEnv = process.env,
+  stateRoot, roots, managedEnv, runtimeEnv = {}, baseProcessEnv = process.env, arm = 'candidate',
 }) {
   if (!path.isAbsolute(stateRoot) || !Array.isArray(roots) || roots.length === 0
       || roots.some((root) => !path.isAbsolute(root))) {
@@ -53,14 +53,20 @@ export function buildIsolatedEnvironment({
       throw new Error('Managed launcher contains a disallowed measurement override: ' + key);
     }
   }
+  const legacy = arm === 'baseline';
+  const unusedPath = legacy ? 'SATORI_VECTOR_PATH' : 'LANCEDB_PATH';
   const pinned = {
     SATORI_RUNTIME_PROFILE: 'offline', EMBEDDING_PROVIDER: 'Potion',
-    VECTOR_STORE_PROVIDER: 'LanceDB', SATORI_RERANKER_PROVIDER: 'lateon',
-    MCP_ENABLE_WATCHER: 'true', SATORI_AUTO_INDEX_WORKSPACE: 'false',
-    SATORI_STATE_ROOT: stateRoot, LANCEDB_PATH: path.join(stateRoot, 'vector', 'lancedb'),
+    ...legacy
+      ? { VECTOR_STORE_PROVIDER: 'LanceDB', LANCEDB_PATH: path.join(stateRoot, 'vector', 'lancedb') }
+      : { VECTOR_STORE_PROVIDER: 'Native', SATORI_VECTOR_PATH: path.join(stateRoot, 'vector', 'native') },
+    SATORI_RERANKER_PROVIDER: 'lateon',
+    MCP_ENABLE_WATCHER: 'true', SATORI_AUTO_INDEX_WORKSPACE: 'false', SATORI_STATE_ROOT: stateRoot,
     SATORI_SESSION_ROOTS_JSON: JSON.stringify(roots), SATORI_ALLOW_BROAD_ROOTS: 'false',
   };
   Object.assign(env, pinned);
+  delete env[unusedPath];
+  if (managedEnv[unusedPath] !== undefined) throw new Error('Managed launcher sets incompatible ' + unusedPath);
   // The real launcher merges managedEnv after process.env. Verify that exact
   // merge here; passing a desired value on the child environment is not proof
   // the installed launcher actually used it.
@@ -89,7 +95,7 @@ export function loadSdk(sdkPackageJson) {
 }
 
 export async function openInstalledSession({
-  launcherPath, stateRoot, roots, runtimeEnv, sdkPackageJson, name,
+  launcherPath, stateRoot, roots, runtimeEnv, sdkPackageJson, name, arm,
   baseProcessEnv, onSpawn = () => {}, onConnectionFailure = () => {}, sdk, negotiation = 'default',
   maxStderrBytes = 256 * 1024,
 }) {
@@ -97,7 +103,7 @@ export async function openInstalledSession({
   if (!Number.isSafeInteger(maxStderrBytes) || maxStderrBytes < 1) throw new Error('Invalid stderr bound');
   const launcher = inspectInstalledLauncher(launcherPath);
   const settings = buildIsolatedEnvironment({
-    stateRoot, roots, runtimeEnv, managedEnv: launcher.managedEnv, baseProcessEnv,
+    stateRoot, roots, runtimeEnv, managedEnv: launcher.managedEnv, baseProcessEnv, arm,
   });
   const { Client, StdioClientTransport, clientModule } = sdk ?? loadSdk(sdkPackageJson);
   const transport = new StdioClientTransport({

@@ -11,7 +11,6 @@
 // equivalence digests across all clean & full-debug queries, treatment SHA-256 activation witness).
 // Note: Omits the unrelated 130s connected-idle/wake phase (active-phase diagnostic, not Stage 3.7).
 import assert from 'node:assert/strict';
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,12 +18,12 @@ import { fileURLToPath } from 'node:url';
 import { performance } from 'node:perf_hooks';
 import { buildLauncherScript } from '../../packages/cli/src/managed-launcher-script.mjs';
 import { createRegistration } from './workload.mjs';
-import { ACCEPTANCE, latencySummary, median } from './contracts.mjs';
+import { ACCEPTANCE, latencySummary } from './contracts.mjs';
 import { assertInstalledNativeProtocolVersion, requestDiagnostic } from './diagnostics.mjs';
 import { LinuxProcessLedger, startBufferedSampling } from './process-evidence.mjs';
 import { buildIsolatedEnvironment, inspectInstalledLauncher, openInstalledSession } from './session.mjs';
 import { loadRuntimePorts, observeHost, sha256, waitForOwnedExit } from './runner-support.mjs';
-import { ensureIndexed, runQualificationQuery, settleSync, summarizeArmRepo } from '../reranker-benchmark/run.mjs';
+import { ensureIndexed, settleSync, summarizeArmRepo } from '../reranker-benchmark/run.mjs';
 import { normalizeHit, scoreQuery } from '../real-repo-quality/score.mjs';
 import { readHostSnapshot, round2, summarizeRequiredNumericValues } from './attribution-metrics.mjs';
 import { rebuildValidInPlaceSnapshots } from './exp-32a-treatments.mjs';
@@ -170,7 +169,7 @@ async function runManagedActiveTrial({ envManifest, seedsManifest, registration,
       if (!observedEngineCmd) {
         try {
           observedEngineCmd = fs.readFileSync(`/proc/${res.status.engine.pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim();
-        } catch {}
+        } catch { /* The engine may exit between the status response and procfs read. */ }
       }
     }
     return res;
@@ -185,8 +184,8 @@ async function runManagedActiveTrial({ envManifest, seedsManifest, registration,
   let setupWallMs = null;
   let firstRankedSearchMs = null;
   let qualitySummary = null;
-  let sampled = null;
-  let remainingProcesses = [];
+  let sampled;
+  let remainingProcesses;
 
   try {
     for (const name of names) {

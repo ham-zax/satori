@@ -4,7 +4,6 @@
 // Runs fresh 3-trial comparisons over the full 3-root active sequence:
 //   ensureIndexed + settleSync + warmup -> 45 clean -> 45 full-debug -> 9 concurrent waves
 // Verifies strict semantic fingerprint & quality equivalence against control on every query.
-import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -498,7 +497,7 @@ async function runTreatmentTrial({ envManifest, seedsManifest, registration, por
     const r = await client.callTool({ name: tool, arguments: a }, { timeout: 300_000 });
     const text = r.content?.find((c) => c.type === 'text')?.text ?? '';
     let json = null;
-    try { json = JSON.parse(text); } catch {}
+    try { json = JSON.parse(text); } catch { /* Preserve the raw response for diagnostics. */ }
     return { text, json, isError: r.isError === true, elapsedMs: round2(performance.now() - t0) };
   };
 
@@ -510,7 +509,7 @@ async function runTreatmentTrial({ envManifest, seedsManifest, registration, por
       try {
         const r = readSmapsRollup(pid);
         if (!phasePeaks[curPhase] || r.pssMiB > phasePeaks[curPhase]) phasePeaks[curPhase] = round2(r.pssMiB);
-      } catch {}
+      } catch { /* The sampled process may already have exited. */ }
       await sleep(100);
     }
   })();

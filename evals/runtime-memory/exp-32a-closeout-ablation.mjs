@@ -28,7 +28,6 @@ import { ensureIndexed, settleSync } from '../reranker-benchmark/run.mjs';
 import {
   parseMallocInfoSummary,
   readHostSnapshot,
-  readProcStatusMetrics,
   readSmapsRollup,
   round2,
   summarizeRequiredNumericValues,
@@ -37,7 +36,7 @@ import { readAnonVmaPartition } from './exp-32a-init-attribution.mjs';
 import { rebuildValidInPlaceSnapshots } from './exp-32a-treatments.mjs';
 import { applyCloseoutPatches } from './exp-32a-closeout-patches.mjs';
 import { normalizeToolResponseForEquivalence } from './exp-32a-equivalence.mjs';
-import { latencySummary, median } from './contracts.mjs';
+import { latencySummary } from './contracts.mjs';
 import { sha256 } from './runner-support.mjs';
 
 function parseArgs(argv) {
@@ -226,7 +225,7 @@ async function openDirect({ envManifest, seedsManifest, runtimeEntry, preloadPat
     const t0 = performance.now();
     const r = await client.callTool({ name: tool, arguments: a }, { timeout: 300_000 });
     const text = r.content?.find((c) => c.type === 'text')?.text ?? '';
-    let json = null; try { json = JSON.parse(text); } catch {}
+    let json = null; try { json = JSON.parse(text); } catch { /* Preserve the raw response for diagnostics. */ }
     return { text, json, isError: r.isError === true, elapsedMs: round2(performance.now() - t0) };
   };
   const peakDuring = async (fn) => {
@@ -234,7 +233,7 @@ async function openDirect({ envManifest, seedsManifest, runtimeEntry, preloadPat
     let running = true;
     const poll = (async () => {
       while (running) {
-        try { const r = readSmapsRollup(pid); if (r.pssMiB > peak) peak = r.pssMiB; } catch {}
+        try { const r = readSmapsRollup(pid); if (r.pssMiB > peak) peak = r.pssMiB; } catch { /* The sampled process may already have exited. */ }
         await sleep(100);
       }
     })();

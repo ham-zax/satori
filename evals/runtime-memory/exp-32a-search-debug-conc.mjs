@@ -20,7 +20,6 @@ import {
   readProcStatusMetrics,
   readSmapsRollup,
   round2,
-  summarizeRequiredNumericValues,
 } from './attribution-metrics.mjs';
 import { readAnonVmaPartition } from './exp-32a-init-attribution.mjs';
 
@@ -334,7 +333,7 @@ async function openEngine({ envManifest, seedsManifest, stateRoot, names, preloa
           const r = readSmapsRollup(pid);
           if (r.pssMiB > peakPssMiB) peakPssMiB = r.pssMiB;
           if (r.pssAnonMiB > peakAnonMiB) peakAnonMiB = r.pssAnonMiB;
-        } catch {}
+        } catch { /* The sampled process may already have exited. */ }
         await sleep(100);
       }
     })();

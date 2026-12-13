@@ -16,7 +16,6 @@
 //      - T1 DefaultSemanticLanguageRegistry differential & caller-mutation isolation across 45+ paths
 //      - T3-sel bounded-source-selector differential & input-buffer mutation isolation.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -602,7 +601,7 @@ async function runDirtyOverlayEquivalence({ envManifest, seedsManifest, origEntr
       const call = async (tool, args) => {
         const r = await client.callTool({ name: tool, arguments: args }, { timeout: 180_000 });
         const text = r.content?.find((c) => c.type === 'text')?.text ?? '';
-        let json = null; try { json = JSON.parse(text); } catch {}
+        let json = null; try { json = JSON.parse(text); } catch { /* Preserve the raw response for diagnostics. */ }
         return { text, json, isError: r.isError === true };
       };
       await ensureIndexed({ call }, repoCopy, { timeoutMs: 180_000 });

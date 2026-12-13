@@ -423,6 +423,8 @@ export function inspectRuntimeClosure(runtimeRoot) {
     return null;
   };
   const retiredPackages = [
+    '@lancedb/lancedb',
+    'apache-arrow',
     '@huggingface/transformers',
     'onnxruntime-web',
     'sharp',
@@ -430,24 +432,23 @@ export function inspectRuntimeClosure(runtimeRoot) {
     'openai',
     '@google/genai',
   ];
-  const retiredPresent = retiredPackages.filter((pkg) => fs.existsSync(path.join(nm, pkg)));
+  const retiredPresent = retiredPackages.filter((pkg) => readPkg(pkg));
   const keyPackages = [
     '@satori-code/core',
     '@satori-code/mcp',
-    '@lancedb/lancedb',
     '@huggingface/tokenizers',
     'onnxruntime-node',
     'oxc-parser',
     'web-tree-sitter',
     '@vscode/tree-sitter-wasm',
     'typescript',
-    'apache-arrow',
   ].map((pkg) => ({ pkg, info: readPkg(pkg) }));
 
   const nativeFiles = [
-    path.join(nm, '@satori-code/mcp/assets/potion/linux-x64/satori-potion'),
-    path.join(nm, '@satori-code/mcp/assets/runtime-transport/linux-x64/satori-runtime-transport'),
-    path.join(nm, '@lancedb/lancedb-linux-x64-gnu/lancedb.linux-x64-gnu.node'),
+    path.join(nm, '@satori-code/mcp/assets/potion', 'linux-' + process.arch, 'satori-potion'),
+    path.join(nm, '@satori-code/mcp/assets/runtime-transport', 'linux-' + process.arch, 'satori-runtime-transport'),
+    path.join(nm, '@satori-code/core/assets/local-query', 'linux-' + process.arch, 'query'),
+    path.join(nm, '@satori-code/core/assets/native-projections', 'linux-' + process.arch, 'projection.node'),
   ].map((p) => (fs.existsSync(p) ? { path: p, bytes: fs.statSync(p).size, sha256: sha256File(p) } : { path: p, missing: true }));
 
   return {

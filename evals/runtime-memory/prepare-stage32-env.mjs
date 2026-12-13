@@ -75,7 +75,7 @@ export async function prepareStage32Env({ workDir, modelsRoot, skipBuild = false
 
   const closureMod = await import(pathToFileURL(path.join(REPO_ROOT, 'packages/cli/dist/managed-runtime-closure.js')).href);
   const pruneMod = await import(pathToFileURL(path.join(REPO_ROOT, 'packages/cli/dist/managed-runtime-prune.js')).href);
-  const resolvedClosure = closureMod.resolveManagedRuntimeDependencyClosure({ vectorStore: 'LanceDB' });
+  const resolvedClosure = closureMod.resolveManagedRuntimeDependencyClosure({ vectorStore: 'Native' });
 
   fs.rmSync(packDir, { recursive: true, force: true });
   fs.mkdirSync(packDir, { recursive: true });
@@ -112,23 +112,23 @@ export async function prepareStage32Env({ workDir, modelsRoot, skipBuild = false
     platform: process.platform,
     architecture: process.arch,
   });
-  closureMod.writeManagedRuntimeClosureManifest(runtimeRoot, { vectorStore: 'LanceDB' });
+  closureMod.writeManagedRuntimeClosureManifest(runtimeRoot, { vectorStore: 'Native' });
 
   const runtimeEntry = path.join(runtimeRoot, 'node_modules', '@satori-code', 'mcp', 'dist', 'index.js');
   const coreEntry = path.join(runtimeRoot, 'node_modules', '@satori-code', 'core', 'dist', 'index.js');
-  const potionHelperPath = path.join(runtimeRoot, 'node_modules', '@satori-code', 'mcp', 'assets', 'potion', 'linux-x64', 'satori-potion');
-  const nativeExecutable = path.join(runtimeRoot, 'node_modules', '@satori-code', 'mcp', 'assets', 'runtime-transport', 'linux-x64', 'satori-runtime-transport');
+  const potionHelperPath = path.join(runtimeRoot, 'node_modules', '@satori-code', 'mcp', 'assets', 'potion', 'linux-' + process.arch, 'satori-potion');
+  const nativeExecutable = path.join(runtimeRoot, 'node_modules', '@satori-code', 'mcp', 'assets', 'runtime-transport', 'linux-' + process.arch, 'satori-runtime-transport');
   fs.chmodSync(potionHelperPath, 0o755);
   fs.chmodSync(nativeExecutable, 0o755);
   const potionModelPath = findFrozenModelDir(modelsRoot, 'potion');
   const lateonModelPath = findFrozenModelDir(modelsRoot, 'lateon');
   const cbmExtendedDir = findFrozenModelDir(modelsRoot, 'cbm-extractors');
 
-  // Keep SATORI_STATE_ROOT / LANCEDB_PATH unset in managedEnv so isolated trials
+  // Keep SATORI_STATE_ROOT / SATORI_VECTOR_PATH unset in managedEnv so isolated trials
   // supply their own state roots without violating session.mjs precedence checks.
   const managedEnv = {
     SATORI_RUNTIME_PROFILE: 'offline',
-    VECTOR_STORE_PROVIDER: 'LanceDB',
+    VECTOR_STORE_PROVIDER: 'Native',
     EMBEDDING_PROVIDER: 'Potion',
     EMBEDDING_MODEL: 'minishlab/potion-code-16M-v2@e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b',
     EMBEDDING_OUTPUT_DIMENSION: '256',
@@ -163,7 +163,7 @@ export async function prepareStage32Env({ workDir, modelsRoot, skipBuild = false
 
   const closure = inspectRuntimeClosure(runtimeRoot);
   if (closure.retiredPresent.length > 0) {
-    throw new Error('Retired Stage 3.1 packages unexpectedly present: ' + closure.retiredPresent.join(', '));
+    throw new Error('Retired packages unexpectedly present: ' + closure.retiredPresent.join(', '));
   }
 
   const manifest = {

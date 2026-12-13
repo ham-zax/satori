@@ -11,11 +11,12 @@ import { LinuxProcessLedger, startBufferedSampling } from './process-evidence.mj
 import { readHostSnapshot, round2 } from './attribution-metrics.mjs';
 
 function parseArgs(argv) {
-  const out = { envManifest: null, outDir: null, repos: null };
+  const out = { envManifest: null, outDir: null, repos: null, reposDir: '/home/hamza/repo' };
   for (let i = 0; i < argv.length; i += 1) {
     if (argv[i] === '--env-manifest') { out.envManifest = path.resolve(argv[++i]); continue; }
     if (argv[i] === '--out') { out.outDir = path.resolve(argv[++i]); continue; }
     if (argv[i] === '--repos') { out.repos = argv[++i].split(',').filter(Boolean); continue; }
+    if (argv[i] === '--repos-dir') { out.reposDir = path.resolve(argv[++i]); continue; }
     throw new Error('Unknown argument: ' + argv[i]);
   }
   if (!out.envManifest || !out.outDir) throw new Error('--env-manifest and --out are required');
@@ -200,7 +201,7 @@ async function main() {
   };
   for (const repo of workload.repos) {
     if (args.repos && !args.repos.includes(repo.name)) continue;
-    const repoPath = path.join('/home/hamza/repo', repo.name);
+    const repoPath = path.join(args.reposDir, repo.name);
     const seedDir = path.join(args.outDir, repo.name);
     const row = await seedRepo({
       manifest,

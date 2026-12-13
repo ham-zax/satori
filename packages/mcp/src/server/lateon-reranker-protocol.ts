@@ -131,12 +131,8 @@ export type LateOnWorkerResponse =
 // Messages between the worker process and its encoder threads. Each encoder
 // thread owns one model session and runs one job at a time.
 //
-// Token projections travel as one flat Float64Array plus the stride between
-// token vectors, so a document never crosses the thread boundary as a boxed
-// array per token. `set_query` installs the query projection an encoder scores
-// against, which keeps the query out of every `score_document` message; each
-// `scored` response transfers the normalized document vectors back zero-copy
-// so the worker can reuse them across future queries.
+// Queries use normalized Float64 vectors. A scored document transfers
+// selected Float32 model rows or an already normalized Float64 projection.
 export type LateOnEncoderRequest =
     | Readonly<{
         type: "initialize";
@@ -171,7 +167,7 @@ export type LateOnEncoderResponse =
         type: "scored";
         relevanceScore: number;
         tokenCount: number;
-        vectors: Float64Array;
+        vectors: Float32Array | Float64Array;
         dimensions: number;
     }>
     | Readonly<{ type: "error"; message: string }>;

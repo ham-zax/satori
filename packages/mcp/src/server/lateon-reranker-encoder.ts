@@ -23,10 +23,9 @@ type TokenizedInput = Readonly<{
     }>;
 }>;
 
-// Token vectors stay in one flat Float64Array so a document never allocates a
-// boxed array per token. `dimensions` is the stride between token vectors.
+// Original model precision, before normalization.
 export type EncodedText = Readonly<{
-    vectors: Float64Array;
+    vectors: Float32Array;
     dimensions: number;
     tokenCount: number;
 }>;
@@ -49,6 +48,7 @@ type RuntimeState = Readonly<{
     // Runtime module is only loaded once an encoder actually initializes.
     Tensor: typeof onnxRuntime.Tensor;
     skippedTokens: ReadonlySet<number>;
+    scoreDocument: ReturnType<typeof createDocumentScorer>;
 }>;
 
 let runtime: RuntimeState | null = null;
@@ -63,12 +63,13 @@ export function encodeTokenVectors(
     sequenceLength: number,
     dimensions: number,
     isKept: (tokenIndex: number) => boolean,
+    target?: Float64Array,
 ): Float64Array {
     let keptTokens = 0;
     for (let tokenIndex = 0; tokenIndex < sequenceLength; tokenIndex++) {
         if (isKept(tokenIndex)) keptTokens += 1;
     }
-    const vectors = new Float64Array(keptTokens * dimensions);
+    const vectors = target ?? new Float64Array(keptTokens * dimensions);
     let writeOffset = 0;
     for (let tokenIndex = 0; tokenIndex < sequenceLength; tokenIndex++) {
         if (!isKept(tokenIndex)) continue;
@@ -171,6 +172,35 @@ export function maxSimScore(
     return score;
 }
 
+// Keep the exact Float32 inputs to normalization. Rounding normalized
+// vectors back to Float32 would change scores on subsequent queries.
+export function selectTokenRows(data: Float32Array, count: number, dimensions: number,
+    keep: (token: number) => boolean): Float32Array {
+    let kept = 0;
+    for (let i = 0; i < count; i++) if (keep(i)) kept++;
+    const rows = new Float32Array(kept * dimensions);
+    let offset = 0;
+    for (let i = 0; i < count; i++) {
+        if (!keep(i)) continue;
+        rows.set(data.subarray(i * dimensions, (i + 1) * dimensions), offset);
+        offset += dimensions;
+    }
+    return rows;
+}
+
+// Each scorer runs synchronously. Only the score escapes, so shorter
+// documents can safely reuse the beginning of the same scratch buffer.
+export function createDocumentScorer() {
+    let scratch = new Float64Array(0);
+    return (query: QueryProjection, rows: Float32Array | Float64Array, dimensions: number): number => {
+        if (rows instanceof Float64Array) return maxSimScore(query.vectors, query.dimensions, rows, dimensions);
+        if (scratch.length < rows.length) scratch = new Float64Array(rows.length);
+        const normalized = encodeTokenVectors(rows, rows.length / dimensions, dimensions,
+            () => true, scratch.subarray(0, rows.length));
+        return maxSimScore(query.vectors, query.dimensions, normalized, dimensions);
+    };
+}
+
 async function encodeText(
     state: RuntimeState,
     text: string,
@@ -225,7 +255,7 @@ async function encodeText(
         throw new Error("LateOn model returned an incompatible output tensor.");
     }
     const skippedTokens = state.skippedTokens;
-    const vectors = encodeTokenVectors(
+    const vectors = selectTokenRows(
         tensorData,
         sequenceLength,
         dimensions,
@@ -311,6 +341,7 @@ async function initialize(
         tokenizer,
         session,
         Tensor: onnxRuntimeModule.Tensor,
+        scoreDocument: createDocumentScorer(),
         skippedTokens: new Set(request.profile.inference.documentSkipTokenIds),
     };
 }
@@ -345,7 +376,7 @@ async function handle(request: LateOnEncoderRequest): Promise<LateOnEncoderRespo
         const encoded = await encodeText(runtime, request.text, true);
         return {
             type: "query",
-            vectors: encoded.vectors,
+            vectors: encodeTokenVectors(encoded.vectors, encoded.vectors.length / encoded.dimensions, encoded.dimensions, () => true),
             dimensions: encoded.dimensions,
             tokenCount: encoded.tokenCount,
         };
@@ -355,12 +386,7 @@ async function handle(request: LateOnEncoderRequest): Promise<LateOnEncoderRespo
     const encoded = await encodeText(runtime, request.text, false);
     return {
         type: "scored",
-        relevanceScore: maxSimScore(
-            query.vectors,
-            query.dimensions,
-            encoded.vectors,
-            encoded.dimensions,
-        ),
+        relevanceScore: runtime.scoreDocument(query, encoded.vectors, encoded.dimensions),
         tokenCount: encoded.tokenCount,
         vectors: encoded.vectors,
         dimensions: encoded.dimensions,

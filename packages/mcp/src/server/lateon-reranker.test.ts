@@ -13,7 +13,7 @@ import {
     appendLateOnExecutionPlanReceipt,
     type LateOnExecutionPlanObservation,
 } from "./lateon-reranker.js";
-import { encodeTokenVectors, maxSimScore } from "./lateon-reranker-encoder.js";
+import { encodeTokenVectors, maxSimScore, selectTokenRows } from "./lateon-reranker-encoder.js";
 import {
     BoundedCache,
     ByteBoundedCache,
@@ -399,7 +399,7 @@ test("LateOn documentCache reproduces uncached scores bit-for-bit across queries
         }
         return (hash % 2147483646) + 1;
     };
-    const encodeSynthetic = (text: string, tokenCount: number): DocumentEncoding => ({
+    const encodeSynthetic = (text: string, tokenCount: number) => ({
         vectors: encodeTokenVectors(
             createDeterministicTensor(tokenCount * dimensions, seedFor(text)),
             tokenCount,
@@ -1766,4 +1766,30 @@ test("LateOn releaseIdleWorker terminates an idle worker, respawns on next reran
     assert.equal(ranked[0]?.index, 1);
     assert.equal(readWorkerPids(pidLogPath).length, 2);
     assert.notEqual(readWorkerPids(pidLogPath)[1], firstPid);
+});
+
+test("LateOn cached raw model rows retain exact normalized scores and eviction weights", async () => {
+    const dimensions = 48;
+    const query = { vectors: encodeTokenVectors(createDeterministicTensor(3 * dimensions, 41), 3, dimensions, () => true),
+        dimensions, tokenCount: 3 };
+    const state = {
+        encoders: [],
+        documentCache: new ByteBoundedCache<DocumentEncoding>(DOCUMENT_CACHE_MAX_BYTES, estimateDocumentEncodingBytes),
+        scoreCache: new BoundedCache<DocumentScore>(SCORE_CACHE_LIMIT),
+    };
+    const documents = ["long", "short", "empty", "medium"];
+    const expected = [97, 2, 0, 35].map((count, i) => {
+        const data = createDeterministicTensor(count * dimensions, 27 + i);
+        const keep = (token: number) => token % 4 !== 2;
+        const normalized = encodeTokenVectors(data, count, dimensions, keep);
+        const raw = selectTokenRows(data, count, dimensions, keep);
+        assert.equal(raw.byteLength, normalized.byteLength / 2);
+        const encoding = { vectors: raw, dimensions, tokenCount: count };
+        assert.equal(estimateDocumentEncodingBytes(encoding), normalized.byteLength + DOCUMENT_CACHE_ENTRY_OVERHEAD_BYTES);
+        state.documentCache.set(createDocumentCacheKey(documents[i]), encoding);
+        return maxSimScore(query.vectors, dimensions, normalized, dimensions);
+    });
+    const result = await scoreDocuments(state, "another query", documents, query);
+    assert.deepEqual(result.scores, expected);
+    assert.equal(result.tokenCount, 134);
 });

@@ -95,6 +95,41 @@ async function createFixture(t: TestContext, options: {
     return { manager, internal, calls, publications, watchers, change, advance };
 }
 
+test("background sync sweeps retired publications in the parent before releasing the worker's lease", async (t) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "satori-background-gc-"));
+    t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+    const root = fs.realpathSync(directory);
+    const runtime = new RootMutationRuntime({ stateDir: path.join(root, "leases") });
+    const publication = { publication: { status: "complete", canonicalRoot: root, policy: {} } };
+    const events: string[] = [];
+    let operationId: string | undefined;
+    const manager = new SyncManager({
+        listCurrentPublications: () => [publication],
+        getCurrentPublication: () => publication,
+        inspectSourceFreshnessCheckpoint: () => ({ status: "valid", observationToken: "source", publicationId: "current" }),
+        collectPublicationGarbage: async (path: string) => {
+            assert.equal(path, root);
+            runtime.assertCurrent(root);
+            assert.equal(runtime.getCurrentOperation(root)?.id, operationId);
+            events.push("sweep");
+            return [];
+        },
+    } as never, {
+        mutationRuntime: runtime,
+        runSyncInWorker: async (_, execution) => {
+            operationId = execution.id;
+            runtime.updateCurrentOperation(root, "preflight");
+            runtime.updateCurrentOperation(root, "publishing");
+            events.push("published");
+            return { terminalPhase: "completed", mode: "synced", stats: { added: 0, removed: 0, modified: 1 } };
+        },
+        onSyncCompleted: () => { events.push("verified"); },
+    });
+    await manager.handleSyncIndex();
+    assert.deepEqual(events, ["published", "verified", "sweep"]);
+    assert.equal(runtime.getActiveMutation(root), undefined);
+});
+
 test("watcher events debounce one global pass after two quiet seconds", async (t) => {
     const { calls, change, advance, manager } = await createFixture(t);
     change();

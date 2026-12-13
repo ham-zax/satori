@@ -2211,6 +2211,14 @@ export class SyncManager {
             await this.onSyncCompleted(codebasePath, stats, assertMutationCurrent);
             assertMutationCurrent();
         }
+        // Only the parent can see live readers. Sweep under the current sync
+        // lease, including on no-op syncs after a reader released an old generation.
+        try {
+            await this.context.collectPublicationGarbage(codebasePath);
+        } catch (error) {
+            console.warn(`[SYNC] Publication GC retained retryable state for '${codebasePath}': ${errorMessage(error)}`);
+        }
+        this.mutationRuntime.assertCurrent(codebasePath);
         const operation = this.publishOperationPhase(codebasePath, 'completed', { progress: 100 });
         if (stats.added > 0 || stats.removed > 0 || stats.modified > 0) {
             console.log(`[SYNC] ✅ Sync Result for '${codebasePath}': +${stats.added}, -${stats.removed}, ~${stats.modified}`);

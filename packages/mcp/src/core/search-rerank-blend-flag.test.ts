@@ -170,12 +170,16 @@ function buildDiagnostics(): SearchDiagnostics {
  */
 const PROVIDER_INDEX_ORDER = [2, 0, 3, 1];
 
-function permutedResults(documents: readonly string[]): RerankResult[] {
-    return documents.map((_document, position) => ({
-        index: PROVIDER_INDEX_ORDER[position]!,
-        relevanceScore: 1 - position / Math.max(1, documents.length),
-    }));
+function permutedResultsWithStep(step: number) {
+    return (documents: readonly string[]): RerankResult[] => (
+        documents.map((_document, position) => ({
+            index: PROVIDER_INDEX_ORDER[position]!,
+            relevanceScore: 1 - position * step,
+        }))
+    );
 }
+
+const permutedResults = permutedResultsWithStep(0.1);
 
 const RESULTS = [
     candidate("a", "src/a.ts", 0.9),
@@ -184,8 +188,8 @@ const RESULTS = [
     candidate("d", "src/d.ts", 0.6),
 ];
 
-async function run(flags?: Record<string, boolean>, provider = "voyage") {
-    const reranker = buildReranker(permutedResults, undefined, provider);
+async function run(flags?: Record<string, boolean>, provider = "voyage", step = 0.1) {
+    const reranker = buildReranker(permutedResultsWithStep(step), undefined, provider);
     const outcome = await runSearchExecution(
         buildInput(flags),
         buildHost(RESULTS, reranker),
@@ -209,10 +213,21 @@ test("rerank_blend is off at default flags and the provider order wins", async (
     );
 });
 
-test("LateOn enables rerank_blend by default and publishes the blended order", async () => {
-    const outcome = await run(undefined, "lateon");
+test("LateOn enables rerank_blend by default and uses confidence-aware RRF at >= 0.25 margin", async () => {
+    const narrowMargin = await run(undefined, "lateon", 0.1);
     assert.deepEqual(
-        outcome.scored.map((entry) => entry.result.candidateId),
+        narrowMargin.scored.map((entry) => entry.result.candidateId),
+        ["a", "c", "b", "d"],
+    );
+    const decisiveMargin = await run(undefined, "lateon", 0.25);
+    assert.deepEqual(
+        decisiveMargin.scored.map((entry) => entry.result.candidateId),
+        ["c", "a", "d", "b"],
+    );
+    // Non-LateOn providers with explicit rerank_blend:true keep equal-rank blend even at >= 0.25 margin.
+    const voyageExplicitBlend = await run({ rerank_blend: true }, "voyage", 0.25);
+    assert.deepEqual(
+        voyageExplicitBlend.scored.map((entry) => entry.result.candidateId),
         ["a", "c", "b", "d"],
     );
 });
@@ -318,4 +333,62 @@ test("LateOn preserves rerank_blend consensus when definition discovery is activ
         outcome.scored.map((entry) => entry.result.candidateId),
         ["a", "c", "b", "d"],
     );
+});
+
+test("local adaptive signature demotion leaves native and Voyage orders unchanged", async () => {
+    const results = [
+        { ...candidate("a", "src/a.ts", 0.9), content: "function implementation(): boolean;" },
+        candidate("b", "src/b.ts", 0.8),
+    ];
+    const voyage = buildReranker((documents) => documents.map((_, index) => ({ index, relevanceScore: 1 - index })));
+    for (const reranker of [null, voyage]) {
+        const output = await runSearchExecution(
+            { ...buildInput(), answerFocus: "implementation" },
+            buildHost(results, reranker),
+            buildDiagnostics(),
+        );
+        assert.equal(output.kind, "ok");
+        if (output.kind !== "ok") throw new Error("expected an ok outcome");
+        assert.deepEqual(output.scored.map((entry) => entry.result.candidateId), ["a", "b"]);
+    }
+});
+
+test("only eligible local LateOn retrieval admits a buried dense reserve into a full window", async () => {
+    for (const provider of ["lateon", "voyage"]) {
+        let selected: readonly string[] = [];
+        const reranker = buildReranker(
+            (documents) => documents.map((_, index) => ({ index, relevanceScore: 1 - index * 0.1 })),
+            (ids) => { selected = ids; },
+            provider,
+        );
+        reranker.getMaxDocuments = () => 2;
+        const host = buildHost(RESULTS, reranker);
+        host.semanticSearch = async (request) => {
+            assert.equal(typeof request.onDenseReserves, provider === "lateon" ? "function" : "undefined");
+            request.onDenseReserves?.([{ ...candidate("reserve", "src/reserve.ts", 0.01), denseTopRank: 1 }]);
+            return RESULTS;
+        };
+        const output = await runSearchExecution(buildInput(), host, buildDiagnostics());
+        assert.equal(output.kind, "ok");
+        assert.deepEqual(selected, provider === "lateon" ? ["a", "reserve"] : ["a", "b"]);
+    }
+});
+
+test("LateOn respects a caller-pinned declaration above executable candidates", async () => {
+    const rows = [
+        { ...candidate("a", "src/a.ts", 0.9), content: "function pinnedOwner(): boolean;", symbolLabel: "function pinnedOwner()" },
+        ...RESULTS.slice(1),
+    ];
+    const reranker = buildReranker(
+        (documents) => documents.map((_, index) => ({ index, relevanceScore: 1 - index * 0.1 })),
+        undefined, "lateon",
+    );
+    const output = await runSearchExecution(
+        { ...buildInput(), answerFocus: "implementation", alt_terms: ["pinnedOwner"] },
+        buildHost(rows, reranker),
+        buildDiagnostics(),
+    );
+    assert.equal(output.kind, "ok");
+    if (output.kind !== "ok") throw new Error("expected an ok outcome");
+    assert.equal(output.scored[0]?.result.candidateId, "a");
 });

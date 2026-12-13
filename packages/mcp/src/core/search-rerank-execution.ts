@@ -25,17 +25,27 @@ import {
 } from "./search-candidate-survival.js";
 import { WARNING_CODES, type WarningCode } from "./warnings.js";
 import {
+    demoteBodylessSignatureCandidates,
     partitionImplementationCandidates,
     preferImplementationCandidates,
+    promoteCoveringEnclosingOwner,
 } from "./search-ranking-policy.js";
 import type { SearchQueryPlan, SearchResultLike } from "./search-lexical-scoring.js";
 import { splitIdentifierComponents } from "./search-symbol-metadata-bm25.js";
 import {
+    selectDenseReservedCandidates,
     selectRerankCandidates,
     selectRerankInputWithinUtf8Budget,
     shouldCallRerankerForProjectedCandidateCount,
     type RerankBudgetReason,
 } from "./search-rerank-policy.js";
+import {
+    ADAPTIVE_RERANK_DEFAULT_DOCUMENT_BUDGET,
+    blendValidatedRerankItems,
+    decideAdaptiveTier0Skip,
+    isAdaptiveLocalLateOnEligible,
+    selectAdaptiveRerankDocumentBudget,
+} from "./search-adaptive-rerank-policy.js";
 import {
     applyNativeRerankToSelectedSlots,
     validateNativeRerankResults,
@@ -57,7 +67,6 @@ import type {
 } from "./search-execution.js";
 
 export type RerankPhaseResult = {
-    exactMatchPinningApplied: boolean;
     rerankerAttempted: boolean;
     rerankerApplied: boolean;
     orderAuthority: SearchOrderAuthority;
@@ -192,17 +201,32 @@ export async function buildRerankInput(args: {
     scored: SearchCandidate[];
     rerankBoundary: RerankBoundaryDecision;
     candidateSurvival?: SearchCandidateSurvivalDebug;
+    adaptiveMaxDocuments?: number;
 }): Promise<BuildRerankInputResult> {
-    const { input, host, scored, rerankBoundary, candidateSurvival } = args;
+    const { input, host, scored, rerankBoundary, candidateSurvival, adaptiveMaxDocuments } = args;
     const rerankInputCandidates = rerankBoundary.kind === "rerank"
         ? scored.slice(rerankBoundary.startIndex)
         : [];
+    const providerMaxDocuments = host.reranker?.getMaxDocuments?.();
+    const effectiveMaxDocuments = (
+        typeof adaptiveMaxDocuments === "number"
+        && Number.isSafeInteger(adaptiveMaxDocuments)
+        && adaptiveMaxDocuments > 0
+    )
+        ? (typeof providerMaxDocuments === "number" && providerMaxDocuments > 0
+            ? Math.min(providerMaxDocuments, adaptiveMaxDocuments)
+            : adaptiveMaxDocuments)
+        : providerMaxDocuments;
+    const denseReserved = adaptiveMaxDocuments === undefined
+        ? []
+        : selectDenseReservedCandidates(rerankInputCandidates);
+    const fileSymbolPreferred = rerankInputCandidates.filter((candidate) => (
+        candidate.retrievalPasses.includes("file_symbols")
+    ));
     const selection = selectRerankCandidates({
         candidates: rerankInputCandidates,
-        preferredCandidates: rerankInputCandidates.filter((candidate) => (
-            candidate.retrievalPasses.includes("file_symbols")
-        )),
-        providerMaximumDocuments: host.reranker?.getMaxDocuments?.(),
+        preferredCandidates: [...fileSymbolPreferred, ...denseReserved],
+        providerMaximumDocuments: effectiveMaxDocuments,
     });
     const executionFlags = resolveSearchFlags(input.flags, {
         rerankBlend: rerankerIdentity(host)?.provider === "lateon",
@@ -538,6 +562,120 @@ function isStrongFirstStageOwner(candidate: SearchCandidate, queryPlan: SearchQu
     return covered / components.size >= STRONG_OWNER_QUERY_COVERAGE;
 }
 
+function orderImplementationOwners(
+    candidates: SearchCandidate[],
+    input: SearchExecutionInput,
+    host: SearchExecutionHost,
+    neutralPrefersImplementation: boolean,
+    adaptive: boolean,
+): SearchCandidate[] {
+    const policy = {
+        answerFocus: input.answerFocus,
+        queryPlan: input.queryPlan,
+        hasPathConstraint: input.parsedOperators.path.length > 0 || input.requestedSubdirectory != null,
+        neutralPrefersImplementation,
+        candidateResult: (candidate: SearchCandidate) => candidate.result,
+    };
+    const ordered = preferImplementationCandidates({
+        ...policy,
+        candidates,
+        relativePath: (candidate) => candidate.result.relativePath,
+        symbolKind: (candidate) => candidate.result.symbolKind,
+    });
+    if (!adaptive) return ordered;
+    return promoteCoveringEnclosingOwner({
+        ...policy,
+        candidates: demoteBodylessSignatureCandidates({ ...policy, candidates: ordered }),
+        semanticQuery: input.semanticQuery,
+        definitionMetadata: host.definitionMetadata,
+    });
+}
+
+function buildZeroInferenceOrder(args: {
+    input: SearchExecutionInput;
+    host: SearchExecutionHost;
+    scored: readonly SearchCandidate[];
+    rerankBoundary: RerankBoundaryDecision;
+    executionFlags: ReturnType<typeof resolveSearchFlags>;
+}): { reordered: SearchCandidate[]; topCandidate: SearchCandidate | undefined; definitionFusionApplied: boolean } {
+    const { input, host, scored, rerankBoundary, executionFlags } = args;
+    const hasPathConstraint = input.parsedOperators.path.length > 0
+        || input.requestedSubdirectory != null;
+    const poolSlice = rerankBoundary.kind === "rerank"
+        ? scored.slice(rerankBoundary.startIndex)
+        : [];
+    const selection = selectRerankCandidates({
+        candidates: poolSlice,
+        preferredCandidates: [],
+        providerMaximumDocuments: ADAPTIVE_RERANK_DEFAULT_DOCUMENT_BUDGET,
+    });
+    const slice = selection.selected;
+    if (slice.length === 0) {
+        return { reordered: [...scored], topCandidate: scored[0], definitionFusionApplied: false };
+    }
+    const selectedCandidateIds = slice.map((candidate) => (
+        searchCandidateIdentity(candidate.result).candidateId
+    ));
+    let items = slice.map((_, index) => ({
+        candidateId: selectedCandidateIds[index]!,
+        originalIndex: index,
+        providerRank: index + 1,
+        relevanceScore: 0,
+    }));
+    let definitionFusionApplied = false;
+    if (allowsDefinitionDiscovery({
+        enabled: executionFlags.definition_discovery === true,
+        queryPlan: input.queryPlan,
+        answerFocus: input.answerFocus,
+        scope: input.scope,
+        hasPathConstraint,
+        hasMustConstraint: input.parsedOperators.must.length > 0,
+    }) && host.definitionMetadata) {
+        const definitionAltTerms = executionFlags.definition_alt_terms
+            ? (input.resolvedAltTerms ?? resolveSearchAltTerms(input.alt_terms)).termsEmitted
+            : [];
+        const fusion = fuseDefinitionDiscovery({
+            items,
+            query: [input.semanticQuery, ...definitionAltTerms].join(" "),
+            metadata: (index) => host.definitionMetadata!(slice[index]!.result),
+            minimumMatchedTerms: 1,
+            ...(input.parsedOperators.lang.length === 0
+                ? {
+                    candidateLanguage: (index) => slice[index]!.result.language,
+                    candidatePath: (index) => slice[index]!.result.relativePath,
+                }
+                : {}),
+        });
+        if (fusion.applied) {
+            items = fusion.items;
+            definitionFusionApplied = true;
+        }
+    }
+    const effectiveItems = preferImplementationCandidates({
+        candidates: items,
+        relativePath: (item) => slice[item.originalIndex]!.result.relativePath,
+        symbolKind: (item) => slice[item.originalIndex]!.result.symbolKind,
+        answerFocus: input.answerFocus,
+        queryPlan: input.queryPlan,
+        hasPathConstraint,
+        neutralPrefersImplementation: executionFlags.neutral_owner_preference === true,
+    });
+    const slotReordered = applyNativeRerankToSelectedSlots({
+        allCandidates: [...scored],
+        selectedCandidateIds,
+        orderedItems: effectiveItems,
+        identify: (candidate) => searchCandidateIdentity(candidate.result).candidateId,
+    });
+    const finalOrder = orderImplementationOwners(
+        slotReordered, input, host, executionFlags.neutral_owner_preference === true, true,
+    );
+    return {
+        reordered: finalOrder,
+        topCandidate: finalOrder[0],
+        definitionFusionApplied,
+    };
+}
+
 function rerankerIdentity(host: SearchExecutionHost): { provider: string; model: string } | undefined {
     try {
         return host.reranker?.getIdentity();
@@ -560,6 +698,7 @@ export function applyRerankOrder(args: {
     scored: SearchCandidate[];
     rerankSlice: SearchCandidate[];
     rerankResults: RerankResult[];
+    adaptive?: boolean;
     selectedWindowSize?: number;
     candidateSurvival?: SearchCandidateSurvivalDebug;
 }): { rerankerApplied: boolean; orderAuthority: SearchOrderAuthority } {
@@ -605,14 +744,10 @@ export function applyRerankOrder(args: {
             // position in the pool it was drawn from. Applying the blend
             // before definition discovery preserves LateOn's first-stage
             // consensus instead of discarding it when definition fusion runs.
-            itemsForPolicy.sort((a, b) => {
-                const aSliceRank = a.originalIndex + 1;
-                const bSliceRank = b.originalIndex + 1;
-                const aBlend = 0.5 * a.providerRank + 0.5 * aSliceRank;
-                const bBlend = 0.5 * b.providerRank + 0.5 * bSliceRank;
-                if (aBlend !== bBlend) return aBlend - bBlend;
-                return a.providerRank - b.providerRank;
-            });
+            itemsForPolicy = blendValidatedRerankItems({
+                items: itemsForPolicy,
+                useConfidenceAwareLateOnBlend: args.adaptive === true,
+            }).items;
         }
         let definitionFusionApplied = false;
         if (allowsDefinitionDiscovery({
@@ -678,15 +813,9 @@ export function applyRerankOrder(args: {
         // Keep the full post-rerank list aligned with implementation role
         // ordering so supporting candidates skipped ahead of reranking never
         // remain ahead of reranked production candidates.
-        const reordered = preferImplementationCandidates({
-            candidates: slotReordered,
-            relativePath: (candidate) => candidate.result.relativePath,
-            symbolKind: (candidate) => candidate.result.symbolKind,
-            answerFocus: input.answerFocus,
-            queryPlan: input.queryPlan,
-            hasPathConstraint,
-            neutralPrefersImplementation: executionFlags.neutral_owner_preference === true,
-        });
+        const reordered = orderImplementationOwners(
+            slotReordered, input, host, executionFlags.neutral_owner_preference === true, args.adaptive === true,
+        );
         // scored is still in first-stage order here: a pinned top candidate
         // kept its slot above, otherwise the top may have been buried by the
         // provider order. The floor only lifts a strong owner back to rank 3,
@@ -729,24 +858,34 @@ export function applyRerankOrder(args: {
     return { rerankerApplied, orderAuthority };
 }
 
+export function resolveSearchRerankPolicy(input: SearchExecutionInput, host: SearchExecutionHost) {
+    const rerankDecision = host.searchQuerySupport.resolveRerankDecision(input.scope, input.queryPlan);
+    const rerankerProviderIdentity = rerankerIdentity(host);
+    const adaptiveLocalLateOn = rerankDecision.enabled && isAdaptiveLocalLateOnEligible({
+        provider: rerankerProviderIdentity?.provider,
+        scope: input.scope,
+        queryPlan: input.queryPlan,
+        skippedByExactPin: false,
+        publicationOnlyStaleRead: input.freshnessMode === "served_previous_generation",
+    });
+    return { rerankDecision, rerankerProviderIdentity, adaptiveLocalLateOn };
+}
+
 export async function rerankSearchCandidates(
     input: SearchExecutionInput,
     host: SearchExecutionHost,
     searchDiagnostics: SearchDiagnostics,
     scored: SearchCandidate[],
-    initialExactMatchPinningApplied: boolean,
+    policy: ReturnType<typeof resolveSearchRerankPolicy>,
     candidateSurvival?: SearchCandidateSurvivalDebug,
 ): Promise<RerankPhaseResult> {
-    const rerankDecision = host.searchQuerySupport.resolveRerankDecision(input.scope, input.queryPlan);
-    let exactMatchPinningApplied = initialExactMatchPinningApplied;
+    const { rerankDecision, rerankerProviderIdentity, adaptiveLocalLateOn } = policy;
     let rerankerApplied = false;
     let rerankerAttempted = false;
     let orderAuthority: SearchOrderAuthority = "retrieval_order";
     let failurePhase: RerankFailurePhase | undefined;
     let rerankerOperationalReason: SearchRerankerOperationalReason | undefined;
-    const rerankerProviderIdentity = rerankerIdentity(host);
     const lateOnProvider = rerankerProviderIdentity?.provider === "lateon";
-    const rerankerCandidatesIn = scored.length;
     let rerankerCandidatesReranked = 0;
     let rerankerFamilyCount = 0;
     let rerankerSupplementalCandidates = 0;
@@ -765,20 +904,77 @@ export async function rerankSearchCandidates(
     // rerank slice.
     const callerAltTerms = (input.resolvedAltTerms ?? resolveSearchAltTerms(input.alt_terms)).termsEmitted;
     const pinEligible = input.repositoryVocabulary === undefined;
-    const topOwnerIdentifier = scored.length > 0
-        ? extractIdentifierFromSymbolLabel(scored[0]!.result.symbolLabel)
-        : undefined;
-    const rerankBoundary = resolveRerankBoundary({
-        candidates: scored,
-        exactMatchPinningEnabled: rerankDecision.exactMatchPinningEnabled,
-        mustTokenCount: input.parsedOperators.must.length,
-        altTermsNameTopOwner: pinEligible && topOwnerIdentifier !== undefined && callerAltTerms.includes(topOwnerIdentifier),
-    });
-    const skippedByExactPin = rerankBoundary.kind === "skip";
+    const resolveBoundary = () => {
+        const identifier = scored.length > 0
+            ? extractIdentifierFromSymbolLabel(scored[0]!.result.symbolLabel)
+            : undefined;
+        return resolveRerankBoundary({
+            candidates: scored,
+            exactMatchPinningEnabled: rerankDecision.exactMatchPinningEnabled,
+            mustTokenCount: input.parsedOperators.must.length,
+            altTermsNameTopOwner: pinEligible && identifier !== undefined && callerAltTerms.includes(identifier),
+        });
+    };
+    let rerankBoundary = resolveBoundary();
     const publicationOnlyStaleRead = input.freshnessMode === "served_previous_generation";
-    if (rerankDecision.enabled && scored.length > 0 && host.reranker && !skippedByExactPin && !publicationOnlyStaleRead) {
+    let adaptiveSkippedRerank = false;
+    // A pinned first result must not compete with the rest of the pool in
+    // zero-inference ordering or signature and enclosing-owner promotion.
+    if (adaptiveLocalLateOn && rerankBoundary.reason === "full_set" && scored.length > 0) {
+        const adaptiveFlags = resolveSearchFlags(input.flags, { rerankBlend: lateOnProvider });
+        const hasPathConstraint = input.parsedOperators.path.length > 0
+            || input.requestedSubdirectory != null;
+        const zeroInference = buildZeroInferenceOrder({
+            input,
+            host,
+            scored,
+            rerankBoundary,
+            executionFlags: adaptiveFlags,
+        });
+        const tier0 = decideAdaptiveTier0Skip({
+            scored,
+            zeroInferenceOrder: zeroInference.reordered,
+            zeroInferenceTop: zeroInference.topCandidate,
+            definitionFusionApplied: zeroInference.definitionFusionApplied,
+            semanticQuery: input.semanticQuery,
+            answerFocus: input.answerFocus,
+            queryPlan: input.queryPlan,
+            hasPathConstraint,
+            definitionMetadata: host.definitionMetadata,
+            hasAttachedDeclaration: host.hasAttachedDeclaration,
+            neutralPrefersImplementation: adaptiveFlags.neutral_owner_preference === true,
+        });
+        if (tier0.skip) {
+            scored.splice(0, scored.length, ...tier0.order);
+            orderAuthority = tier0.authority;
+            adaptiveSkippedRerank = true;
+        }
+    }
+    if (!adaptiveSkippedRerank && host.runDeferredEnrichment && rerankBoundary.kind !== "skip" && !publicationOnlyStaleRead) {
+        await host.runDeferredEnrichment();
+        rerankBoundary = resolveBoundary();
+    }
+    const skippedByExactPin = rerankBoundary.kind === "skip";
+    const adaptive = adaptiveLocalLateOn && rerankBoundary.reason === "full_set";
+    const rerankerCandidatesIn = scored.length;
+    const adaptiveMaxDocuments = adaptive && !adaptiveSkippedRerank && scored.length > 0
+        ? selectAdaptiveRerankDocumentBudget({
+            scored,
+            semanticQuery: input.semanticQuery,
+            providerMaximumDocuments: host.reranker?.getMaxDocuments?.(),
+        }).maxDocuments
+        : undefined;
+
+    if (!adaptiveSkippedRerank && rerankDecision.enabled && scored.length > 0 && host.reranker && !skippedByExactPin && !publicationOnlyStaleRead) {
         try {
-            const build = await buildRerankInput({ input, host, scored, rerankBoundary, candidateSurvival });
+            const build = await buildRerankInput({
+                input,
+                host,
+                scored,
+                rerankBoundary,
+                candidateSurvival,
+                adaptiveMaxDocuments,
+            });
             rerankerFamilyCount = build.rerankerFamilyCount;
             rerankerSupplementalCandidates = build.rerankerSupplementalCandidates;
             rerankerCandidatePoolCount = build.rerankerCandidatePoolCount;
@@ -820,6 +1016,7 @@ export async function rerankSearchCandidates(
                         searchDiagnostics,
                     });
                     const applied = applyRerankOrder({
+                        adaptive,
                         input,
                         host,
                         scored,
@@ -868,7 +1065,7 @@ export async function rerankSearchCandidates(
         }
     }
 
-    if (!rerankerApplied && !skippedByExactPin && scored.length > 1) {
+    if (!adaptiveSkippedRerank && !rerankerApplied && !skippedByExactPin && scored.length > 1) {
         // Apply the same in-memory answer-focus role ordering when reranking
         // did not run (e.g. served_previous_generation during active sync, no
         // reranker, or reranker fallback), so supporting/config/test files
@@ -876,19 +1073,9 @@ export async function rerankSearchCandidates(
         const executionFlags = resolveSearchFlags(input.flags, {
             rerankBlend: rerankerProviderIdentity?.provider === "lateon",
         });
-        const hasPathConstraint = input.parsedOperators.path.length > 0
-            || input.requestedSubdirectory != null;
-        // Apply the same authoritative implementation-role & declaration-kind
-        // ordering in unreranked fallback as on reranked paths.
-        const reordered = preferImplementationCandidates({
-            candidates: scored,
-            relativePath: (candidate) => candidate.result.relativePath,
-            symbolKind: (candidate) => candidate.result.symbolKind,
-            answerFocus: input.answerFocus,
-            queryPlan: input.queryPlan,
-            hasPathConstraint,
-            neutralPrefersImplementation: executionFlags.neutral_owner_preference === true,
-        });
+        const reordered = orderImplementationOwners(
+            scored, input, host, executionFlags.neutral_owner_preference === true, adaptive,
+        );
         scored.splice(0, scored.length, ...reordered);
     }
 
@@ -901,7 +1088,6 @@ export async function rerankSearchCandidates(
         ? `${WARNING_CODES.RERANKER_FAILED} - Voyage rejected the rerank request for model '${rerankerProviderIdentity.model}' (HTTP ${searchDiagnostics.rerankerFailureStatus}): ${searchDiagnostics.rerankerFailureMessage}. Results use retrieval ranking only.`
         : WARNING_CODES.RERANKER_FAILED;
     return {
-        exactMatchPinningApplied,
         rerankerAttempted,
         rerankerApplied,
         orderAuthority,

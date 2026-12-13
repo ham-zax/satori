@@ -157,6 +157,17 @@ export function fuseCandidateSets(
             if (!existing.retrievalPasses.includes(pass.id)) {
                 existing.retrievalPasses.push(pass.id);
             }
+            if (
+                typeof result.denseTopRank === "number"
+                && Number.isSafeInteger(result.denseTopRank)
+                && result.denseTopRank > 0
+                && (
+                    typeof existing.result.denseTopRank !== "number"
+                    || result.denseTopRank < existing.result.denseTopRank
+                )
+            ) {
+                existing.result = { ...existing.result, denseTopRank: result.denseTopRank };
+            }
         }
     }
     return { suppressedDirtyResults };

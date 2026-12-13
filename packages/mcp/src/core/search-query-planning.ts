@@ -32,6 +32,13 @@ const SEARCH_STRUCTURAL_CUE_WORDS = new Set([
     "call", "calls", "caller", "callers", "callee", "callees",
     "own", "owns", "owner", "owners", "owning", "reference", "references",
 ]);
+const SEARCH_EXPLICIT_TARGET_FRAME_WORDS = new Set([
+    ...SEARCH_QUERY_STOPWORDS,
+    ...SEARCH_STRUCTURAL_CUE_WORDS,
+    "called", "referenced", "usage", "use",
+    "import", "imports", "imported",
+    "instantiate", "instantiated", "instantiation",
+]);
 
 function classifyEntrypointQueryIntent(
     normalizedQuery: string,
@@ -370,16 +377,68 @@ function normalizeExactIdentifierTarget(token: string): string | null {
     return normalized;
 }
 
-function extractExactIdentifierTarget(tokens: string[]): string | undefined {
-    const targets = [...new Set(tokens
-        .map((token) => normalizeExactIdentifierTarget(token))
-        .filter((target): target is string => target !== null)
-        .filter((target) => {
-            const normalized = target.toLowerCase();
+function hasCodeIdentifierShape(target: string): boolean {
+    return /[a-z0-9][A-Z]|_|\.|#|\/|::/.test(target);
+}
+
+function normalizeFrameWord(token: string): string {
+    return token
+        .trim()
+        .replace(/^[^A-Za-z0-9_$]+|[^A-Za-z0-9_$]+$/g, "")
+        .toLowerCase();
+}
+
+function extractExactIdentifierTarget(tokens: string[], referenceSeeking: boolean): string | undefined {
+    const candidateEntries = tokens
+        .map((token, index) => ({
+            index,
+            target: normalizeExactIdentifierTarget(token),
+        }))
+        .filter((entry): entry is { index: number; target: string } => {
+            if (entry.target === null) return false;
+            const normalized = entry.target.toLowerCase();
             return !SEARCH_QUERY_STOPWORDS.has(normalized)
                 && !SEARCH_STRUCTURAL_CUE_WORDS.has(normalized);
-        }))];
-    return targets.length === 1 ? targets[0] : undefined;
+        });
+    if (candidateEntries.length === 0) {
+        return undefined;
+    }
+
+    // Capitalization alone (e.g. prose acronyms like "JSON" or proper nouns like
+    // "Flask") is insufficient evidence of an exact symbol target inside ordinary
+    // multi-word prose. Accept capitalization-only tokens only for bare lookups
+    // or explicit target-only frames (e.g. "callers of JSON", "what does JSON call").
+    const candidateIndices = new Set(candidateEntries.map((entry) => entry.index));
+    const isBareOrExplicitTargetFrame = tokens.length === 1 || tokens.every((token, index) => {
+        if (candidateIndices.has(index)) return true;
+        const word = normalizeFrameWord(token);
+        return word.length === 0 || SEARCH_EXPLICIT_TARGET_FRAME_WORDS.has(word)
+            || (referenceSeeking && /^(?:tests?|specs?)$/.test(word));
+    });
+    if (isBareOrExplicitTargetFrame) {
+        const targets = [...new Set(candidateEntries.map((entry) => entry.target))];
+        return targets.length === 1 ? targets[0] : undefined;
+    }
+
+    const codeShapedEntries = candidateEntries.filter((entry) => hasCodeIdentifierShape(entry.target));
+    const codeShapedTargets = [...new Set(codeShapedEntries.map((entry) => entry.target))];
+    if (codeShapedTargets.length !== 1) {
+        return undefined;
+    }
+    // A long multi-concept behavioral question that mentions one code-shaped
+    // subject alongside many other domain terms (e.g. "Where is a CreateDecision
+    // RPC request encoded into array wire format...") asks for the behavior's
+    // owner, not a direct symbol-registry lookup on that single mentioned noun.
+    const codeShapedIndices = new Set(codeShapedEntries.map((entry) => entry.index));
+    let nonFrameProseTokens = 0;
+    for (let index = 0; index < tokens.length; index += 1) {
+        if (codeShapedIndices.has(index)) continue;
+        const word = normalizeFrameWord(tokens[index]!);
+        if (word.length > 0 && !SEARCH_EXPLICIT_TARGET_FRAME_WORDS.has(word)) {
+            nonFrameProseTokens += 1;
+        }
+    }
+    return nonFrameProseTokens <= 3 ? codeShapedTargets[0] : undefined;
 }
 
 function resolveReferenceDirection(query: string): SearchReferenceDirection {
@@ -522,7 +581,10 @@ function classifySearchRoute(input: {
     const explicitOwnershipCue = /\b(who\s+owns?|owner|owning)\b/.test(normalizedQuery);
     const exactWhereIsCue = input.identifierTargetPresent
         && /\bwhere\s+is\b/.test(normalizedQuery);
-    if (explicitOwnershipCue || exactWhereIsCue) {
+    // A leading scope can identify the subsystem without naming an exact
+    // symbol. Keep ownership intent without looking up the scope as a target.
+    const scopedWhereIsCue = /^\s*(?:in|within)\s+[^?\n]+\bwhere\s+is\b/.test(normalizedQuery);
+    if (explicitOwnershipCue || exactWhereIsCue || scopedWhereIsCue) {
         return buildRouteContract("ownership", "ownership_cue");
     }
     if (/\b(architecture|architectural|trace|pipeline|flow|entrypoint|call\s+graph|structure|structural)\b/.test(normalizedQuery)) {
@@ -552,7 +614,6 @@ export function buildSearchQueryPlan(
     const normalizedQuery = semanticQuery.toLowerCase();
     const normalizedTokens = tokens.map((token) => token.toLowerCase());
     const identifierTokens = tokens.filter((token) => isIdentifierLikeToken(token));
-    const exactIdentifierTarget = extractExactIdentifierTarget(tokens);
     const naturalLanguageTokens = tokens
         .filter((token) => (
             !isIdentifierLikeToken(token)
@@ -584,6 +645,7 @@ export function buildSearchQueryPlan(
         : normalizedQuery;
     const explicitReferenceSeeking = /\b(used|uses?|usage|references?|referenced|calls?|callers?|callees?|called|imports?|imported|instantiat(?:e|ed|ion))\b/.test(referenceQuestion);
     const referenceSeeking = explicitReferenceSeeking;
+    const exactIdentifierTarget = extractExactIdentifierTarget(tokens, referenceSeeking);
     const rawTestSeeking = /\b(test|tests|tested|testing|spec|specs|coverage|assert|asserts|assertion|assertions|fixture|fixtures|mock|mocks|mocked|stub|stubs)\b/.test(normalizedQuery)
         || /\.test\b/.test(normalizedQuery)
         || /\.spec\b/.test(normalizedQuery);

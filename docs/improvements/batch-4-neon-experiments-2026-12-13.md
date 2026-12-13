@@ -1,6 +1,8 @@
 # Batch 4 — Neon experiments
 
-[Batch 4 plan](batch-4-code-intelligence-2026-12-13.md) · Prompts 1 and 2 are complete and retained for reference. The first implementation candidate is [4.1B.3, complete source for exact hits](batch-4-code-intelligence-2026-12-13.md#41b3--complete-source-for-exact-hits). Use [4.1A.2](#41a2--preserve-correct-retrieval) for the ranking agent and [4.1B.4](#41b4--selective-relationships) for the evidence agent. Reserve [prompt 3](#3-verify-independently-before-implementation) for a fresh verifier. Keep this sheet and grading files out of measured agent sessions.
+**Research closed with 4.1A.5.** These prompts record the original experiments. No further runs are queued. See the [final findings and decisions](batch-4-code-intelligence-2026-12-13.md#41a5--final-adaptive-v4-results) and [implementation plan](batch-4-implementation-plan-2026-12-13.md). Keep prompts and grading files out of measured agent sessions.
+
+The 4.1B.3 archive includes both source and selective relationship trials. The ranking investigation ended with frozen v4 and 36 independent questions. Production qualification belongs to the implementation plan. Do not rerun the historical prompts to qualify the combined policy.
 
 ## 4.1A.2 — Preserve correct retrieval
 

@@ -5,6 +5,47 @@ import {
 } from "./search-constants.js";
 
 export const SEARCH_RERANK_MIN_PROJECTED_CANDIDATES = 2;
+export const SEARCH_RERANK_DENSE_RESERVATION_LIMIT = 4;
+
+/**
+ * Selects up to `maxRank` distinct candidate families whose pre-fusion dense
+ * rank is within `[1, maxRank]`, ordered by dense rank ascending with original
+ * candidate order breaking any ties.
+ */
+export function selectDenseReservedCandidates<T extends RerankCandidateLike>(
+    candidates: readonly T[],
+    maxRank = SEARCH_RERANK_DENSE_RESERVATION_LIMIT,
+): T[] {
+    if (!Number.isSafeInteger(maxRank) || maxRank <= 0) {
+        return [];
+    }
+    const eligible = candidates
+        .map((candidate, index) => ({
+            candidate,
+            index,
+            denseTopRank: candidate.result.denseTopRank,
+        }))
+        .filter((entry): entry is { candidate: T; index: number; denseTopRank: number } => (
+            typeof entry.denseTopRank === "number"
+            && Number.isSafeInteger(entry.denseTopRank)
+            && entry.denseTopRank >= 1
+            && entry.denseTopRank <= maxRank
+        ))
+        .sort((left, right) => (
+            left.denseTopRank - right.denseTopRank
+            || left.index - right.index
+        ));
+    const reserved: T[] = [];
+    const seenFamilies = new Set<string>();
+    for (const entry of eligible) {
+        const familyKey = resolveRerankFamilyKey(entry.candidate);
+        if (seenFamilies.has(familyKey)) continue;
+        seenFamilies.add(familyKey);
+        reserved.push(entry.candidate);
+        if (reserved.length >= maxRank) break;
+    }
+    return reserved;
+}
 
 export function shouldCallRerankerForProjectedCandidateCount(count: number): boolean {
     return Number.isSafeInteger(count) && count >= SEARCH_RERANK_MIN_PROJECTED_CANDIDATES;

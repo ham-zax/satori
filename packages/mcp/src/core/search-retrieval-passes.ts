@@ -80,6 +80,7 @@ export function runSemanticSearchPasses(input: {
     retrievalFilter?: SemanticSearchRequest["filter"];
     candidateLimit: number;
     passDescriptors: SemanticSearchPassDescriptor[];
+    preserveDenseReserves?: boolean;
     signal?: AbortSignal;
 }): Promise<SemanticSearchPassResults> {
     input.signal?.throwIfAborted();
@@ -107,7 +108,11 @@ export function runSemanticSearchPasses(input: {
             const lexicalFallbackTerms = input.retrievalMode === "dense"
                 ? []
                 : buildSearchLexicalFallbackTerms(pass.query, { compoundJoin: input.compoundJoin });
-            return host.semanticSearch({
+            let reserves: SemanticSearchResult[] = [];
+            const outcome = await host.semanticSearch({
+                ...(input.preserveDenseReserves && input.retrievalMode === "hybrid"
+                    ? { onDenseReserves: (items: SemanticSearchResult[]) => { reserves = items; } }
+                    : {}),
                 ...(input.signal ? { signal: input.signal } : {}),
                 codebasePath: input.codebasePath,
                 query: pass.query,
@@ -119,6 +124,10 @@ export function runSemanticSearchPasses(input: {
                     ? { lexicalFallbackTerms }
                     : {}),
             });
+            if (reserves.length === 0) return outcome;
+            return Array.isArray(outcome)
+                ? [...outcome, ...reserves]
+                : { ...outcome, results: [...outcome.results, ...reserves] };
         })),
     );
 }

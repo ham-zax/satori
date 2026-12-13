@@ -698,6 +698,7 @@ export class ToolHandlers {
                 getPublicationNavigationAddress: (publication) => (
                     this.context.getPublicationNavigationAddress(publication)
                 ),
+                getNavigationStore: () => this.navigationStore,
                 seedPreparedRead: (state, preserveProofAge, statusPrepared) => (
                     this.seedPreparedRead(state, preserveProofAge, statusPrepared)
                 ),

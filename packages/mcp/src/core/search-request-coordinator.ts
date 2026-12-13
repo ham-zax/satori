@@ -116,6 +116,12 @@ import {
 import { runExactRegistryFastPath } from "./search-exact-fast-path.js";
 import { attachHydratedExactSource } from "./search-exact-registry-hit.js";
 import { attachSearchEvidence, prepareSearchSourceExcerpt } from "./search-evidence-composer.js";
+import {
+    attachSearchRelationshipEvidence,
+    isRelationshipEligibleSymbolKind,
+    queryExplicitSearchRelationships,
+    type SearchRelationshipEvidenceAttachment,
+} from "./search-relationship-evidence.js";
 import { findSearchLiteralOccurrences, resolveLiteralRequest, unavailableLiteralCoverage } from "./search-literal-occurrences.js";
 import { buildLiteralSearchResponse } from "./search-literal-response.js";
 import { buildFreshnessWarningCodes } from "./warnings.js";
@@ -551,6 +557,8 @@ export interface SearchPreparedReadCollaborator {
         publicationId: string;
         navigationRoot: string;
     } | null;
+
+    getNavigationStore?(): JsonNavigationStore;
 
     seedPreparedRead(
         state: Extract<TrackedRootReadinessState, { state: 'ready' }>,
@@ -1769,6 +1777,8 @@ export class SearchRequestCoordinator {
                             navigationRoot: navigationAddress.navigationRoot,
                         })
                         : Promise.resolve(null),
+                    getNavigationStore: () => this.preparedRead.getNavigationStore?.(),
+                    navigationAddress,
                     buildChangedCodeDebug: (_codebaseRoot, changedFilesState) => this.hints.buildChangedCodeDebug(preparedReadState, changedFilesState),
                     buildGeneratedArtifactsVerificationHint: (codebaseRoot, results) => this.hints.buildGeneratedArtifactsVerificationHint(codebaseRoot, results),
                     getSearchNavigationHelpers: () => this.hints.getSearchNavigationHelpers(),
@@ -1809,12 +1819,20 @@ export class SearchRequestCoordinator {
                                 groupedEnvelope, resultSet, false, "retrieval_order",
                             ));
                             exactEnvelope = attachHydratedExactSource(indexedEnvelope, exactFastPath.hydratedExactSource, responseByteLimit);
-                            if (sourceExcerpts) {
+                            if (sourceExcerpts || exactFastPath.referenceTarget) {
                                 exactEnvelope = attachSearchEvidence({
                                     envelope: exactEnvelope,
-                                    sourceExcerpt: exactFastPath.sourceExcerpt,
+                                    ...(sourceExcerpts ? { sourceExcerpt: exactFastPath.sourceExcerpt } : {}),
                                     referenceSeeking: queryPlan.referenceSeeking,
                                     referenceDirection: queryPlan.referenceDirection,
+                                    ...(exactFastPath.referenceTarget ? { referenceTarget: exactFastPath.referenceTarget } : {}),
+                                    maxResponseBytes: responseByteLimit,
+                                });
+                            }
+                            if (exactFastPath.relationshipEvidence) {
+                                exactEnvelope = attachSearchRelationshipEvidence({
+                                    envelope: exactEnvelope,
+                                    attachment: exactFastPath.relationshipEvidence,
                                     maxResponseBytes: responseByteLimit,
                                 });
                             }
@@ -2105,6 +2123,22 @@ export class SearchRequestCoordinator {
                     reranker: staleWhileSync ? null : this.reranker,
                     ...(!staleWhileSync && rerankerDocumentProjectionIdentity === SEARCH_RERANK_DOCUMENT_POLICY.id
                         ? {
+                            hasAttachedDeclaration: (result) => {
+                                if (navigationStatus !== "valid" || !searchSymbolRegistry || typeof result.endLine !== "number") {
+                                    return false;
+                                }
+                                const text = result.content?.trim() ?? "";
+                                const match = /^(?:}\s*)?(?:\/\/+|#)\s*([A-Za-z_$][\w$]*)\b/.exec(text);
+                                if (!match || !text.split("\n").every((line) => /^\s*(?:}|(?:\/\/|#).*|)\s*$/.test(line))) {
+                                    return false;
+                                }
+                                const nextLine = result.endLine + 1;
+                                return searchSymbolRegistry.symbolsByFile.get(result.relativePath)?.some((symbol) => (
+                                    (symbol.kind === "function" || symbol.kind === "method")
+                                    && symbol.span.startLine === nextLine
+                                    && symbol.label.split(/[. ]/).at(-1) === match[1]
+                                )) ?? false;
+                            },
                             definitionMetadata: (result) => {
                                 if (!searchSymbolRegistry || navigationStatus !== "valid") return undefined;
                                 const owner = resolveCanonicalOwner(result, searchSymbolRegistry);
@@ -2333,6 +2367,61 @@ export class SearchRequestCoordinator {
                         signal,
                     }))
                     : undefined;
+                let searchRelationshipEvidence: SearchRelationshipEvidenceAttachment | undefined;
+                const explicitRelationshipIntent = queryPlan.referenceSeeking
+                    || answerFocus === "references"
+                    || (queryPlan.testSeeking && queryPlan.exactIdentifierTarget !== undefined);
+                if (
+                    explicitRelationshipIntent
+                    && !staleWhileSync
+                    && navigationAuthority === "valid"
+                    && finalized.kind === "ok"
+                    && envelope.resultMode === "grouped"
+                    && envelope.status === "ok"
+                    && navigationAddress
+                    && searchSymbolRegistry
+                    && searchSymbolRegistryManifestHash
+                ) {
+                    const navStore = this.preparedRead.getNavigationStore?.();
+                    const dirtySet = initialDirtyFilesNotFreshened ? initialObservedChangedFilesState.files : undefined;
+                    const topResult = envelope.results[0];
+                    const topCandidateSym = sourceExcerpt && !sourceExcerpt.truncated
+                        && topResult?.target.symbolId && topResult.navigation?.graph === "ready"
+                        ? searchSymbolRegistry.symbolsByInstanceId.get(topResult.target.symbolId)
+                        : undefined;
+                    const explicitTargetSym = exactFastPath.referenceTarget
+                        ? searchSymbolRegistry.symbolsByInstanceId.get(exactFastPath.referenceTarget.symbolId)
+                        : (topCandidateSym && topCandidateSym.file === topResult?.target.file
+                            ? topCandidateSym
+                            : undefined);
+                    if (
+                        navStore
+                        && explicitTargetSym
+                        && isRelationshipEligibleSymbolKind(explicitTargetSym.kind)
+                        && this.preparedRead.isPublishedSource?.(lease, explicitTargetSym.file, explicitTargetSym.fileHash) === true
+                    ) {
+                        const relFilterSymbol = this.searchQuerySupport.buildExactRegistrySymbolFilter({
+                            scope: input.scope,
+                            parsedOperators,
+                            requestedSubdirectory,
+                        });
+                        searchRelationshipEvidence = await perfSpan("search.relationship_evidence", () => queryExplicitSearchRelationships({
+                            codebaseRoot: effectiveRoot,
+                            publicationId: navigationAddress.publicationId,
+                            navigationRoot: navigationAddress.navigationRoot,
+                            registry: searchSymbolRegistry!,
+                            registryManifestHash: searchSymbolRegistryManifestHash!,
+                            navigationStore: navStore,
+                            targetSymbol: explicitTargetSym,
+                            direction: queryPlan.referenceDirection ?? (queryPlan.testSeeking && !queryPlan.referenceSeeking ? "callers" : "both"),
+                            testSeeking: queryPlan.testSeeking,
+                            dirtyFiles: dirtySet,
+                            filterSymbol: relFilterSymbol,
+                            isPublishedSource: (sym) => this.preparedRead.isPublishedSource?.(lease, sym.file, sym.fileHash) === true,
+                            validatePreparedAuthority: () => this.preparedRead.isPublicationLeaseAdmitted(lease),
+                        }));
+                    }
+                }
                 signal?.throwIfAborted();
                 await this.readiness.touchWatchedCodebaseBestEffort(effectiveRoot);
                 signal?.throwIfAborted();
@@ -2342,12 +2431,23 @@ export class SearchRequestCoordinator {
                         envelope = attachSearchResultSet(
                             envelope, finalized.resultSet, searchDiagnostics.rerankerUsed, execution.orderAuthority,
                         );
-                        if (sourceExcerpt) {
+                        const fallbackReferenceTarget = !staleWhileSync && navigationAuthority === "valid"
+                            ? exactFastPath.referenceTarget
+                            : undefined;
+                        if (sourceExcerpt || fallbackReferenceTarget) {
                             envelope = attachSearchEvidence({
                                 envelope,
-                                sourceExcerpt,
+                                ...(sourceExcerpt ? { sourceExcerpt } : {}),
                                 referenceSeeking: queryPlan.referenceSeeking || answerFocus === "references",
                                 referenceDirection: queryPlan.referenceDirection,
+                                ...(fallbackReferenceTarget ? { referenceTarget: fallbackReferenceTarget } : {}),
+                                maxResponseBytes: responseByteLimit,
+                            });
+                        }
+                        if (searchRelationshipEvidence) {
+                            envelope = attachSearchRelationshipEvidence({
+                                envelope,
+                                attachment: searchRelationshipEvidence,
                                 maxResponseBytes: responseByteLimit,
                             });
                         }

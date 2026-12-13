@@ -38,6 +38,8 @@ import type { FinalizedSearchResults } from "./search-result-finalization.js";
 
 export const EXACT_HYDRATION_MAX_SOURCE_BYTES = 12_288;
 export const EXACT_HYDRATION_MAX_LINES = 200;
+export const EXACT_HYDRATION_COMPLETE_MAX_SOURCE_BYTES = 24_576;
+export const EXACT_HYDRATION_COMPLETE_MAX_LINES = 600;
 
 export function resolveHydrateExact(explicit?: boolean): boolean {
     if (explicit !== undefined) {
@@ -110,7 +112,104 @@ export function attachHydratedExactSource(
         ...(recommendedNextAction !== undefined ? { recommendedNextAction } : {}),
         hydratedExactSource,
     };
-    return Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxResponseBytes ? candidate : envelope;
+    if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= maxResponseBytes) {
+        return candidate;
+    }
+    if (
+        hydratedExactSource.completeSymbolReturned
+        && (
+            hydratedExactSource.span.endLine - hydratedExactSource.span.startLine + 1 > EXACT_HYDRATION_MAX_LINES
+            || Buffer.byteLength(hydratedExactSource.content, "utf8") > EXACT_HYDRATION_MAX_SOURCE_BYTES
+        )
+    ) {
+        // Reuse the already-verified definition bytes for partial fallback without re-reading disk.
+        const fallbackHydrated = buildHydratedExactSourceForSpan({
+            file: hydratedExactSource.file,
+            symbolId: hydratedExactSource.symbolId,
+            span: hydratedExactSource.span,
+            sourceContent: hydratedExactSource.content,
+            maxLines: EXACT_HYDRATION_MAX_LINES,
+            maxSourceBytes: EXACT_HYDRATION_MAX_SOURCE_BYTES,
+            completeMaxLines: EXACT_HYDRATION_MAX_LINES,
+            completeMaxSourceBytes: EXACT_HYDRATION_MAX_SOURCE_BYTES,
+        });
+        if (fallbackHydrated) {
+            const fallbackAction = refineHydratedRecommendedNextAction(
+                envelope.recommendedNextAction,
+                fallbackHydrated,
+            );
+            const fallbackCandidate: SearchGroupedResponseEnvelope = {
+                ...envelope,
+                ...(fallbackAction !== undefined ? { recommendedNextAction: fallbackAction } : {}),
+                hydratedExactSource: fallbackHydrated,
+            };
+            if (Buffer.byteLength(JSON.stringify(fallbackCandidate), "utf8") <= maxResponseBytes) {
+                return fallbackCandidate;
+            }
+        }
+    }
+    return envelope;
+}
+
+function buildHydratedExactSourceForSpan(input: {
+    file: string;
+    symbolId: string;
+    span: SearchSpan;
+    sourceContent: string;
+    maxLines: number;
+    maxSourceBytes: number;
+    completeMaxLines: number;
+    completeMaxSourceBytes: number;
+}): SearchHydratedExactSource | undefined {
+    const { startLine, endLine } = input.span;
+    const lines = input.sourceContent.split(/\r\n?|\n/);
+    if (lines.length !== endLine - startLine + 1) {
+        return undefined;
+    }
+
+    const totalBytes = Buffer.byteLength(input.sourceContent, "utf8");
+    if (lines.length <= input.completeMaxLines && totalBytes <= input.completeMaxSourceBytes) {
+        return {
+            file: input.file,
+            symbolId: input.symbolId,
+            span: { startLine, endLine },
+            returnedSpan: { startLine, endLine },
+            completeSymbolReturned: true,
+            truncated: false,
+            content: input.sourceContent,
+            sourceAuthority: "publication_hash_matched",
+        };
+    }
+
+    const candidateMaxLines = Math.min(lines.length, input.maxLines);
+    let includedLines = 0;
+    let usedBytes = 0;
+    for (let index = 0; index < candidateMaxLines; index += 1) {
+        const lineBytes = Buffer.byteLength(lines[index], "utf8") + (index > 0 ? 1 : 0);
+        if (usedBytes + lineBytes > input.maxSourceBytes) {
+            break;
+        }
+        usedBytes += lineBytes;
+        includedLines = index + 1;
+    }
+    if (includedLines === 0) {
+        return undefined;
+    }
+
+    const complete = includedLines === lines.length;
+    return {
+        file: input.file,
+        symbolId: input.symbolId,
+        span: { startLine, endLine },
+        returnedSpan: {
+            startLine,
+            endLine: startLine + includedLines - 1,
+        },
+        completeSymbolReturned: complete,
+        truncated: !complete,
+        content: lines.slice(0, includedLines).join("\n"),
+        sourceAuthority: "publication_hash_matched",
+    };
 }
 
 export function buildHydratedExactSource(input: {
@@ -135,55 +234,19 @@ export function buildHydratedExactSource(input: {
     if (input.sourceContent.length === 0) {
         return undefined;
     }
+    const hasExplicitLimits = input.maxSourceBytes !== undefined || input.maxLines !== undefined;
     const maxSourceBytes = input.maxSourceBytes ?? EXACT_HYDRATION_MAX_SOURCE_BYTES;
     const maxLines = input.maxLines ?? EXACT_HYDRATION_MAX_LINES;
-    const lines = input.sourceContent.split(/\r\n?|\n/);
-    if (lines.length !== endLine - startLine + 1) {
-        return undefined;
-    }
-
-    const totalBytes = Buffer.byteLength(input.sourceContent, "utf8");
-    if (lines.length <= maxLines && totalBytes <= maxSourceBytes) {
-        return {
-            file: input.symbol.file,
-            symbolId,
-            span: { startLine, endLine },
-            returnedSpan: { startLine, endLine },
-            completeSymbolReturned: true,
-            truncated: false,
-            content: input.sourceContent,
-            sourceAuthority: "publication_hash_matched",
-        };
-    }
-
-    const candidateMaxLines = Math.min(lines.length, maxLines);
-    let includedLines = 0;
-    let usedBytes = 0;
-    for (let index = 0; index < candidateMaxLines; index += 1) {
-        const lineBytes = Buffer.byteLength(lines[index], "utf8") + (index > 0 ? 1 : 0);
-        if (usedBytes + lineBytes > maxSourceBytes) {
-            break;
-        }
-        usedBytes += lineBytes;
-        includedLines = index + 1;
-    }
-    if (includedLines === 0) {
-        return undefined;
-    }
-
-    return {
+    return buildHydratedExactSourceForSpan({
         file: input.symbol.file,
         symbolId,
         span: { startLine, endLine },
-        returnedSpan: {
-            startLine,
-            endLine: startLine + includedLines - 1,
-        },
-        completeSymbolReturned: false,
-        truncated: true,
-        content: lines.slice(0, includedLines).join("\n"),
-        sourceAuthority: "publication_hash_matched",
-    };
+        sourceContent: input.sourceContent,
+        maxLines,
+        maxSourceBytes,
+        completeMaxLines: hasExplicitLimits ? maxLines : EXACT_HYDRATION_COMPLETE_MAX_LINES,
+        completeMaxSourceBytes: hasExplicitLimits ? maxSourceBytes : EXACT_HYDRATION_COMPLETE_MAX_SOURCE_BYTES,
+    });
 }
 
 export type BuildExactRegistryHitEnvelopeInput = {

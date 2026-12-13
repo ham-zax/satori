@@ -25,10 +25,12 @@ import { validateVectorFilter } from '../vectordb/filters';
 import type { PublicationLease, PublicationRef } from '../generation/contracts';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import {
+    annotateAndPreserveTopDenseCandidates,
     fuseVectorCandidatesWithRrf,
     orderVectorCandidateArm,
     vectorCandidateOwnerId,
     VECTOR_CANDIDATE_RRF_K_V1,
+    type DenseRankedVectorCandidate,
 } from './vector-candidate-fusion';
 
 const MAX_SEMANTIC_SEARCH_TRACE_ENTRIES_PER_STAGE = 160;
@@ -298,7 +300,7 @@ function selectLexicalOwnerEvidenceCandidate(
 }
 
 function toSemanticSearchResult(
-    result: VectorCandidate,
+    result: DenseRankedVectorCandidate,
     backendScoreKind: 'dense_similarity' | 'lexical_rank' | 'rrf_fusion',
     evidenceCandidate?: VectorCandidate,
 ): SemanticSearchResult {
@@ -342,6 +344,7 @@ function toSemanticSearchResult(
             : undefined,
         backendScore: result.score,
         backendScoreKind,
+        ...(typeof result.denseTopRank === 'number' ? { denseTopRank: result.denseTopRank } : {}),
     };
 }
 
@@ -894,7 +897,13 @@ export class SemanticSearchService {
                 }] : [])],
             }));
             const lexicalEvidenceCandidates = [...productLexicalCandidates, ...productLexicalFallback];
-            const results = searchResults.map((result) => (
+            const enrichedSearchResults = request.onDenseReserves ? annotateAndPreserveTopDenseCandidates({
+                fused: searchResults,
+                dense: productDenseCandidates,
+                k: VECTOR_CANDIDATE_RRF_K_V1,
+                topK: resolvedRequest.topK,
+            }) : searchResults;
+            const results = enrichedSearchResults.map((result) => (
                 toSemanticSearchResult(
                     result,
                     'rrf_fusion',
@@ -905,6 +914,9 @@ export class SemanticSearchService {
                     ),
                 )
             ));
+            // Only the adaptive reranker consumes the appended candidates. The
+            // public result and candidate trace describe the same fused cut.
+            request.onDenseReserves?.(results.splice(searchResults.length));
             return results;
         }
 
@@ -990,7 +1002,7 @@ export class SemanticSearchService {
 
     private resolveRequest(request: SemanticSearchRequest): Omit<
         Required<SemanticSearchRequest>,
-        'filter' | 'lexicalMatchMode' | 'lexicalFallbackTerms' | 'signal'
+        'filter' | 'lexicalMatchMode' | 'lexicalFallbackTerms' | 'signal' | 'onDenseReserves'
     > & {
         filter?: VectorFilter;
         signal?: AbortSignal;

@@ -496,6 +496,7 @@ export class ToolHandlers {
             loadPreparedNavigationSymbolsByFile: this.loadPreparedNavigationSymbolsByFile.bind(this),
             loadPreparedNavigationManifest: this.loadPreparedNavigationManifest.bind(this),
             loadPreparedNavigationCompatibility: this.loadPreparedNavigationCompatibility.bind(this),
+            loadTraversalRelationships: (read, hash) => this.preparedReadCacheOwner.loadTraversalRelationships(read, hash),
             loadPreparedNavigationAnalysisEvidence: (preparedRead, expectedHash, files) => (
                 this.preparedReadCacheOwner.loadPreparedNavigationAnalysisEvidence(preparedRead, expectedHash, files)
             ),

@@ -124,7 +124,7 @@ export interface ReadRelationshipSidecarProjectionInput extends Pick<
     ReadRelationshipSidecarInput,
     'normalizedRootPath' | 'expectedSymbolRegistryManifestHash' | 'publicationId' | 'navigationRoot'
 > {
-    projectShard(filePath: string, records: readonly RelationshipRecord[]): void;
+    projectShard(filePath: string, records: readonly RelationshipRecord[], evidence?: RelationshipAnalysisEvidence): void;
 }
 
 export type ReadRelationshipSidecarProjectionResult =
@@ -926,7 +926,7 @@ export async function readRelationshipSidecarProjection(
             (file, serializedShard) => {
                 const parsed = parseRelationshipShard(manifest, file, serializedShard);
                 if (parsed.status !== 'ok') return parsed;
-                input.projectShard(file.path, parsed.records);
+                input.projectShard(file.path, parsed.records, parsed.analysisEvidence);
                 return { status: 'ok' };
             },
         );

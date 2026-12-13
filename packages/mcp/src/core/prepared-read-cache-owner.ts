@@ -101,7 +101,23 @@ export class PreparedReadCacheOwner {
     ): Promise<NavigationSymbolsByFileState> {
         const input = this.getPreparedNavigationInput(preparedRead);
         if (!input) return this.missingNavigation(preparedRead.root.path);
-        return this.dependencies.navigationStore.getSymbolsByFile({ ...input, file });
+        const state = await this.dependencies.navigationStore.getSymbolsByFile({ ...input, file });
+        if (state.status !== "ok") return state;
+        const registry = registryLookupView(state.registry);
+        return registry === state.registry ? state : { ...state, registry };
+    }
+
+    public async loadTraversalRelationships(
+        preparedRead: PreparedReadState,
+        expectedSymbolRegistryManifestHash: string,
+    ): ReturnType<JsonNavigationStore["verifyRelationships"]> {
+        const input = this.getPreparedNavigationInput(preparedRead);
+        if (!input) return this.missingNavigation(preparedRead.root.path);
+        const address = { ...input, expectedSymbolRegistryManifestHash };
+        const store = this.dependencies.navigationStore;
+        // A reopened index already validated every shard. Otherwise retain the
+        // full reader's diagnostics and reuse its records for traversal.
+        return await store.getIndexedAdjacency(address) ?? store.getRelationships(address);
     }
 
     public async verifyPreparedNavigationRelationships(

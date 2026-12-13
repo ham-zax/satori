@@ -315,6 +315,10 @@ function resolutionClaimKeys(claim: ResolutionClaim): string[] {
     return keys;
 }
 
+function shardClaimKeys(claims: readonly ResolutionClaim[] = []): string[] {
+    return [...new Set(claims.flatMap(resolutionClaimKeys))];
+}
+
 function matchResolutionClaim(
     claim: ResolutionClaim,
     input: NavigationResolutionEvidenceQueryInput,
@@ -372,11 +376,7 @@ async function readRelationshipState(
         publicationId: input.publicationId,
         navigationRoot: input.navigationRoot,
         visitAnalysisEvidence: (filePath, evidence) => {
-            const keys = new Set<string>();
-            for (const claim of evidence.resolutionClaims ?? []) {
-                for (const key of resolutionClaimKeys(claim)) keys.add(key);
-            }
-            parsedClaimKeysByFile.set(filePath, [...keys]);
+            parsedClaimKeysByFile.set(filePath, shardClaimKeys(evidence.resolutionClaims));
         },
         shardReuse: {
             lookup: (key) => previousShards?.get(key)?.records,
@@ -426,9 +426,9 @@ async function readRelationshipAdjacencyState(
     let validatedRecordCount = 0;
     const result = await readRelationshipSidecarProjection({
         ...input,
-        projectShard: (filePath, records) => {
+        projectShard: (filePath, records, evidence) => {
             validatedRecordCount += records.length;
-            if (shards) shards.set(filePath, encodeShard(records));
+            if (shards) shards.set(filePath, encodeShard(records, shardClaimKeys(evidence?.resolutionClaims)));
             projectedByFile.set(filePath, projectRelationshipAdjacencyShard(records));
         },
     });
@@ -1070,7 +1070,10 @@ export class JsonNavigationStore {
     public async getResolutionEvidence(
         input: NavigationResolutionEvidenceQueryInput,
     ): Promise<NavigationResolutionEvidenceState> {
-        const relationshipState = await this.readRelationships(input);
+        const indexed = input.expectedSymbolRegistryManifestHash
+            ? await this.getIndexedAdjacency({ ...input, expectedSymbolRegistryManifestHash: input.expectedSymbolRegistryManifestHash })
+            : undefined;
+        const relationshipState = indexed ?? await this.readRelationships(input);
         if (relationshipState.status !== 'ok') return relationshipState;
 
         const sourceFile = input.sourceFile ? normalizeRelativeFilePath(input.sourceFile) : undefined;
@@ -1085,7 +1088,12 @@ export class JsonNavigationStore {
                 ...(input.symbolQualifiedName ? [symbolNameClaimKey(input.symbolQualifiedName)] : []),
             ];
             for (const key of keys) {
-                for (const file of relationshipState.claimFilesByKey.get(key) ?? []) selected.add(file);
+                if ('adjacency' in relationshipState) {
+                    const { claims } = snapshotEdges.get(relationshipState.adjacency)!;
+                    for (const id of claims.select([key])) selected.add(relationshipState.manifest.files[id].path);
+                } else {
+                    for (const file of relationshipState.claimFilesByKey.get(key) ?? []) selected.add(file);
+                }
             }
             files = [...selected];
         }

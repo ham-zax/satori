@@ -333,7 +333,17 @@ export interface IndexGenerationWorkflowPorts {
     semanticLanguageRegistry?: SemanticLanguageRegistry;
     resolutionAnalyzer?: ResolutionProjectAnalyzer;
     embedding: Embedding;
-    vectorDatabase: VectorDatabase;
+    vectorDatabase: VectorDatabase & {
+        // Optional immutable query projection. The generation owns its lifetime,
+        // including failed candidates, pinned readers and eventual retirement.
+        stageQueryArtifact?(candidate: {
+            navigation: StagedPublicationNavigation;
+            collectionName: string;
+            totalChunks: number;
+            format: Publication['format'];
+            policyHash: string;
+        }): Promise<void>;
+    };
     indexAuthorityCoordinator: IndexAuthorityCoordinator;
     indexPolicyRuntimeService: IndexPolicyRuntimeService;
     getSynchronizerForPublication(
@@ -974,6 +984,15 @@ export class IndexGenerationWorkflow {
                 const payloadDrainStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                 await payloadDrain;
                 if (payloadDrainStartedAt !== undefined) perfTrace('publication.payload_drain', performance.now() - payloadDrainStartedAt);
+                if (navigationCandidate && this.ports.vectorDatabase.stageQueryArtifact) {
+                    await this.ports.vectorDatabase.stageQueryArtifact({
+                        navigation: navigationCandidate,
+                        collectionName: writeCollectionName,
+                        totalChunks: result.totalChunks,
+                        format: this.ports.buildPublicationFormat(),
+                        policyHash: indexPolicy.policyHash,
+                    });
+                }
                 const packageOwnershipStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                 const packageOwnership = buildPublicationPackageOwnership(
                     canonicalRoot,
@@ -1668,6 +1687,13 @@ export class IndexGenerationWorkflow {
                         preparedNavigation,
                         observedTotalChunks,
                     ));
+                    await this.ports.vectorDatabase.stageQueryArtifact?.({
+                        navigation: preparedNavigation,
+                        collectionName: candidateCollectionName,
+                        totalChunks,
+                        format: this.ports.buildPublicationFormat(),
+                        policyHash: input.sealedPolicy.policyHash,
+                    });
                     const git = await stableGitCheckout(input.canonicalRoot, input.initialGit);
                     await perfSpan('sync.source_current', () => input.preparedChanges.assertSourceObservationCurrent());
                     if (!await this.ports.isObservedIndexPolicyControlSignatureCurrent(

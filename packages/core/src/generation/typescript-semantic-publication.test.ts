@@ -1293,48 +1293,67 @@ test('TypeScript compiler-backed calls derive TESTS edges while JSX component re
     }
 });
 
-test('JavaScript compiler failure withholds configured project calls without suppressing unrelated syntactic JS files', async () => {
-    class FailingJsCompilerAnalyzer extends TypeScriptSemanticProjectAnalyzer {
-        override async analyze(input: Parameters<TypeScriptSemanticProjectAnalyzer['analyze']>[0]) {
-            if (input.language === 'javascript') {
-                throw new Error('simulated javascript compiler crash');
+for (const phase of ['full', 'incremental'] as const) {
+    test(`JavaScript compiler failure during ${phase} indexing withholds configured calls and preserves unrelated syntactic calls`, async () => {
+        class FailingJsCompilerAnalyzer extends TypeScriptSemanticProjectAnalyzer {
+            override async analyze(input: Parameters<TypeScriptSemanticProjectAnalyzer['analyze']>[0]) {
+                if (input.language === 'javascript' && (phase === 'full' || input.changedFiles)) {
+                    throw new Error('simulated javascript compiler crash');
+                }
+                return super.analyze(input);
             }
-            return super.analyze(input);
         }
-    }
-    const fixture = await createFixture({
-        'configured/jsconfig.json': JSON.stringify({
-            compilerOptions: { module: 'NodeNext', moduleResolution: 'NodeNext' },
-            include: ['src/**/*'],
-        }),
-        'configured/src/target.js': 'export function configuredTarget() { return 1; }\n',
-        'configured/src/caller.js': 'import { configuredTarget } from "./target.js";\nexport function configuredCaller() { return configuredTarget(); }\n',
-        'standalone/helper.js': 'export function standaloneHelper() { return 2; }\n',
-        'standalone/entry.js': 'import { standaloneHelper } from "./helper.js";\nexport function standaloneEntry() { return standaloneHelper(); }\n',
-    }, new FailingJsCompilerAnalyzer());
-    try {
-        await fixture.context.indexCodebase(fixture.root);
-        const state = await readNavigation(fixture.context, fixture.root);
-        const jsCoverage = state.relationships.manifest.providerCoverage.find(
-            (entry) => entry.language === 'javascript',
-        );
-        assert.equal(jsCoverage?.status, 'unavailable');
-        assert.equal(jsCoverage?.providerId, 'satori-javascript-compiler');
-        assert.equal(jsCoverage?.sourceFileCount, 2);
+        const fixture = await createFixture({
+            'configured/jsconfig.json': JSON.stringify({
+                compilerOptions: { module: 'NodeNext', moduleResolution: 'NodeNext' },
+                include: ['src/**/*'],
+            }),
+            'configured/src/target.js': 'export function configuredTarget() { return 1; }\n',
+            'configured/src/caller.js': 'import { configuredTarget } from "./target.js";\nexport function configuredCaller() { return configuredTarget(); }\n',
+            'standalone/helper.js': 'export function standaloneHelper() { return 2; }\n',
+            'standalone/entry.js': 'import { standaloneHelper } from "./helper.js";\nexport function standaloneEntry() { return standaloneHelper(); }\n',
+        }, new FailingJsCompilerAnalyzer());
+        try {
+            await fixture.context.indexCodebase(fixture.root);
+            if (phase === 'incremental') {
+                const before = await readNavigation(fixture.context, fixture.root);
+                const priorCalls = callTargets(before.relationships.records, before.registry.symbolsByInstanceId);
+                assert.ok(priorCalls.some(({ source, target }) =>
+                    source.file === 'configured/src/caller.js' && target.file === 'configured/src/target.js'));
+                assert.ok(priorCalls.some(({ source, target }) =>
+                    source.file === 'standalone/entry.js' && target.file === 'standalone/helper.js'));
+                assert.ok(before.relationships.analysisByFile.get('configured/src/caller.js')?.resolutionClaims
+                    ?.some(claim => claim.providerId === 'satori-javascript-compiler' && claim.decision === 'resolved'));
 
-        const calls = callTargets(state.relationships.records, state.registry.symbolsByInstanceId);
-        // Configured JS files must NEVER silently fall back to syntactic calls on compiler failure.
-        assert.equal(calls.some(({ source }) => source.file === 'configured/src/caller.js'), false);
-        // Unrelated standalone JS files outside the configured project retain syntactic CALLS.
-        assert.equal(
-            calls.some(({ source, target }) => (
-                source.file === 'standalone/entry.js'
-                && target.file === 'standalone/helper.js'
-                && target.qualifiedName === 'standaloneHelper'
-            )),
-            true,
-        );
-    } finally {
-        await fixture.close();
-    }
-});
+                // Keep the caller unchanged so a stale claim could survive a failed delta.
+                fs.writeFileSync(path.join(fixture.root, 'configured/src/target.js'),
+                    'export function configuredTarget() { return 42; }\n');
+                const delta = await fixture.context.reindexByChange(fixture.root);
+                assert.deepEqual(delta.changedFiles, ['configured/src/target.js']);
+            }
+            const state = await readNavigation(fixture.context, fixture.root);
+            const jsCoverage = state.relationships.manifest.providerCoverage.find(
+                (entry) => entry.language === 'javascript',
+            );
+            assert.equal(jsCoverage?.status, 'unavailable');
+            assert.equal(jsCoverage?.providerId, 'satori-javascript-compiler');
+            assert.equal(jsCoverage?.sourceFileCount, 2);
+
+            const calls = callTargets(state.relationships.records, state.registry.symbolsByInstanceId);
+            // Configured JS files must NEVER silently fall back to syntactic calls on compiler failure.
+            assert.equal(calls.some(({ source }) => source.file === 'configured/src/caller.js'), false);
+            assert.equal(state.relationships.analysisByFile.get('configured/src/caller.js')?.resolutionClaims?.length ?? 0, 0);
+            // Unrelated standalone JS files outside the configured project retain syntactic CALLS.
+            assert.equal(
+                calls.some(({ source, target }) => (
+                    source.file === 'standalone/entry.js'
+                    && target.file === 'standalone/helper.js'
+                    && target.qualifiedName === 'standaloneHelper'
+                )),
+                true,
+            );
+        } finally {
+            await fixture.close();
+        }
+    });
+}

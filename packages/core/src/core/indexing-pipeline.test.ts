@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { IndexingPipeline } from './indexing-pipeline';
+import { SOURCE_STAT_WITNESS_RACY_MARGIN_MS } from '../sync/source-stat-witness';
 import { createLanguageAnalysisService } from '../language-analysis';
 import type { LanguageAnalysisPort } from '../language-analysis/types';
 import { noopSemanticProjectAnalyzer } from '../semantic/noop-analyzer';
@@ -432,7 +433,7 @@ test('deferred analysis failure waits for every already-started source read', as
     }
 });
 
-test('eager custom and deferred built-in indexing publish identical ordered rows', async () => {
+test('eager custom and deferred built-in indexing publish identical ordered rows', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-indexing-deferred-equivalence-'));
     try {
         fs.writeFileSync(path.join(root, 'a.ts'), [
@@ -504,6 +505,9 @@ test('eager custom and deferred built-in indexing publish identical ordered rows
             }
         };
 
+        // Capture time is part of the source evidence compared across modes.
+        const capturedAt = Date.now() + SOURCE_STAT_WITNESS_RACY_MARGIN_MS + 100;
+        t.mock.method(Date, 'now', () => capturedAt);
         const eager = await run('eager', 4, 64 * 1024 ** 2);
         const deferredWide = await run('deferred', 4, 64 * 1024 ** 2);
         const deferredNarrow = await run('deferred', 1, 8 * 1024 ** 2);
@@ -515,7 +519,7 @@ test('eager custom and deferred built-in indexing publish identical ordered rows
     }
 });
 
-test('eager and deferred indexing publish every chunk past 450,000 in the same order', async () => {
+test('eager and deferred indexing publish every chunk past 450,000 in the same order', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-indexing-chunk-limit-'));
     try {
         const source = `function huge() {\n${' \n'.repeat(225_000)}}\n`;
@@ -600,8 +604,12 @@ test('eager and deferred indexing publish every chunk past 450,000 in the same o
             }
         };
 
+        // Both modes must observe the same safe capture time, even on a long run.
+        const capturedAt = Date.now() + SOURCE_STAT_WITNESS_RACY_MARGIN_MS + 100;
+        t.mock.method(Date, 'now', () => capturedAt);
         const eager = await run('eager');
         const deferred = await run('deferred');
+        assert.equal(eager.result.sourceFiles[0].sourceStat.observedAtMs, capturedAt);
         // No fixed chunk count stops a full index (the old cap was 450,000).
         assert.equal(eager.result.status, 'completed');
         assert.equal(eager.result.processedFiles, 1);

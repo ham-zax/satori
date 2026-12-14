@@ -19,6 +19,7 @@ import {
     RootBoundFileError,
 } from './root-bound-fs';
 import type { SnapshotFileStatSignature } from './snapshot-codec';
+import { buildCapturedSourceStatSignature, isSourceStatWitnessCurrent } from './source-stat-witness';
 
 export type FileStatSignature = SnapshotFileStatSignature;
 
@@ -194,6 +195,7 @@ async function hashFileBytes(
     indexable: boolean;
     identity: { dev: number; ino: number };
 }> {
+    const observationStartedAtMs = Date.now();
     const handle = await openRegularFileInsideRoot(filePath, context.rootDir);
     try {
         const before = await handle.stat();
@@ -261,11 +263,14 @@ async function hashFileBytes(
         }
         return {
             hash: hasher.digest('hex'),
-            signature: {
-                size: after.size,
-                mtimeMs: Number(after.mtimeMs),
-                ctimeMs: Number(after.ctimeMs),
-            },
+            signature: buildCapturedSourceStatSignature(
+                {
+                    size: after.size,
+                    mtimeMs: Number(after.mtimeMs),
+                    ctimeMs: Number(after.ctimeMs),
+                },
+                observationStartedAtMs,
+            ),
             indexable,
             identity: {
                 dev: Number(after.dev),
@@ -302,10 +307,6 @@ export async function runBoundedWorkers<T>(
     });
     await Promise.all(workers);
     return results as T[];
-}
-
-function isSignatureEqual(a: FileStatSignature | undefined, b: FileStatSignature): boolean {
-    return !!a && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
 }
 
 function markUnscannedDir(relativeDir: string, result: ScanResult): void {
@@ -510,19 +511,24 @@ async function scanDirectory(
                 continue;
             }
 
-            result.scannedStats.set(observation.relativePath, observation.signature);
-
             const previousSignature = context.previousStats.get(observation.relativePath);
             const previousHash = context.previousHashes.get(observation.relativePath);
-            const canReuseHash = !context.forceFullHash
-                && isSignatureEqual(previousSignature, observation.signature)
-                && typeof previousHash === 'string';
-
-            if (canReuseHash) {
+            if (
+                !context.forceFullHash
+                && previousSignature
+                && typeof previousHash === 'string'
+                && isSourceStatWitnessCurrent({
+                    expected: previousSignature,
+                    current: observation.signature,
+                    nowMs: Date.now(),
+                })
+            ) {
                 result.scannedHashes.set(observation.relativePath, previousHash);
+                result.scannedStats.set(observation.relativePath, previousSignature);
                 continue;
             }
 
+            result.scannedStats.set(observation.relativePath, observation.signature);
             result.hashCandidates.push({
                 relativePath: observation.relativePath,
                 absolutePath: observation.absolutePath,

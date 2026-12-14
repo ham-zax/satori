@@ -3,11 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import {
     compareContractStrings,
+    isSourceStatWitnessCurrent,
+    isSourceStatWitnessSafeAtCapture,
     MAX_INDEXED_SOURCE_FILE_BYTES,
     sameRootBoundFileIdentity,
     sourceIoOwnerForCurrentOperation,
     tokenizeNativeLexicalTerms,
     type RootBoundFileIdentity,
+    type SnapshotFileStatSignature,
     type SymbolRecord,
     type SymbolRegistry,
 } from "@satori-code/core";
@@ -25,7 +28,6 @@ const MAX_PHRASES = 4;
 const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
 const LITERAL_READ_BATCH_SIZE = 4;
-const LITERAL_PREFILTER_RACY_MARGIN_MS = 2_000;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const INTERIOR_WORD_RUN = /[\p{L}\p{N}]+/gu;
@@ -78,7 +80,7 @@ export function extractLiteralPrefilterTermGroups(phrases: readonly string[]): s
 export type LiteralCandidatePrefilter = Readonly<{
     indexedPaths: ReadonlySet<string>;
     candidatePaths: ReadonlySet<string>;
-    sourceStats: ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }>;
+    sourceStats: ReadonlyMap<string, SnapshotFileStatSignature>;
     dirtyFiles?: ReadonlySet<string>;
     nowMs?: number;
 }>;
@@ -315,7 +317,7 @@ export async function findSearchLiteralOccurrences(input: {
                 ? input.publishedSource(file)
                 : input.publishedSource.get(file.path) === file.hash;
             const expectedStat = sourceStats.get(normalized);
-            if (!publishedOk || !expectedStat) {
+            if (!publishedOk || !expectedStat || !isSourceStatWitnessSafeAtCapture(expectedStat)) {
                 retainedForDiskScan.push(file);
                 continue;
             }
@@ -340,10 +342,11 @@ export async function findSearchLiteralOccurrences(input: {
             }
             if (
                 !stat.isFile()
-                || stat.size !== expectedStat.size
-                || stat.mtimeMs !== expectedStat.mtimeMs
-                || stat.ctimeMs !== expectedStat.ctimeMs
-                || nowMs - Math.max(stat.mtimeMs, stat.ctimeMs) <= LITERAL_PREFILTER_RACY_MARGIN_MS
+                || !isSourceStatWitnessCurrent({
+                    expected: expectedStat,
+                    current: { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs },
+                    nowMs,
+                })
             ) {
                 retainedForDiskScan.push(file);
                 continue;

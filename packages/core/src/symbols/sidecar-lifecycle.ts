@@ -8,6 +8,12 @@ import {
 } from './contracts';
 import type { RelationshipRecord } from './contracts';
 import { stageRepositoryVocabularyIndex } from '../vocabulary/storage';
+import {
+    IDENTIFIER_POSTINGS_FILE_NAME,
+    buildIdentifierPostingsBuffer,
+    readIdentifierPostingsFile,
+    updateIdentifierPostingsBuffer,
+} from '../navigation/identifier-postings';
 import { isRepositoryRelativePath } from '../paths/repository-path';
 import type { SymbolRegistry } from './registry';
 import type { RelationshipAnalysisEvidence } from '../relationships';
@@ -62,6 +68,7 @@ export interface StagePublicationNavigationInput {
     registry: SymbolRegistry;
     records: RelationshipRecord[];
     analysisByFile: Map<string, RelationshipAnalysisEvidence> | Record<string, RelationshipAnalysisEvidence>;
+    identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>;
     providerCoverage?: readonly SemanticProviderCoverage[];
     deltaReuse?: {
         basePublicationId: string;
@@ -335,6 +342,64 @@ export async function stagePublicationNavigation(
                 relationshipManifestHash: relationshipResult.manifestHash,
             });
             if (vocabularyStartedAt !== undefined) perfTrace('navigation.stage.vocabulary', performance.now() - vocabularyStartedAt);
+        }
+        const identifierPostingsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
+        let identifierPostingsBuffer: Buffer | null | undefined;
+        let identifierPostingsBudgetExceeded = false;
+        if (reuse) {
+            const baseRead = await readIdentifierPostingsFile(reuse.symbols.sourceRoot);
+            if (
+                baseRead.status === 'ok'
+                && baseRead.index.matchesRetainedManifestHashes(
+                    input.registry.manifest.files,
+                    reuse.symbols.filesToRewrite,
+                )
+            ) {
+                const nextPathSet = new Set(input.registry.manifest.files.map((file) => file.path));
+                const deletedPaths = baseRead.index.files
+                    .filter((file) => !nextPathSet.has(file.path))
+                    .map((file) => file.path);
+                const replaced = input.registry.manifest.files
+                    .filter((file) => reuse.symbols.filesToRewrite.has(file.path))
+                    .map((file) => ({
+                        path: file.path,
+                        hash: file.hash,
+                        tokens: input.identifierTokensByFile?.get(file.path) ?? null,
+                    }));
+                identifierPostingsBuffer = updateIdentifierPostingsBuffer(baseRead.index, {
+                    replaced,
+                    deletedPaths,
+                });
+                identifierPostingsBudgetExceeded = identifierPostingsBuffer === null;
+            }
+        } else if (input.identifierTokensByFile) {
+            identifierPostingsBuffer = buildIdentifierPostingsBuffer(
+                input.registry.manifest.files.map((file) => ({
+                    path: file.path,
+                    hash: file.hash,
+                    tokens: input.identifierTokensByFile!.get(file.path) ?? null,
+                })),
+            );
+            identifierPostingsBudgetExceeded = identifierPostingsBuffer === null;
+        }
+        if (identifierPostingsBuffer) {
+            await fs.promises.writeFile(
+                path.join(buildRoot, IDENTIFIER_POSTINGS_FILE_NAME),
+                identifierPostingsBuffer,
+                { flag: 'wx' },
+            );
+            if (identifierPostingsStartedAt !== undefined) {
+                perfTrace('navigation.stage.identifier_postings', performance.now() - identifierPostingsStartedAt, {
+                    bytes: identifierPostingsBuffer.length,
+                    delta: Boolean(reuse),
+                });
+            }
+        } else if (identifierPostingsBudgetExceeded && identifierPostingsStartedAt !== undefined) {
+            perfTrace('navigation.stage.identifier_postings', performance.now() - identifierPostingsStartedAt, {
+                bytes: 0,
+                delta: Boolean(reuse),
+                budgetExceeded: true,
+            });
         }
         const fsyncStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         const physical = await fsyncDirectoryTree(buildRoot, reuse?.symbols.sharedFileSizes);

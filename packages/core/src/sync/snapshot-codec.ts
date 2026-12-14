@@ -5,6 +5,13 @@ export interface SnapshotFileStatSignature {
     size: number;
     mtimeMs: number;
     ctimeMs: number;
+    /**
+     * Wall-clock timestamp (`Date.now()`) captured BEFORE hashing the file
+     * bytes, persisted ONLY when `observedAtMs - max(mtimeMs, ctimeMs)`
+     * exceeded the racy-timestamp margin at capture time. Absent on legacy
+     * checkpoints and on files that were racy when captured.
+     */
+    observedAtMs?: number;
 }
 
 export interface PublicationSourceCheckpoint {
@@ -78,6 +85,10 @@ function parseFileStats(value: unknown, canonicalRoot: string): Map<string, Snap
             || Number(signature.size) < 0
             || !Number.isFinite(signature.mtimeMs)
             || !Number.isFinite(signature.ctimeMs)
+            || (
+                signature.observedAtMs !== undefined
+                && (typeof signature.observedAtMs !== 'number' || !Number.isFinite(signature.observedAtMs))
+            )
         ) {
             throw new Error(`[Synchronizer] Invalid publication source stat for '${normalizedPath}'.`);
         }
@@ -85,6 +96,7 @@ function parseFileStats(value: unknown, canonicalRoot: string): Map<string, Snap
             size: Number(signature.size),
             mtimeMs: Number(signature.mtimeMs),
             ctimeMs: Number(signature.ctimeMs),
+            ...(signature.observedAtMs !== undefined ? { observedAtMs: signature.observedAtMs } : {}),
         });
     }
     return stats;

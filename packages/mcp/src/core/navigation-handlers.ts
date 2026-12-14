@@ -11,13 +11,17 @@ import {
     pathDeterminedLanguageId,
     JsonNavigationStore,
     isProofBackedAuthoritativeCall,
+    isSourceStatWitnessCurrent,
+    isSourceStatWitnessSafeAtCapture,
     summarizeResolutionConstructCoverage,
     tokenizeNativeLexicalTerms,
     type traceRelationshipPath,
     type CandidatePathsForTermsResult,
+    type IdentifierCandidatesResult,
     type PublicationLease,
     type PublicationPackageOwnership,
     type PublicationRef,
+    type SnapshotFileStatSignature,
     type SymbolRecord,
     type SymbolRegistry,
     type SymbolStructuralAnalysis,
@@ -41,6 +45,7 @@ import {
 } from "./published-file-authorization.js";
 import {
     AuthorizedSourceReadError,
+    READ_FILE_MAX_BYTES_DEFAULT,
     createAuthorizedPublishedSourceReader,
     readAuthorizedPublishedSource,
     type AuthorizedPublishedSourceView,
@@ -48,6 +53,7 @@ import {
 } from "./published-source-reader.js";
 import {
     findExactPublishedSourceReferences,
+    type ExactReferenceBatchPrefilter,
     type ExactReferenceSearchResult,
     type ExactReferenceSourceRead,
 } from "./exact-reference-search.js";
@@ -385,13 +391,18 @@ type NavigationHandlersHost = {
         navigationRoot: string;
     } | null;
     getPublicationNavigationStatus(publication: PublicationRef): Promise<import("@satori-code/core").PublicationNavigationStatus>;
-    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }> | null;
+    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, SnapshotFileStatSignature> | null;
     nowMs?(): number;
     resolvePublicationCandidatePathsForTerms?(
         publication: PublicationRef,
         termGroups: readonly (readonly string[])[],
         signal?: AbortSignal,
     ): Promise<CandidatePathsForTermsResult | null>;
+    resolvePublicationIdentifierCandidates?(
+        publication: PublicationRef,
+        identifiers: readonly string[],
+        signal?: AbortSignal,
+    ): Promise<IdentifierCandidatesResult | null>;
     tracePath: typeof traceRelationshipPath;
     loadPreparedNavigationSymbolsByFile(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
@@ -2829,6 +2840,18 @@ export class NavigationHandlers {
                     // Impact batches share in-flight reads. They need real async I/O
                     // so cancellation can run while the scan is in progress.
                     readPublishedSource: readExactPublishedSourceAsync,
+                    ...(!singleTargetScan
+                        ? {
+                            resolveBatchPrefilter: (batchTargets) => this.buildExactReferenceBatchPrefilter({
+                                lease,
+                                codebaseRoot: effectiveRoot,
+                                targets: batchTargets,
+                                publishedHashByPath,
+                                workspacePolicy,
+                                signal,
+                            }),
+                        }
+                        : {}),
                     ...(singleTargetScan && publishedSourceReader.supportsSync
                         ? {
                             readPublishedSourceSync: readExactPublishedSourceSync,
@@ -3120,12 +3143,60 @@ export class NavigationHandlers {
      * with unstable inodes must never let one root's digest answer for another.
      */
     /**
-     * Build a sound inverted-index prefilter for exact reference scans. Any
-     * published file proven absent from the target identifier's SATLQ001
-     * posting intersection AND confirmed unchanged on disk via its aged
-     * Publication stat witness is verified without opening, reading, or hashing
-     * its bytes. Unindexed, dirty, symlinked, or recently-written files always
-     * fall through to the full authorized read and SHA-256 verification.
+     * Confirm that `relativeFilePath` is unchanged on disk relative to its
+     * aged Publication stat witness and workspace policy, returning a synthetic
+     * empty verified read when safe to skip disk I/O. Returns `null` on any
+     * uncertainty (dirty, symlinked, unauthorized, racy, or missing witness).
+     */
+    private verifyUnchangedPublishedFileSkip(input: {
+        relativeFilePath: string;
+        codebaseRoot: string;
+        sourceStats: ReadonlyMap<string, SnapshotFileStatSignature>;
+        publishedHashByPath: ReadonlyMap<string, string | undefined>;
+        workspacePolicy: SessionWorkspacePolicy;
+        nowMs: number;
+    }): ExactReferenceSourceRead | null {
+        const normalized = input.relativeFilePath.replace(/\\/g, "/");
+        const expectedStat = input.sourceStats.get(normalized);
+        const expectedHash = input.publishedHashByPath.get(normalized);
+        if (!expectedStat || !expectedHash || !/^[a-f0-9]{64}$/i.test(expectedHash)) return null;
+        if (!isSourceStatWitnessSafeAtCapture(expectedStat)) return null;
+        const maxBytes = Math.max(1, this.host.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+        if (expectedStat.size > maxBytes) return null;
+        const requestedPath = path.resolve(input.codebaseRoot, normalized);
+        let authorizedPath: string;
+        try {
+            authorizedPath = input.workspacePolicy.authorizePath(requestedPath).canonicalPath;
+        } catch {
+            return null;
+        }
+        if (authorizedPath !== requestedPath) return null;
+        let stat: fs.Stats;
+        try {
+            stat = fs.lstatSync(authorizedPath);
+        } catch {
+            return null;
+        }
+        if (!stat.isFile()) return null;
+        if (
+            !isSourceStatWitnessCurrent({
+                expected: expectedStat,
+                current: { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs },
+                nowMs: input.nowMs,
+                maxBytes,
+            })
+        ) {
+            return null;
+        }
+        return { status: "ok", text: "", sourceSha256: expectedHash };
+    }
+
+    /**
+     * Build a sound inverted-index prefilter for single-target exact reference
+     * scans (`find_references` and `call_graph` fallback). Prefers Publication
+     * Navigation's whole-file exact identifier index (`identifier-postings.v1.bin`,
+     * backend-independent for LanceDB and Native) and falls back to legacy
+     * `SATLQ001` postings only for older publications lacking it.
      */
     private async buildExactReferencePrefilterSkip(input: {
         lease: PublicationLease;
@@ -3135,58 +3206,129 @@ export class NavigationHandlers {
         workspacePolicy: SessionWorkspacePolicy;
         signal?: AbortSignal;
     }): Promise<((relativeFilePath: string) => ExactReferenceSourceRead | null) | null> {
-        if (!input.targetIdentifier) return null;
-        const resolveCandidates = this.host.resolvePublicationCandidatePathsForTerms;
+        const trimmedTarget = input.targetIdentifier.trim();
+        if (!trimmedTarget) return null;
         const getSourceStats = this.host.getPublicationSourceStats;
-        if (typeof resolveCandidates !== "function" || typeof getSourceStats !== "function") {
-            return null;
-        }
-        const normalizedTerms = tokenizeNativeLexicalTerms(input.targetIdentifier).split(" ").filter(Boolean);
-        if (normalizedTerms.length === 0) return null;
+        if (typeof getSourceStats !== "function") return null;
         const sourceStats = getSourceStats(input.lease);
         if (!sourceStats || sourceStats.size === 0) return null;
-        let postingResult: CandidatePathsForTermsResult | null;
-        try {
-            postingResult = await resolveCandidates(input.lease, [normalizedTerms], input.signal);
-        } catch {
-            input.signal?.throwIfAborted();
-            return null;
+
+        let indexedPaths: ReadonlySet<string> | null = null;
+        let candidatePaths: ReadonlySet<string> | null = null;
+
+        const resolveIdentifierCandidates = this.host.resolvePublicationIdentifierCandidates;
+        if (typeof resolveIdentifierCandidates === "function") {
+            let idResult: IdentifierCandidatesResult | null;
+            try {
+                idResult = await resolveIdentifierCandidates(input.lease, [trimmedTarget], input.signal);
+            } catch {
+                input.signal?.throwIfAborted();
+                idResult = null;
+            }
+            if (idResult && idResult.indexedPaths.size > 0) {
+                if (!idResult.allSupported) return null;
+                indexedPaths = idResult.indexedPaths;
+                candidatePaths = idResult.candidatePaths;
+            }
         }
-        if (!postingResult || postingResult.indexedPaths.size === 0) return null;
-        const { indexedPaths, candidatePaths } = postingResult;
+
+        if (!indexedPaths || !candidatePaths) {
+            const resolveCandidates = this.host.resolvePublicationCandidatePathsForTerms;
+            if (typeof resolveCandidates !== "function") return null;
+            const normalizedTerms = tokenizeNativeLexicalTerms(trimmedTarget).split(" ").filter(Boolean);
+            if (normalizedTerms.length === 0) return null;
+            let postingResult: CandidatePathsForTermsResult | null;
+            try {
+                postingResult = await resolveCandidates(input.lease, [normalizedTerms], input.signal);
+            } catch {
+                input.signal?.throwIfAborted();
+                return null;
+            }
+            if (!postingResult || postingResult.indexedPaths.size === 0) return null;
+            indexedPaths = postingResult.indexedPaths;
+            candidatePaths = postingResult.candidatePaths;
+        }
+
         const nowMs = this.host.nowMs ? this.host.nowMs() : Date.now();
         return (relativeFilePath: string): ExactReferenceSourceRead | null => {
             const normalized = relativeFilePath.replace(/\\/g, "/");
             if (!indexedPaths.has(normalized) || candidatePaths.has(normalized)) return null;
-            const expectedStat = sourceStats.get(normalized);
-            const expectedHash = input.publishedHashByPath.get(normalized);
-            if (!expectedStat || !expectedHash || !/^[a-f0-9]{64}$/i.test(expectedHash)) return null;
-            const requestedPath = path.resolve(input.codebaseRoot, normalized);
-            let authorizedPath: string;
-            try {
-                authorizedPath = input.workspacePolicy.authorizePath(requestedPath).canonicalPath;
-            } catch {
-                return null;
-            }
-            if (authorizedPath !== requestedPath) return null;
-            let stat: fs.Stats;
-            try {
-                stat = fs.lstatSync(authorizedPath);
-            } catch {
-                return null;
-            }
-            if (!stat.isFile()) return null;
-            if (
-                stat.size !== expectedStat.size
-                || stat.mtimeMs !== expectedStat.mtimeMs
-                || stat.ctimeMs !== expectedStat.ctimeMs
-            ) {
-                return null;
-            }
-            if (nowMs - Math.max(stat.mtimeMs, stat.ctimeMs) <= RACY_SOURCE_DIGEST_MARGIN_MS) {
-                return null;
-            }
-            return { status: "ok", text: "", sourceSha256: expectedHash };
+            return this.verifyUnchangedPublishedFileSkip({
+                relativeFilePath: normalized,
+                codebaseRoot: input.codebaseRoot,
+                sourceStats,
+                publishedHashByPath: input.publishedHashByPath,
+                workspacePolicy: input.workspacePolicy,
+                nowMs,
+            });
+        };
+    }
+
+    /**
+     * Build a multi-seed whole-file exact identifier prefilter for
+     * `detect_changes` impact batches. Files absent from every seed's exact
+     * posting set and confirmed unchanged on disk skip disk reads altogether;
+     * files read for one seed still skip redundant regex scans on clean
+     * published bytes for other seeds proven absent from that file.
+     */
+    private async buildExactReferenceBatchPrefilter(input: {
+        lease: PublicationLease;
+        codebaseRoot: string;
+        targets: readonly SymbolRecord[];
+        publishedHashByPath: ReadonlyMap<string, string | undefined>;
+        workspacePolicy: SessionWorkspacePolicy;
+        signal?: AbortSignal;
+    }): Promise<ExactReferenceBatchPrefilter | null> {
+        const resolveIdentifierCandidates = this.host.resolvePublicationIdentifierCandidates;
+        const getSourceStats = this.host.getPublicationSourceStats;
+        if (typeof resolveIdentifierCandidates !== "function" || typeof getSourceStats !== "function") {
+            return null;
+        }
+        const uniqueIdentifiers = [
+            ...new Set(input.targets.map((target) => target.name.trim()).filter(Boolean)),
+        ];
+        if (uniqueIdentifiers.length === 0) return null;
+        const sourceStats = getSourceStats(input.lease);
+        if (!sourceStats || sourceStats.size === 0) return null;
+        let idResult: IdentifierCandidatesResult | null;
+        try {
+            idResult = await resolveIdentifierCandidates(input.lease, uniqueIdentifiers, input.signal);
+        } catch {
+            input.signal?.throwIfAborted();
+            return null;
+        }
+        if (!idResult || idResult.indexedPaths.size === 0) return null;
+        const { indexedPaths, candidatePaths, perIdentifierCandidates, allSupported } = idResult;
+        const nowMs = this.host.nowMs ? this.host.nowMs() : Date.now();
+        return {
+            trySkipAll: (relativeFilePath: string): ExactReferenceSourceRead | null => {
+                if (!allSupported) return null;
+                const normalized = relativeFilePath.replace(/\\/g, "/");
+                if (!indexedPaths.has(normalized) || candidatePaths.has(normalized)) return null;
+                return this.verifyUnchangedPublishedFileSkip({
+                    relativeFilePath: normalized,
+                    codebaseRoot: input.codebaseRoot,
+                    sourceStats,
+                    publishedHashByPath: input.publishedHashByPath,
+                    workspacePolicy: input.workspacePolicy,
+                    nowMs,
+                });
+            },
+            isProvablyAbsentForPublishedFile: (
+                targetIdentifier: string,
+                relativeFilePath: string,
+                observedPublishedHash: string,
+            ): boolean => {
+                const normalized = relativeFilePath.replace(/\\/g, "/");
+                if (!indexedPaths.has(normalized)) return false;
+                const expectedHash = input.publishedHashByPath.get(normalized)?.trim().toLowerCase();
+                if (!expectedHash || expectedHash !== observedPublishedHash.trim().toLowerCase()) {
+                    return false;
+                }
+                const targetCandidates = perIdentifierCandidates.get(targetIdentifier.trim());
+                if (!targetCandidates) return false;
+                return !targetCandidates.has(normalized);
+            },
         };
     }
 

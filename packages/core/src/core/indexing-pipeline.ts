@@ -49,6 +49,7 @@ import {
     readFileDescriptorExactlySync,
 } from '../sync/root-bound-fs';
 import type { SnapshotFileStatSignature } from '../sync/snapshot-codec';
+import { buildCapturedSourceStatSignature } from '../sync/source-stat-witness';
 import type {
     IndexedVectorDocument,
     SearchProjections,
@@ -59,6 +60,7 @@ import type { IndexingResourcePlan } from '../indexing/resources';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import { withSourceVocabulary } from '../vocabulary/extract';
 import { resolveRepositoryVocabularyIndexingEnabled } from '../vocabulary/config';
+import { extractWholeFileIdentifierTokens } from '../navigation/identifier-postings';
 
 const DEFAULT_EMBEDDING_BATCH_SIZE = 100;
 const MAX_EMBEDDING_BATCH_SIZE = 1000;
@@ -120,6 +122,7 @@ export type ProcessedFileList = Readonly<{
     symbolRecords: SymbolRecord[];
     symbolManifestFiles: SymbolRegistryManifestFile[];
     analysisByFile: Map<string, RelationshipAnalysisEvidence>;
+    identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>;
     sourceFiles: readonly IndexedSourceFileObservation[];
     /** Embedding and vector-write metrics; final once payloadSettled resolves. */
     performance: IndexingPipelineMetrics;
@@ -398,6 +401,7 @@ export class IndexingPipeline {
         indexPolicy?: IndexingPolicy,
     ): Promise<{ content: string; sourceHash: string; sourceStat: SnapshotFileStatSignature } | null> {
         const canonicalRoot = this.canonicalizeCodebasePath(codebasePath);
+        const observationStartedAtMs = Date.now();
         // Synchronous root-bound I/O: this runs once per indexed file, and the
         // promise form costs about fifteen thread-pool round trips per file.
         const fd = openRegularFileInsideRootSync(filePath, canonicalRoot);
@@ -453,11 +457,14 @@ export class IndexingPipeline {
             return {
                 content,
                 sourceHash: crypto.createHash('sha256').update(sourceBytes).digest('hex'),
-                sourceStat: {
-                    size: after.size,
-                    mtimeMs: after.mtimeMs,
-                    ctimeMs: after.ctimeMs,
-                },
+                sourceStat: buildCapturedSourceStatSignature(
+                    {
+                        size: after.size,
+                        mtimeMs: after.mtimeMs,
+                        ctimeMs: after.ctimeMs,
+                    },
+                    observationStartedAtMs,
+                ),
             };
         } finally {
             try {
@@ -716,6 +723,7 @@ export class IndexingPipeline {
         const symbolRecords: SymbolRecord[] = [];
         const symbolManifestFiles: SymbolRegistryManifestFile[] = [];
         const analysisByFile = new Map<string, RelationshipAnalysisEvidence>();
+        const identifierTokensByFile = new Map<string, readonly string[] | null>();
         const sourceFiles: IndexedSourceFileObservation[] = [];
         const performance: IndexingPipelineMetrics = {
             analysisMs: 0,
@@ -926,6 +934,7 @@ export class IndexingPipeline {
             }
             const { relativePath } = analyzed;
             analysisByFile.set(relativePath, symbolFacts.relationshipEvidence);
+            identifierTokensByFile.set(relativePath, extractWholeFileIdentifierTokens(analyzed.source));
             sourceFiles.push({
                 path: analyzed.relativePath,
                 sourceHash: analyzed.sourceHash,
@@ -1136,6 +1145,7 @@ export class IndexingPipeline {
             symbolRecords,
             symbolManifestFiles,
             analysisByFile,
+            identifierTokensByFile,
             sourceFiles,
             performance,
             payloadSettled,

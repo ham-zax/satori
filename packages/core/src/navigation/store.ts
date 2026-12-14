@@ -23,6 +23,10 @@ import {
     type NavigationDirectoryWitness,
     type VerifiedNavigationSnapshot,
 } from './snapshot';
+import {
+    readIdentifierPostingsFile,
+    type IdentifierPostingsReadResult,
+} from './identifier-postings';
 import type { RelationshipAnalysisEvidence } from '../relationships';
 import type { ResolutionClaim } from '../relationships/resolution';
 import type {
@@ -607,6 +611,7 @@ export class JsonNavigationStore {
     private readonly relationshipVerifications: PublicationStateCache<NavigationRelationshipVerificationState>;
     private readonly relationships: PublicationStateCache<LoadedRelationshipState>;
     private readonly relationshipAdjacencies: PublicationStateCache<NavigationRelationshipAdjacencyState>;
+    private readonly identifierPostings: PublicationStateCache<IdentifierPostingsReadResult>;
     private readonly shardReuseRetentionMs: number;
     private readonly persistentSnapshots: boolean;
     private readonly onSnapshotActivityChanged?: () => void;
@@ -654,6 +659,13 @@ export class JsonNavigationStore {
                 ?? options.maxRelationshipRoots
                 ?? options.maxRegistryRoots
                 ?? DEFAULT_MAX_REGISTRY_ROOTS,
+            idleMs,
+            maxRootsUnderPressure: 1,
+            lowMemoryThresholdBytes,
+            availableMemoryBytes: options.availableMemoryBytes,
+        });
+        this.identifierPostings = new PublicationStateCache({
+            maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
             idleMs,
             maxRootsUnderPressure: 1,
             lowMemoryThresholdBytes,
@@ -755,6 +767,17 @@ export class JsonNavigationStore {
 
     public async getManifest(input: NavigationStoreInput): Promise<NavigationRegistryState> {
         return this.readRegistry(input);
+    }
+
+    public async getIdentifierPostings(
+        input: NavigationStoreInput,
+    ): Promise<IdentifierPostingsReadResult> {
+        return this.identifierPostings.get(
+            input.normalizedRootPath,
+            registryIdentity(input),
+            () => readIdentifierPostingsFile(input.navigationRoot),
+            (state) => state.status === 'ok',
+        );
     }
 
     public async getSymbolRegistrySidecarRead(input: NavigationStoreInput): Promise<ReadSymbolRegistrySidecarResult> {

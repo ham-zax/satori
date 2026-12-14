@@ -3,11 +3,14 @@ import assert from 'node:assert/strict';
 import {
   PRODUCTION_NPM_REGISTRY,
   PRODUCTION_NPM_TAG,
+  assertNpmCliSupportsDistTagPromotion,
+  createProductionReleaseRegistryHttpClient,
   createReleaseRegistryClient,
   registryMaxStableVersion,
   verifyPublishedIdenticalLatest,
   verifyReleaseRegistry,
 } from './release-registry.mjs';
+import { RELEASE_EDGES, RELEASE_ORDER, RELEASE_PACKAGES } from './release-graph.mjs';
 
 const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.2.0', nativeLinuxX64: '0.3.0', nativeLinuxArm64: '0.4.0', core: '3.6.1', mcp: '6.8.2', cli: '1.9.3' });
 
@@ -243,4 +246,266 @@ test('final verification fails immediately on authentication and malformed outpu
     );
     assert.equal(sleeps, 0);
   }
+});
+
+test('registry client reads dist.integrity across npm output shapes', () => {
+  for (const output of [
+    JSON.stringify('sha512-integrity'),
+    JSON.stringify({ 'dist.integrity': 'sha512-integrity' }),
+    JSON.stringify({ dist: { integrity: 'sha512-integrity' } }),
+    JSON.stringify(['sha512-integrity']),
+  ]) {
+    const client = createReleaseRegistryClient({ execFileSyncImpl: () => output });
+    assert.equal(client.viewIntegrity('@satori-code/core', '3.6.1'), 'sha512-integrity');
+  }
+  const malformed = createReleaseRegistryClient({ execFileSyncImpl: () => JSON.stringify({}) });
+  assert.throws(() => malformed.viewIntegrity('@satori-code/core', '3.6.1'), /dist\.integrity/);
+});
+
+function dynamicGraphVersions() {
+  return Object.fromEntries(RELEASE_ORDER.map((key, index) => [key, `1.0.${index}`]));
+}
+
+function snapshotSectionsFor(key, versions) {
+  const sections = {};
+  for (const edge of RELEASE_EDGES.filter((candidate) => candidate.from === key)) {
+    sections[edge.section] ??= {};
+    sections[edge.section][edge.field] = versions[edge.to];
+  }
+  return sections;
+}
+
+function syncRegistryFake(versions) {
+  const keyByName = (name) => RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name);
+  return {
+    viewVersion: (name) => versions[keyByName(name)],
+    viewDependencies: (name, _version, section) => snapshotSectionsFor(keyByName(name), versions)[section] ?? {},
+    viewManagedRuntime: (name) => snapshotSectionsFor(keyByName(name), versions).satoriManagedRuntime ?? {},
+    viewIntegrity: (name) => `sha512-${keyByName(name)}`,
+  };
+}
+
+test('HTTP final verification retries stale pins and tag lag, then confirms via npm views', async () => {
+  const versions = dynamicGraphVersions();
+  let mcpLookups = 0;
+  let cliTagLookups = 0;
+  const lookupCounts = {};
+  const httpClient = {
+    async lookupVersion({ packageName, version }) {
+      const key = RELEASE_ORDER.find((candidate) => RELEASE_PACKAGES[candidate].name === packageName);
+      lookupCounts[key] = (lookupCounts[key] ?? 0) + 1;
+      const sections = snapshotSectionsFor(key, versions);
+      if (key === 'mcp') {
+        mcpLookups += 1;
+        if (mcpLookups === 1) sections.dependencies[RELEASE_PACKAGES.core.name] = '0.0.0';
+      }
+      return {
+        packageName,
+        version,
+        integrity: `sha512-${key}`,
+        sections,
+        diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} },
+      };
+    },
+    async lookupDistTag({ packageName }) {
+      const key = RELEASE_ORDER.find((candidate) => RELEASE_PACKAGES[candidate].name === packageName);
+      if (key === 'cli') {
+        cliTagLookups += 1;
+        if (cliTagLookups === 1) return { packageName, tag: 'latest', version: '0.0.0', diagnostics: {} };
+      }
+      return { packageName, tag: 'latest', version: versions[key], diagnostics: {} };
+    },
+  };
+  let sleeps = 0;
+  const result = await verifyReleaseRegistry({
+    localVersions: versions,
+    registryClient: syncRegistryFake(versions),
+    httpClient,
+    attempts: 5,
+    retryDelayMs: 0,
+    sleepImpl: async () => { sleeps += 1; },
+  });
+  assert.equal(result.verified, true);
+  assert.equal(sleeps, 2);
+  assert.ok(mcpLookups >= 2 && cliTagLookups >= 2);
+  // Immutable exact evidence is reused across tag-lag retries: only the
+  // package whose pins failed is ever re-fetched.
+  assert.equal(lookupCounts.core, 1);
+  assert.equal(lookupCounts.cli, 1);
+  assert.equal(lookupCounts.mcp, 2);
+});
+
+test('npm probe children are bounded by the configured timeout', () => {
+  const seen = [];
+  const client = createReleaseRegistryClient({
+    timeoutMs: 1234,
+    execFileSyncImpl: (_command, _args, options) => { seen.push(options); return JSON.stringify('3.6.1'); },
+  });
+  assert.equal(client.viewVersion('@satori-code/core', '3.6.1'), '3.6.1');
+  assert.equal(seen[0].timeout, 1234);
+
+  const defaultSeen = [];
+  const defaultClient = createReleaseRegistryClient({
+    execFileSyncImpl: (_command, _args, options) => { defaultSeen.push(options); return JSON.stringify('3.6.1'); },
+  });
+  defaultClient.viewVersion('@satori-code/core', '3.6.1');
+  assert.equal(defaultSeen[0].timeout, 30_000);
+});
+
+test('npm probe timeout may be a function of the remaining budget', () => {
+  const seen = [];
+  const values = [111, 222];
+  const client = createReleaseRegistryClient({
+    timeoutMs: () => values.shift() ?? 333,
+    execFileSyncImpl: (_command, _args, options) => { seen.push(options.timeout); return JSON.stringify('3.6.1'); },
+  });
+  client.viewVersion('@satori-code/core', '3.6.1');
+  client.viewVersion('@satori-code/core', '3.6.1');
+  assert.deepEqual(seen, [111, 222]);
+});
+
+test('npm fallback lookup verifies the observed version identity explicitly', async () => {
+  const versions = dynamicGraphVersions();
+  const syncClient = {
+    ...syncRegistryFake(versions),
+    viewVersion: () => '0.0.0',
+  };
+  const client = createProductionReleaseRegistryHttpClient({
+    env: { npm_config_https_proxy: 'http://proxy.invalid:8080' },
+    registryClient: syncClient,
+    fetchImpl: async () => { throw new Error('direct fetch must not be used'); },
+  });
+  await assert.rejects(
+    client.lookupVersion({ packageName: RELEASE_PACKAGES.core.name, version: versions.core }),
+    /unexpected version "0\.0\.0"/,
+  );
+});
+
+test('production HTTP client probes effective npm config once and falls back with integrity', async () => {
+  const versions = dynamicGraphVersions();
+  const configCalls = [];
+  let fetchCalls = 0;
+  const execFileSyncImpl = (_command, args) => {
+    configCalls.push(args[2]);
+    if (args[2] === 'https-proxy') return 'http://proxy.invalid:8080\n';
+    if (args[2] === 'registry') return `${PRODUCTION_NPM_REGISTRY}\n`;
+    if (args[2] === 'strict-ssl') return 'true\n';
+    return 'undefined\n';
+  };
+  const client = createProductionReleaseRegistryHttpClient({
+    env: {},
+    fetchImpl: async () => { fetchCalls += 1; throw new Error('direct fetch must not be used'); },
+    registryClient: syncRegistryFake(versions),
+    execFileSyncImpl,
+  });
+  const first = await client.lookupVersion({ packageName: RELEASE_PACKAGES.core.name, version: versions.core });
+  assert.equal(first.integrity, 'sha512-core');
+  assert.equal(first.diagnostics.transport, 'npm-fallback');
+  assert.equal(first.sections.dependencies[RELEASE_PACKAGES.cbmExtractors.name], versions.cbmExtractors);
+  const second = await client.lookupDistTag({ packageName: RELEASE_PACKAGES.cli.name, tag: 'latest' });
+  assert.equal(second.version, versions.cli);
+  assert.equal(fetchCalls, 0);
+  assert.equal(configCalls.length, 9);
+});
+
+test('npm-fallback final verification does not repeat resolver calls', async () => {
+  const versions = dynamicGraphVersions();
+  const base = syncRegistryFake(versions);
+  const counts = { viewVersion: 0, viewIntegrity: 0, viewDependencies: 0, viewManagedRuntime: 0 };
+  const countingSync = {
+    viewVersion: (...args) => { counts.viewVersion += 1; return base.viewVersion(...args); },
+    viewDependencies: (...args) => { counts.viewDependencies += 1; return base.viewDependencies(...args); },
+    viewManagedRuntime: (...args) => { counts.viewManagedRuntime += 1; return base.viewManagedRuntime(...args); },
+    viewIntegrity: (...args) => { counts.viewIntegrity += 1; return base.viewIntegrity(...args); },
+  };
+  const httpClient = createProductionReleaseRegistryHttpClient({
+    env: {},
+    fetchImpl: async () => { throw new Error('direct fetch must not be used'); },
+    registryClient: countingSync,
+    execFileSyncImpl: (_command, args) => {
+      if (args[2] === 'https-proxy') return 'http://proxy.invalid:8080\n';
+      if (args[2] === 'registry') return `${PRODUCTION_NPM_REGISTRY}\n`;
+      if (args[2] === 'strict-ssl') return 'true\n';
+      return 'undefined\n';
+    },
+  });
+  const result = await verifyReleaseRegistry({
+    localVersions: versions,
+    registryClient: countingSync,
+    httpClient,
+    attempts: 1,
+  });
+  assert.equal(result.verified, true);
+  // One identity view per exact fallback lookup plus one latest-tag view
+  // per package; the exact-version resolver confirmation is not repeated.
+  assert.equal(counts.viewVersion, RELEASE_ORDER.length * 2);
+  assert.equal(counts.viewIntegrity, RELEASE_ORDER.length);
+});
+
+test('registry client issues dist-tag add and rm against the production registry', () => {
+  const calls = [];
+  const client = createReleaseRegistryClient({
+    execFileSyncImpl: (_command, args) => { calls.push(args); return ''; },
+  });
+  client.addDistTag('@satori-code/cli', '1.9.3', 'latest');
+  client.removeDistTag('@satori-code/cli', 'staging-head');
+  assert.deepEqual(calls[0].slice(0, -2), ['dist-tag', 'add', '@satori-code/cli@1.9.3', 'latest']);
+  assert.deepEqual(calls[1].slice(0, -2), ['dist-tag', 'rm', '@satori-code/cli', 'staging-head']);
+  for (const args of calls) assert.deepEqual(args.slice(-2), ['--registry', PRODUCTION_NPM_REGISTRY]);
+});
+
+test('dist-tag promotion requires npm 11.21+ (11.x) or 12.2+ (12.x)', () => {
+  const withVersion = (version) => () => `${version}\n`;
+  for (const version of ['11.21.0', '11.99.0', '12.2.0', '12.5.1', '13.0.0']) {
+    assert.equal(assertNpmCliSupportsDistTagPromotion({ execFileSyncImpl: withVersion(version) }), version);
+  }
+  for (const version of ['10.9.0', '11.20.9', '12.1.0']) {
+    assert.throws(
+      () => assertNpmCliSupportsDistTagPromotion({ execFileSyncImpl: withVersion(version) }),
+      /does not support OIDC dist-tag management/,
+    );
+  }
+  assert.throws(
+    () => assertNpmCliSupportsDistTagPromotion({ execFileSyncImpl: () => { throw new Error('boom'); } }),
+    /Cannot verify npm CLI version/,
+  );
+});
+
+test('HTTP final verification stops initiating probes after the deadline (fake clock)', async () => {
+  const versions = dynamicGraphVersions();
+  let now = 0;
+  let lookups = 0;
+  const httpClient = {
+    async lookupVersion({ packageName, version }) {
+      lookups += 1;
+      now += 600;
+      const key = RELEASE_ORDER.find((candidate) => RELEASE_PACKAGES[candidate].name === packageName);
+      return {
+        packageName,
+        version,
+        integrity: `sha512-${key}`,
+        sections: snapshotSectionsFor(key, versions),
+        diagnostics: { status: 200, durationMs: 600, attempts: 1, cache: {} },
+      };
+    },
+    async lookupDistTag({ packageName }) {
+      const key = RELEASE_ORDER.find((candidate) => RELEASE_PACKAGES[candidate].name === packageName);
+      return { packageName, tag: 'latest', version: versions[key], diagnostics: {} };
+    },
+  };
+  await assert.rejects(
+    verifyReleaseRegistry({
+      localVersions: versions,
+      registryClient: syncRegistryFake(versions),
+      httpClient,
+      deadlineMs: 1000,
+      retryDelayMs: 0,
+      nowImpl: () => now,
+      sleepImpl: async () => { now += 1; },
+    }),
+    /Release registry verification failed:.*deadline of 1000ms exceeded/,
+  );
+  // Two 600ms exact probes exhaust the 1000ms budget; no further package
+  // probes are initiated in the multi-package pass.
+  assert.equal(lookups, 2);
 });

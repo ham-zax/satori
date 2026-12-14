@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import {
   RELEASE_ORDER,
@@ -10,7 +11,12 @@ import {
   validatePackedDependencyGraph,
   buildReleaseGraphReport,
 } from './release-graph.mjs';
-import { packLocalPackage, fetchPublishedPackage } from './release-package-snapshots.mjs';
+import {
+  packLocalPackage,
+  fetchPublishedPackage,
+  extractPackageTarball,
+  loadPackedPackageSnapshot,
+} from './release-package-snapshots.mjs';
 import { assertReleaseWorkspaceLinks } from './release-workspace.mjs';
 import {
   createReleaseRegistryClient,
@@ -111,7 +117,7 @@ export async function checkReleaseGraph(options = {}) {
     || ((packageName) => registryClient.listStableVersions(packageName));
 
   const graph = readLocalReleaseGraph(cwd);
-  if (!options.packLocalImpl) {
+  if (!options.packLocalImpl && !options.existingTarballs) {
     assertReleaseWorkspaceLinks(cwd);
   }
   const localVersions = localVersionsFromGraph(graph);
@@ -120,13 +126,72 @@ export async function checkReleaseGraph(options = {}) {
   let kept = false;
   try {
     const packed = {};
-    for (const key of RELEASE_ORDER) {
-      const workDirectory = path.join(tempDirectory, key);
-      packed[key] = packLocalImpl({
-        packageName: RELEASE_PACKAGES[key].name,
-        cwd,
-        workDirectory,
-      });
+    const tarballSha256 = {};
+    const existing = options.existingTarballs ?? null;
+    if (existing) {
+      // Reuse the candidate's already-packed tarballs (same bytes that
+      // passed the packed smokes): validate manifest names/versions/pins
+      // by filename and SHA-256, then copy into publisher-owned storage.
+      if (existing.manifest?.commit && options.expectedCommit
+        && existing.manifest.commit !== options.expectedCommit) {
+        throw new Error(
+          `Release tarball manifest commit ${existing.manifest.commit} does not match verified commit ${options.expectedCommit}`,
+        );
+      }
+      for (const key of RELEASE_ORDER) {
+        const packageName = RELEASE_PACKAGES[key].name;
+        const version = localVersions[key];
+        const expectedFile = `${packageName.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
+        const entry = existing.manifest?.files?.[key];
+        if (existing.manifest && !entry) {
+          throw new Error(`Release tarball manifest has no entry for ${packageName}@${version}`);
+        }
+        if (entry && (entry.name !== packageName || entry.version !== version || entry.file !== expectedFile)) {
+          throw new Error(`Release tarball manifest entry for ${key} does not match ${packageName}@${version} (${expectedFile})`);
+        }
+        const sourcePath = path.join(existing.dir, expectedFile);
+        if (!fs.existsSync(sourcePath)) {
+          throw new Error(`Release tarball ${expectedFile} is missing from ${existing.dir}`);
+        }
+        const sha256 = crypto.createHash('sha256').update(fs.readFileSync(sourcePath)).digest('hex');
+        const expectedSha256 = entry?.sha256 ?? existing.sha256ByKey?.[key];
+        if (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/i.test(expectedSha256)) {
+          throw new Error(
+            `Release tarball ${expectedFile} has no valid SHA-256 digest in the candidate manifest; refusing to trust supplied bytes`,
+          );
+        }
+        if (sha256 !== expectedSha256.toLowerCase()) {
+          throw new Error(`Tarball SHA-256 mismatch for ${packageName}@${version}: expected ${expectedSha256}, received ${sha256}`);
+        }
+        const copiedPath = path.join(tempDirectory, expectedFile);
+        fs.copyFileSync(sourcePath, copiedPath);
+        const copiedSha256 = crypto.createHash('sha256').update(fs.readFileSync(copiedPath)).digest('hex');
+        if (copiedSha256 !== sha256) {
+          throw new Error(`Tarball SHA-256 changed while copying ${packageName}@${version} into publisher storage`);
+        }
+        const extractDir = path.join(tempDirectory, `${key}-existing`);
+        fs.mkdirSync(extractDir, { recursive: true });
+        const packageRoot = extractPackageTarball({
+          tarballPath: copiedPath,
+          destinationDirectory: extractDir,
+          execFileSyncImpl: options.execFileSyncImpl || execFileSync,
+        });
+        const { manifest, snapshot } = loadPackedPackageSnapshot({ rootDirectory: packageRoot });
+        packed[key] = { manifest, snapshot, tarballPath: copiedPath };
+        tarballSha256[key] = sha256;
+      }
+    } else {
+      for (const key of RELEASE_ORDER) {
+        const workDirectory = path.join(tempDirectory, key);
+        packed[key] = packLocalImpl({
+          packageName: RELEASE_PACKAGES[key].name,
+          cwd,
+          workDirectory,
+        });
+        tarballSha256[key] = typeof packed[key].tarballPath === 'string' && fs.existsSync(packed[key].tarballPath)
+          ? crypto.createHash('sha256').update(fs.readFileSync(packed[key].tarballPath)).digest('hex')
+          : null;
+      }
     }
     const packedManifests = Object.fromEntries(RELEASE_ORDER.map((key) => [key, packed[key].manifest]));
     const graphValidation = validatePackedDependencyGraph({ localVersions, packedManifests });
@@ -141,7 +206,12 @@ export async function checkReleaseGraph(options = {}) {
         workDirectory: path.join(tempDirectory, `${key}-published`),
       });
       const published = acquired && acquired.status === 'published'
-        ? { version: acquired.version, packedSnapshot: acquired.snapshot, packedManifest: acquired.manifest }
+        ? {
+          version: acquired.version,
+          integrity: acquired.integrity ?? null,
+          packedSnapshot: acquired.snapshot,
+          packedManifest: acquired.manifest,
+        }
         : null;
       const publishedStableVersions = listPublishedStableVersionsImpl(RELEASE_PACKAGES[key].name);
       packages[key] = {
@@ -157,10 +227,17 @@ export async function checkReleaseGraph(options = {}) {
     const report = buildReleaseGraphReport({ packages });
     const fullReport = Object.freeze({
       ...report,
+      // Bind later promotion observations to the exact registry integrity
+      // qualification verified here (local tarball compression may differ).
+      packages: Object.freeze(Object.fromEntries(RELEASE_ORDER.map((key) => [key, Object.freeze({
+        ...report.packages[key],
+        registryIntegrity: packages[key].published?.integrity ?? null,
+      })]))),
       graphEdges: graphValidation.edges,
       ...(options.keepTempDirectory === true
         ? {
             tarballs: Object.freeze(Object.fromEntries(RELEASE_ORDER.map((key) => [key, packed[key].tarballPath]))),
+            tarballSha256: Object.freeze({ ...tarballSha256 }),
             tempDirectory,
           }
         : {}),

@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import {
   CANONICAL_MASTER_FETCH_ARGS,
   CANONICAL_RELEASE_REF,
@@ -11,6 +13,8 @@ import {
   publishReleaseGraph,
 } from './publish-release-graph.mjs';
 import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-process.mjs';
+import { RELEASE_EDGES, RELEASE_ORDER, RELEASE_PACKAGES } from './release-graph.mjs';
+import { createProductionReleaseRegistryHttpClient } from './release-registry.mjs';
 
 const NAMES = {
   cbmExtractors: '@satori-code/cbm-extractors',
@@ -1296,4 +1300,800 @@ test('already-published local versions skip qualification and only verify the re
   assert.deepEqual(options.records.publishCalls, []);
   assert.deepEqual(options.records.verifyReleaseCalls, [{ cbmExtractors: '1.0.0', languageRuntime: '1.0.0', nativeLinuxX64: '1.0.0', nativeLinuxArm64: '1.0.0', core: '1.0.0', mcp: '1.0.0', cli: '1.0.0' }]);
   assert.deepEqual(result.skipped, ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core', 'mcp', 'cli']);
+});
+
+function httpGraphVersions() {
+  return Object.fromEntries(RELEASE_ORDER.map((key, index) => [key, `2.0.${index}`]));
+}
+
+function httpTarballIntegrity(content) {
+  return `sha512-${crypto.createHash('sha512').update(content).digest('base64')}`;
+}
+
+function httpSectionsFor(key, versions) {
+  const sections = {};
+  for (const edge of RELEASE_EDGES.filter((candidate) => candidate.from === key)) {
+    sections[edge.section] ??= {};
+    sections[edge.section][edge.field] = versions[edge.to];
+  }
+  return sections;
+}
+
+function httpPublishFixture({ lookupVersion, lookupDistTag, viewVersionImpl, registryClient, omitFinalVerify = false, versions: versionsOverride } = {}) {
+  const versions = versionsOverride ?? httpGraphVersions();
+  const contents = Object.fromEntries(RELEASE_ORDER.map((key) => [key, `tarball-bytes-${key}`]));
+  const integrities = Object.fromEntries(RELEASE_ORDER.map((key) => [key, httpTarballIntegrity(contents[key])]));
+  const keyByName = (name) => RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name);
+  const publishCalls = [];
+  const sleepCalls = [];
+  const logs = [];
+  const httpClient = {
+    lookupVersion: lookupVersion ?? (async ({ packageName, version }) => {
+      const key = keyByName(packageName);
+      return {
+        packageName,
+        version,
+        integrity: integrities[key],
+        sections: httpSectionsFor(key, versions),
+        diagnostics: { status: 200, durationMs: 3, attempts: 1, cache: { cfCacheStatus: 'HIT' } },
+      };
+    }),
+    lookupDistTag: lookupDistTag ?? (async ({ packageName }) => ({
+      packageName,
+      tag: 'latest',
+      version: versions[keyByName(packageName)],
+      diagnostics: { status: 200, durationMs: 2, attempts: 1, cache: {} },
+    })),
+  };
+  const options = {
+    log: (line) => logs.push(line),
+    gitStatusImpl: () => '',
+    branchImpl: () => 'master',
+    fetchCanonicalMasterImpl: () => {},
+    headImpl: () => 'head',
+    canonicalMasterImpl: () => 'head',
+    qualifyImpl: async (tempRoot) => {
+      const tempDirectory = fs.mkdtempSync(path.join(tempRoot, 'satori-release-check-'));
+      const tarballs = {};
+      for (const key of RELEASE_ORDER) {
+        const name = RELEASE_PACKAGES[key].name;
+        const file = path.join(tempDirectory, `${name.replace(/^@/, '').replace('/', '-')}-${versions[key]}.tgz`);
+        fs.writeFileSync(file, contents[key]);
+        tarballs[key] = file;
+      }
+      return {
+        valid: true,
+        tempDirectory,
+        tarballs,
+        packages: Object.fromEntries(RELEASE_ORDER.map((key) => [key, {
+          key,
+          name: RELEASE_PACKAGES[key].name,
+          localVersion: versions[key],
+          status: 'unpublished',
+        }])),
+      };
+    },
+    publishImpl: (packageName) => { publishCalls.push(packageName); },
+    viewVersionImpl: viewVersionImpl ?? ((packageName, version) => version),
+    viewDependenciesImpl: (packageName, _version, section) => httpSectionsFor(keyByName(packageName), versions)[section] ?? {},
+    viewManagedRuntimeImpl: (packageName) => httpSectionsFor(keyByName(packageName), versions).satoriManagedRuntime ?? {},
+    sleepImpl: async (ms) => { sleepCalls.push(ms); },
+    httpClient,
+    ...(registryClient ? { registryClient } : {}),
+    ...(omitFinalVerify ? {} : { verifyReleaseImpl: async () => {} }),
+  };
+  return { options, versions, integrities, contents, publishCalls, sleepCalls, logs, httpClient, keyByName };
+}
+
+test('HTTP publish verification fails closed on registry integrity mismatch', async () => {
+  const fixture = httpPublishFixture();
+  const baseLookup = fixture.httpClient.lookupVersion;
+  fixture.options.httpClient = {
+    ...fixture.httpClient,
+    lookupVersion: async (args) => {
+      const snapshot = await baseLookup(args);
+      return snapshot.packageName === RELEASE_PACKAGES.core.name
+        ? { ...snapshot, integrity: 'sha512-wrong-digest' }
+        : snapshot;
+    },
+  };
+  await assert.rejects(publishReleaseGraph(fixture.options), (error) => {
+    assert.match(error.message, /Registry integrity for @satori-code\/core@2\.0\.\d+ is "sha512-wrong-digest", expected sha512-/);
+    assert.match(error.message, /registry verification failed/);
+    return true;
+  });
+  const coreIndex = RELEASE_ORDER.indexOf('core');
+  assert.deepEqual(fixture.publishCalls, RELEASE_ORDER.slice(0, coreIndex + 1).map((key) => RELEASE_PACKAGES[key].name));
+});
+
+test('HTTP publish verification polls stale pins before dependents publish', async () => {
+  const fixture = httpPublishFixture();
+  const baseLookup = fixture.httpClient.lookupVersion;
+  let mcpLookups = 0;
+  fixture.options.httpClient = {
+    ...fixture.httpClient,
+    lookupVersion: async (args) => {
+      const snapshot = await baseLookup(args);
+      if (snapshot.packageName === RELEASE_PACKAGES.mcp.name) {
+        mcpLookups += 1;
+        if (mcpLookups < 3) {
+          return {
+            ...snapshot,
+            sections: { ...snapshot.sections, dependencies: { [RELEASE_PACKAGES.core.name]: '0.0.0' } },
+          };
+        }
+      }
+      return snapshot;
+    },
+  };
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.published.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(mcpLookups, 3);
+  assert.ok(fixture.sleepCalls.length >= 2);
+});
+
+test('HTTP visibility alone does not authorize publication until resolver sees the version', async () => {
+  let coreViewCalls = 0;
+  const fixture = httpPublishFixture({
+    viewVersionImpl: (packageName, version) => {
+      if (packageName === RELEASE_PACKAGES.core.name) {
+        coreViewCalls += 1;
+        if (coreViewCalls < 3) throw { status: 1, stderr: 'npm error code E404\nversion not found' };
+      }
+      return version;
+    },
+  });
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.published.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(coreViewCalls, 3);
+  assert.ok(fixture.sleepCalls.length >= 2);
+});
+
+test('HTTP final verification survives tag lag through the real publisher', async () => {
+  let cliTagCalls = 0;
+  const versions = httpGraphVersions();
+  const keyByName = (name) => RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name);
+  const syncRegistry = {
+    viewVersion: (name) => versions[keyByName(name)],
+    viewDependencies: (name, _version, section) => httpSectionsFor(keyByName(name), versions)[section] ?? {},
+    viewManagedRuntime: (name) => httpSectionsFor(keyByName(name), versions).satoriManagedRuntime ?? {},
+    viewIntegrity: (name) => 'sha512-unused-in-final-verify',
+  };
+  const fixture = httpPublishFixture({
+    registryClient: syncRegistry,
+    omitFinalVerify: true,
+    lookupDistTag: async ({ packageName }) => {
+      const key = keyByName(packageName);
+      if (key === 'cli') {
+        cliTagCalls += 1;
+        if (cliTagCalls < 3) {
+          return { packageName, tag: 'latest', version: '0.0.0', diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} } };
+        }
+      }
+      return { packageName, tag: 'latest', version: versions[key], diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} } };
+    },
+  });
+  const baseLookup = fixture.options.httpClient.lookupVersion;
+  const lookupCounts = {};
+  fixture.options.httpClient = {
+    ...fixture.options.httpClient,
+    lookupVersion: async (args) => {
+      lookupCounts[args.packageName] = (lookupCounts[args.packageName] ?? 0) + 1;
+      return baseLookup(args);
+    },
+  };
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.published.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.ok(cliTagCalls >= 3);
+  assert.ok(fixture.sleepCalls.length >= 2);
+  assert.ok(fixture.logs.some((line) => line.startsWith('Registry verified:') && line.includes('[http status=200')));
+  // Tag-lag retries re-poll only the mutable tag, not confirmed exact data:
+  // one publish-phase lookup plus one final-verify lookup, despite >=3 tag polls.
+  assert.equal(lookupCounts[RELEASE_PACKAGES.mcp.name], 2);
+});
+
+test('HTTP publish verification logs monotonic elapsed and preserves the >15m visibility allowance', async () => {
+  const fixture = httpPublishFixture();
+  let now = 0;
+  fixture.options.nowImpl = () => now;
+  fixture.options.sleepImpl = async (ms) => { fixture.sleepCalls.push(ms); now += ms; };
+  const baseLookup = fixture.options.httpClient.lookupVersion;
+  fixture.options.httpClient = {
+    ...fixture.options.httpClient,
+    lookupVersion: async (args) => {
+      if (args.packageName === RELEASE_PACKAGES.core.name && now < 16 * 60 * 1000) {
+        throw Object.assign(new Error('npm error code E404 version not found'), { status: 1, stderr: 'E404' });
+      }
+      return baseLookup(args);
+    },
+  };
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.published.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.ok(now >= 16 * 60 * 1000);
+  // First progress log fires on attempt 6, after five 5s sleeps: monotonic
+  // elapsed is 25s (an attempt-count formula would incorrectly say 30s).
+  assert.ok(fixture.logs.some((line) => line.includes('after 25s')), fixture.logs.join('\n'));
+});
+
+test('proxy-configured production HTTP client falls back to npm views during publication', async () => {
+  const versions = httpGraphVersions();
+  const keyByName = (name) => RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name);
+  const syncRegistry = {
+    viewVersion: (name) => versions[keyByName(name)],
+    viewDependencies: (name, _version, section) => httpSectionsFor(keyByName(name), versions)[section] ?? {},
+    viewManagedRuntime: (name) => httpSectionsFor(keyByName(name), versions).satoriManagedRuntime ?? {},
+    viewIntegrity: (name) => fixtureIntegrities[keyByName(name)],
+  };
+  let fetchCalls = 0;
+  const configCalls = [];
+  const httpClient = createProductionReleaseRegistryHttpClient({
+    env: {},
+    fetchImpl: async () => { fetchCalls += 1; throw new Error('direct fetch must not be used'); },
+    registryClient: syncRegistry,
+    execFileSyncImpl: (_command, args) => {
+      configCalls.push(args[2]);
+      if (args[2] === 'https-proxy') return 'http://proxy.invalid:8080\n';
+      if (args[2] === 'registry') return 'https://registry.npmjs.org/\n';
+      if (args[2] === 'strict-ssl') return 'true\n';
+      return 'undefined\n';
+    },
+  });
+  const fixture = httpPublishFixture();
+  const fixtureIntegrities = fixture.integrities;
+  fixture.options.httpClient = httpClient;
+  let resolverViewCalls = 0;
+  const baseView = fixture.options.viewVersionImpl;
+  fixture.options.viewVersionImpl = (...args) => { resolverViewCalls += 1; return baseView(...args); };
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.published.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(fetchCalls, 0);
+  assert.equal(configCalls.length, 9);
+  // Fallback snapshots already are resolver evidence; no duplicate confirm.
+  assert.equal(resolverViewCalls, 0);
+});
+
+function identicalCoreFixture({ lookupCore }) {
+  const fixture = promotionFixture();
+  const baseQualify = fixture.options.qualifyImpl;
+  fixture.options.qualifyImpl = async (tempRoot) => {
+    const report = await baseQualify(tempRoot);
+    report.packages.core = {
+      ...report.packages.core,
+      status: 'published-identical',
+      registryIntegrity: 'sha512-registry-core',
+    };
+    return report;
+  };
+  const baseLookup = fixture.options.httpClient.lookupVersion;
+  fixture.options.httpClient = {
+    ...fixture.options.httpClient,
+    lookupVersion: async (args) => {
+      if (args.packageName === RELEASE_PACKAGES.core.name) return lookupCore(args, fixture);
+      return baseLookup(args);
+    },
+  };
+  return fixture;
+}
+
+function coreSnapshot(fixture, integrity) {
+  return {
+    packageName: RELEASE_PACKAGES.core.name,
+    version: fixture.versions.core,
+    integrity,
+    sections: httpSectionsFor('core', fixture.versions),
+    diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} },
+  };
+}
+
+const notFoundError = () => Object.assign(new Error('npm error code E404 version not found'), { status: 1, stderr: 'E404' });
+
+test('promotion bounded-waits an in-flight identical Core instead of republishing it', async () => {
+  let coreCalls = 0;
+  const fixture = identicalCoreFixture({
+    lookupCore: async (args, fx) => {
+      coreCalls += 1;
+      if (coreCalls < 3) throw notFoundError();
+      return coreSnapshot(fx, 'sha512-registry-core');
+    },
+  });
+  fixture.seedExact('core');
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.ok(!fixture.publishStarts.includes(RELEASE_PACKAGES.core.name));
+  assert.ok(coreCalls >= 3);
+});
+
+test('promotion fails closed when identical Core digest changes after qualification', async () => {
+  const fixture = identicalCoreFixture({
+    lookupCore: async (_args, fx) => coreSnapshot(fx, 'sha512-changed-core'),
+  });
+  await assert.rejects(
+    publishReleaseGraph(fixture.options),
+    /does not match the integrity qualification verified/,
+  );
+  assert.equal(fixture.publishStarts.length, 0);
+  assert.equal(fixture.addCalls.length, 0);
+});
+
+test('promotion fails closed when identical Core never becomes visible', async () => {
+  const fixture = identicalCoreFixture({
+    lookupCore: async () => { throw notFoundError(); },
+  });
+  await assert.rejects(
+    publishReleaseGraph(fixture.options),
+    /still not visible after a bounded wait; refusing to publish/,
+  );
+  assert.equal(fixture.publishStarts.length, 0);
+  assert.equal(fixture.addCalls.length, 0);
+});
+
+test('promotion bounded-waits when a tag already points at an invisible exact version', async () => {
+  const fixture = promotionFixture();
+  fixture.latestTags.set(RELEASE_PACKAGES.core.name, fixture.versions.core);
+  const baseLookup = fixture.options.httpClient.lookupVersion;
+  let coreCalls = 0;
+  fixture.options.httpClient = {
+    ...fixture.options.httpClient,
+    lookupVersion: async (args) => {
+      if (args.packageName === RELEASE_PACKAGES.core.name) {
+        coreCalls += 1;
+        if (coreCalls < 2) throw notFoundError();
+        return coreSnapshot(fixture, fixture.integrities.core);
+      }
+      return baseLookup(args);
+    },
+  };
+  fixture.seedExact('core');
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.ok(!fixture.publishStarts.includes(RELEASE_PACKAGES.core.name));
+  assert.ok(!fixture.addCalls.some(([name]) => name === RELEASE_PACKAGES.core.name));
+});
+
+test('unknown upload response reconciles remotely without relaunching the upload', async () => {
+  const fixture = promotionFixture();
+  const basePublish = fixture.options.publishImpl;
+  fixture.options.publishImpl = (name, version, tarball, tag) => {
+    if (name === RELEASE_PACKAGES.languageRuntime.name) {
+      fixture.publishStarts.push(name);
+      fixture.seedExact('languageRuntime');
+      fixture.stagingTags.set(name, version);
+      throw new Error('response lost');
+    }
+    return basePublish(name, version, tarball, tag);
+  };
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(fixture.publishStarts.filter((name) => name === RELEASE_PACKAGES.languageRuntime.name).length, 1);
+});
+
+test('explicit auth dist-tag failure stops immediately without polling', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name }) => {
+      if (name === RELEASE_PACKAGES.mcp.name) {
+        throw Object.assign(new Error('npm error code E403'), { status: 1, stderr: 'npm error code E403\nForbidden' });
+      }
+      return undefined;
+    },
+  });
+  await assert.rejects(publishReleaseGraph(fixture.options), /Dist-tag promotion failed for @satori-code\/mcp@/);
+  assert.equal(fixture.sleepCalls.length, 0);
+  assert.ok(!fixture.addCalls.some(([name]) => name === RELEASE_PACKAGES.cli.name));
+});
+
+test('newer latest appearing during promotion poll is a conflict, not convergence', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name, latestTags }) => {
+      if (name === RELEASE_PACKAGES.cbmExtractors.name) {
+        latestTags.set(name, '9.9.9');
+        return 'handled';
+      }
+      return undefined;
+    },
+  });
+  await assert.rejects(publishReleaseGraph(fixture.options), /latest points at newer 9\.9\.9/);
+  assert.equal(fixture.removeCalls.length, 0);
+});
+
+test('latest is rechecked immediately before each write and refuses a newer tag', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name, latestTags }) => {
+      if (name === RELEASE_PACKAGES.cbmExtractors.name) {
+        latestTags.set(RELEASE_PACKAGES.mcp.name, '9.9.9');
+      }
+      return undefined;
+    },
+  });
+  await assert.rejects(publishReleaseGraph(fixture.options), /Refusing to promote @satori-code\/mcp@.*downgrade/);
+  assert.ok(!fixture.addCalls.some(([name]) => name === RELEASE_PACKAGES.mcp.name));
+  assert.ok(!fixture.addCalls.some(([name]) => name === RELEASE_PACKAGES.cli.name));
+  assert.equal(fixture.removeCalls.length, 0);
+});
+
+test('cleanup rechecks staging ownership and leaves foreign tags in place', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name, stagingTags }) => {
+      if (name === RELEASE_PACKAGES.cli.name) {
+        stagingTags.set(RELEASE_PACKAGES.core.name, '9.9.9');
+      }
+      return undefined;
+    },
+  });
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.ok(!fixture.removeCalls.some(([name]) => name === RELEASE_PACKAGES.core.name));
+  assert.equal(fixture.stagingTags.get(RELEASE_PACKAGES.core.name), '9.9.9');
+  assert.ok(fixture.logs.some((line) => line.includes('leaving staging tag staging-head on @satori-code/core')));
+});
+
+function promotionFixture({ npmVersion = '11.21.0', latestInit = {}, onAddDistTag, gated = false, failPublishFor = null, versions: versionsOverride } = {}) {
+  const fixture = httpPublishFixture({ omitFinalVerify: true, versions: versionsOverride });
+  const { versions, integrities } = fixture;
+  const keyByName = (name) => RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name);
+  const events = [];
+  const exacts = new Map();
+  const stagingTags = new Map();
+  const latestTags = new Map(RELEASE_ORDER.map((key) => [RELEASE_PACKAGES[key].name, latestInit[key] ?? '0.0.0']));
+  const addCalls = [];
+  const removeCalls = [];
+  const publishStarts = [];
+  const publishTags = [];
+  const gates = new Map();
+  const seedExact = (key) => {
+    exacts.set(RELEASE_PACKAGES[key].name, {
+      integrity: integrities[key],
+      sections: httpSectionsFor(key, versions),
+    });
+  };
+  const doPublish = (name, version, tag) => {
+    publishTags.push(tag);
+    seedExact(keyByName(name));
+    stagingTags.set(name, version);
+  };
+  const syncRegistry = {
+    viewVersion(name, selector) {
+      if (selector === 'latest') return latestTags.get(name);
+      if (!exacts.has(name)) throw Object.assign(new Error('npm error code E404'), { status: 1, stderr: 'E404' });
+      return versions[keyByName(name)];
+    },
+    viewDependencies: (name, _version, section) => exacts.get(name).sections[section] ?? {},
+    viewManagedRuntime: (name) => exacts.get(name).sections.satoriManagedRuntime ?? {},
+    viewIntegrity: (name) => exacts.get(name).integrity,
+    listStableVersions: () => [],
+    addDistTag(name, version, tag) {
+      addCalls.push([name, version, tag]);
+      events.push(`add:${name}`);
+      const handled = onAddDistTag?.({ name, version, tag, latestTags, stagingTags, events });
+      if (handled !== 'handled') latestTags.set(name, version);
+      return undefined;
+    },
+    removeDistTag(name, tag) {
+      removeCalls.push([name, tag]);
+      events.push(`rm:${name}`);
+      stagingTags.delete(name);
+    },
+  };
+  const httpClient = {
+    async lookupVersion({ packageName, version }) {
+      const found = exacts.get(packageName);
+      if (!found) throw Object.assign(new Error('npm error code E404 version not found'), { status: 1, stderr: 'E404' });
+      return {
+        packageName,
+        version,
+        integrity: found.integrity,
+        sections: found.sections,
+        diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} },
+      };
+    },
+    async lookupDistTag({ packageName, tag }) {
+      const version = tag === 'latest' ? latestTags.get(packageName) : stagingTags.get(packageName);
+      return { packageName, tag, version: version ?? null, diagnostics: { status: 200, durationMs: 1, attempts: 1, cache: {} } };
+    },
+  };
+  fixture.options.httpClient = httpClient;
+  fixture.options.registryClient = syncRegistry;
+  fixture.options.promoteDistTags = true;
+  fixture.options.distTagPermissionConfirmed = true;
+  fixture.options.execFileSyncImpl = () => `${npmVersion}\n`;
+  fixture.options.publishImpl = (name, version, _tarball, tag) => {
+    publishStarts.push(name);
+    events.push(`publish:${name}`);
+    if (failPublishFor === name) return Promise.reject(new Error('upload exploded'));
+    if (gated && RELEASE_EDGES.every((edge) => edge.from !== RELEASE_ORDER.find((key) => RELEASE_PACKAGES[key].name === name))) {
+      return new Promise((resolve) => gates.set(name, () => { doPublish(name, version, tag); resolve(); }));
+    }
+    doPublish(name, version, tag);
+    return undefined;
+  };
+  let qualifyCalls = 0;
+  const baseQualify = fixture.options.qualifyImpl;
+  fixture.options.qualifyImpl = async (tempRoot) => { qualifyCalls += 1; return baseQualify(tempRoot); };
+  let fakeNow = 0;
+  fixture.options.nowImpl = () => fakeNow;
+  fixture.options.sleepImpl = async (ms) => { fixture.sleepCalls.push(ms); fakeNow += ms; };
+  return {
+    ...fixture, events, exacts, stagingTags, latestTags, addCalls, removeCalls, publishStarts, publishTags, gates, seedExact,
+    qualifyCalls: () => qualifyCalls,
+  };
+}
+
+const flushMicrotasks = async () => { for (let i = 0; i < 10; i += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+test('promotion parallelizes independent staged uploads and flips latest in order, CLI last', async () => {
+  const fixture = promotionFixture({ gated: true });
+  const promise = publishReleaseGraph(fixture.options);
+  await flushMicrotasks();
+  const level0 = ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64'].map((key) => RELEASE_PACKAGES[key].name);
+  assert.deepEqual(new Set(fixture.publishStarts), new Set(level0));
+  assert.ok(!fixture.publishStarts.includes(RELEASE_PACKAGES.core.name));
+  for (const name of [...fixture.latestTags.keys()]) assert.equal(fixture.latestTags.get(name), '0.0.0');
+  for (const resolveGate of fixture.gates.values()) resolveGate();
+  const result = await promise;
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.deepEqual(fixture.addCalls.map(([name]) => name), RELEASE_ORDER.map((key) => RELEASE_PACKAGES[key].name));
+  assert.ok(fixture.addCalls.every(([, , tag]) => tag === 'latest'));
+  assert.ok(fixture.publishTags.every((tag) => tag === 'staging-head'));
+  assert.equal(fixture.removeCalls.length, RELEASE_ORDER.length);
+  assert.ok(fixture.removeCalls.every(([, tag]) => tag === 'staging-head'));
+  assert.equal(fixture.stagingTags.size, 0);
+  for (const key of RELEASE_ORDER) assert.equal(fixture.latestTags.get(RELEASE_PACKAGES[key].name), fixture.versions[key]);
+  const lastAdd = Math.max(...fixture.events.map((event, index) => (event.startsWith('add:') ? index : -1)));
+  const firstRemove = Math.min(...fixture.events.map((event, index) => (event.startsWith('rm:') ? index : Infinity)));
+  assert.ok(firstRemove > lastAdd);
+});
+
+test('promotion resumes partial tag state without republishing staged exact versions', async () => {
+  const fixture = promotionFixture();
+  for (const key of ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core']) {
+    fixture.seedExact(key);
+    fixture.stagingTags.set(RELEASE_PACKAGES[key].name, fixture.versions[key]);
+  }
+  fixture.latestTags.set(RELEASE_PACKAGES.cbmExtractors.name, fixture.versions.cbmExtractors);
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(fixture.publishStarts, [RELEASE_PACKAGES.mcp.name, RELEASE_PACKAGES.cli.name]);
+  assert.deepEqual(
+    fixture.addCalls.map(([name]) => name),
+    ['languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core', 'mcp', 'cli'].map((key) => RELEASE_PACKAGES[key].name),
+  );
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(fixture.removeCalls.length, RELEASE_ORDER.length);
+});
+
+test('interrupted parallel upload settles peers and publishes nothing downstream', async () => {
+  const fixture = promotionFixture({ failPublishFor: RELEASE_PACKAGES.languageRuntime.name });
+  await assert.rejects(publishReleaseGraph(fixture.options), /publish command for @satori-code\/language-runtime@.*failed/);
+  assert.deepEqual(new Set(fixture.publishStarts), new Set([
+    RELEASE_PACKAGES.cbmExtractors.name, RELEASE_PACKAGES.languageRuntime.name,
+    RELEASE_PACKAGES.nativeLinuxX64.name, RELEASE_PACKAGES.nativeLinuxArm64.name,
+  ]));
+  assert.equal(fixture.addCalls.length, 0);
+  assert.equal(fixture.removeCalls.length, 0);
+  for (const name of fixture.latestTags.keys()) assert.equal(fixture.latestTags.get(name), '0.0.0');
+});
+
+test('lost dist-tag response is reconciled by tag lookup without republishing', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name, version, latestTags }) => {
+      latestTags.set(name, version);
+      if (name === RELEASE_PACKAGES.mcp.name) throw new Error('response lost');
+      return undefined;
+    },
+  });
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(fixture.publishStarts.length, RELEASE_ORDER.length);
+});
+
+test('failed promotion stops before CLI and retains staging tags', async () => {
+  const fixture = promotionFixture({
+    onAddDistTag: ({ name }) => {
+      if (name === RELEASE_PACKAGES.mcp.name) throw new Error('npm error code E403');
+      return undefined;
+    },
+  });
+  await assert.rejects(publishReleaseGraph(fixture.options), /Dist-tag promotion failed for @satori-code\/mcp@/);
+  assert.ok(!fixture.addCalls.some(([name]) => name === RELEASE_PACKAGES.cli.name));
+  assert.equal(fixture.removeCalls.length, 0);
+  assert.equal(fixture.stagingTags.size, RELEASE_ORDER.length);
+});
+
+test('promotion refuses a downgrade before flipping any latest tag', async () => {
+  const fixture = promotionFixture({ latestInit: { core: '9.9.9' } });
+  await assert.rejects(publishReleaseGraph(fixture.options), /Refusing to promote @satori-code\/core@.*downgrade/);
+  assert.equal(fixture.addCalls.length, 0);
+  assert.equal(fixture.publishStarts.length, 0);
+});
+
+test('promotion preflight rejects old npm CLI and unconfirmed permission before writes', async () => {
+  const oldNpm = promotionFixture({ npmVersion: '11.20.0' });
+  await assert.rejects(publishReleaseGraph(oldNpm.options), /does not support OIDC dist-tag management/);
+  assert.equal(oldNpm.publishStarts.length, 0);
+  assert.equal(oldNpm.qualifyCalls(), 0);
+
+  const unconfirmed = promotionFixture();
+  delete unconfirmed.options.distTagPermissionConfirmed;
+  await assert.rejects(publishReleaseGraph(unconfirmed.options), /Allow npm dist-tag/);
+  assert.equal(unconfirmed.publishStarts.length, 0);
+  assert.equal(unconfirmed.qualifyCalls(), 0);
+});
+
+function writeCandidateTarballs(fixture) {
+  const tarDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-candidate-'));
+  const sha256ByKey = {};
+  const sha512ByName = {};
+  const files = {};
+  for (const key of RELEASE_ORDER) {
+    const name = RELEASE_PACKAGES[key].name;
+    const version = fixture.versions[key];
+    const manifest = { name, version, ...httpSectionsFor(key, fixture.versions) };
+    const root = fs.mkdtempSync(path.join(tarDir, 'pkg-'));
+    fs.mkdirSync(path.join(root, 'package'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'package', 'package.json'), JSON.stringify(manifest));
+    fs.writeFileSync(path.join(root, 'package', 'index.js'), `export const key = '${key}';\n`);
+    const file = `${name.replace(/^@/, '').replace('/', '-')}-${version}.tgz`;
+    execFileSync('tar', ['-czf', path.join(tarDir, file), '-C', root, 'package']);
+    const bytes = fs.readFileSync(path.join(tarDir, file));
+    sha256ByKey[key] = crypto.createHash('sha256').update(bytes).digest('hex');
+    sha512ByName[name] = `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`;
+    files[key] = { name, version, file, sha256: sha256ByKey[key] };
+  }
+  return { tarDir, sha256ByKey, sha512ByName, files };
+}
+
+function existingCandidateFixture() {
+  const realVersions = Object.fromEntries(RELEASE_ORDER.map((key) => [key,
+    JSON.parse(fs.readFileSync(path.join(process.cwd(), RELEASE_PACKAGES[key].directory, 'package.json'), 'utf8')).version]));
+  const fixture = promotionFixture({ versions: realVersions });
+  const { tarDir, sha512ByName, files } = writeCandidateTarballs(fixture);
+  fs.writeFileSync(path.join(tarDir, 'satori-tarballs.json'), JSON.stringify({ commit: 'head', files }));
+  fixture.options.existingTarballsDir = tarDir;
+  fixture.options.trustedFanoutContext = {
+    githubActions: true,
+    workflow: 'Release',
+    eventName: 'workflow_dispatch',
+    ref: 'refs/heads/master',
+    job: 'publish',
+    expectedSha: 'head',
+    packJobDigest: crypto.createHash('sha256')
+      .update(fs.readFileSync(path.join(tarDir, 'satori-tarballs.json'))).digest('hex'),
+  };
+  fixture.options.execFileSyncImpl = (command, args, options) => {
+    if (command === 'tar') return execFileSync(command, args, options);
+    if (command === 'npm' && args[0] === '--version') return '11.21.0\n';
+    if (command === 'npm' && args[0] === 'view') {
+      throw Object.assign(new Error('npm error code E404'), { status: 1, stderr: 'E404' });
+    }
+    return execFileSync(command, args, options);
+  };
+  const baseLookup = fixture.options.httpClient.lookupVersion;
+  fixture.options.httpClient = {
+    ...fixture.options.httpClient,
+    lookupVersion: async (args) => {
+      const snapshot = await baseLookup(args);
+      return { ...snapshot, integrity: sha512ByName[args.packageName] };
+    },
+  };
+  return { fixture, tarDir };
+}
+
+test('existing candidate tarballs publish by manifest binding without requalification', async () => {
+  const { fixture, tarDir } = existingCandidateFixture();
+  const result = await publishReleaseGraph(fixture.options);
+  assert.deepEqual(result.promoted.map((entry) => entry.key), [...RELEASE_ORDER]);
+  assert.equal(fixture.qualifyCalls(), 0);
+  assert.equal(fixture.publishStarts.length, RELEASE_ORDER.length);
+
+  const wrongCommit = promotionFixture();
+  const wrong = existingCandidateFixture();
+  fs.writeFileSync(
+    path.join(tarDir, 'satori-tarballs.json'),
+    JSON.stringify({ commit: 'other-commit', files: JSON.parse(fs.readFileSync(path.join(tarDir, 'satori-tarballs.json'), 'utf8')).files }),
+  );
+  wrong.fixture.options.existingTarballsDir = tarDir;
+  wrong.fixture.options.trustedFanoutContext = {
+    ...wrong.fixture.options.trustedFanoutContext,
+    packJobDigest: crypto.createHash('sha256')
+      .update(fs.readFileSync(path.join(tarDir, 'satori-tarballs.json'))).digest('hex'),
+  };
+  await assert.rejects(publishReleaseGraph(wrong.fixture.options), /does not match verified HEAD/);
+  assert.equal(wrong.fixture.publishStarts.length, 0);
+  assert.equal(wrongCommit.publishStarts.length, 0);
+});
+
+test('existing candidate tarball digest mismatch fails closed before publishing', async () => {
+  const { fixture, tarDir } = existingCandidateFixture();
+  const coreFile = path.join(tarDir, `satori-code-core-${fixture.versions.core}.tgz`);
+  fs.appendFileSync(coreFile, 'corruption');
+  await assert.rejects(publishReleaseGraph(fixture.options), /Tarball SHA-256 mismatch for @satori-code\/core@/);
+  assert.equal(fixture.publishStarts.length, 0);
+  assert.equal(fixture.addCalls.length, 0);
+});
+
+test('existing candidate mode fails closed without trusted fan-out evidence', async () => {
+  const { fixture } = existingCandidateFixture();
+  delete fixture.options.trustedFanoutContext;
+  await assert.rejects(
+    publishReleaseGraph(fixture.options),
+    /Refusing --tarball-dir candidate publishing without trusted fan-out evidence: not running in GitHub Actions/,
+  );
+  assert.equal(fixture.publishStarts.length, 0);
+});
+
+test('existing candidate mode rejects a manifest digest that differs from the pack job output', async () => {
+  const { fixture } = existingCandidateFixture();
+  fixture.options.trustedFanoutContext = {
+    ...fixture.options.trustedFanoutContext,
+    packJobDigest: '0'.repeat(64),
+  };
+  await assert.rejects(publishReleaseGraph(fixture.options), /does not match the pack job output digest/);
+  assert.equal(fixture.publishStarts.length, 0);
+});
+
+test('existing candidate mode rejects a non-publish job context', async () => {
+  const { fixture } = existingCandidateFixture();
+  fixture.options.trustedFanoutContext = {
+    ...fixture.options.trustedFanoutContext,
+    job: 'workspace-tests',
+  };
+  await assert.rejects(publishReleaseGraph(fixture.options), /unexpected job "workspace-tests"/);
+  assert.equal(fixture.publishStarts.length, 0);
+});
+
+test('promotion re-verifies tarball digest immediately before upload after inter-level mutation', async () => {
+  const fixture = promotionFixture();
+  const baseQualify = fixture.options.qualifyImpl;
+  let mutatedPath = null;
+  fixture.options.qualifyImpl = async (tempRoot) => {
+    const report = await baseQualify(tempRoot);
+    report.tarballSha256 = Object.fromEntries(RELEASE_ORDER.map((key) => [key,
+      crypto.createHash('sha256').update(fs.readFileSync(report.tarballs[key])).digest('hex')]));
+    mutatedPath = report.tarballs.mcp;
+    return report;
+  };
+  const basePublish = fixture.options.publishImpl;
+  fixture.options.publishImpl = (name, version, tarball, tag) => {
+    if (name === RELEASE_PACKAGES.cbmExtractors.name) fs.appendFileSync(mutatedPath, 'mutated-between-levels');
+    return basePublish(name, version, tarball, tag);
+  };
+  await assert.rejects(
+    publishReleaseGraph(fixture.options),
+    /Tarball SHA-256 mismatch for @satori-code\/mcp@/,
+  );
+  assert.ok(!fixture.publishStarts.includes(RELEASE_PACKAGES.mcp.name));
+  assert.ok(!fixture.publishStarts.includes(RELEASE_PACKAGES.cli.name));
+  assert.equal(fixture.addCalls.length, 0);
+});
+
+test('direct mode re-verifies tarball digest immediately before each upload', async () => {
+  let coreTarball = null;
+  const mutated = [];
+  const options = runnerOptions({
+    checkGraphImpl: (cwd, tempRoot) => {
+      const report = retainedReport({
+        cbmExtractors: 'unpublished',
+        languageRuntime: 'unpublished',
+        nativeLinuxX64: 'unpublished',
+        nativeLinuxArm64: 'unpublished',
+        core: 'unpublished',
+        mcp: 'unpublished',
+        cli: 'unpublished',
+      })(cwd, tempRoot);
+      report.tarballSha256 = Object.fromEntries(Object.entries(report.tarballs).map(([key, file]) => [key,
+        crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')]));
+      coreTarball = report.tarballs.core;
+      return report;
+    },
+    publishImpl: (packageName) => {
+      mutated.push(packageName);
+      if (packageName === NAMES.cbmExtractors) fs.appendFileSync(coreTarball, 'mutated-between-uploads');
+    },
+  });
+  await assert.rejects(publishReleaseGraph(options), (error) => {
+    assert.match(error.message, /Tarball SHA-256 mismatch for @satori-code\/core@/);
+    assert.ok(!error.message.includes('may be unknown'), 'local digest rejection must not claim unknown registry state');
+    return true;
+  });
+  assert.deepEqual(mutated, [
+    NAMES.cbmExtractors, NAMES.languageRuntime, NAMES.nativeLinuxX64, NAMES.nativeLinuxArm64,
+  ]);
 });

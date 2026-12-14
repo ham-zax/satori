@@ -7,6 +7,16 @@ on:
         required: true
         type: string
         description: Exact master commit prepared by the release command
+      promote_dist_tags:
+        required: false
+        type: boolean
+        default: false
+        description: Opt-in staged promotion (requires the separate npm dist-tag permission)
+      dist_tag_permission_confirmed:
+        required: false
+        type: boolean
+        default: false
+        description: Confirm Allow npm dist-tag is enabled for every package on npmjs.com
   push:
     tags:
       - 'v*'
@@ -15,16 +25,74 @@ concurrency:
   group: npm-release
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  release:
+  workspace-tests:
+    name: Workspace tests (${{ matrix.suite }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
-    permissions:
-      contents: read
-      id-token: write
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: core
+            command: node scripts/run-tests.mjs --suite core
+          - suite: mcp
+            command: pnpm --filter @satori-code/mcp run test:raw
+          - suite: cli
+            command: pnpm --filter @satori-code/cli run test:raw
 
     steps:
-    - name: Checkout code
+    - name: Checkout the exact release commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: master
+        fetch-depth: 0
+
+    - name: Require the requested release to match master
+      env:
+        EXPECTED_SHA: ${{ inputs.expected_sha }}
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$GITHUB_REF" != "refs/heads/master" || "$EXPECTED_SHA" != "$GITHUB_SHA" ) ]]; then
+          echo "::error::Release request does not match the prepared master commit."
+          exit 1
+        fi
+        if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]; then
+          echo "::error::Release commit does not match master. Nothing was published."
+          exit 1
+        fi
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+    # Unprivileged qualification jobs only: the pnpm store cache is keyed by
+    # the frozen lockfile and never carries qualification state (no
+    # node_modules restore), so it cannot skip any gate.
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: '24.x'
+        cache: 'pnpm'
+        cache-dependency-path: pnpm-lock.yaml
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Build packages
+      run: pnpm build
+
+    - name: Run ${{ matrix.suite }} workspace tests
+      run: ${{ matrix.command }}
+
+  script-checks:
+    name: Script checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+    - name: Checkout the exact release commit
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       with:
         ref: master
@@ -50,12 +118,148 @@ jobs:
       uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
       with:
         node-version: '24.x'
+        cache: 'pnpm'
+        cache-dependency-path: pnpm-lock.yaml
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Build packages
+      run: pnpm build
+
+    - name: Lint, version, scope, script, docs, manifest, and native-asset checks
+      run: |
+        pnpm run check:fast
+        pnpm run test:scripts
+        pnpm -C packages/mcp docs:check
+        pnpm -C packages/mcp manifest:check
+        node scripts/build-native-runtime.mjs --verify
+
+  pack-and-smoke:
+    name: Pack once and packed smokes
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      candidate_digest: ${{ steps.pack.outputs.candidate_digest }}
+    env:
+      EXPECTED_SHA: ${{ github.sha }}
+
+    steps:
+    - name: Checkout the exact release commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: master
+        fetch-depth: 0
+
+    - name: Require the requested release to match master
+      env:
+        EXPECTED_SHA: ${{ inputs.expected_sha }}
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$GITHUB_REF" != "refs/heads/master" || "$EXPECTED_SHA" != "$GITHUB_SHA" ) ]]; then
+          echo "::error::Release request does not match the prepared master commit."
+          exit 1
+        fi
+        if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]; then
+          echo "::error::Release commit does not match master. Nothing was published."
+          exit 1
+        fi
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: '24.x'
+        cache: 'pnpm'
+        cache-dependency-path: pnpm-lock.yaml
+
+    - name: Install dependencies
+      run: pnpm install --frozen-lockfile
+
+    - name: Clean release build
+      run: pnpm run build
+
+    - name: Pack each candidate package once and bind digests to the commit
+      id: pack
+      env:
+        TARBALL_DIR: ${{ runner.temp }}/satori-tarballs
+      run: |
+        node --input-type=module -e "import { packReleaseCandidates } from './scripts/release-workspace.mjs'; packReleaseCandidates({ destDir: process.env.TARBALL_DIR, expectedCommit: process.env.EXPECTED_SHA });"
+        echo "candidate_digest=$(sha256sum "$TARBALL_DIR/satori-tarballs.json" | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+    - name: Packed smokes against the packed candidate tarballs
+      env:
+        TARBALL_DIR: ${{ runner.temp }}/satori-tarballs
+      run: |
+        pnpm run release:smoke:mcp -- --tarball-dir "$TARBALL_DIR"
+        pnpm run release:smoke:cli -- --tarball-dir "$TARBALL_DIR"
+
+    - name: Upload the verified candidate tarballs
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: satori-release-tarballs
+        path: ${{ runner.temp }}/satori-tarballs
+        if-no-files-found: error
+        retention-days: 1
+
+  publish:
+    name: Publish verified candidate
+    needs: [workspace-tests, script-checks, pack-and-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+
+    steps:
+    - name: Checkout the exact release commit
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      with:
+        ref: master
+        fetch-depth: 0
+
+    - name: Require the requested release to match master
+      env:
+        EXPECTED_SHA: ${{ inputs.expected_sha }}
+      run: |
+        if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" && ( "$GITHUB_REF" != "refs/heads/master" || "$EXPECTED_SHA" != "$GITHUB_SHA" ) ]]; then
+          echo "::error::Release request does not match the prepared master commit."
+          exit 1
+        fi
+        if [ "$(git rev-parse HEAD)" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]; then
+          echo "::error::Release commit does not match master. Nothing was published."
+          exit 1
+        fi
+
+    - name: Install pnpm
+      uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+    # Privileged publish job: no package-manager cache is restored here.
+    - name: Setup Node.js
+      uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      with:
+        node-version: '24.x'
         package-manager-cache: false
 
     - name: Install dependencies
       run: pnpm install --frozen-lockfile
 
+    - name: Download the verified candidate tarballs
+      uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: satori-release-tarballs
+        path: ${{ runner.temp }}/satori-tarballs
+
+    # The publisher re-verifies source authority, the trusted fan-out
+    # context, the manifest commit and SHA-256 digests, the packed graph
+    # against the registry, and the final exact/latest closure before
+    # writing. Test/smoke evidence comes solely from the fan-out jobs above
+    # bound to this exact commit and tarballs via the pack job output digest.
     - name: Qualify, publish via npm trusted publishing, and verify release graph
-      run: pnpm run release:all
+      run: pnpm run release:all -- --tarball-dir ${{ runner.temp }}/satori-tarballs
       env:
         NPM_CONFIG_PROVENANCE: 'true'
+        SATORI_RELEASE_PROMOTE_DIST_TAGS: ${{ inputs.promote_dist_tags == true && '1' || '0' }}
+        SATORI_RELEASE_DIST_TAG_PERMISSION_CONFIRMED: ${{ inputs.dist_tag_permission_confirmed == true && '1' || '0' }}
+        SATORI_TRUSTED_FANOUT_DIGEST: ${{ needs.pack-and-smoke.outputs.candidate_digest }}

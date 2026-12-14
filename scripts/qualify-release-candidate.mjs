@@ -1,10 +1,12 @@
-import { RELEASE_FILES } from './release-graph.mjs';
+import { RELEASE_FILES, RELEASE_PACKAGES } from './release-graph.mjs';
 import process from 'node:process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { spawn, execFileSync } from 'node:child_process';
 import { checkReleaseGraph } from './check-release-graph.mjs';
+import { packReleaseCandidates } from './release-workspace.mjs';
 import { ReleaseProgress } from './progress/release-progress.mjs';
 
 export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
@@ -16,8 +18,10 @@ export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
   Object.freeze({ label: 'release script tests', cached: true, command: 'pnpm', args: Object.freeze(['run', 'test:scripts']) }),
   Object.freeze({ label: 'MCP documentation', cached: true, command: 'pnpm', args: Object.freeze(['-C', 'packages/mcp', 'docs:check']) }),
   Object.freeze({ label: 'MCP manifest', command: 'pnpm', args: Object.freeze(['-C', 'packages/mcp', 'manifest:check']) }),
-  Object.freeze({ label: 'MCP packed smoke', cached: true, parallel: true, command: 'pnpm', args: Object.freeze(['run', 'release:smoke:mcp']) }),
-  Object.freeze({ label: 'CLI packed smoke', cached: true, parallel: true, command: 'pnpm', args: Object.freeze(['run', 'release:smoke:cli']) }),
+  // Packed smokes are never cache-skippable: they must exercise the exact
+  // tarball bytes packed for this candidate, even on a source-cache hit.
+  Object.freeze({ label: 'MCP packed smoke', parallel: true, command: 'pnpm', args: Object.freeze(['run', 'release:smoke:mcp']) }),
+  Object.freeze({ label: 'CLI packed smoke', parallel: true, command: 'pnpm', args: Object.freeze(['run', 'release:smoke:cli']) }),
 ]);
 
 // Files a version bump rewrites. They are excluded from the qualification key so
@@ -25,11 +29,55 @@ export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
 // version checks, the build and the packed release graph always rerun.
 const VERSION_BUMP_FILES = new Set(RELEASE_FILES);
 
-function stripVersionFields(source) {
-  // Formatting and exact x.y.z version strings are what a bump changes.
-  return JSON.stringify(JSON.parse(source), (_key, value) => (
-    typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? '<version>' : value
-  ));
+function isPlainObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Normalizes only this graph's own version-bearing fields so a bump-only
+ * commit reuses qualification: each descriptor's own `version`, pins on
+ * graph packages in dependency sections, descriptor-managed runtime pins,
+ * and server.json versions. External exact pins (e.g. oxc-parser,
+ * TypeScript, LateOn runtime versions) are retained, so changing one is
+ * always a cache miss.
+ */
+function normalizeBumpFile(source, filePath) {
+  let parsed;
+  try {
+    parsed = JSON.parse(source);
+  } catch {
+    return source;
+  }
+  if (!isPlainObject(parsed)) return JSON.stringify(parsed);
+  if (filePath === 'server.json') {
+    if ('version' in parsed) parsed.version = '<version>';
+    if (Array.isArray(parsed.packages)) {
+      for (const entry of parsed.packages) {
+        if (isPlainObject(entry) && 'version' in entry) entry.version = '<version>';
+      }
+    }
+    return JSON.stringify(parsed);
+  }
+  const descriptor = Object.values(RELEASE_PACKAGES)
+    .find((pkg) => `${pkg.directory}/package.json` === filePath);
+  if (!descriptor) return JSON.stringify(parsed);
+  if ('version' in parsed) parsed.version = '<version>';
+  for (const section of ['dependencies', 'optionalDependencies']) {
+    const values = parsed[section];
+    if (!isPlainObject(values)) continue;
+    for (const pkg of Object.values(RELEASE_PACKAGES)) {
+      if (pkg.name in values) values[pkg.name] = '<version>';
+    }
+  }
+  const managed = parsed.satoriManagedRuntime;
+  if (isPlainObject(managed)) {
+    for (const pkg of Object.values(RELEASE_PACKAGES)) {
+      if (pkg.managedRuntimeKey && pkg.managedRuntimeKey in managed) {
+        managed[pkg.managedRuntimeKey] = '<version>';
+      }
+    }
+  }
+  return JSON.stringify(parsed);
 }
 
 /**
@@ -46,7 +94,7 @@ export function createQualificationCache({ cwd, execFileSyncImpl }) {
       if (!filePath) continue;
       if (VERSION_BUMP_FILES.has(filePath)) {
         const source = String(execFileSyncImpl('git', ['show', `HEAD:${filePath}`], { cwd, encoding: 'utf8' }));
-        hash.update(`${filePath}\0${stripVersionFields(source)}\n`);
+        hash.update(`${filePath}\0${normalizeBumpFile(source, filePath)}\n`);
       } else {
         hash.update(`${line}\n`);
       }
@@ -113,6 +161,17 @@ export async function qualifyReleaseCandidate(options = {}) {
     || ((entry, commandOptions) => defaultSpawnRunner(entry, commandOptions, cwd));
   const checkGraphImpl = options.checkGraphImpl
     || ((checkOptions) => checkReleaseGraph(checkOptions));
+  // Pack once per candidate: the same tarball files feed both packed
+  // smokes, packed-graph verification, and (when retained) publishing.
+  const packImpl = options.packImpl || (async (packDir) => {
+    let expectedCommit;
+    try {
+      expectedCommit = String(execFileSyncImpl('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' })).trim();
+    } catch {
+      expectedCommit = undefined;
+    }
+    return packReleaseCandidates({ cwd, destDir: packDir, expectedCommit }).sha256ByKey;
+  });
   // Injected runners (tests) opt out of the on-disk cache unless one is given.
   const cache = options.cache
     ?? (options.runCommandImpl ? null : createQualificationCache({ cwd, execFileSyncImpl }));
@@ -133,8 +192,28 @@ export async function qualifyReleaseCandidate(options = {}) {
     options.progressOptions,
   );
 
-  const runEntry = async (index, stdio) => {
-    const entry = RELEASE_QUALIFICATION_COMMANDS[index];
+  let packPhase = null;
+  const ensurePackPhase = async () => {
+    if (packPhase) return packPhase;
+    const packRoot = options.tempRoot || os.tmpdir();
+    fs.mkdirSync(packRoot, { recursive: true });
+    const packDir = fs.mkdtempSync(path.join(packRoot, 'satori-release-pack-'));
+    // Register the scratch directory before packing so a packImpl rejection
+    // still cleans it up; copies retained by the graph report live in
+    // publisher-owned storage, so originals are always scratch.
+    packPhase = { dir: packDir, sha256ByKey: {} };
+    const sha256ByKey = await packImpl(packDir);
+    packPhase.sha256ByKey = sha256ByKey ?? {};
+    return packPhase;
+  };
+  const cleanupPackPhase = () => {
+    if (packPhase) {
+      fs.rmSync(packPhase.dir, { recursive: true, force: true });
+    }
+  };
+
+  const runEntry = async (index, stdio, entryOverride) => {
+    const entry = entryOverride ?? RELEASE_QUALIFICATION_COMMANDS[index];
     progress.start(index);
     try {
       if (!(alreadyQualified && entry.cached)) {
@@ -154,13 +233,22 @@ export async function qualifyReleaseCandidate(options = {}) {
     }
   };
 
+  try {
   for (let index = 0; index < RELEASE_QUALIFICATION_COMMANDS.length;) {
     const entry = RELEASE_QUALIFICATION_COMMANDS[index];
     if (entry.parallel) {
-      // Consecutive parallel entries (independent packed smokes) run together.
+      // Consecutive parallel entries (independent packed smokes) run together
+      // against the single candidate pack created above.
+      const pack = await ensurePackPhase();
       const group = [];
       while (RELEASE_QUALIFICATION_COMMANDS[index]?.parallel) group.push(index++);
-      const outcomes = await Promise.allSettled(group.map((groupIndex) => runEntry(groupIndex, 'pipe')));
+      const outcomes = await Promise.allSettled(group.map((groupIndex) => {
+        const base = RELEASE_QUALIFICATION_COMMANDS[groupIndex];
+        return runEntry(groupIndex, 'pipe', {
+          ...base,
+          args: Object.freeze([...base.args, '--', '--tarball-dir', pack.dir]),
+        });
+      }));
       const failed = outcomes.find((outcome) => outcome.status === 'rejected');
       if (failed) throw failed.reason;
       continue;
@@ -175,30 +263,41 @@ export async function qualifyReleaseCandidate(options = {}) {
     }
     index += 1;
   }
+  } catch (error) {
+    cleanupPackPhase();
+    throw error;
+  }
 
   progress.finish();
 
   const finalStatus = String(gitStatusImpl()).trim();
   if (finalStatus !== '') {
+    cleanupPackPhase();
     throw new Error(`Working tree became dirty during release qualification:\n${finalStatus}`);
   }
-  cache?.recordQualified();
+  if (!packPhase) await ensurePackPhase();
 
-  const report = await checkGraphImpl({
-    cwd,
-    tempRoot: options.tempRoot,
-    keepTempDirectory: options.keepTempDirectory === true,
-    execFileSyncImpl,
-  });
+  try {
+    const report = await checkGraphImpl({
+      cwd,
+      tempRoot: options.tempRoot,
+      keepTempDirectory: options.keepTempDirectory === true,
+      execFileSyncImpl,
+      existingTarballs: { dir: packPhase.dir, sha256ByKey: packPhase.sha256ByKey },
+    });
 
-  const postGraphStatus = String(gitStatusImpl()).trim();
-  if (postGraphStatus !== '') {
-    throw new Error(
-      `Working tree became dirty during packed release graph verification:\n${postGraphStatus}`,
-    );
+    const postGraphStatus = String(gitStatusImpl()).trim();
+    if (postGraphStatus !== '') {
+      throw new Error(
+        `Working tree became dirty during packed release graph verification:\n${postGraphStatus}`,
+      );
+    }
+    // Record only after the packed graph verified successfully.
+    cache?.recordQualified();
+    return report;
+  } finally {
+    cleanupPackPhase();
   }
-
-  return report;
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

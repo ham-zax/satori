@@ -56,6 +56,28 @@ test('the release command and workflow bind dispatch to the requested master com
   assert.match(workflow, /"\$GITHUB_REF" != "refs\/heads\/master"/);
 });
 
+test('release workflow fans out qualification and binds publish to the pack job digest', () => {
+  const workflow = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
+  for (const job of ['workspace-tests', 'script-checks', 'pack-and-smoke', 'publish']) {
+    assert.match(workflow, new RegExp(`^  ${job}:`, 'm'), `missing job ${job}`);
+  }
+  assert.match(workflow, /needs: \[workspace-tests, script-checks, pack-and-smoke\]/);
+  assert.match(workflow, /actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\.6\.2/);
+  assert.match(workflow, /actions\/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\.3\.0/);
+  assert.match(workflow, /candidate_digest: \$\{\{ steps\.pack\.outputs\.candidate_digest \}\}/);
+  assert.match(workflow, /SATORI_TRUSTED_FANOUT_DIGEST: \$\{\{ needs\.pack-and-smoke\.outputs\.candidate_digest \}\}/);
+  assert.match(workflow, /packReleaseCandidates/);
+  assert.match(workflow, /cache: 'pnpm'/);
+  assert.doesNotMatch(workflow, /actions\/cache@/);
+  assert.doesNotMatch(workflow, /qualified\.json/);
+  // runner context is unavailable in job-level env; it may appear only in steps.
+  const lines = workflow.split('\n');
+  const packJobStart = lines.findIndex((line) => line === '  pack-and-smoke:');
+  const packJobEnd = lines.findIndex((line, index) => index > packJobStart && line === '  publish:');
+  const packJobEnv = lines.slice(packJobStart, packJobEnd).join('\n').split('env:')[1]?.split('steps:')[0] ?? '';
+  assert.doesNotMatch(packJobEnv, /runner\.temp/);
+});
+
 test('release qualification owns the complete production gate', () => {
   const commands = RELEASE_QUALIFICATION_COMMANDS.map((entry) => `${entry.command} ${entry.args.join(' ')}`);
   for (const expected of [

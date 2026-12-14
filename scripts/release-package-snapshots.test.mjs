@@ -397,6 +397,7 @@ test('only an exact SHA-512 match skips acquisition, otherwise compare a verifie
     assert.ok(runner.calls[0].args.includes('dist.integrity'));
     assert.equal(runner.calls.filter(({ args }) => args[0] === 'pack').length, downloads);
     assert.deepEqual(result.snapshot, local.snapshot);
+    assert.equal(result.integrity, integrity ?? null);
   }
   acquire(digest('local'), 0);
   acquire(digest('placeholder'), 1);

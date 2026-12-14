@@ -14,6 +14,7 @@ export const DESCRIPTOR_PATH = path.join(ASSETS_DIR, 'semantic-languages.json');
 export const SCHEMA_PATH = path.join(ASSETS_DIR, 'semantic-languages.schema.json');
 export const JS_PATH = path.join(ASSETS_DIR, 'satori-semantic-engine.js');
 export const WASM_PATH = path.join(ASSETS_DIR, 'satori-semantic-engine.wasm');
+export const WASM_COMPRESSED_PATH = path.join(ASSETS_DIR, 'satori-semantic-engine.wasm.br');
 
 export const PINNED_UPSTREAM_COMMIT = '9a4da7a314833d8d965b74612e1f25fef5371861';
 export const PINNED_EMSCRIPTEN_VERSION = '3.1.64';

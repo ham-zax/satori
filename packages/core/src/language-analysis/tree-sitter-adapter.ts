@@ -1,10 +1,13 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
 
 import { Language, Parser, type Node } from 'web-tree-sitter';
 
 import type { ExtractedSymbol, ExtractedSymbolKind } from '../languages';
-import { resolveTreeSitterDir } from './language-runtime-assets';
+import { readVerifiedBrotliAsset, resolveTreeSitterDir, type BrotliAssetIntegrity } from './language-runtime-assets';
+import { SCALA_PARSER_IDENTITY } from './versions';
 import { Utf8SourceMap } from './source-map';
 import type {
     CallSite,
@@ -24,7 +27,6 @@ const ASSET_NAMES: Readonly<Record<string, string>> = {
     java: 'tree-sitter-java.wasm',
     csharp: 'tree-sitter-c-sharp.wasm',
     cpp: 'tree-sitter-cpp.wasm',
-    scala: 'tree-sitter-scala.wasm',
 };
 
 const SYMBOL_NODES: Readonly<Record<string, Readonly<Record<string, ExtractedSymbolKind>>>> = {
@@ -98,10 +100,35 @@ function parserAssetRoot(): string {
 function languageAssetPath(language: string, assetRoot?: string): string {
     const name = ASSET_NAMES[language];
     if (!name) throw new Error(`Unsupported Tree-sitter WASM language: ${language}`);
-    if (language === 'scala') {
-        return path.join(assetRoot ?? resolveTreeSitterDir(), name);
-    }
     return path.join(assetRoot ?? parserAssetRoot(), name);
+}
+
+export async function loadScalaLanguage(assetRoot?: string): Promise<Language> {
+    const directory = assetRoot ?? resolveTreeSitterDir();
+    const manifestPath = path.join(directory, 'tree-sitter-scala.manifest.json');
+    let manifest: { wasm?: BrotliAssetIntegrity };
+    try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as { wasm?: BrotliAssetIntegrity };
+    } catch (error) {
+        throw new Error(`Scala tree-sitter manifest is missing or corrupt at ${manifestPath}`, { cause: error });
+    }
+    const integrity = manifest.wasm;
+    if (!integrity || typeof integrity !== 'object'
+        || !('compressedFile' in integrity)) {
+        throw new Error(`Scala tree-sitter manifest at ${manifestPath} has no compressed wasm integrity entry`);
+    }
+    const wasmBinary = readVerifiedBrotliAsset(directory, integrity);
+    // The decoded bytes must be exactly the parser the pinned identity
+    // describes. Accepting a self-consistent new manifest under the old
+    // identity would silently reuse publications built by a different parser.
+    const pinnedSha256 = SCALA_PARSER_IDENTITY.split('-sha256-')[1];
+    const decodedSha256 = crypto.createHash('sha256').update(wasmBinary).digest('hex');
+    if (decodedSha256 !== pinnedSha256) {
+        throw new Error(
+            `Scala tree-sitter decoded SHA-256 ${decodedSha256} does not match pinned SCALA_PARSER_IDENTITY ${SCALA_PARSER_IDENTITY}`,
+        );
+    }
+    return Language.load(wasmBinary);
 }
 
 async function loadLanguage(language: string, assetRoot?: string): Promise<Language> {
@@ -119,7 +146,9 @@ async function loadLanguage(language: string, assetRoot?: string): Promise<Langu
     if (existing) {
         return existing;
     }
-    const loading = Language.load(languageAssetPath(language, assetRoot));
+    const loading = language === 'scala'
+        ? loadScalaLanguage(assetRoot)
+        : Language.load(languageAssetPath(language, assetRoot));
     languages.set(cacheKey, loading);
     try {
         return await loading;

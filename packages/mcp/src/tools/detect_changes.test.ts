@@ -172,6 +172,7 @@ test("detectChangesTool preserves unprojected uncertainCallReferences and direct
     } as const;
     const navigationStore = {
         verifyRelationships: async () => verifiedRelationships,
+        getIndexedAdjacency: async () => undefined, // This fixture serves resident relationship records.
         getRelationships: async () => ({
             ...verifiedRelationships,
             records: relationships,
@@ -198,13 +199,15 @@ test("detectChangesTool preserves unprojected uncertainCallReferences and direct
         publication: { id: "pub-1", canonicalRoot: root, createdAt: "2026-11-23T00:00:00.000Z" },
         release: () => undefined,
     } as unknown as PublicationLease;
+    const preparedReadCacheOwner = new PreparedReadCacheOwner({
+        getCurrentPublication: () => lease,
+        getPublicationNavigationAddress: () => ({ publicationId: lease.id, navigationRoot: root }),
+        navigationStore: navigationStore as never,
+        clock: { now: Date.now },
+    });
     const host = Object.assign(Object.create(ToolHandlers.prototype), {
-        preparedReadCacheOwner: new PreparedReadCacheOwner({
-            getCurrentPublication: () => lease,
-            getPublicationNavigationAddress: () => ({ publicationId: lease.id, navigationRoot: root }),
-            navigationStore: navigationStore as never,
-            clock: { now: Date.now },
-        }),
+        preparedReadCacheOwner,
+        loadTraversalRelationships: preparedReadCacheOwner.loadTraversalRelationships.bind(preparedReadCacheOwner),
         prepareNavigationRead: async () => ({ state: "ready", root: { path: root }, publication: lease }),
         acquirePublicationLease: () => lease,
         isPublicationAdmitted: async () => true,

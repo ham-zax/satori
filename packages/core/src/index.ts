@@ -274,17 +274,22 @@ export {
 } from './sync/root-bound-file-window';
 export {
     RootBoundFileError,
+    canUseDescriptorBoundSyncReads,
     descriptorPathInsideRootSync,
     openDirectoryInsideRootSync,
     canPublishRootBoundFileIdentity,
     openRegularFileInsideRoot,
     openRegularFileWithIdentityInsideRoot,
+    readFileDescriptorExactlySync,
     readFileHandleExactly,
+    readStableRegularFileInsideRootNoFollowSync,
     sameRootBoundFileIdentity,
     verifyStableFileDescriptorObservation,
     verifyStableFileObservation,
 } from './sync/root-bound-fs';
 export type {
+    ReadStableRegularFileSyncOptions,
+    ReadStableRegularFileSyncResult,
     RootBoundFileIdentity,
 } from './sync/root-bound-fs';
 export type {

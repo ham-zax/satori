@@ -39,7 +39,9 @@ import {
 } from "./published-file-authorization.js";
 import {
     AuthorizedSourceReadError,
+    createAuthorizedPublishedSourceReader,
     readAuthorizedPublishedSource,
+    type AuthorizedPublishedSourceView,
     type AuthorizedSourceRead,
 } from "./published-source-reader.js";
 import {
@@ -2461,6 +2463,12 @@ export class NavigationHandlers {
             const publishedRelativePaths = new Set(
                 registryState.registry.manifest.files.map((file) => file.path),
             );
+            const publishedSourceReader = createAuthorizedPublishedSourceReader({
+                workspacePolicy,
+                codebaseRoot: effectiveRoot,
+                publishedRelativePaths,
+                maxBytes: this.host.readFileMaxBytes,
+            });
             const readAuthorizedSourceLines = async (
                 codebaseRoot: string,
                 relativeFilePath: string,
@@ -2470,22 +2478,29 @@ export class NavigationHandlers {
                     return undefined;
                 }
                 try {
+                    const absoluteFile = path.resolve(codebaseRoot, relativeFilePath);
+                    const consume = (sourceRead: Pick<AuthorizedPublishedSourceView, "bytes">): string[] | undefined => {
+                        const bytes = relativeFilePath === normalizedSymbolFile && sourceOptions?.publishedSource !== undefined
+                            ? sourceOptions.publishedSource : sourceRead.bytes;
+                        const freshness = this.host.getRegistryFileFreshness({
+                            symbols: registryState.registry.symbolsByFile.get(relativeFilePath) ?? [],
+                            absoluteFile,
+                            sourceBytes: bytes,
+                        });
+                        return freshness.status === "fresh" ? bytes.toString("utf8").split(/\r?\n/) : undefined;
+                    };
+                    if (codebaseRoot === effectiveRoot) {
+                        return await publishedSourceReader.withRead({ requestedPath: absoluteFile, signal }, consume);
+                    }
                     const sourceRead = await readAuthorizedPublishedSource({
                         workspacePolicy,
                         codebaseRoot,
-                        requestedPath: path.resolve(codebaseRoot, relativeFilePath),
+                        requestedPath: absoluteFile,
                         publishedRelativePaths,
                         maxBytes: this.host.readFileMaxBytes,
                         signal,
                     });
-                    const bytes = relativeFilePath === normalizedSymbolFile && sourceOptions?.publishedSource !== undefined
-                        ? sourceOptions.publishedSource : sourceRead.bytes;
-                    const freshness = this.host.getRegistryFileFreshness({
-                        symbols: registryState.registry.symbolsByFile.get(relativeFilePath) ?? [],
-                        absoluteFile: path.resolve(codebaseRoot, relativeFilePath),
-                        sourceBytes: bytes,
-                    });
-                    return freshness.status === "fresh" ? bytes.toString("utf8").split(/\r?\n/) : undefined;
+                    return consume(sourceRead);
                 } catch (error) {
                     if (error instanceof PublishedFileAuthorizationError
                         || error instanceof WorkspaceAuthorizationError
@@ -2495,68 +2510,115 @@ export class NavigationHandlers {
                     throw error;
                 }
             };
-            const readExactPublishedSource = async (
-                relativeFilePath: string,
-            ): Promise<ExactReferenceSourceRead> => {
-                signal?.throwIfAborted();
-                try {
-                    const sourceRead = await readAuthorizedPublishedSource({
-                        workspacePolicy,
-                        codebaseRoot: effectiveRoot,
-                        requestedPath: path.resolve(effectiveRoot, relativeFilePath),
-                        publishedRelativePaths,
-                        maxBytes: this.host.readFileMaxBytes,
-                        signal,
-                    });
+            const mapExactSourceReadError = (error: unknown): ExactReferenceSourceRead => {
+                if (error instanceof AuthorizedSourceReadError) {
                     return {
-                        status: "ok",
-                        text: sourceRead.bytes.toString("utf8"),
-                        sourceSha256: crypto.createHash("sha256").update(sourceRead.bytes).digest("hex"),
+                        status: "skipped",
+                        code: error.code === "FILE_TOO_LARGE"
+                            ? "source_too_large"
+                            : "source_replaced",
+                        detail: error.message,
                     };
-                } catch (error) {
-                    if (error instanceof AuthorizedSourceReadError) {
-                        return {
-                            status: "skipped",
-                            code: error.code === "FILE_TOO_LARGE"
-                                ? "source_too_large"
-                                : "source_replaced",
-                            detail: error.message,
-                        };
-                    }
-                    if (
-                        error instanceof PublishedFileAuthorizationError
-                        || error instanceof WorkspaceAuthorizationError
-                    ) {
-                        return {
-                            status: "skipped",
-                            code: "source_unreadable",
-                            detail: error instanceof Error ? error.message : String(error),
-                        };
-                    }
-                    throw error;
                 }
+                if (
+                    error instanceof PublishedFileAuthorizationError
+                    || error instanceof WorkspaceAuthorizationError
+                ) {
+                    return {
+                        status: "skipped",
+                        code: "source_unreadable",
+                        detail: error instanceof Error ? error.message : String(error),
+                    };
+                }
+                throw error;
+            };
+            const projectExactSourceRead = (
+                relativeFilePath: string,
+                sourceRead: Pick<AuthorizedPublishedSourceView, "bytes" | "observedStat">,
+                identifierBytes: Buffer | null,
+            ): ExactReferenceSourceRead => {
+                const sourceSha256 = this.sourceDigestFor(
+                    effectiveRoot,
+                    relativeFilePath,
+                    sourceRead,
+                );
+                if (identifierBytes && sourceRead.bytes.indexOf(identifierBytes) === -1) {
+                    // Empty text still carries the validated digest so coverage,
+                    // source_changed detection, and inspectedFileCount match.
+                    return { status: "ok", text: "", sourceSha256 };
+                }
+                return {
+                    status: "ok",
+                    text: sourceRead.bytes.toString("utf8"),
+                    sourceSha256,
+                };
             };
             const searchReferences = sourceOptions?.impactReferences ?? findExactPublishedSourceReferences;
-            const findExactSourceReferences = (target: SymbolRecord) => (
-                searchReferences({
+            const singleTargetScan = !sourceOptions?.impactReferences;
+            const findExactSourceReferences = (target: SymbolRecord) => {
+                // Only filter raw bytes by target.name when this scan serves a
+                // single target. Multi-seed impact batches share one reader
+                // across all seed symbols.
+                const targetIdentifier = target.name.trim();
+                const identifierBytes = singleTargetScan && targetIdentifier.length > 0
+                    ? Buffer.from(targetIdentifier, "utf8")
+                    : null;
+                const readExactPublishedSourceSync = (relativeFilePath: string): ExactReferenceSourceRead => {
+                    signal?.throwIfAborted();
+                    try {
+                        return publishedSourceReader.withReadSync(
+                            path.resolve(effectiveRoot, relativeFilePath),
+                            (sourceRead) => projectExactSourceRead(relativeFilePath, sourceRead, identifierBytes),
+                            { signal },
+                        );
+                    } catch (error) {
+                        return mapExactSourceReadError(error);
+                    }
+                };
+                const readExactPublishedSourceAsync = async (
+                    relativeFilePath: string,
+                ): Promise<ExactReferenceSourceRead> => {
+                    signal?.throwIfAborted();
+                    try {
+                        const sourceRead = await readAuthorizedPublishedSource({
+                            workspacePolicy,
+                            codebaseRoot: effectiveRoot,
+                            requestedPath: path.resolve(effectiveRoot, relativeFilePath),
+                            publishedRelativePaths,
+                            maxBytes: this.host.readFileMaxBytes,
+                            signal,
+                        });
+                        signal?.throwIfAborted();
+                        return projectExactSourceRead(relativeFilePath, sourceRead, identifierBytes);
+                    } catch (error) {
+                        return mapExactSourceReadError(error);
+                    }
+                };
+                return searchReferences({
                     registry: registryState.registry,
                     target,
                     ...(callGraphPathScope ? { scope: callGraphPathScope } : {}),
                     limit: Number.MAX_SAFE_INTEGER,
-                    readPublishedSource: readExactPublishedSource,
+                    // Impact batches share in-flight reads. They need real async I/O
+                    // so cancellation can run while the scan is in progress.
+                    readPublishedSource: readExactPublishedSourceAsync,
+                    ...(singleTargetScan && publishedSourceReader.supportsSync
+                        ? {
+                            readPublishedSourceSync: readExactPublishedSourceSync,
+                            beforeSyncBatch: () => {
+                                publishedSourceReader.revalidateBatch();
+                            },
+                        }
+                        : {}),
                     signal,
-                })
-            );
+                });
+            };
 
             const absoluteSymbolFile = path.resolve(effectiveRoot, normalizedSymbolFile);
             let symbolSourceBytes: Buffer | undefined;
             try {
-                const sourceRead = await readAuthorizedPublishedSource({
-                    workspacePolicy,
-                    codebaseRoot: effectiveRoot,
+                const sourceRead = await publishedSourceReader.readCopy({
                     requestedPath: absoluteSymbolFile,
-                    publishedRelativePaths,
-                    maxBytes: this.host.readFileMaxBytes,
                     signal,
                 });
                 symbolSourceBytes = sourceRead.bytes;
@@ -2725,22 +2787,22 @@ export class NavigationHandlers {
             }
 
             const fileFreshnessByPath = new Map<string, NonNullable<CallGraphResponseEnvelope["nodes"][number]["freshness"]>>();
+            publishedSourceReader.revalidateBatch();
             for (const node of relationshipBackedGraph.nodes) {
                 signal?.throwIfAborted();
                 let freshness = fileFreshnessByPath.get(node.file);
                 if (!freshness) {
                     let sourceState: "fresh" | "stale" | "unknown" | "inconsistent" = "unknown";
                     try {
-                        const sourceRead = await readAuthorizedPublishedSource({
-                            workspacePolicy, codebaseRoot: effectiveRoot,
-                            requestedPath: path.resolve(effectiveRoot, node.file), publishedRelativePaths,
-                            maxBytes: this.host.readFileMaxBytes,
-                            signal,
-                        });
-                        sourceState = this.host.getRegistryFileFreshness({
-                            symbols: registryState.registry.symbolsByFile.get(node.file) ?? [],
-                            absoluteFile: path.resolve(effectiveRoot, node.file), sourceBytes: sourceRead.bytes,
-                        }).status;
+                        const absoluteNodeFile = path.resolve(effectiveRoot, node.file);
+                        sourceState = await publishedSourceReader.withRead(
+                            { requestedPath: absoluteNodeFile, signal },
+                            (sourceRead) => this.host.getRegistryFileFreshness({
+                                symbols: registryState.registry.symbolsByFile.get(node.file) ?? [],
+                                absoluteFile: absoluteNodeFile,
+                                sourceBytes: sourceRead.bytes,
+                            }).status,
+                        );
                     } catch (error) {
                         if (!(error instanceof PublishedFileAuthorizationError)
                             && !(error instanceof WorkspaceAuthorizationError)
@@ -2833,7 +2895,7 @@ export class NavigationHandlers {
     private sourceDigestFor(
         codebaseRoot: string,
         relativeFilePath: string,
-        sourceRead: AuthorizedSourceRead,
+        sourceRead: Pick<AuthorizedSourceRead, "bytes" | "observedStat">,
         nowMs: number = Date.now(),
     ): string {
         // A digest may only be reused when the bytes it was computed from are

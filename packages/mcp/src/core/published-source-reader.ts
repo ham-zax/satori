@@ -1,14 +1,20 @@
 import fs from "node:fs";
+import path from "node:path";
 import {
     RootBoundFileError,
     beginSourceMeasurementObservation,
+    canUseDescriptorBoundSyncReads,
     finishSourceMeasurementObservation,
     readFileHandleExactly,
+    readStableRegularFileInsideRootNoFollowSync,
     verifyStableFileObservation,
     type RootBoundFileIdentity,
     type SourceIoOwner,
 } from "@satori-code/core";
-import { openAuthorizedPublishedFile } from "./published-file-authorization.js";
+import {
+    openAuthorizedPublishedFile,
+    PublishedFileAuthorizationError,
+} from "./published-file-authorization.js";
 import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 
 /**
@@ -188,4 +194,265 @@ export async function readAuthorizedPublishedSource(input: {
         // The descriptor is released on success, denial, and error alike.
         await handle.close().catch(() => undefined);
     }
+}
+
+export type AuthorizedPublishedSourceView = Readonly<{
+    bytes: Buffer;
+    codebaseRoot: string;
+    absolutePath: string;
+    relativePath: string;
+    observedStat: fs.Stats;
+}>;
+
+export interface AuthorizedPublishedSourceReader {
+    readonly supportsSync: boolean;
+    /** Force the next read to re-run workspacePolicy.authorizeRoot (called at scan batch boundaries). */
+    revalidateBatch(): void;
+    /**
+     * Synchronously read an authorized published file into a borrow-scoped view.
+     * `view.bytes` may alias a reusable scratch buffer and must not be retained
+     * past `consume`.
+     */
+    withReadSync<T>(
+        requestedPath: string,
+        consume: (source: AuthorizedPublishedSourceView) => T,
+        options?: {
+            signal?: AbortSignal;
+            onBeforeRead?: (observedStat: fs.Stats) => void;
+        },
+    ): T;
+    /** Borrow-scoped read that uses the Linux descriptor-bound sync path when supported. */
+    withRead<T>(
+        input: { requestedPath: string; signal?: AbortSignal },
+        consume: (source: AuthorizedPublishedSourceView) => T,
+    ): Promise<T>;
+    /** Read an owned copy of the authorized published bytes. */
+    readCopy(input: { requestedPath: string; signal?: AbortSignal }): Promise<AuthorizedPublishedSourceView>;
+}
+
+const SCRATCH_BUFFER_BYTES = 256 * 1024;
+const ROOT_REVALIDATE_FILE_INTERVAL = 32;
+
+function normalizeRelativePath(value: string): string {
+    return value.replace(/\\/g, "/");
+}
+
+/**
+ * Request-scoped authorized reader for repeated published-file reads under one
+ * fixed Publication and SessionWorkspacePolicy (such as call_graph's inbound
+ * observational scan and node freshness verification).
+ *
+ * Consolidated invariants:
+ * - `workspacePolicy.authorizeRoot(codebaseRoot)` is validated on first use and
+ *   after every `revalidateBatch()` call (each 32-file scan batch), instead of
+ *   repeating on every file.
+ * - `authorizedExactParents` memoizes ONLY non-symlinked parent directories
+ *   whose canonical path equals their lexical path (`authParent === parentDir`).
+ *   Symlinked parent directories are never cached, and if a cached directory is
+ *   later swapped to a symlink concurrently, `readStableRegularFileInsideRootNoFollowSync`
+ *   checks `/proc/self/fd/<fd> === canonicalPath` before reading any bytes and
+ *   fails closed with `OUTSIDE_CODEBASE_ROOT`.
+ * - Each file still goes through final-symlink rejection (`lstatSync` +
+ *   `O_NOFOLLOW`), manifest membership (`publishedRelativePaths.has`), byte
+ *   ceiling enforcement, exact-length descriptor read, and post-read fstat +
+ *   `/proc/self/fd` + `lstat` stability verification.
+ */
+export function createAuthorizedPublishedSourceReader(input: {
+    workspacePolicy: SessionWorkspacePolicy;
+    codebaseRoot: string;
+    publishedRelativePaths: ReadonlySet<string>;
+    maxBytes?: number;
+}): AuthorizedPublishedSourceReader {
+    const { workspacePolicy, codebaseRoot, publishedRelativePaths } = input;
+    const maxBytes = Math.max(1, input.maxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+    const resolvedRoot = path.resolve(codebaseRoot);
+    const supportsSync = canUseDescriptorBoundSyncReads();
+    const scratchBuffer = supportsSync ? Buffer.allocUnsafe(SCRATCH_BUFFER_BYTES + 1) : undefined;
+    const authorizedExactParents = new Set<string>();
+    let rootVerifiedForBatch = false;
+    let readsSinceRootCheck = 0;
+    let verifiedCanonicalRoot: string | undefined;
+
+    const ensureAuthorizedRoot = (): string => {
+        if (
+            rootVerifiedForBatch
+            && verifiedCanonicalRoot !== undefined
+            && readsSinceRootCheck < ROOT_REVALIDATE_FILE_INTERVAL
+        ) {
+            readsSinceRootCheck += 1;
+            return verifiedCanonicalRoot;
+        }
+        const canonicalRoot = workspacePolicy.authorizeRoot(codebaseRoot).canonicalPath;
+        if (canonicalRoot !== resolvedRoot) {
+            rootVerifiedForBatch = false;
+            readsSinceRootCheck = 0;
+            verifiedCanonicalRoot = undefined;
+            authorizedExactParents.clear();
+            throw new PublishedFileAuthorizationError(
+                "OUTSIDE_CODEBASE_ROOT",
+                "The published codebase root changed.",
+            );
+        }
+        verifiedCanonicalRoot = canonicalRoot;
+        rootVerifiedForBatch = true;
+        readsSinceRootCheck = 1;
+        return canonicalRoot;
+    };
+
+    const withReadSync = <T>(
+        requestedPath: string,
+        consume: (source: AuthorizedPublishedSourceView) => T,
+        options?: {
+            signal?: AbortSignal;
+            onBeforeRead?: (observedStat: fs.Stats) => void;
+        },
+    ): T => {
+        options?.signal?.throwIfAborted();
+        const canonicalRoot = ensureAuthorizedRoot();
+        const logicalPath = path.resolve(requestedPath);
+        const parentDir = path.dirname(logicalPath);
+        let canonicalParent: string;
+        if (authorizedExactParents.has(parentDir)) {
+            canonicalParent = parentDir;
+        } else {
+            canonicalParent = workspacePolicy.authorizePath(parentDir).canonicalPath;
+            if (canonicalParent === parentDir) {
+                authorizedExactParents.add(parentDir);
+            }
+        }
+        const canonicalPath = path.join(canonicalParent, path.basename(logicalPath));
+
+        if (!(canonicalPath === canonicalRoot || canonicalPath.startsWith(`${canonicalRoot}${path.sep}`))) {
+            throw new PublishedFileAuthorizationError(
+                "OUTSIDE_CODEBASE_ROOT",
+                `Requested path resolves outside the codebase root: ${requestedPath}`,
+            );
+        }
+        const relativePath = normalizeRelativePath(path.relative(canonicalRoot, canonicalPath));
+        if (
+            relativePath.length === 0
+            || relativePath === ".."
+            || relativePath.startsWith("../")
+            || path.isAbsolute(relativePath)
+        ) {
+            throw new PublishedFileAuthorizationError(
+                "OUTSIDE_CODEBASE_ROOT",
+                `Requested path has no codebase-relative path: ${requestedPath}`,
+            );
+        }
+
+        // Preserve final-symlink rejection before publication lookup (matches
+        // openAuthorizedPublishedFile so an in-root symlink to an unpublished
+        // file never leaks its resolved relativePath in FILE_NOT_PUBLISHED).
+        let preStat: fs.Stats | undefined;
+        try {
+            preStat = fs.lstatSync(canonicalPath);
+        } catch {
+            preStat = undefined;
+        }
+        if (preStat?.isSymbolicLink()) {
+            throw new PublishedFileAuthorizationError(
+                "FINAL_SYMLINK_REJECTED",
+                `Final path component is a symlink: ${requestedPath}`,
+            );
+        }
+        if (!publishedRelativePaths.has(relativePath)) {
+            throw new PublishedFileAuthorizationError(
+                "FILE_NOT_PUBLISHED",
+                `File is not in the published source manifest: ${relativePath}`,
+            );
+        }
+        if (!preStat) {
+            throw new PublishedFileAuthorizationError(
+                "NOT_A_REGULAR_FILE",
+                `Requested file does not exist: ${requestedPath}`,
+            );
+        }
+        if (!preStat.isFile()) {
+            throw new PublishedFileAuthorizationError(
+                "NOT_A_REGULAR_FILE",
+                `Requested path is not a regular file: ${requestedPath}`,
+            );
+        }
+
+        options?.signal?.throwIfAborted();
+        let readResult: ReturnType<typeof readStableRegularFileInsideRootNoFollowSync>;
+        try {
+            readResult = readStableRegularFileInsideRootNoFollowSync(canonicalPath, canonicalRoot, {
+                maxBytes,
+                preStat,
+                scratchBuffer,
+                ...(options?.onBeforeRead ? { onBeforeRead: options.onBeforeRead } : {}),
+            });
+        } catch (error) {
+            if (error instanceof RootBoundFileError) {
+                if (error.code === "root_binding_invalid") {
+                    authorizedExactParents.delete(parentDir);
+                    throw new PublishedFileAuthorizationError("OUTSIDE_CODEBASE_ROOT", error.message);
+                }
+                throw new AuthorizedSourceReadError("FILE_REPLACED", error.message);
+            }
+            throw error;
+        }
+        if (readResult.status === "too_large") {
+            throw new AuthorizedSourceReadError(
+                "FILE_TOO_LARGE",
+                `File size ${readResult.observedSize} exceeds READ_FILE_MAX_BYTES (${maxBytes}).`,
+                { maxBytes, observedSize: readResult.observedSize },
+            );
+        }
+        options?.signal?.throwIfAborted();
+        return consume({
+            bytes: readResult.bytes,
+            codebaseRoot: canonicalRoot,
+            absolutePath: canonicalPath,
+            relativePath,
+            observedStat: readResult.observedStat,
+        });
+    };
+
+    return {
+        supportsSync,
+        revalidateBatch(): void {
+            rootVerifiedForBatch = false;
+            readsSinceRootCheck = 0;
+        },
+        withReadSync,
+        async withRead<T>(
+            readInput: { requestedPath: string; signal?: AbortSignal },
+            consume: (source: AuthorizedPublishedSourceView) => T,
+        ): Promise<T> {
+            if (supportsSync) {
+                return withReadSync(readInput.requestedPath, consume, { signal: readInput.signal });
+            }
+            const sourceRead = await readAuthorizedPublishedSource({
+                workspacePolicy,
+                codebaseRoot,
+                requestedPath: readInput.requestedPath,
+                publishedRelativePaths,
+                maxBytes,
+                signal: readInput.signal,
+            });
+            return consume(sourceRead);
+        },
+        async readCopy(readInput: { requestedPath: string; signal?: AbortSignal }): Promise<AuthorizedPublishedSourceView> {
+            if (supportsSync) {
+                return withReadSync(readInput.requestedPath, (source) => Object.freeze({
+                    bytes: Buffer.from(source.bytes),
+                    codebaseRoot: source.codebaseRoot,
+                    absolutePath: source.absolutePath,
+                    relativePath: source.relativePath,
+                    observedStat: source.observedStat,
+                }), { signal: readInput.signal });
+            }
+            return readAuthorizedPublishedSource({
+                workspacePolicy,
+                codebaseRoot,
+                requestedPath: readInput.requestedPath,
+                publishedRelativePaths,
+                maxBytes,
+                signal: readInput.signal,
+            });
+        },
+    };
 }

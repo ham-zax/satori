@@ -485,3 +485,97 @@ test("failed impact reference batches drain all pending reads before returning",
     }), error => error === failure);
     assert.equal(active, 0);
 });
+
+test("readPublishedSourceSync path matches async path across batches, pagination, dirty files, and cancellation", async () => {
+    const fileCount = 70;
+    const files: Array<{ path: string; hash: string }> = [];
+    const symbolsByFile = new Map<string, SymbolRecord[]>();
+    const symbolsByInstanceId = new Map<string, SymbolRecord>();
+    const fileContents = new Map<string, string>();
+    const target = symbol({
+        symbolInstanceId: "target",
+        name: "request",
+        file: "src/f000.ts",
+        span: { startLine: 1, endLine: 1 },
+    });
+    symbolsByFile.set("src/f000.ts", [target]);
+    symbolsByInstanceId.set(target.symbolInstanceId, target);
+    for (let i = 0; i < fileCount; i += 1) {
+        const rel = `src/f${String(i).padStart(3, "0")}.ts`;
+        const content = i === 0
+            ? "export function request() {}\n"
+            : i % 5 === 0
+                ? `export function caller${i}() { return request(); }\n`
+                : `export const unrelated${i} = ${i};\n`;
+        fileContents.set(rel, content);
+        const hash = i === 10 ? sha256("stale-published-content") : sha256(content);
+        files.push({ path: rel, hash });
+    }
+    const nav = {
+        manifest: { files },
+        symbolsByFile,
+        symbolsByInstanceId,
+    } as unknown as SymbolRegistry;
+
+    const readOne = (file: string) => {
+        if (file === "src/f025.ts") return { status: "skipped" as const, code: "source_replaced" as const, detail: "swapped" };
+        const text = fileContents.get(file)!;
+        return { status: "ok" as const, text, sourceSha256: sha256(text) };
+    };
+
+    const asyncResult = await findExactPublishedSourceReferences({
+        registry: nav,
+        target,
+        limit: 5,
+        offset: 2,
+        readPublishedSource: async (file) => readOne(file),
+    });
+    let batches = 0;
+    const syncResult = await findExactPublishedSourceReferences({
+        registry: nav,
+        target,
+        limit: 5,
+        offset: 2,
+        readPublishedSource: async () => { throw new Error("async reader should not run when sync reader is supplied"); },
+        readPublishedSourceSync: readOne,
+        beforeSyncBatch: () => { batches += 1; },
+    });
+    assert.deepEqual(syncResult, asyncResult);
+    assert.equal(batches, 3, "70 files in 32-file batches should invoke beforeSyncBatch 3 times");
+
+    // Cancellation mid-scan stops before subsequent batches
+    const controller = new AbortController();
+    const cancelReason = new Error("sync_batch_cancelled");
+    let syncReads = 0;
+    await assert.rejects(
+        () => findExactPublishedSourceReferences({
+            registry: nav,
+            target,
+            signal: controller.signal,
+            readPublishedSource: async () => ({ status: "ok", text: "" }),
+            readPublishedSourceSync: (file) => {
+                syncReads += 1;
+                if (syncReads === 10) controller.abort(cancelReason);
+                return readOne(file);
+            },
+        }),
+        (err: unknown) => err === cancelReason,
+    );
+    assert.equal(syncReads, 10);
+
+    // Impact batch strips readPublishedSourceSync so multi-seed deduplication still runs
+    const batch = createImpactReferenceBatch(["target"]);
+    let asyncCalls = 0;
+    const batched = await batch({
+        registry: nav,
+        target,
+        limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async (file) => {
+            asyncCalls += 1;
+            return readOne(file);
+        },
+        readPublishedSourceSync: () => { throw new Error("impact batch must not bypass shared async reader"); },
+    });
+    assert.equal(asyncCalls, fileCount);
+    assert.equal(batched.coverage.inspectedFileCount, fileCount - 1);
+});

@@ -22,6 +22,7 @@ import {
     openRegularFileWithIdentityInsideRoot,
     readFileDescriptorExactlySync,
     readFileHandleExactly,
+    readStableRegularFileInsideRootNoFollowSync,
     resolveInsideRoot,
     sameRootBoundFileIdentity,
     verifyStableFileObservation,
@@ -598,4 +599,102 @@ test('readFileHandleExactly stops issuing 64 KiB read windows on abort and recor
         ),
     );
     assert.equal(outcome?.status, 'partial');
+});
+
+test('readStableRegularFileInsideRootNoFollowSync preserves exact-length, scratch reuse, too_large, and TOCTOU invariants', async (t) => {
+    if (process.platform !== 'linux') {
+        t.skip('Linux O_NOFOLLOW and /proc/self/fd required');
+        return;
+    }
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-sync-stable-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-sync-stable-out-'));
+    t.after(() => {
+        fs.rmSync(root, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+    });
+
+    const scratch = Buffer.allocUnsafe(256);
+    const fileA = path.join(root, 'a.ts');
+    const fileB = path.join(root, 'b.ts');
+    fs.writeFileSync(fileA, 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(fileB, 'export const b = "second";\n', 'utf8');
+
+    const resA = readStableRegularFileInsideRootNoFollowSync(fileA, root, { maxBytes: 1024, scratchBuffer: scratch });
+    assert.equal(resA.status, 'ok');
+    assert.equal(resA.bytes.toString('utf8'), 'export const a = 1;\n');
+    assert.equal(resA.realPath, fileA);
+
+    const resB = readStableRegularFileInsideRootNoFollowSync(fileB, root, { maxBytes: 1024, scratchBuffer: scratch });
+    assert.equal(resB.status, 'ok');
+    assert.equal(resB.bytes.toString('utf8'), 'export const b = "second";\n');
+
+    // Too large denied before reading
+    const bigFile = path.join(root, 'big.ts');
+    fs.writeFileSync(bigFile, 'x'.repeat(2048), 'utf8');
+    const tooLarge = readStableRegularFileInsideRootNoFollowSync(bigFile, root, { maxBytes: 1024, scratchBuffer: scratch });
+    assert.deepEqual(tooLarge, { status: 'too_large', observedSize: 2048 });
+
+    // Rename replacement mid-read fails closed
+    const swapSrc = path.join(root, 'swap.tmp');
+    assert.throws(
+        () => readStableRegularFileInsideRootNoFollowSync(fileA, root, {
+            maxBytes: 1024,
+            scratchBuffer: scratch,
+            onBeforeRead: () => {
+                fs.writeFileSync(swapSrc, 'export const a = 2;\n', 'utf8');
+                fs.renameSync(swapSrc, fileA);
+            },
+        }),
+        (err: unknown) => err instanceof RootBoundFileError && (
+            err.code === 'path_identity_changed_during_inspection'
+            || err.code === 'source_changed_during_inspection'
+        ),
+    );
+
+    // Same-size in-place rewrite with mtime bump fails closed
+    const sameSizeFile = path.join(root, 'same.ts');
+    fs.writeFileSync(sameSizeFile, 'const x = "AAAA";\n', 'utf8');
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(sameSizeFile, oldTime, oldTime);
+    assert.throws(
+        () => readStableRegularFileInsideRootNoFollowSync(sameSizeFile, root, {
+            maxBytes: 1024,
+            scratchBuffer: scratch,
+            onBeforeRead: () => {
+                fs.writeFileSync(sameSizeFile, 'const x = "BBBB";\n', 'utf8');
+            },
+        }),
+        (err: unknown) => err instanceof RootBoundFileError && err.code === 'source_changed_during_inspection',
+    );
+
+    // Growth and truncation mid-read fail closed
+    const growFile = path.join(root, 'grow.ts');
+    fs.writeFileSync(growFile, 'short\n', 'utf8');
+    assert.throws(
+        () => readStableRegularFileInsideRootNoFollowSync(growFile, root, {
+            maxBytes: 1024,
+            scratchBuffer: scratch,
+            onBeforeRead: () => { fs.appendFileSync(growFile, 'extra bytes\n'); },
+        }),
+        (err: unknown) => err instanceof RootBoundFileError && err.code === 'source_changed_during_inspection',
+    );
+    assert.throws(
+        () => readStableRegularFileInsideRootNoFollowSync(growFile, root, {
+            maxBytes: 1024,
+            scratchBuffer: scratch,
+            onBeforeRead: () => { fs.truncateSync(growFile, 2); },
+        }),
+        (err: unknown) => err instanceof RootBoundFileError && err.code === 'source_changed_during_inspection',
+    );
+
+    // Final symlink rejected
+    const outsideFile = path.join(outside, 'secret.ts');
+    fs.writeFileSync(outsideFile, 'secret\n', 'utf8');
+    const symFile = path.join(root, 'sym.ts');
+    if (createFileSymlinkOrSkip(t, outsideFile, symFile)) {
+        assert.throws(
+            () => readStableRegularFileInsideRootNoFollowSync(symFile, root, { maxBytes: 1024 }),
+            (err: unknown) => err instanceof RootBoundFileError && err.code === 'root_binding_invalid',
+        );
+    }
 });

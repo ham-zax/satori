@@ -196,6 +196,20 @@ test('writer-seeking pin needs an identifier-shaped token, not a capitalised wor
     }
 });
 
+test('writer cues cannot pin an incidental identifier without a resolved query target', () => {
+    for (const query of [
+        'Find the production helper that maps non-ready tracked-root readiness states (requires_reindex, indexing, index_failed, not_indexed) into blocked search response envelopes with retryAfterMs and create hints.',
+        'Which handler writes pending_count and retry_count to the worker summary?',
+        'Where does the server create a response for a rejected request that includes retryAfterMs?',
+    ]) {
+        const plan = buildSearchQueryPlan(query, true);
+        assert.equal(plan.writerSeeking, true, query);
+        assert.equal(plan.exactIdentifierTarget, undefined, query);
+        assert.equal(plan.rerankAllowed, true, query);
+        assert.equal(plan.exactMatchPinningEnabled, false, query);
+    }
+});
+
 test('capitalization alone in prose does not extract an implicit exactIdentifierTarget (A1)', () => {
     const proseQueries = [
         'Where is a JSON value moved out and replaced with null',

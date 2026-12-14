@@ -1784,6 +1784,9 @@ export class SearchRequestCoordinator {
                     getSearchNavigationHelpers: () => this.hints.getSearchNavigationHelpers(),
                     now: this.environment.now,
                 });
+                // A named reference query can rank a peer first. Only the validated
+                // registry target can supply its graph, even after hybrid fallback.
+                const referenceTargetRequired = queryPlan.route.kind === "references" && queryPlan.exactIdentifierTarget !== undefined;
                 let exactRegistryDebug: ExactRegistryLookupDebug | undefined = exactFastPath.exactRegistryDebug;
                 let searchSymbolRegistry: SymbolRegistry | undefined = exactFastPath.searchSymbolRegistry;
                 let searchSymbolRegistryManifestHash: string | undefined = exactFastPath.searchSymbolRegistryManifestHash;
@@ -1824,6 +1827,7 @@ export class SearchRequestCoordinator {
                                     envelope: exactEnvelope,
                                     ...(sourceExcerpts ? { sourceExcerpt: exactFastPath.sourceExcerpt } : {}),
                                     referenceSeeking: queryPlan.referenceSeeking,
+                                    referenceTargetRequired,
                                     referenceDirection: queryPlan.referenceDirection,
                                     ...(exactFastPath.referenceTarget ? { referenceTarget: exactFastPath.referenceTarget } : {}),
                                     maxResponseBytes: responseByteLimit,
@@ -2385,7 +2389,7 @@ export class SearchRequestCoordinator {
                     const navStore = this.preparedRead.getNavigationStore?.();
                     const dirtySet = initialDirtyFilesNotFreshened ? initialObservedChangedFilesState.files : undefined;
                     const topResult = envelope.results[0];
-                    const topCandidateSym = sourceExcerpt && !sourceExcerpt.truncated
+                    const topCandidateSym = !referenceTargetRequired && sourceExcerpt && !sourceExcerpt.truncated
                         && topResult?.target.symbolId && topResult.navigation?.graph === "ready"
                         ? searchSymbolRegistry.symbolsByInstanceId.get(topResult.target.symbolId)
                         : undefined;
@@ -2439,6 +2443,7 @@ export class SearchRequestCoordinator {
                                 envelope,
                                 ...(sourceExcerpt ? { sourceExcerpt } : {}),
                                 referenceSeeking: queryPlan.referenceSeeking || answerFocus === "references",
+                                referenceTargetRequired,
                                 referenceDirection: queryPlan.referenceDirection,
                                 ...(fallbackReferenceTarget ? { referenceTarget: fallbackReferenceTarget } : {}),
                                 maxResponseBytes: responseByteLimit,

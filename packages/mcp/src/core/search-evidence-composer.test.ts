@@ -319,4 +319,17 @@ test("referenceTarget binds call_graph recommendation to requested target withou
         symbolRef: referenceTarget,
         direction: "callers",
     });
+
+    // A clean peer remains useful source evidence when the named target is
+    // dirty or ambiguous, but its graph cannot answer the original request.
+    const unresolved = attachSearchEvidence({
+        envelope: targetOffPage,
+        sourceExcerpt: peerExcerpt,
+        referenceSeeking: true,
+        referenceDirection: "callers",
+        referenceTargetRequired: true,
+        maxResponseBytes: 48 * 1024,
+    });
+    assert.equal(unresolved.results[0]?.sourceExcerpt, peerExcerpt);
+    assert.equal(unresolved.recommendedNextAction, undefined);
 });

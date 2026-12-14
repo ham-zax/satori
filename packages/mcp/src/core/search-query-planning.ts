@@ -623,10 +623,6 @@ export function buildSearchQueryPlan(
     const singleBareLookup = tokens.length === 1
         && /^[a-z][a-z0-9]{2,63}$/.test(tokens[0])
         && !SEARCH_QUERY_STOPWORDS.has(normalizedTokens[0] || "");
-    // A lone leading capital ("Go", "React", "C++") is a proper noun in a
-    // question, not a typed symbol. Pinning on it holds whichever candidate
-    // shares any query word above the reranker, so require identifier shape.
-    const exactPinEligible = identifierTokens.some((token) => /_|[a-z0-9][A-Z]/.test(token));
     const quotedLiteralPhrases = extractQuotedLiteralPhrases(semanticQuery);
     const quotedLiteralSeeking = quotedLiteralPhrases.length > 0;
     const lexicalSourceTokens = identifierTokens.length > 0 && naturalLanguageTokens.length > 0
@@ -646,6 +642,9 @@ export function buildSearchQueryPlan(
     const explicitReferenceSeeking = /\b(used|uses?|usage|references?|referenced|calls?|callers?|callees?|called|imports?|imported|instantiat(?:e|ed|ion))\b/.test(referenceQuestion);
     const referenceSeeking = explicitReferenceSeeking;
     const exactIdentifierTarget = extractExactIdentifierTarget(tokens, referenceSeeking);
+    // A writer cue can describe one part of a broader behavior. Only a single
+    // identified target can justify holding a lexical hit above the reranker.
+    const writerPinEligible = exactIdentifierTarget !== undefined && /_|[a-z0-9][A-Z]/.test(exactIdentifierTarget);
     const rawTestSeeking = /\b(test|tests|tested|testing|spec|specs|coverage|assert|asserts|assertion|assertions|fixture|fixtures|mock|mocks|mocked|stub|stubs)\b/.test(normalizedQuery)
         || /\.test\b/.test(normalizedQuery)
         || /\.spec\b/.test(normalizedQuery);
@@ -763,7 +762,7 @@ export function buildSearchQueryPlan(
         exactMatchPinningEnabled: intent === "identifier"
             || singleBareLookup
             || quotedLiteralSeeking
-            || (writerSeeking && exactPinEligible),
+            || (writerSeeking && writerPinEligible),
         rerankAllowed: !sparseOnlyRoute && intent !== "identifier" && !quotedLiteralSeeking && !singleBareLookup,
     };
 }

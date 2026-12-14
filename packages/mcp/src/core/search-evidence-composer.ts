@@ -194,6 +194,7 @@ export function attachSearchEvidence(input: {
     envelope: SearchGroupedResponseEnvelope;
     sourceExcerpt?: SearchSourceExcerpt;
     referenceSeeking: boolean;
+    referenceTargetRequired?: boolean;
     referenceDirection?: "callers" | "callees" | "both";
     referenceTarget?: SearchValidatedReferenceTarget;
     maxResponseBytes: number;
@@ -260,7 +261,7 @@ export function attachSearchEvidence(input: {
                 reason: "Continue reading the symbol after the source already shown.",
             };
         } else if (source.completeSymbolReturned && !source.truncated && action?.tool === "read_file" && action.resultIndex === 0) {
-            if (!input.referenceSeeking) {
+            if (!input.referenceSeeking || input.referenceTargetRequired) {
                 delete candidate.recommendedNextAction;
             } else if (top.navigation?.graph === "ready") {
                 candidate.recommendedNextAction = {

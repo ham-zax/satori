@@ -26,6 +26,16 @@ const WORK_ROOT = process.env.SATORI_PARITY_WORK ?? path.join(os.tmpdir(), 'sato
 const MEMORY_MAX = process.env.SATORI_PARITY_MEMORY_MAX ?? '2G';
 const EVIDENCE_DIR = path.join(SATORI_ROOT, 'docs/evidence/language-parity');
 const CORPUS_FILE = path.join(SATORI_ROOT, 'scripts/language-parity-corpus.json');
+const MAINTAINER_ASSET_ROOT = path.join(SATORI_ROOT, 'packages/cbm-extractors/maintainer-assets');
+// One routing rule for the corpus filter and the worker: a language in the
+// maintainer-only corpus extracts from maintainer-assets, every other
+// supported language from the production package Core resolves by default.
+function assetRootForLanguage(language: string): string | undefined {
+    return supportsCbmDefinitions(language, MAINTAINER_ASSET_ROOT) ? MAINTAINER_ASSET_ROOT : undefined;
+}
+function supportsParityLanguage(language: string): boolean {
+    return supportsCbmDefinitions(language, assetRootForLanguage(language));
+}
 // Labels the adapter maps to Satori kinds (cbm-definition-adapter.ts); every
 // other CBM label is outside the parity metric by design.
 const LABELS = ['Class', 'Enum', 'Function', 'Interface', 'Macro', 'Method', 'Struct', 'Trait', 'Type'] as const;
@@ -139,7 +149,10 @@ async function workerMain(jobFile: string, outFile: string): Promise<void> {
     for (const job of jobs) {
         const content = fs.readFileSync(path.join(job.root, job.relativePath), 'utf8');
         try {
-            const symbols = await analyzeWithCbmDefinitions({ content, relativePath: job.relativePath, language: job.language });
+            const symbols = await analyzeWithCbmDefinitions(
+                { content, relativePath: job.relativePath, language: job.language },
+                assetRootForLanguage(job.language),
+            );
             results.push({ job, definitions: symbols.map((symbol) => ({ relativePath: job.relativePath, name: symbol.name, startLine: symbol.span.startLine })) });
         } catch {
             results.push({ job, definitions: null });
@@ -222,7 +235,7 @@ async function main(): Promise<void> {
             if (!fs.statSync(absolute).isFile()) continue;
             const language = detectLanguageId(relativePath, fs.readFileSync(absolute, 'utf8'));
             if (options.languages && !options.languages.has(language)) continue;
-            if (!supportsCbmDefinitions(language)) continue;
+            if (!supportsParityLanguage(language)) continue;
             const files = perLanguage.get(language) ?? [];
             if (files.length < options.maxFiles) files.push(relativePath);
             perLanguage.set(language, files);
@@ -288,7 +301,7 @@ async function main(): Promise<void> {
         };
     }
     const cbmVersion = run('codebase-memory-mcp', ['--version']).trim().split(/\s+/).pop();
-    const manifest = fs.readFileSync(path.join(SATORI_ROOT, 'packages/cbm-extractors/assets/manifest.json'));
+    const manifest = fs.readFileSync(path.join(SATORI_ROOT, 'packages/cbm-extractors/maintainer-manifest.json'));
     const evidence = {
         cbmVersion,
         cbmCommit: CBM_LANGUAGE_MAP_COMMIT,

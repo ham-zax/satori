@@ -1,0 +1,1417 @@
+{
+  "schemaVersion": 1,
+  "cbmCommit": "6e4a1b2635c35af2c0cf4ec674bd6ba97d0f46f7",
+  "emscripten": "3.1.64",
+  "bundledExtended": true,
+  "glue": {
+    "file": "cbm-extractor.js",
+    "sha256": "6dfadd38b4053a362f3897a96c72f2f531f945b2921a1c7319e77775f84296af"
+  },
+  "modules": [
+    {
+      "cbmLanguage": "ADA",
+      "satoriLanguageId": "ada",
+      "file": "ada.wasm.br",
+      "sizeBytes": 235091,
+      "sha256": "26d83aa90e41ca9a2557d5a5a9d87983f1dd58ab22d110630ed0d8b2ba91be0c",
+      "sourceSha256": "e09f7109aa83c63f50dccf7890b92e8929eb282fc42b2a8c5ca7383d497df6c6",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "AGDA",
+      "satoriLanguageId": "agda",
+      "file": "agda.wasm.br",
+      "sizeBytes": 395192,
+      "sha256": "11e1c18070e70e30ed139127b8eaa0226acf852dde027d21115ae0d8c3ceb877",
+      "sourceSha256": "e2951029921c6e1918145345d84bc8768837603a583a4ac12d26e7097bfac42b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "APEX",
+      "satoriLanguageId": "apex",
+      "file": "apex.wasm.br",
+      "sizeBytes": 322721,
+      "sha256": "0499e1fea1e6618ea9e4e0225358800cc11bdc12f23e9ca95bd3ce68b737f0f6",
+      "sourceSha256": "700145448f3755f50383bcf25f33c51845b9136d64cac067e8e33220ed19bb48",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ARKTS",
+      "satoriLanguageId": "arkts",
+      "file": "arkts.wasm.br",
+      "sizeBytes": 347406,
+      "sha256": "f2d01c37d5678498466ac900d01ad6d4227ac5a6e61bbfc43808618ab1dd7d8a",
+      "sourceSha256": "052903bbb19d661df2dbb386074953e1147d026bc6a64a4622576eecd0dceceb",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ASSEMBLY",
+      "satoriLanguageId": "assembly",
+      "file": "assembly.wasm.br",
+      "sizeBytes": 195400,
+      "sha256": "56224a711eda4fb79bdc7818abdcf4fc68a8d3eeb1260f27946a5f8097ddf6de",
+      "sourceSha256": "79fd936e319929a3413b05167f3f772e40c8d369e2e14a91cbeacd92f231e03f",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ASTRO",
+      "satoriLanguageId": "astro",
+      "file": "astro.wasm.br",
+      "sizeBytes": 197719,
+      "sha256": "3dab55f15bdbe9c156d3a2476dfa49988b66c9e983f30299912b4cc68066e694",
+      "sourceSha256": "82de4f2941228234ab6be007ee42a17f71ae053c246dd96496bc1117aa3f6d7e",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "AWK",
+      "satoriLanguageId": "awk",
+      "file": "awk.wasm.br",
+      "sizeBytes": 272778,
+      "sha256": "b2b96fdea7ec526d4ddcf91202e1a254c7e172a9dca836dae3111679d4863414",
+      "sourceSha256": "ebc07c88d31a72c79c0e70b53dfe39af08ff4153bb5e75e808708347d7891d87",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "BASH",
+      "satoriLanguageId": "bash",
+      "file": "bash.wasm.br",
+      "sizeBytes": 367502,
+      "sha256": "ca58f33d2dd9bc7fb3c857f45e655eea5373e41bfb7177667b119d3605ceb911",
+      "sourceSha256": "087b6ebb3345aeb2b027d938d7cd204240240ce5a398037f68f80ec2599c2544",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "BEANCOUNT",
+      "satoriLanguageId": "beancount",
+      "file": "beancount.wasm.br",
+      "sizeBytes": 209132,
+      "sha256": "99020d32c4391f861c1d83b17c18fb260a3759a233d36d489c009bc07207ff4d",
+      "sourceSha256": "a9024587b49a71ce471207a1c197473961f1343f518ae0e6345ac801fe83741a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "BIBTEX",
+      "satoriLanguageId": "bibtex",
+      "file": "bibtex.wasm.br",
+      "sizeBytes": 191443,
+      "sha256": "f6a9125d647e9fe75d9cff18641d44f68fa1682fea16639addcc33402a5320ca",
+      "sourceSha256": "e10dd65a7f9d693978c0e369d1dfeb34d47882e2190dd6027dd892ed39017410",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "BICEP",
+      "satoriLanguageId": "bicep",
+      "file": "bicep.wasm.br",
+      "sizeBytes": 209438,
+      "sha256": "58b783dd9813d9c19138e6480117f0866d72c61f6fc878f2d3b9d480a7950d19",
+      "sourceSha256": "ded140fac5e4f000c6dad58b6ecfb4e791754bef457948fffe4d6047a4ea41ce",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "BITBAKE",
+      "satoriLanguageId": "bitbake",
+      "file": "bitbake.wasm.br",
+      "sizeBytes": 257639,
+      "sha256": "2251811b33211ba0614061e17d1616b2b0ec4fdab2bdfe4813bfae7ae9ffd075",
+      "sourceSha256": "1d6704c64d11e37b75eb8710104bbd4570dea7673f24550967dfbbdecbcadc60",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "BLADE",
+      "satoriLanguageId": "blade",
+      "file": "blade.wasm.br",
+      "sizeBytes": 380687,
+      "sha256": "4c160e9996d81aa5af1661d89d74983e5b4899552c3b37b68725b467d94e5025",
+      "sourceSha256": "08789d700baf0aa63cbb4f0c896e1e6763dc97f9a0b409506750aa446cbefaad",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CAIRO",
+      "satoriLanguageId": "cairo",
+      "file": "cairo.wasm.br",
+      "sizeBytes": 235484,
+      "sha256": "e5acd0f2db6673bd9a9b6af44d42c21b30727f8345295b28a4ef039171915206",
+      "sourceSha256": "0225cf135ca1d948f85ca6380148af95ab95c729edd7bd416bcb3236dd7b130d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CAPNP",
+      "satoriLanguageId": "capnp",
+      "file": "capnp.wasm.br",
+      "sizeBytes": 203328,
+      "sha256": "a727b7429370bc206f96c614979c11cb698c77dddb21f9c71b64edb39b0de750",
+      "sourceSha256": "c7974249f1281bac9599d7b848a10f6724279d576dd2aab3e14705ee4865c906",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CFML",
+      "satoriLanguageId": "cfml",
+      "file": "cfml.wasm.br",
+      "sizeBytes": 392068,
+      "sha256": "8385f5cb4f36be0e9801f1b54ae9e2d6164e21d7bb095bd639d62ae2dff09ac0",
+      "sourceSha256": "5a0687ba0f93f741dc1e5c16258db6527894df0e556b9a3584d9598809327d03",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CFSCRIPT",
+      "satoriLanguageId": "cfscript",
+      "file": "cfscript.wasm.br",
+      "sizeBytes": 383063,
+      "sha256": "2f6eb4b4ef76af278eb2dc5398e43829f4efe0c079421e4ce6bf9dfbcf499ce6",
+      "sourceSha256": "08249600da5fb09cd6a57fe07806e8838d1b3f06b021e0632a0499f5477563fc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CHIALISP",
+      "satoriLanguageId": "chialisp",
+      "file": "chialisp.wasm.br",
+      "sizeBytes": 188882,
+      "sha256": "e8501af3df1cba3589d8ea00d4e8e91f907425fee6b64c7ac56f7c6096df499d",
+      "sourceSha256": "f1bc0b000d952062c684bd0c2de224d7dc89ce7da26f0939b1d97f0d5d89886c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CLOJURE",
+      "satoriLanguageId": "clojure",
+      "file": "clojure.wasm.br",
+      "sizeBytes": 206893,
+      "sha256": "ea304ae649c19a98871c85156f8dd017faa3bc69ee84755d0ece8ebc32724a3b",
+      "sourceSha256": "7bcae61484212829301df48ba0d7bea934e1f42e768c55c1df1612e4dcd699ce",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "CMAKE",
+      "satoriLanguageId": "cmake",
+      "file": "cmake.wasm.br",
+      "sizeBytes": 200667,
+      "sha256": "3b5884739fafbc08121ce5c70bc357d15fd3ba1b78991537290e24d94d6101fe",
+      "sourceSha256": "78b67159d0099d0acbb994a577d86501fcce2e9c602fa05620e46114ca1c2ee3",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "COBOL",
+      "satoriLanguageId": "cobol",
+      "file": "cobol.wasm.br",
+      "sizeBytes": 856844,
+      "sha256": "e1b38b705ec17de76df27c495e322ee6fdeb026a959e01710b9a53cb11bba4e0",
+      "sourceSha256": "e9775ed72386d91103b0432468bdf68647f68b51a5b8534a10509fe7c94cd75d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "COMMONLISP",
+      "satoriLanguageId": "commonlisp",
+      "file": "commonlisp.wasm.br",
+      "sizeBytes": 275814,
+      "sha256": "27c60018b6abc25eae478a273070a1a289bca7ea0b9edbcb627c93de202c3ead",
+      "sourceSha256": "4e3bc75e0f663ee4875388808f3e003f08b58e3dea8c0e8f9fe55b0151fc782f",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "CRYSTAL",
+      "satoriLanguageId": "crystal",
+      "file": "crystal.wasm.br",
+      "sizeBytes": 723132,
+      "sha256": "9d725bef89881a65c446a581c5f320caa6c526ddd91db61f862807f0c7ecd457",
+      "sourceSha256": "fc8d137ea20aea7477e940317bdee6e5875789602e1ad8afec7508f2caf9e0e1",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CSS",
+      "satoriLanguageId": "css",
+      "file": "css.wasm.br",
+      "sizeBytes": 207126,
+      "sha256": "d09e6144d2bd9e6706a9c28562c3dbe28e00b62faa610d3253e5d1e85b4b65d1",
+      "sourceSha256": "b23f6754be5ea849e3e776ebb68ce4c40bd1a23da29ba937f31e1639bc8ff3da",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "CSV",
+      "satoriLanguageId": "csv",
+      "file": "csv.wasm.br",
+      "sizeBytes": 189825,
+      "sha256": "d97abe5be04533f5c173d8417287bf342325b944801fee83f77ab158a9ca2e1b",
+      "sourceSha256": "7fb56f94031a2a177a550d0ad332007d17b14e98339e16f7059fdaf82091ba8b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "CUDA",
+      "satoriLanguageId": "cuda",
+      "file": "cuda.wasm.br",
+      "sizeBytes": 527779,
+      "sha256": "1d604d297b2f446b707113de0bfb4c9f01f9278db1875ddd216638e2d9119c93",
+      "sourceSha256": "585812efdc0963fd22d1692268c0648b898592da0786ea3c5d160e26a309bb86",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "DART",
+      "satoriLanguageId": "dart",
+      "file": "dart.wasm.br",
+      "sizeBytes": 298137,
+      "sha256": "5c46569ef2d52f0b4a08d93a074f2c865ad5fea58de6c9045cfa966d75c84415",
+      "sourceSha256": "c67f60133bd5f4191a91808e9cfc40d483a515f3e3feb9891a33d8aa50fb9d85",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "DEVICETREE",
+      "satoriLanguageId": "devicetree",
+      "file": "devicetree.wasm.br",
+      "sizeBytes": 209258,
+      "sha256": "ad74b98e576cd41e5996e1e70f5d4c026cbe789425d2ff5b018af6879d5612c1",
+      "sourceSha256": "ac0b915a07388fdb7a8283b55120f152da0290bcb60574e2a6f2ce1f9a19567c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "DIFF",
+      "satoriLanguageId": "diff",
+      "file": "diff.wasm.br",
+      "sizeBytes": 194294,
+      "sha256": "f1ace09932ea712b84e8866f68751cb34db615db07fd6c2c2a82840525f6f240",
+      "sourceSha256": "2c07d7c9468e35b0f975c0ad0dcd82d4169f6a73dfffa648f5614194e26604dd",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "DLANG",
+      "satoriLanguageId": "dlang",
+      "file": "dlang.wasm.br",
+      "sizeBytes": 502741,
+      "sha256": "092fb0c1dc406eb128b3c428038682cce7245f197874e625813eebf70e240984",
+      "sourceSha256": "43940ff3d7da8ec566b84a43418c25e0da8fe75e3d3ecc68279827b96dfc17fb",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "DOCKERFILE",
+      "satoriLanguageId": "dockerfile",
+      "file": "dockerfile.wasm.br",
+      "sizeBytes": 202930,
+      "sha256": "6c2dcee17fd20509eedabacf42ee0d9eabc3d379280f19df7ad2d795367df6f6",
+      "sourceSha256": "972f9cd3399213dfcc644fb798e5cc7553c5a0ff672e5da4bb360381137b9009",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "DOTENV",
+      "satoriLanguageId": "dotenv",
+      "file": "dotenv.wasm.br",
+      "sizeBytes": 190339,
+      "sha256": "5d66480df605a07c6452ca2d68e47430ad1831bbf7df3d94059b337958cc5109",
+      "sourceSha256": "ff5649503c9e9d202e8f20be6a129f081415c1e1f5138ee3ed30cf911cdb74a5",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ELIXIR",
+      "satoriLanguageId": "elixir",
+      "file": "elixir.wasm.br",
+      "sizeBytes": 335019,
+      "sha256": "61233d864337a044e09e52052a4ac0d4d907e389ddec7c03ca947199481d11e6",
+      "sourceSha256": "5403c1e1f2afb86b4fa24fa5886bec4ad4a2d466707ba7fc1bb51e56dca61350",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "ELM",
+      "satoriLanguageId": "elm",
+      "file": "elm.wasm.br",
+      "sizeBytes": 221092,
+      "sha256": "7ec6ead35a9c4b7d7826492950d75ac4d0c46980de13eeeceb43c576df6a8156",
+      "sourceSha256": "7ab80cf830398c64f16671183b6ef458fa4dd1f6a7eefdc64b263ee7f20b4f0e",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "EMACSLISP",
+      "satoriLanguageId": "emacslisp",
+      "file": "emacslisp.wasm.br",
+      "sizeBytes": 197933,
+      "sha256": "8be9270aeb5f584683a569a01420dfe90495980fdcf820cd4b4cad97cf1484d1",
+      "sourceSha256": "b4a37136871983ddd7e5fbebd5ea683d568ac49a9ce562afaf0a904dcad163c2",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ERLANG",
+      "satoriLanguageId": "erlang",
+      "file": "erlang.wasm.br",
+      "sizeBytes": 235765,
+      "sha256": "bdf1d140eae02c21325b88eac3fda99f562d1e7b2cc13e038972bcfdeb2c0ed9",
+      "sourceSha256": "8d0f42633e96c6aefc7b09ab5a98c5b329c6a189d124967a4abfe13cc76805c8",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "FENNEL",
+      "satoriLanguageId": "fennel",
+      "file": "fennel.wasm.br",
+      "sizeBytes": 209022,
+      "sha256": "23c53f579d3ac191c32ab96c2b39e472ab1e73c17db53b3dc76d75b4590a111d",
+      "sourceSha256": "9146f309e1cc1dc7fe588b9acf6e71727f33646fd041aee1a0735f3fdd4137dc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "FISH",
+      "satoriLanguageId": "fish",
+      "file": "fish.wasm.br",
+      "sizeBytes": 204721,
+      "sha256": "3390aa362bafe558296c19ead5de356ffad8ecec93e56492e84109b99e5d1e60",
+      "sourceSha256": "e5bdd879305a6e3ad7c1b42e4fdbe68c2eb218808580818a997fc6a598a9b17d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "FORM",
+      "satoriLanguageId": "form",
+      "file": "form.wasm.br",
+      "sizeBytes": 201875,
+      "sha256": "4d9d636329c0d64f3aa3d2432e440dd4c5b2def6753cf75e01e609d989a9312a",
+      "sourceSha256": "f1aebe8320059128be6647e5d9b3c211da00b5ac82104ce722b312fe8662fc70",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "FORTRAN",
+      "satoriLanguageId": "fortran",
+      "file": "fortran.wasm.br",
+      "sizeBytes": 640893,
+      "sha256": "85d780bfb0bab21d6eb9250f374c2f2a835f7d401aa1af63a008d5e494bdf861",
+      "sourceSha256": "191679f13cc8c29e7a4641da9a18a0d98d2b79515d4cdda144af728a7f26a62b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "FSHARP",
+      "satoriLanguageId": "fsharp",
+      "file": "fsharp.wasm.br",
+      "sizeBytes": 595385,
+      "sha256": "cc1371f31846e99af18e744ac14e82fd0a0527fbfe64c424ae6f98de124ef964",
+      "sourceSha256": "ab5291cd95bbc1d7d4c79b9d6cd57c3b1db39c03d5b0d6fd18aed28f7261a43e",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "FUNC",
+      "satoriLanguageId": "func",
+      "file": "func.wasm.br",
+      "sizeBytes": 204943,
+      "sha256": "fe21e8cbdb73bd5a8879ec634f8453849ef0b46a9a805ed7db12b6834238049d",
+      "sourceSha256": "0cc610ac7b557751521123d6509d49cad7e0bc1482cf2e23331fe2e83a244c85",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GDSCRIPT",
+      "satoriLanguageId": "gdscript",
+      "file": "gdscript.wasm.br",
+      "sizeBytes": 224023,
+      "sha256": "65aab1e2276b0baa886b410dc16dc63858b262990f5dd115779bf643ba16c36d",
+      "sourceSha256": "ac4577672b15131a55b00613dac8eddd6366037f775f43e854a9c05baa1b5fb1",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "GITATTRIBUTES",
+      "satoriLanguageId": "gitattributes",
+      "file": "gitattributes.wasm.br",
+      "sizeBytes": 194871,
+      "sha256": "380e65f119ec624c95f9b08c5694ec49836a5f95422a9e18319e94e150aa0f25",
+      "sourceSha256": "19f8af467db297439db2b07cefd78b24da7f27b2f780ba9c1d24e67fafc74da8",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GITIGNORE",
+      "satoriLanguageId": "gitignore",
+      "file": "gitignore.wasm.br",
+      "sizeBytes": 191482,
+      "sha256": "7680e647d8856e5a7a5802933f5926da32c81665bdde13600b316d7b43343bf8",
+      "sourceSha256": "04044079841e411ba199ae71d768f076d44fa8ce75ad50f92b38c094c31971bb",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GLEAM",
+      "satoriLanguageId": "gleam",
+      "file": "gleam.wasm.br",
+      "sizeBytes": 235518,
+      "sha256": "9666b60d797bdb7296a79508ae1c9ab265523635fa4cd3b9d9ec12e5ce4d05e7",
+      "sourceSha256": "2cac5ae8da6c44796dd54a178e01d8d65456cf27af493c19a497a35eb5b7cc87",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "GLSL",
+      "satoriLanguageId": "glsl",
+      "file": "glsl.wasm.br",
+      "sizeBytes": 272742,
+      "sha256": "329fa793c25b3b09cca293325d5529c4fdcf30bb4b4d506be822e91ccab3df08",
+      "sourceSha256": "f9b513870b71a7a071c096704b59506737b78eb53da2f2c246fca1a858db53c6",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GN",
+      "satoriLanguageId": "gn",
+      "file": "gn.wasm.br",
+      "sizeBytes": 193716,
+      "sha256": "35f254dbcd998ef12c8891d3466c33981231573f41342f0b458d2ed8b1ec88d3",
+      "sourceSha256": "787e68327eff58c74295500d233c1acb2f5d9483d41d546f7568f58ec8a6054a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GOMOD",
+      "satoriLanguageId": "gomod",
+      "file": "gomod.wasm.br",
+      "sizeBytes": 193467,
+      "sha256": "e1b3236687851cca500f820b04d8af33280ac4dda264eaad2e2a3f60b5076bd2",
+      "sourceSha256": "bbdc9e11e9ded3c0bd2013b2c33039dd67ef909b8883562891a2afd3bd8e65e1",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GOTEMPLATE",
+      "satoriLanguageId": "gotemplate",
+      "file": "gotemplate.wasm.br",
+      "sizeBytes": 202894,
+      "sha256": "23b9e73dc0dd1885d0d9d40e00a6e8e179caffca2be21de40fb9e3790d5f74d2",
+      "sourceSha256": "28c744e52fb2f5d2981182341403e2c538a3b42174d518529984e93770f6033b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "GRAPHQL",
+      "satoriLanguageId": "graphql",
+      "file": "graphql.wasm.br",
+      "sizeBytes": 199045,
+      "sha256": "736e5bfa34e9fb6def49b642eddb7511aa87a24ec58c0415ceed87ebe46deaad",
+      "sourceSha256": "910a0b0e5d652b9e996c28bc38831d81506ff94b342494c8c8c16eb8ab6ebce1",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "GROOVY",
+      "satoriLanguageId": "groovy",
+      "file": "groovy.wasm.br",
+      "sizeBytes": 281782,
+      "sha256": "31d66edab648ab92ab99f1abb5c4803877282ee5dfcefbe255e4c8ea8e5aaa48",
+      "sourceSha256": "b9578876117abcd9207363cc7b75b85fe81f8719d30d6c73076ac2aef7bd797d",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "HARE",
+      "satoriLanguageId": "hare",
+      "file": "hare.wasm.br",
+      "sizeBytes": 205611,
+      "sha256": "552bb5f381b1b24d0dde80d5f363b9c42f56e6acb226a8157ed73fb0a17839e0",
+      "sourceSha256": "43884a458328b1ae116dd3236200926013beb1c9c4a8cea627e636c12891f8d2",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "HASKELL",
+      "satoriLanguageId": "haskell",
+      "file": "haskell.wasm.br",
+      "sizeBytes": 521606,
+      "sha256": "d0b642b130955e5b677ba6d2f3e5e457202045a2151ba16468a6b0a622698080",
+      "sourceSha256": "3bfd80b7afa1e0f0912a2a1dd8b494fe4d10033e372c663db6020fb14be52a12",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "HCL",
+      "satoriLanguageId": "hcl",
+      "file": "hcl.wasm.br",
+      "sizeBytes": 207196,
+      "sha256": "9b0150275ee836e3fa78e00f3158e3ab9b7258aac2158b3afeffe2b79f0d68b6",
+      "sourceSha256": "0af63f4e512dc50b3b756683211f11c385ac43c7f99b5beadc8cc6fb9120c846",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "HLSL",
+      "satoriLanguageId": "hlsl",
+      "file": "hlsl.wasm.br",
+      "sizeBytes": 518657,
+      "sha256": "77b662af9c0d5bad07ea8d56cc202d859d2af1619f4216380132c6b6be0d4e01",
+      "sourceSha256": "4834d530327b0fba6fcddb213a6667af7f584909dd54ab88257fd188129e437b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "HTML",
+      "satoriLanguageId": "html",
+      "file": "html.wasm.br",
+      "sizeBytes": 197513,
+      "sha256": "65ad435a7e6aa0ab2fe6a88af1fa8f054cf81d1548fb95fecce511a1dc484bce",
+      "sourceSha256": "c29ebe01ffa4d1f8c7701b7f420428548189097edeaf377349a9abe5b9c35c6d",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "HYPRLANG",
+      "satoriLanguageId": "hyprlang",
+      "file": "hyprlang.wasm.br",
+      "sizeBytes": 197828,
+      "sha256": "94b5fd9e18f2fcd1764c27216352940d401eb9943b9111d8d8d985baad201024",
+      "sourceSha256": "ef124974f93bb3d3d3b66848bf5966637df83d9f9c54edc9d997012ec1fd6071",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "INI",
+      "satoriLanguageId": "ini",
+      "file": "ini.wasm.br",
+      "sizeBytes": 189297,
+      "sha256": "0e1c9da5e4f71fde71d019b80061b942ade1908def520aa69f75bae956b1fafd",
+      "sourceSha256": "b082c0d096ae380ee9877c781d537192d154d78c48c4481f29c427fe371ba80b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ISPC",
+      "satoriLanguageId": "ispc",
+      "file": "ispc.wasm.br",
+      "sizeBytes": 330371,
+      "sha256": "b6dc7783c781c36b653f5f9e91e55b381cd5941184b6ea096becc82b2fcac80b",
+      "sourceSha256": "5d0733b39cf707156b7b693ab4c42386c0641c921b3724af995a757d299d0bc7",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JANET",
+      "satoriLanguageId": "janet",
+      "file": "janet.wasm.br",
+      "sizeBytes": 193133,
+      "sha256": "630f4e658d23e31604c810b00318a9161d0e07da4aaf9f6b62cdb00e7614175b",
+      "sourceSha256": "66d22d51a1855c704d802cde992e55cb81c2e019a781d6aa2cf59afdc80c470e",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JINJA2",
+      "satoriLanguageId": "jinja2",
+      "file": "jinja2.wasm.br",
+      "sizeBytes": 191529,
+      "sha256": "0b88ed977b1617bd010deacaf51fd563255445a23d9f812f024169fde433dd4c",
+      "sourceSha256": "5d3cabdd843447568c75e13db4f774158c84a4b5285bc77fdc62eb05d6bde976",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JSDOC",
+      "satoriLanguageId": "jsdoc",
+      "file": "jsdoc.wasm.br",
+      "sizeBytes": 196716,
+      "sha256": "a614f0ddd14028993dfc0b817073587c150e82cc29418b874bc7c21aa00526b1",
+      "sourceSha256": "9dcf48607fde342b49826522ef03c1b11b600c57a468bf9a0788758dba3c4b4e",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JSON",
+      "satoriLanguageId": "json",
+      "file": "json.wasm.br",
+      "sizeBytes": 189872,
+      "sha256": "2b898cc06ac391586fc3f7450f58d957ab96bde5fcbd2d4b3c2c75031f63787c",
+      "sourceSha256": "29b2241f9267b5ec3de3d3a9066a831f0cb75f9cbe60bfb46e49ed200a87cf03",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JSON5",
+      "satoriLanguageId": "json5",
+      "file": "json5.wasm.br",
+      "sizeBytes": 193632,
+      "sha256": "bc661428f352f922c9d063c3f97c256c06c4ab5665cd2ca923cb9a73e5247edb",
+      "sourceSha256": "a7abd1daa187ac2fc8891491d522a6b16adae2735502cac69701c3192aa63599",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JSONNET",
+      "satoriLanguageId": "jsonnet",
+      "file": "jsonnet.wasm.br",
+      "sizeBytes": 198816,
+      "sha256": "ac64d0a83c7fceb77cdf569fbb41d6d60628560eb5b66a125677c6973e5423b0",
+      "sourceSha256": "b4e015741c55be63492ffbd2cf702d2601762555d8be7470507bafea67915e22",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "JULIA",
+      "satoriLanguageId": "julia",
+      "file": "julia.wasm.br",
+      "sizeBytes": 404491,
+      "sha256": "2cadb30d57d0fbefce7c9dc53ffc6a159cd807197abc77a7d1a44e1dd140a063",
+      "sourceSha256": "9c40a301933f95dcd2b9513b8d455ff5f56238495956a47c062434b5f9d32b78",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "JUST",
+      "satoriLanguageId": "justfile",
+      "file": "just.wasm.br",
+      "sizeBytes": 199338,
+      "sha256": "9b12a8343b9fe8acf2c5a7858cf95ce659388729a187faa607926eba522fdb8e",
+      "sourceSha256": "7cfa68e6ed46b0f792fa80a26060780f4085ed06e6765a0ec5e0d46dc26656e4",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "K8S",
+      "satoriLanguageId": "kubernetes",
+      "file": "k8s.wasm.br",
+      "sizeBytes": 220536,
+      "sha256": "b62b913ec0a23cb31323c8c907bd5572b95f61b6f87cf6f164395c4b1da123e6",
+      "sourceSha256": "861adbdabaf1b531e12c5a7ced3a4df2180a3b87bd1620d42d90ceae03a327fd",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "KCONFIG",
+      "satoriLanguageId": "kconfig",
+      "file": "kconfig.wasm.br",
+      "sizeBytes": 200570,
+      "sha256": "19a2ef0a54c52b12199eabcd9c634fc8f3990e2e92ae19bd1592bb6e0857e494",
+      "sourceSha256": "d517f5e5cd0723f65b823b9423436444af60119ff80979fa35d99b89c5bcd076",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "KDL",
+      "satoriLanguageId": "kdl",
+      "file": "kdl.wasm.br",
+      "sizeBytes": 201089,
+      "sha256": "c541d85f2d26ae92fb186f83f77d2e5fca5d65f9c148ee6e1ba8df399e2ee9b9",
+      "sourceSha256": "f5deb8a8df9f19ce0fa70f86043e765c937951a73908a2856eb3f708c4abf29a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "KOTLIN",
+      "satoriLanguageId": "kotlin",
+      "file": "kotlin.wasm.br",
+      "sizeBytes": 512324,
+      "sha256": "d73d3a46b4c07f2a8fe2603342a93d10c950a2195af6e917684b57df167b3b1d",
+      "sourceSha256": "8ae22ecd34f4e7193c97ad46103ec7f0d58b5024b1cbea29bc3ca48b18683b76",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "KUSTOMIZE",
+      "satoriLanguageId": "kustomize",
+      "file": "kustomize.wasm.br",
+      "sizeBytes": 220540,
+      "sha256": "e8bcee233097f3c6f71125d05aebd552d7c133a587d5339ceaa53484ea466a41",
+      "sourceSha256": "b469045cceb43068e5a6d89362086deaf8e7567a9e8a760de47da34e8c98b4c8",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "LEAN",
+      "satoriLanguageId": "lean",
+      "file": "lean.wasm.br",
+      "sizeBytes": 1173523,
+      "sha256": "1d403c6508efce6b56223f0b4d3139261225cb3f4ffd87b2ac89db2d3222a0c5",
+      "sourceSha256": "bb468db11107536b08f61db2a8e7619852ff491507b6ba052050ec544b30aae1",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "LINKERSCRIPT",
+      "satoriLanguageId": "linkerscript",
+      "file": "linkerscript.wasm.br",
+      "sizeBytes": 205317,
+      "sha256": "26a0a099d0d519a78b8bd5b4049d6b2b99ebe33c3efaad3e0e6fdeaa9bc637e7",
+      "sourceSha256": "e424c0be09e1b347189f3e29582d79d0c359db3e3dc0cd213e4fb59897a3de9d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "LIQUID",
+      "satoriLanguageId": "liquid",
+      "file": "liquid.wasm.br",
+      "sizeBytes": 211213,
+      "sha256": "2add31f51acb8321fc895234126c7fbc0f489d52a57f1707e004433db7552ea7",
+      "sourceSha256": "89085dd1158e7259632fd6f0cf7ea32904478555c31d9bfcc6333e8136357fcc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "LLVM_IR",
+      "satoriLanguageId": "llvm_ir",
+      "file": "llvm_ir.wasm.br",
+      "sizeBytes": 292122,
+      "sha256": "c9f1191a43a73c2d6bdc64b076ca7f605e4a670d8c4f6757fd98dd4147d75554",
+      "sourceSha256": "4444e13581ccc32a0c85ba4cff33109993a8ae6441705fab85dbd0303c172f59",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "LUA",
+      "satoriLanguageId": "lua",
+      "file": "lua.wasm.br",
+      "sizeBytes": 199024,
+      "sha256": "9a89bcbe4124d0745c526fa70b8de803b05ba4df7ef46eb3e61866b393e17b69",
+      "sourceSha256": "fda76c122c1e8821dcc433b5889590ea9dbcaab80ac6c48dc00f14ad6a8a5260",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "LUAU",
+      "satoriLanguageId": "luau",
+      "file": "luau.wasm.br",
+      "sizeBytes": 205880,
+      "sha256": "0130f2bd378e2c17c0ee950a13acbdea10c6de1ab14d064abb1feaa887f7e2e7",
+      "sourceSha256": "0c0f704878b7df807b59f8e4618eb9fd57763dc2cc2796bb1dc17d00adf25fe6",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MAGMA",
+      "satoriLanguageId": "magma",
+      "file": "magma.wasm.br",
+      "sizeBytes": 202455,
+      "sha256": "6d93027e46f31294f45080275fb334c78e040f7a71e94b2c0159a1a0679aaafe",
+      "sourceSha256": "3fcf9fc0bda40e9f73054ccf2d7c109d5fd748b5a1fefeb25fdbde55bffc3490",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MAKEFILE",
+      "satoriLanguageId": "makefile",
+      "file": "makefile.wasm.br",
+      "sizeBytes": 219742,
+      "sha256": "5c51a14c9af0d4f773fec7dbf1f32eec2c7f2fedeefa71e55785b509ba427bd6",
+      "sourceSha256": "ad51cc6a51d76bf0353c1321bb1a60329cc73f079c17f73e46ade926128a715e",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "MARKDOWN",
+      "satoriLanguageId": "text",
+      "file": "markdown.wasm.br",
+      "sizeBytes": 239813,
+      "sha256": "d6b7561bea4c23b48b6f7d59860ffdf41268b2f417d38d104eb8ad903ecb58ff",
+      "sourceSha256": "395df28e35d3b89ede5e8d81237d3356306366b93a31b1e54cb023533ece08fb",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MATLAB",
+      "satoriLanguageId": "matlab",
+      "file": "matlab.wasm.br",
+      "sizeBytes": 249795,
+      "sha256": "83bbe35a3c295d453d31bc45361d6172b07494167d2b39cf55f26a222e955753",
+      "sourceSha256": "beebbadd7728ebd4024e89749e795cc96f0cd05669a38ff63b355da8d5445973",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MERMAID",
+      "satoriLanguageId": "mermaid",
+      "file": "mermaid.wasm.br",
+      "sizeBytes": 217655,
+      "sha256": "5c0e146b3cb1ebf02b2374a33682f954ccb3c7907b5c0bd9fec170c47292d5bf",
+      "sourceSha256": "33d5afb66cd2eca790dbef939ec47f2c1348520310c787fa5f5fb9e91f24f72d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MESON",
+      "satoriLanguageId": "meson",
+      "file": "meson.wasm.br",
+      "sizeBytes": 211092,
+      "sha256": "d044f671ed97cea65957d9a3d609225b8a6804ba60cadd081cb16379d8c3d2ee",
+      "sourceSha256": "9a1420dc76c972c770b6e454a21ae2b304d382997a6fde8c986a6bd22f626e43",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MOJO",
+      "satoriLanguageId": "mojo",
+      "file": "mojo.wasm.br",
+      "sizeBytes": 492745,
+      "sha256": "5565e5667db8d50da6ee91c85dd74fa684f49b26d56a00bf89b4867b737a1ed2",
+      "sourceSha256": "e6399c4e5137362944948deda01a143ad536cd86101df35fed924ccd709bd1cc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "MOVE",
+      "satoriLanguageId": "move",
+      "file": "move.wasm.br",
+      "sizeBytes": 201373,
+      "sha256": "0c8830b69004e9926a862f9e6c53a51efdff97d47db44419d6a64663a2e7ef29",
+      "sourceSha256": "b53788582b1df71fd0c7f618a7557de877826e5a60da38ef910ae2fe4ea46354",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "NASM",
+      "satoriLanguageId": "nasm",
+      "file": "nasm.wasm.br",
+      "sizeBytes": 242987,
+      "sha256": "1a9bbbf78a060734b227b5de30dd0fc4e2ab0986b0aea8eb91d1caec6d829e89",
+      "sourceSha256": "042f04cd396750bb39d981aa650b25c83a7f327be84074b7fb1191a4e3a9f7ca",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "NICKEL",
+      "satoriLanguageId": "nickel",
+      "file": "nickel.wasm.br",
+      "sizeBytes": 215476,
+      "sha256": "0ffa08bb1fe67be2f7bd90d23f6cfefa11699ce70ddacc8d1c3c042db9bd0943",
+      "sourceSha256": "c6c07b1dbed37ea5442f8e001dcf3fe4589c86c07ebf7525c4a62b5c157e241d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "NIX",
+      "satoriLanguageId": "nix",
+      "file": "nix.wasm.br",
+      "sizeBytes": 201716,
+      "sha256": "d4c086f66c911541e24a50972b62a28c5a720e5b570ba90a20f2daca82a0b978",
+      "sourceSha256": "b85d5baae45311430d002b1db322bc3ef3045666d9e5fe5844d28d02ba972478",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "OBJC",
+      "satoriLanguageId": "objective-c",
+      "file": "objc.wasm.br",
+      "sizeBytes": 516147,
+      "sha256": "d47f526890f99b06d4184f22683a25e2d878e854ceaa08ac66c820ad6c540398",
+      "sourceSha256": "5c0d56e56e1b6905dc2c39cf0e18f863fa8d84836601cccceb2acb23c19375e5",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "OBJECTSCRIPT_ROUTINE",
+      "satoriLanguageId": "objectscript-routine",
+      "file": "objectscript_routine.wasm.br",
+      "sizeBytes": 891041,
+      "sha256": "415afb8ff1b26df26f01966b119115bcd24827d9f691d9737306c42a6b5bbcd2",
+      "sourceSha256": "8feb217cb5bc831db14ebe20306a83bb195ea02da9972f21280ba5918f487482",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "OBJECTSCRIPT_UDL",
+      "satoriLanguageId": "objectscript-udl",
+      "file": "objectscript_udl.wasm.br",
+      "sizeBytes": 917851,
+      "sha256": "c1da9970d25a5f90cb27d9091f150d209554c5a86c4b47ff334af61e0c20f86b",
+      "sourceSha256": "6f596130bc7df1e3fc45288151078f8af52bb50c0600de580b7ef1ba7b5e0352",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "OCAML",
+      "satoriLanguageId": "ocaml",
+      "file": "ocaml.wasm.br",
+      "sizeBytes": 685612,
+      "sha256": "1a6c04b4e272c1891de3fbdff41043a8641297b70e616008cabcedefcde91f9d",
+      "sourceSha256": "fb01601caa5460d20220919f912e5cf0b5a9b313d8d73ad95f46453f8325c3a1",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "ODIN",
+      "satoriLanguageId": "odin",
+      "file": "odin.wasm.br",
+      "sizeBytes": 388515,
+      "sha256": "0af231687bdf1c5efef2d901a5b4a2e763d5da16823300d88544e669de922e98",
+      "sourceSha256": "6dcb0c6a1d05b54defdad5f33e6a4926f9428ee094eee88017b5c140d7d8d2ba",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "OPENAPI",
+      "satoriLanguageId": "openapi",
+      "file": "openapi.wasm.br",
+      "sizeBytes": 189972,
+      "sha256": "1b59372a89ecfd5fb855c162475d8399f3c314f8592879d58e3c6f45af8a01a3",
+      "sourceSha256": "c7e01a8539b5ed733cbcaead38f52e0e8dc34299eb4bfc50876492ab72e7cd6c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PASCAL",
+      "satoriLanguageId": "pascal",
+      "file": "pascal.wasm.br",
+      "sizeBytes": 272639,
+      "sha256": "969dc39d6d57f7186bb47a3e8802cdc04a866c19258005cbca29c609e3b00134",
+      "sourceSha256": "ace7a3f2466045de485d34ec001c29fded744329f9c50e08d0945760127e864f",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PERL",
+      "satoriLanguageId": "perl",
+      "file": "perl.wasm.br",
+      "sizeBytes": 479485,
+      "sha256": "0135c459e116239f9c968af2578cc24925d61273078af5edfe1e9b4ee47a2677",
+      "sourceSha256": "1b578fcdab82bfb8cb969d785195c102ce0db181b8e1fa28a28af66ee4ce6ccd",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "PHP",
+      "satoriLanguageId": "php",
+      "file": "php.wasm.br",
+      "sizeBytes": 294749,
+      "sha256": "48089b0dbcf6acc0a5e97110f18401c8032e24bc33eedc242863eada420bee4d",
+      "sourceSha256": "cf5933a45147a291a500270d1605b8f86d3791e378d3b3c1465b060a32a35186",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "PINE",
+      "satoriLanguageId": "pine",
+      "file": "pine.wasm.br",
+      "sizeBytes": 219165,
+      "sha256": "3f7879c6a6c8bccb7c792c02e34faa6632dd4fd2f2d30d94cc3b9e5762b86e7b",
+      "sourceSha256": "744d664728cddd5efe065a5c6d3244544a3fd9bde7ec5c8e8b067c463a4c24fc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PKL",
+      "satoriLanguageId": "pkl",
+      "file": "pkl.wasm.br",
+      "sizeBytes": 223923,
+      "sha256": "e8c6627a732105cb46469894384bf2342ade9136b7d4f45cc4af02a84244c301",
+      "sourceSha256": "1db0c039b882523c91d3f2ea9b79ae1f0dcc67df93432c127408ee14e49e1890",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PLSQL",
+      "satoriLanguageId": "plsql",
+      "file": "plsql.wasm.br",
+      "sizeBytes": 388569,
+      "sha256": "634242e1d3b0407cbeef79041f66568b6af046e69737b9648818ee7b7afdf7d1",
+      "sourceSha256": "3f9b94487d0372a375024ecd7f490e1e74418dee6ae9de8072aeab70b5492daf",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PO",
+      "satoriLanguageId": "po",
+      "file": "po.wasm.br",
+      "sizeBytes": 191280,
+      "sha256": "0087f7317eb398727c5e82fa807d9b0545a002ee347b15c6e5b0842f227e3d83",
+      "sourceSha256": "49bf3ae93333f8b9a283f55ded5fd0d07ccc8c0c5f74a53c696cbf2683e23bb5",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PONY",
+      "satoriLanguageId": "pony",
+      "file": "pony.wasm.br",
+      "sizeBytes": 254441,
+      "sha256": "9a8eddc90b853456fb3185e4f48053739fe5f0c92bdd8aee498fd6514585ed2b",
+      "sourceSha256": "f1c58a3c3a25690b0cb83f98c857ab47932fd06275d6981d1a0591bd2c430e15",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "POWERSHELL",
+      "satoriLanguageId": "powershell",
+      "file": "powershell.wasm.br",
+      "sizeBytes": 279064,
+      "sha256": "462a55a0dd8b553b0e52b96e97627a49876d7f13f68a379a3919dba076d998ff",
+      "sourceSha256": "f695e3585922405fcde47b5e99d0dfb063bb38080fc99c26aec045b32f233f0f",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "PRISMA",
+      "satoriLanguageId": "prisma",
+      "file": "prisma.wasm.br",
+      "sizeBytes": 195681,
+      "sha256": "bd14966c6496dd688dcad56d33f9147c4fdcd840834db2355dc8c585a14ec87f",
+      "sourceSha256": "501241d6b021358482f35dba6d33719faba0bd1a069ff36e5d04bdf87f1170bc",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PROPERTIES",
+      "satoriLanguageId": "properties",
+      "file": "properties.wasm.br",
+      "sizeBytes": 191480,
+      "sha256": "f466b503a49db66040613153f5d6e2a216e6f39bf81135d71159c8aac586c732",
+      "sourceSha256": "d09afd7fbf387b5a4f2df8a901c00cb8d52fa863b6cb6a58ab7beb9cc2bdfa5a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PROTOBUF",
+      "satoriLanguageId": "protobuf",
+      "file": "protobuf.wasm.br",
+      "sizeBytes": 198132,
+      "sha256": "41435903560e37b4966287795ba9d647a1c36eac07a746146fa13da2ec3a69c7",
+      "sourceSha256": "832749c1710456c8c3a2b154a928b209004b93c2b2692d0c1c96aa65f930c4e3",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "PUPPET",
+      "satoriLanguageId": "puppet",
+      "file": "puppet.wasm.br",
+      "sizeBytes": 205003,
+      "sha256": "ca9cbecb085972fed4fc970641a8e830fa8693b6640309a17b807f47e87a43ae",
+      "sourceSha256": "206cf7f0d20e8a112aed9bf2adec990abd278d9b344d9e4686d187e79a2925ff",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "PURESCRIPT",
+      "satoriLanguageId": "purescript",
+      "file": "purescript.wasm.br",
+      "sizeBytes": 375310,
+      "sha256": "c9198f7baa9a470f887b1fdce0a96e63ecb12dd3bee437e8923c64704cef1d9a",
+      "sourceSha256": "1624588eebd2939df8dc3da8050fe753aaea3e84034c39f69104112787448282",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "QML",
+      "satoriLanguageId": "qml",
+      "file": "qml.wasm.br",
+      "sizeBytes": 363567,
+      "sha256": "919404c5649ee38b1e7b9922f2bdbfbc9ffd8576daaefa2ead5b0ae0fa3e6b8a",
+      "sourceSha256": "8e5c6e8f87ffa21831c11baa3b4f21630b60a29e0145db49793fdef09d7a8faa",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "R",
+      "satoriLanguageId": "r",
+      "file": "r.wasm.br",
+      "sizeBytes": 232453,
+      "sha256": "7afb0b86f47791a4731646bf4d468fcf521f42ae8d48544d856f26bfb2562f10",
+      "sourceSha256": "b7650f225b460af5d90a577950a0a3ea855221fd4e9150e484bdf532a3d6c331",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "RACKET",
+      "satoriLanguageId": "racket",
+      "file": "racket.wasm.br",
+      "sizeBytes": 203798,
+      "sha256": "4126beed868c3a34481d7b6eca40f54b9f8907dca552de8ba615f171b10b435d",
+      "sourceSha256": "6fa02ba87bf60ab850bdfeec417eb56414dace07f92736310c6366a6ebecd81c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "REGEX",
+      "satoriLanguageId": "regex",
+      "file": "regex.wasm.br",
+      "sizeBytes": 193650,
+      "sha256": "82f504ab8b05fb462fff91140a672fe425f4bfda5f50bf72c26526ec1d9beb4d",
+      "sourceSha256": "fd83cb036ec53cd9e60c411c37421df9db0ae1d66fd6e0a11922b0193f64e1d8",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "REQUIREMENTS",
+      "satoriLanguageId": "requirements",
+      "file": "requirements.wasm.br",
+      "sizeBytes": 197861,
+      "sha256": "56eaac3892638d26b991e56d109134e8d280319ef557474821a1416c40b6e3b0",
+      "sourceSha256": "d66bb01a3d2515af8c7b4adda85fd02095c12647c0e9bb6a10d31185a61e5618",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "RESCRIPT",
+      "satoriLanguageId": "rescript",
+      "file": "rescript.wasm.br",
+      "sizeBytes": 287126,
+      "sha256": "49584f129e91e13fd018d9c7b840143fe637fba42fcc2062a68f22dd8c283222",
+      "sourceSha256": "2b0705b16b164e4ae7f900710f0218875a44f3313ccd33a3d6812a993c90e0c8",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "RON",
+      "satoriLanguageId": "ron",
+      "file": "ron.wasm.br",
+      "sizeBytes": 196478,
+      "sha256": "f505de6edaebeb514355abd754ea06a3dc3fb7a4a47a2e92c7654bf032b32984",
+      "sourceSha256": "2ed6c439e0d078aa4bfebcfc3e68c9d13e8ec5fd8e5fe5704c31ebe983ea1d6c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "RST",
+      "satoriLanguageId": "rst",
+      "file": "rst.wasm.br",
+      "sizeBytes": 201676,
+      "sha256": "878af864f54385022bcfdc8a86cdcd70a15b5d7acf1ecc394293512a159df523",
+      "sourceSha256": "a9deafb6c16a7804890f0186684a97622f5dd2c78784a69ede7031e82f45a6c9",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "RUBY",
+      "satoriLanguageId": "ruby",
+      "file": "ruby.wasm.br",
+      "sizeBytes": 391741,
+      "sha256": "0483792169d5211aab63d340752f0664ae958fe2ad998044ce1958f267cb85d6",
+      "sourceSha256": "302972846098f6e671359e8a0ac0e7bf18869659a774cf38f6063b90eb968e15",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SCHEME",
+      "satoriLanguageId": "scheme",
+      "file": "scheme.wasm.br",
+      "sizeBytes": 202455,
+      "sha256": "8d1c990434b38a97dbdb179e6b6e560d5a1dfaddff7347be5e17a493a2810737",
+      "sourceSha256": "98158541c0ae6ddfab4daab2edd4704c3d236bd1f598c6b19e850468c07b69ea",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SCSS",
+      "satoriLanguageId": "scss",
+      "file": "scss.wasm.br",
+      "sizeBytes": 206858,
+      "sha256": "aa489903c80c3e533d78a6ad1933a8a031eff2fe590192c43cb4f6554abe5ff3",
+      "sourceSha256": "88d12a2302a3d65c0cf0f309b46eadefbc5f054f17073a60564da61b138a2e50",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SLANG",
+      "satoriLanguageId": "slang",
+      "file": "slang.wasm.br",
+      "sizeBytes": 611955,
+      "sha256": "c2f5980a90fda5c71aac8a7f1a988d647b897c1c41eac280a68084da9d832ff7",
+      "sourceSha256": "5288466b1d12bb41122f3887a2ac39e5bd5e1c41138b5c2e40fdb5e4e7c42c1a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SMALI",
+      "satoriLanguageId": "smali",
+      "file": "smali.wasm.br",
+      "sizeBytes": 226534,
+      "sha256": "e0858de7c3f189b5dfe6dd35de357a4f95c143b0511b8b55689eb4a6132991b7",
+      "sourceSha256": "bff86204a7b878eaaf01b72b52e4ba34f1b9e455e299895e364c317cdb496e6c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SMITHY",
+      "satoriLanguageId": "smithy",
+      "file": "smithy.wasm.br",
+      "sizeBytes": 199871,
+      "sha256": "17e749236865b97a9cf771bc31c45773d7f1585c4560dab03e74bc7638d57263",
+      "sourceSha256": "fcba2e8abfba324039caf8b405889f3084038d2348d7be5eaf06903ff6b6d565",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SOLIDITY",
+      "satoriLanguageId": "solidity",
+      "file": "solidity.wasm.br",
+      "sizeBytes": 235377,
+      "sha256": "acf3d5644138963c329caea97b773d1fb5ca3f8cf1b31d6c4935445449375848",
+      "sourceSha256": "9bb378ea0ce50e900bfa10c995383ed67704bd6e47df4a2055e3c34567c9a5fc",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SOQL",
+      "satoriLanguageId": "soql",
+      "file": "soql.wasm.br",
+      "sizeBytes": 213535,
+      "sha256": "b9be0d6d7a45f611dc652d916b5a1f579046b4d2e13718b1d5b5b8406119a066",
+      "sourceSha256": "bc2885e53e48ca6967f8301360cae9d5805b21bddb251fd605d200fcd228a186",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SOSL",
+      "satoriLanguageId": "sosl",
+      "file": "sosl.wasm.br",
+      "sizeBytes": 217290,
+      "sha256": "064995cffae96d04f3bd757f0981f2b92fdd7c6da2dfe66beb7d479d5eae88d8",
+      "sourceSha256": "152a3385b959a8a3859f736d34a526e8e59a513dcd2e191b094667cf819c0ffe",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SQL",
+      "satoriLanguageId": "sql",
+      "file": "sql.wasm.br",
+      "sizeBytes": 1007025,
+      "sha256": "5252dfd96ba28690652f7e279642b6d9127b85a04f5fc60fc83874c38fbf5f4e",
+      "sourceSha256": "c8dacfc58872dd1c828da6c7f0cadd69d1851a5f53fb2478b9c942af91b59457",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SQUIRREL",
+      "satoriLanguageId": "squirrel",
+      "file": "squirrel.wasm.br",
+      "sizeBytes": 230352,
+      "sha256": "c97e73950e208cbea4be3f9db24ccc74d5d8558abb052f408c7413ed20cb6104",
+      "sourceSha256": "95c342f459dcdb3f0b0e606d5ec2497b87bfe1aa9ee2014e03cf26fe184d898c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SSHCONFIG",
+      "satoriLanguageId": "sshconfig",
+      "file": "sshconfig.wasm.br",
+      "sizeBytes": 219844,
+      "sha256": "de5cb8d949268af5e3af131684f4f28aa19fd0d678837edf15775b7f365cc6f3",
+      "sourceSha256": "d2675c0e411ece5050de5649b2fb0eac8fd8d8e7c7bf27f5b84fc1e751fd4374",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "ST",
+      "satoriLanguageId": "structured-text",
+      "file": "st.wasm.br",
+      "sizeBytes": 232806,
+      "sha256": "7c9e6dd921cc6a11bf76738ff302f62294a485af8f665d4762a92c72837c4705",
+      "sourceSha256": "2b9992957c5ed1d893ed3922fa13a1697e048949863ca0eeed899887116eaeff",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "STARLARK",
+      "satoriLanguageId": "starlark",
+      "file": "starlark.wasm.br",
+      "sizeBytes": 236625,
+      "sha256": "f6250fcee5ef2517cc5fae3e52867661643b765400edeef3f2b5ff908b5ea74d",
+      "sourceSha256": "efe0c710e1be1c9fcf8a82fefb3c1bb6807e3f6964dfa3dd3013352b42d8edfd",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SVELTE",
+      "satoriLanguageId": "svelte",
+      "file": "svelte.wasm.br",
+      "sizeBytes": 202867,
+      "sha256": "7e1dbe21e6bfd01d66d0c79de0166ff60ea2aba3199b212f5a7c8989c9810bce",
+      "sourceSha256": "696e9803d108061c61b45e8e8cc9660ffd9b682d6740d773de3a6b25504c13fb",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SWAY",
+      "satoriLanguageId": "sway",
+      "file": "sway.wasm.br",
+      "sizeBytes": 252813,
+      "sha256": "b7d04254f14636e5ed6c9d56337c98ec68674ac4b0ae471932d1b8b9ac2aab38",
+      "sourceSha256": "8759e8a25b460da42e1b169a0ba1554966becf38a607022b47b67bb9360382b2",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "SWIFT",
+      "satoriLanguageId": "swift",
+      "file": "swift.wasm.br",
+      "sizeBytes": 479670,
+      "sha256": "88bc2e745ecb4874b44ece06c0b487f2007379ee44b35425eb8f56828f587b29",
+      "sourceSha256": "5532d3b4b0c062625de19302953f3417edc2d40bcb910e8374265bcc7c2ef8be",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "SYSTEMVERILOG",
+      "satoriLanguageId": "systemverilog",
+      "file": "systemverilog.wasm.br",
+      "sizeBytes": 987979,
+      "sha256": "6ea65decfdb05622d76f4cadde6902749a802e59867d73a25a4a5e8e4994d08b",
+      "sourceSha256": "4a4055bf9c063bfcd13a372cc4a44ec5e7ac608cdb91eec93616ec1b6332fcd7",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TABLEGEN",
+      "satoriLanguageId": "tablegen",
+      "file": "tablegen.wasm.br",
+      "sizeBytes": 203098,
+      "sha256": "2efc49444d8bbcd585dcebeae1a978302c54534cfcf87f61a806c581c7f7b4e0",
+      "sourceSha256": "821e9b41f150280f9de647c6369bb9dfbf7475b5e8a162504edc33682592f561",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TCL",
+      "satoriLanguageId": "tcl",
+      "file": "tcl.wasm.br",
+      "sizeBytes": 207365,
+      "sha256": "a27635806f0cc0afdc384e85f152324b19b8984df4d38eea4eb6effc6cb48e79",
+      "sourceSha256": "0279622e7cfcebf5758cf023d3bf93975739bf99abebe98124d41d6bf2ea8111",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TEAL",
+      "satoriLanguageId": "teal",
+      "file": "teal.wasm.br",
+      "sizeBytes": 207068,
+      "sha256": "5875a0d072171ce4f1bf6f4adf36c907e4462f5649610a091e79a934a5799d6f",
+      "sourceSha256": "bfa39119048b671753b29c3d58fdb6715a50bef324f16e79fa8927f91f688c9b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TEMPL",
+      "satoriLanguageId": "templ",
+      "file": "templ.wasm.br",
+      "sizeBytes": 244404,
+      "sha256": "77925ed638160d95e36d0fb97a0d614c918e25ceb91fb4a5608b77a6cc76458d",
+      "sourceSha256": "2259878ee55097bbec0588517f4c67bfe050556420b4eca81e87758dc2dbda3b",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "THRIFT",
+      "satoriLanguageId": "thrift",
+      "file": "thrift.wasm.br",
+      "sizeBytes": 210353,
+      "sha256": "f1bb71cc90799b0a783729de367e276169ad565a83acd80c01d5a3c2ff5f60cd",
+      "sourceSha256": "1ab992252e9eafc5c85722dd0073a9c9b6b98247ed5f614eec9a145c7fdfea7a",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TLAPLUS",
+      "satoriLanguageId": "tlaplus",
+      "file": "tlaplus.wasm.br",
+      "sizeBytes": 423089,
+      "sha256": "2472c464bd3586c7fb5f4d88423bfabb1700e4b03c805b7002e7467b42a5abec",
+      "sourceSha256": "dfa7a657aefee07c605c5b82f43d49d667f3dc845554dad21cd1d71c5c74f21e",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "TOML",
+      "satoriLanguageId": "toml",
+      "file": "toml.wasm.br",
+      "sizeBytes": 194967,
+      "sha256": "4bd6f50be75670ce080c9a2f3d4f384f99717345e973e808832a807778c4562d",
+      "sourceSha256": "d393c1d8f450c1628516850dbe792bc7c1c9ea3e7408ee170747efe3d2ff681f",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "TYPST",
+      "satoriLanguageId": "typst",
+      "file": "typst.wasm.br",
+      "sizeBytes": 293590,
+      "sha256": "1c295eecd3d13851181aadb7780233dfdbf306d2f863b24bd6c7ceb9d8dcc1e0",
+      "sourceSha256": "d28d028d1ad2d443d2270331f2ab00e14539c9d5c38b82b95f3b958c0852051c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "VERILOG",
+      "satoriLanguageId": "verilog",
+      "file": "verilog.wasm.br",
+      "sizeBytes": 884557,
+      "sha256": "4015ba40e8b2fe48c86e0ef8d4a43cb5032109658227bb36b8e27fcfdf26712b",
+      "sourceSha256": "8ba158e0cb941cbceaa65f20ea656150d96759e82ce3f37ef64ec2b9f8cf678d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "VHDL",
+      "satoriLanguageId": "vhdl",
+      "file": "vhdl.wasm.br",
+      "sizeBytes": 340678,
+      "sha256": "7c9039cff1b1244518b97041a961201f71ec28c28689f8e3aa4c722902fd0a97",
+      "sourceSha256": "3e69a54144081bbeba00a44215c1b733c9ff7c60567c4de7dab996e435043b99",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "VIMSCRIPT",
+      "satoriLanguageId": "vimscript",
+      "file": "vimscript.wasm.br",
+      "sizeBytes": 319685,
+      "sha256": "9dbcd1dd38a2ed8cc9113a4b31be82f0af7f1b0ae3b3d2bbb2a9ecce0d35b909",
+      "sourceSha256": "e6f692b54be500d0e733470c66c234c8f372fcf403b77e14b08004a1179cc2b9",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "VISUALBASIC",
+      "satoriLanguageId": "visual-basic",
+      "file": "visualbasic.wasm.br",
+      "sizeBytes": 625627,
+      "sha256": "4c2f8a2e47ab4763bf3699885aee01b36d4f19d313a5fda46b1d319cf258d0a3",
+      "sourceSha256": "1653b9958065788b2bbf65b994340599420df87cc8d4018b2ac201705efc515c",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "VUE",
+      "satoriLanguageId": "vue",
+      "file": "vue.wasm.br",
+      "sizeBytes": 199878,
+      "sha256": "fef8e03a9df31ba2f54de18c6e2778c2f706689433c1d4f9892240758a1ad4e2",
+      "sourceSha256": "ced3bfe8f742de98d9348d5951a9873b73e04d7381a33453b0b28566282538f2",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "WGSL",
+      "satoriLanguageId": "wgsl",
+      "file": "wgsl.wasm.br",
+      "sizeBytes": 202097,
+      "sha256": "e6cba009017d5e7194d049e2395b0defad62c5f047262b95ef437daa29fd3341",
+      "sourceSha256": "d8f578f29b59c6fe95291502b3f7af81a8bbb4756a8dcb8cf92cd984f1bd48b9",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "WIT",
+      "satoriLanguageId": "wit",
+      "file": "wit.wasm.br",
+      "sizeBytes": 200212,
+      "sha256": "1abda94e8b5dc2f2c68f4e317cf8c63d54361903de35b94303cdccdd5cf2672c",
+      "sourceSha256": "b122d6e74252eed465ced95e2e7cf2aa3dae389bdde462cec2da6d889ad0120d",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "WOLFRAM",
+      "satoriLanguageId": "wolfram",
+      "file": "wolfram.wasm.br",
+      "sizeBytes": 238127,
+      "sha256": "7e2db99ef6255cae32eb1566b92e73d22bb4602f8a4079dea48898c52a088a42",
+      "sourceSha256": "f50b59aa0bd409ad45275260422e78d2c1f2ccc4c2793f08e9fa175494254d27",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "XML",
+      "satoriLanguageId": "xml",
+      "file": "xml.wasm.br",
+      "sizeBytes": 203176,
+      "sha256": "b207e10c97b89740a74a5c904e9b3255524c965e31238fc2ae61d07650c1f223",
+      "sourceSha256": "a10f51369538b8b4356a2fd608a54ff7f8d3ba6beff2a9aab31847aa4002abb6",
+      "pack": "extended"
+    },
+    {
+      "cbmLanguage": "YAML",
+      "satoriLanguageId": "yaml",
+      "file": "yaml.wasm.br",
+      "sizeBytes": 220547,
+      "sha256": "708dadd694cb315969ae7a53b97ac2a1193cb809cbb878cb38d93b9930df8a82",
+      "sourceSha256": "64597ed0f197c73c69514dc508d006ab6dab3e6d4072b3b16f27117ac844772c",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "ZIG",
+      "satoriLanguageId": "zig",
+      "file": "zig.wasm.br",
+      "sizeBytes": 251390,
+      "sha256": "d6bc0f8ab6477399f82f0207bea86ebd4dd6066caec164750ced70db1d7cf0f2",
+      "sourceSha256": "526333c3dda5c56a99aaaeb988bd01391b16ac2dfcbb384873fb562a3f756d1f",
+      "pack": "core"
+    },
+    {
+      "cbmLanguage": "ZSH",
+      "satoriLanguageId": "zsh",
+      "file": "zsh.wasm.br",
+      "sizeBytes": 375647,
+      "sha256": "57f2785ff21b675ce09e432b02758bf44b8a95c2baafc41bdea7fc56c45475d9",
+      "sourceSha256": "2f400c2272f62cc1083cf5fefacb940d775aa5f599037b9105e9f21509132e83",
+      "pack": "extended"
+    }
+  ],
+  "failures": []
+}

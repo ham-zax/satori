@@ -49,7 +49,15 @@ const repoRoot = fs.existsSync(path.join(process.cwd(), 'packages/core/src/langu
     ? process.cwd()
     : path.resolve(process.cwd(), '../..');
 const assetRoot = path.join(repoRoot, 'packages/cbm-extractors/assets');
+const maintainerAssetRoot = path.join(repoRoot, 'packages/cbm-extractors/maintainer-assets');
 const manifest = JSON.parse(fs.readFileSync(path.join(assetRoot, 'manifest.json'), 'utf8')) as Manifest;
+// The production manifest covers only promoted languages; coverage of the
+// full mapped corpus is asserted against the maintainer manifest, and
+// maintainer-only modules extract from maintainer-assets.
+const maintainerManifest = JSON.parse(fs.readFileSync(
+    path.join(repoRoot, 'packages/cbm-extractors/maintainer-manifest.json'),
+    'utf8',
+)) as Manifest;
 const createExtractor = localRequire(path.join(assetRoot, manifest.glue.file)) as
     (settings: { wasmBinary: Uint8Array; locateFile: (name: string) => string }) => Promise<ExtractorModule>;
 const existingAnalyzers = new Set(['typescript', 'javascript', 'python', 'go', 'rust', 'java', 'csharp', 'cpp', 'scala']);
@@ -131,8 +139,8 @@ const samples: Readonly<Record<string, string>> = {
     ZIG: 'pub fn greet() void {}\n',
 };
 
-async function extract(entry: ModuleEntry, source: string, relativePath: string): Promise<RecordRow[]> {
-    const root = entry.pack === 'core' ? assetRoot : path.join(assetRoot, 'extended');
+async function extract(entry: ModuleEntry, source: string, relativePath: string, baseRoot: string = assetRoot): Promise<RecordRow[]> {
+    const root = entry.pack === 'core' ? baseRoot : path.join(baseRoot, 'extended');
     const module = await createExtractor({ wasmBinary: brotliDecompressSync(fs.readFileSync(path.join(root, entry.file))), locateFile: (name) => {
         assert.equal(name, 'cbm-extractor.wasm');
         return path.join(root, entry.file);
@@ -193,31 +201,43 @@ function checkSpans(records: RecordRow[], source: string): void {
 }
 
 test('manifest covers mapped languages outside Satori structural analyzers', () => {
-    assert.equal(manifest.schemaVersion, 1);
-    assert.equal(manifest.cbmCommit, CBM_LANGUAGE_MAP_COMMIT);
-    assert.equal(manifest.emscripten, '3.1.64');
+    assert.equal(maintainerManifest.schemaVersion, 1);
+    assert.equal(maintainerManifest.cbmCommit, CBM_LANGUAGE_MAP_COMMIT);
+    assert.equal(maintainerManifest.emscripten, '3.1.64');
     const expected = CBM_LANGUAGE_MAP.filter((row) => row.grammarFactory && row.satoriLanguageId && !existingAnalyzers.has(row.satoriLanguageId))
         .map((row) => row.cbmLanguage).sort();
     // Grammars whose compile exceeds the build memory budget are recorded as
     // failures and stay search-only; together with the modules they cover every row.
-    const failed = manifest.failures.map((row) => row.cbmLanguage);
-    for (const failure of manifest.failures) assert.match(failure.reason, /build memory budget/, failure.cbmLanguage);
-    assert.deepEqual([...manifest.modules.map((row) => row.cbmLanguage), ...failed].sort(), expected);
+    const failed = maintainerManifest.failures.map((row) => row.cbmLanguage);
+    for (const failure of maintainerManifest.failures) assert.match(failure.reason, /build memory budget/, failure.cbmLanguage);
+    assert.deepEqual([...maintainerManifest.modules.map((row) => row.cbmLanguage), ...failed].sort(), expected);
     assert.equal(createHash('sha256').update(fs.readFileSync(path.join(assetRoot, manifest.glue.file))).digest('hex'), manifest.glue.sha256);
+    // The production manifest is the promoted subset of the full corpus, with
+    // identical entries for the modules it ships.
+    const productionLanguages = new Set(manifest.modules.map((row) => row.satoriLanguageId));
+    const fullByLanguage = new Map(maintainerManifest.modules.map((row) => [row.satoriLanguageId, row]));
+    for (const entry of manifest.modules) assert.deepEqual(entry, fullByLanguage.get(entry.satoriLanguageId));
+    assert.ok(productionLanguages.size < maintainerManifest.modules.length);
 });
 
 test('every core module loads through shared glue and extracts a definition', async () => {
-    for (const entry of manifest.modules.filter((row) => row.pack === 'core')) {
-        const filename = path.join(assetRoot, entry.file);
-        const bytes = fs.readFileSync(filename);
-        assert.equal(bytes.length, entry.sizeBytes);
-        assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256);
-        const sample = samples[entry.cbmLanguage];
-        assert.ok(sample, `${entry.cbmLanguage}: missing smoke sample`);
-        const records = await extract(entry, sample, `${entry.cbmLanguage.toLowerCase()}.txt`);
-        assert.ok(records.length >= 1, `${entry.cbmLanguage}: no definitions`);
-        assert.equal(records[0].label, 'Module');
-        checkSpans(records, sample);
+    const coreTrees = [
+        { root: assetRoot, entries: manifest.modules.filter((row) => row.pack === 'core') },
+        { root: maintainerAssetRoot, entries: maintainerManifest.modules.filter((row) => row.pack === 'core' && !manifest.modules.some((production) => production.cbmLanguage === row.cbmLanguage)) },
+    ];
+    for (const { root, entries } of coreTrees) {
+        for (const entry of entries) {
+            const filename = path.join(root, entry.file);
+            const bytes = fs.readFileSync(filename);
+            assert.equal(bytes.length, entry.sizeBytes);
+            assert.equal(createHash('sha256').update(bytes).digest('hex'), entry.sha256);
+            const sample = samples[entry.cbmLanguage];
+            assert.ok(sample, `${entry.cbmLanguage}: missing smoke sample`);
+            const records = await extract(entry, sample, `${entry.cbmLanguage.toLowerCase()}.txt`, root);
+            assert.ok(records.length >= 1, `${entry.cbmLanguage}: no definitions`);
+            assert.equal(records[0].label, 'Module');
+            checkSpans(records, sample);
+        }
     }
 });
 
@@ -269,14 +289,14 @@ test('vendored extractor sources are current only at the pinned CBM commit', (co
 });
 
 test('Markdown headings cover nested UTF-8 sections through the last content line', async context => {
-    const entry = manifest.modules.find(row => row.cbmLanguage === 'MARKDOWN');
+    const entry = maintainerManifest.modules.find(row => row.cbmLanguage === 'MARKDOWN');
     assert.ok(entry);
-    if (!fs.existsSync(path.join(assetRoot, 'extended', entry.file))) {
+    if (!fs.existsSync(path.join(maintainerAssetRoot, 'extended', entry.file))) {
         context.skip('Markdown requires the extended pack');
         return;
     }
     const source = '# First\r\ncafé\r\n## Nested\r\nbody\r\n# Last\r\ntext\r\n';
-    const records = await extract(entry, source, 'guide.md');
+    const records = await extract(entry, source, 'guide.md', maintainerAssetRoot);
     const sections = records.filter(row => row.label !== 'Module');
     const bytes = Buffer.from(source);
     assert.deepEqual(sections.map(row => bytes.subarray(row.startByte, row.endByte).toString()), [

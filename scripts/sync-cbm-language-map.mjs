@@ -125,6 +125,13 @@ function sorted(values) {
 }
 
 function makeMap(catalog, declarations) {
+    // Some CBM grammars are selected by content, a compound suffix, or an
+    // embedded language. Do not claim the generic host extension for these.
+    const special = new Map([
+        ['BLADE', 'blade'], ['GITIGNORE', 'gitignore'], ['JSDOC', 'jsdoc'],
+        ['K8S', 'kubernetes'], ['OBJC', 'objective-c'], ['OBJECTSCRIPT_UDL', 'objectscript-udl'],
+        ['SYSTEMVERILOG', 'systemverilog'],
+    ]);
     const byExtension = new Map();
     const byFilename = new Map();
     for (const item of declarations) {
@@ -148,6 +155,7 @@ function makeMap(catalog, declarations) {
         const extensions = sorted(catalog.extensions.get(cbmLanguage) ?? []);
         const filenames = sorted(catalog.filenames.get(cbmLanguage) ?? []);
         const matches = new Set([
+            special.get(cbmLanguage),
             ...extensions
                 .filter((extension) => !SATORI_EXTENSION_SPLITS.has(extension.toLowerCase()))
                 .map((extension) => byExtension.get(extension.toLowerCase())),

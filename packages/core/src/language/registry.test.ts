@@ -299,3 +299,15 @@ test('path-determined language defers to content only for .m, .cls, and unrecogn
     assert.equal(isSearchableLanguageSource('Demo/Widget.cls', 'Class Demo.Widget Extends %RegisteredObject {}\n'), true);
     assert.equal(isSearchableLanguageSource('classes/AccountService.cls', 'public with sharing class AccountService {}\n'), true);
 });
+
+test('CBM filename and compound suffix routes agree with source detection', () => {
+    for (const [file, language] of [
+        ['settings/.ssh/config', 'sshconfig'], ['views/card.blade.php', 'blade'], ['lib/card.php', 'php'], ['module.st', 'structured-text'],
+        ['Widget.vb', 'visual-basic'], ['api/openapi.json', 'openapi'], ['api/config.json', 'json'],
+        ['.gitignore', 'gitignore'], ['ports.svh', 'systemverilog'], ['notes.jsdoc', 'jsdoc'],
+    ]) {
+        assert.equal(getLanguageIdFromFilename(file), language, file);
+        assert.equal(pathDeterminedLanguageId(file), language, file);
+        assert.equal(detectLanguageId(file, ''), language, file);
+    }
+});

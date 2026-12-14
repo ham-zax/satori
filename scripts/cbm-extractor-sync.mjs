@@ -93,82 +93,57 @@ function patchDefinitions(input) {
         },
     );
 
-    // 1) Multiline extract_func_def site + Dart sibling function_body span helper.
-    output = replaceExactOnce(
-        output,
-        '    def.start_line =\n' +
-            '        ts_node_start_point(configured && ctx->language == CBM_LANG_C ? name_node : node).row +\n' +
-            '        TS_LINE_OFFSET;\n' +
-            '    def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;',
-        '    TSNode satori_end_node = satori_dart_def_end_node(ctx->language, node);\n' +
-            '    def.start_line =\n' +
-            '        ts_node_start_point(configured && ctx->language == CBM_LANG_C ? name_node : node).row +\n' +
-            '        TS_LINE_OFFSET;\n' +
-            '    def.start_byte = ts_node_start_byte(configured && ctx->language == CBM_LANG_C ? name_node : node);\n' +
-            '    def.end_line = ts_node_end_point(satori_end_node).row + TS_LINE_OFFSET;\n' +
-            '    def.end_byte = ts_node_end_byte(satori_end_node);',
-        'extract_func_def span',
-    );
-    pairs++;
+    // The definition walker now uses two routines from the native application.
+    // Pull their implementations from the same tree without linking the server.
+    const core = source('internal/cbm/cbm.c').toString('utf8');
+    output += '\n#include "foundation/compat.h"\n';
+    for (const signature of ['uint32_t cbm_source_line_count(', 'static CBM_TLS TSTreeCursor tl_cursor;']) {
+        const start = core.indexOf('\n' + signature);
+        const end = core.indexOf('\n}\n', start);
+        if (start < 0 || end < 0 || core.lastIndexOf('\n' + signature) !== start) {
+            throw new Error('CBM extractor sync: missing or ambiguous ' + signature);
+        }
+        output += core.slice(start, end + 3);
+    }
+    // CBM now computes Dart's final node itself. Use exactly its nodes for bytes.
+    for (const node of ['node', 'child']) {
+        const first = node === 'node' ? 'configured_split ? name_node : node' : node;
+        const last = 'def_end_node(ctx->language, ' + node + ')';
+        const start = '    def.start_line = ts_node_start_point(' + first + ').row + TS_LINE_OFFSET;';
+        const end = '    def.end_line = ts_node_end_point(' + last + ').row + TS_LINE_OFFSET;';
+        output = replaceExactOnce(output, start + '\n' + end,
+            start + '\n    def.start_byte = ts_node_start_byte(' + first + ');\n' +
+            end + '\n    def.end_byte = ts_node_end_byte(' + last + ');', 'Dart ' + node);
+        pairs++;
+    }
+    // Mirror the upstream backward section walk. A heading can include many
+    // nested sections, so rescanning the source once per heading is quadratic.
+    for (const [anchor, replacement] of [
+        ['int end_line;         /* inclusive span with its subsections */', 'int end_line;\n    uint32_t section_end;'],
+        ['static void md_settle_section_spans(CBMExtractCtx *ctx, md_headings_t *hs) {',
+            `static uint32_t section_end_byte(const char *source, uint32_t end) {
+    if (end && source[end - 1] == '\\n') {
+        end--;
+        if (end && source[end - 1] == '\\r') end--;
+    }
+    return end;
+}
 
-    // 1b) Dart sibling function_body span helper and push_method_def end-span extension.
-    output = replaceExactOnce(
-        output,
-        'static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {',
-        '/* Dart tree-sitter represents a function/method body as the next named\n' +
-            ' * sibling (`function_body`) of `function_signature` / `method_signature`.\n' +
-            ' * Extend the end span across that body so multiline declarations and\n' +
-            ' * extension members include their full body for outline/open_symbol. */\n' +
-            'static TSNode satori_dart_def_end_node(CBMLanguage lang, TSNode node) {\n' +
-            '    if (lang != CBM_LANG_DART) {\n' +
-            '        return node;\n' +
-            '    }\n' +
-            '    const char *kind = ts_node_type(node);\n' +
-            '    TSNode anchor = node;\n' +
-            '    if (strcmp(kind, "function_signature") == 0) {\n' +
-            '        TSNode parent = ts_node_parent(node);\n' +
-            '        if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "method_signature") == 0) {\n' +
-            '            anchor = parent;\n' +
-            '        }\n' +
-            '    } else if (strcmp(kind, "method_signature") != 0) {\n' +
-            '        return node;\n' +
-            '    }\n' +
-            '    TSNode sib = ts_node_next_named_sibling(anchor);\n' +
-            '    while (!ts_node_is_null(sib)) {\n' +
-            '        const char *sib_kind = ts_node_type(sib);\n' +
-            '        if (strcmp(sib_kind, "comment") == 0 || strcmp(sib_kind, "documentation_comment") == 0) {\n' +
-            '            sib = ts_node_next_named_sibling(sib);\n' +
-            '            continue;\n' +
-            '        }\n' +
-            '        if (strcmp(sib_kind, "function_body") == 0) {\n' +
-            '            return sib;\n' +
-            '        }\n' +
-            '        break;\n' +
-            '    }\n' +
-            '    return node;\n' +
-            '}\n\n' +
-            'static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {',
-        'satori_dart_def_end_node helper',
-    );
-    output = replaceExactOnce(
-        output,
-        '    def.label = "Method";\n' +
-            '    def.file_path = ctx->rel_path;\n' +
-            '    def.parent_class = class_qn;\n' +
-            '    def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;\n' +
-            '    def.start_byte = ts_node_start_byte(child);\n' +
-            '    def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;\n' +
-            '    def.end_byte = ts_node_end_byte(child);',
-        '    def.label = "Method";\n' +
-            '    def.file_path = ctx->rel_path;\n' +
-            '    def.parent_class = class_qn;\n' +
-            '    TSNode satori_end_node = satori_dart_def_end_node(ctx->language, child);\n' +
-            '    def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;\n' +
-            '    def.start_byte = ts_node_start_byte(child);\n' +
-            '    def.end_line = ts_node_end_point(satori_end_node).row + TS_LINE_OFFSET;\n' +
-            '    def.end_byte = ts_node_end_byte(satori_end_node);',
-        'push_method_def Dart body span',
-    );
+static void md_settle_section_spans(CBMExtractCtx *ctx, md_headings_t *hs) {`],
+        ['int next_end[MD_HEADING_LEVELS];', 'int next_end[MD_HEADING_LEVELS];\n    uint32_t next_byte[MD_HEADING_LEVELS];'],
+        ['next_end[i] = source_end;', 'next_end[i] = source_end;\n        next_byte[i] = (uint32_t)ctx->source_len;'],
+        ['h->end_line = next_end[rank]', `h->section_end = section_end_byte(ctx->source, next_byte[rank]);
+        uint32_t line_start = h->start;
+        while (line_start && ctx->source[line_start - 1] != '\\n') line_start--;
+        h->end_line = next_end[rank]`],
+        ['next_end[j] = start_line - SKIP_ONE;', 'next_end[j] = start_line - SKIP_ONE;\n            next_byte[j] = line_start;'],
+        ['const char *label, const char *docstring, int end_line) {',
+            'const char *label, const char *docstring, int end_line, uint32_t section_end) {'],
+        ['        def.end_line = end_line;\n        def.lines', '        def.end_line = end_line;\n        def.end_byte = section_end;\n        def.lines'],
+        ['qn_safe_segment(ctx->arena, name), label, docstring, 0);', 'qn_safe_segment(ctx->arena, name), label, docstring, 0, 0);'],
+        ['heading ? heading->end_line : 0);', 'heading ? heading->end_line : 0, heading ? heading->section_end : 0);'],
+    ]) output = replaceExactOnce(output, anchor, replacement, 'Markdown section ' + anchor);
+    pairs++;
 
     // 2) Elixir multi-clause folding + extract_elixir_func_def.
     output = replaceExactOnce(
@@ -235,7 +210,7 @@ function patchDefinitions(input) {
 
     const patchedStarts = [...output.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\.start_byte\s*=/g)].length;
     const patchedEnds = [...output.matchAll(/\b[A-Za-z_][A-Za-z0-9_]*\.end_byte\s*=/g)].length;
-    if (pairs < 20 || pairs !== starts || pairs !== ends || patchedStarts !== starts || patchedEnds !== ends) {
+    if (pairs < 20 || pairs !== ends || starts + 1 !== ends || patchedStarts !== starts || patchedEnds !== ends) {
         throw new Error(`CBM extractor sync: incomplete byte-span patch: ${pairs} pairs, ${starts} start_line sites, ${ends} end_line sites`);
     }
     return { output, pairs };
@@ -258,7 +233,7 @@ const upstream = `# CBM definition extractor sources\n\n` +
     `These files are copied from that commit. Grammar sources are read from the pinned checkout during the build.\n\n` +
     `## Local patches\n\n` +
     `- \`internal/cbm/cbm.h\`: append \`start_byte\` and \`end_byte\` to \`CBMDefinition\`.\n` +
-    `- \`internal/cbm/extract_defs.c\`: set both byte spans at all ${spanSites} definition line-span sites, extend \`end_byte\` in \`fold_elixir_clause\`, and extend Dart \`function_signature\`/\`method_signature\` end spans across sibling \`function_body\` nodes.\n` +
+    `- \`internal/cbm/extract_defs.c\`: derive byte offsets alongside ${spanSites} end-line assignments, including Dart bodies, Markdown sections and folded Elixir clauses. Include CBM's cursor and source line-count helpers.\n` +
     `- \`satori_extractor.c\` and \`satori_shim.c\` are Satori-owned ABI and link shims (including \`cbm_test_declarations_{preset,items}\` stubs so \`test_conventions.c\` and \`yyjson\` are not vendored or linked).\n\n` +
     `## Vendored files\n\n${sourceFiles.map((name) => `- \`${name}\``).join('\n')}\n`;
 expected.set('UPSTREAM.md', Buffer.from(upstream));

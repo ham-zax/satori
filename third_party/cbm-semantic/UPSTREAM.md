@@ -4,6 +4,8 @@ This directory vendors a minimal, self-contained semantic analysis closure extra
 
 ## Pinned Upstream References
 
+The table records the original base. See the [import ledger](imports.json) for later resolver and parser changes, including the Java record-pattern grammar. The [sync report and workflow](../../docs/improvements/batch-5-cbm-2026-12-14.md) identify changes still held for review.
+
 | Component | Upstream Repository | Pinned Commit / Version | License |
 |---|---|---|---|
 | CBM Core & Go/Java/C#/C++/Rust/Kotlin/PHP Resolvers | [DeusData/codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp) | `9a4da7a314833d8d965b74612e1f25fef5371861` (Slice 1A + 1B resolver sync; Ruby deferred after real-repo qualification) | MIT |

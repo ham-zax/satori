@@ -98,6 +98,10 @@ jobs:
         if: matrix.os == 'ubuntu-latest' && matrix.node-version == '22.22.0'
         run: node scripts/build-native-runtime.mjs --verify
 
+      - name: Verify bundled language assets and upstream grammar cases offline
+        if: matrix.os == 'ubuntu-latest' && matrix.node-version == '22.22.0'
+        run: pnpm run cbm:verify
+
       # `release:check` is the full release gate, but it re-runs the Core/MCP/CLI
       # unit suites that package_unit_tests already runs. Only those three suites
       # are omitted here; the script tests, the x64 Linux packed smokes, the

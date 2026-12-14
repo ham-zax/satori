@@ -72,3 +72,33 @@ test("extended pack downloads into the planned directory and degrades with a war
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test("bundled grammars work offline and a corrupt bundle fails integrity without downloading", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-cbm-bundle-"));
+    try {
+        const bytes = Buffer.from("wasm");
+        const runtimePackageRoot = fakeRuntime(root, bytes);
+        const dir = path.join(runtimePackageRoot, "node_modules/@satori-code/core/assets/cbm-extractor/extended");
+        const manifest = path.join(dir, "..", "manifest.json");
+        fs.writeFileSync(manifest, JSON.stringify({ ...JSON.parse(fs.readFileSync(manifest, "utf8")), bundledExtended: true }));
+        fs.mkdirSync(dir);
+        const modulePath = path.join(dir, "odin.wasm");
+        fs.writeFileSync(modulePath, bytes);
+        let requests = 0;
+        const options = {
+            fetchImpl: async () => { requests++; throw new Error("unexpected network access"); },
+            modelRetryDelaysMs: [],
+        };
+        const input = { homeDir: root, runtimePackageRoot, options };
+        // An empty override makes Core resolve the directory after runtime promotion.
+        assert.equal(await resolveCbmExtendedPath(input), undefined);
+        assert.equal(requests, 0);
+        fs.writeFileSync(modulePath, "fake");
+        await assert.rejects(resolveCbmExtendedPath(input), /integrity|checksum|sha-?256/i);
+        fs.rmSync(dir, { recursive: true });
+        await assert.rejects(resolveCbmExtendedPath(input), /missing/i);
+        assert.equal(requests, 0);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

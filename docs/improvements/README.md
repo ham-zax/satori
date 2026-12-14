@@ -18,6 +18,8 @@ bridge is now the default-on `behavior_alt_terms` flag in `9abe9006`; on the
 
 | Proposal | Status | Summary |
 |---|---|---|
+| [Batch 5 — Product readiness and lifecycle management, 14 December 2026](batch-5-product-readiness-2026-12-14.md) | In progress | Start with 5D, then storage, CLI, migration, reliability, platforms and release acceptance. |
+| [Batch 5D — CBM upstream integration, 14 December 2026](batch-5-cbm-2026-12-14.md) | In progress | Upstream change replay, grammar and extractor builds, evidence checks and comparison design. |
 | [Batch 4 — Code intelligence and agent effectiveness, 13 December 2026](batch-4-code-intelligence-2026-12-13.md) | Closed 14 December 2026 | Strict first places rose from 91 to 104 across 177 questions. All four scripted evidence checks passed after the final repairs. Agent outcomes were not measured. |
 | [Batch 4 — Implementation plan, 13 December 2026](batch-4-implementation-plan-2026-12-13.md) | Complete | [Repeatable qualification](../../evals/batch-4/README.md) covers ranking, relationship evidence, cancellation and publication turnover. A4 requires a fresh compatible index. |
 | [Batch 4 — Neon experiments, 13 December 2026](batch-4-neon-experiments-2026-12-13.md) | Research closed | Historical prompts only. The final v4 results and selection are recorded in the Batch 4 decision document. |

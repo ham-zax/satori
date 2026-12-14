@@ -906,3 +906,33 @@ test('combined C++ language analysis and semantic engine bind CRLF-spliced and G
     );
     assert.equal(gtestOccurrences.length, 1, 'GoogleTest body must emit resolved semantic occurrence to helper');
 });
+
+test('Rust vec! resolves calls in list and repeat arguments without inventing literal calls', async () => {
+    for (const expression of ['vec![make(2)]', 'vec![make(3); 4]', 'vec![42]']) {
+        const file = 'src/lib.rs';
+        const source = 'fn make(x: usize) -> usize { x + 1 }\n' +
+            'pub fn run() -> Vec<usize> { ' + expression + ' }\n';
+        const symbols = ['make', 'run'].map(name => symbol({
+            file, source, language: 'rust', name, marker: 'fn ' + name, kind: 'function', qualifiedName: name,
+        }));
+        const { evidence, records } = await qualify('rust', [{ path: file, source }], symbols, [{
+            path: 'Cargo.toml', role: 'manifest', source: '[package]\nname = "demo"\nversion = "0.1.0"\n',
+        }]);
+        const expected = expression.includes('make') ? 1 : 0;
+        const resolved = (evidence.occurrencesByFile.get(file) ?? [])
+            .filter(call => call.decision === 'resolved' && call.proof.strategy === 'direct_call');
+        assert.equal(resolved.length, expected, expression);
+        assert.equal(calls(records).length, expected, expression);
+    }
+});
+
+test('Java record patterns accept final components but still diagnose a missing binding', async () => {
+    for (const binding of ['final int x', 'final int']) {
+        const result = await analyze('java', [{
+            path: 'src/demo/Point.java',
+            source: 'package demo; record Point(int x) { boolean check(Object obj) { return obj instanceof Point(' +
+                binding + '); } }',
+        }]);
+        assert.equal(result.partialFiles?.length ?? 0, binding === 'final int x' ? 0 : 1, binding);
+    }
+});

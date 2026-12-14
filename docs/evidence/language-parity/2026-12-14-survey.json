@@ -1,0 +1,123 @@
+{
+  "cbmVersion": "0.13.0",
+  "cbmCommit": "6e4a1b2635c35af2c0cf4ec674bd6ba97d0f46f7",
+  "extractorManifestSha256": "57f0bd786c916ee218541acab80b3db87bdcaf3f1f544e157682ba844169e286",
+  "satoriCommit": "2be9f54e359e0d55bf9786a0c3e22e10aea7d377-dirty",
+  "maxFilesPerLanguage": 200,
+  "corpus": [
+    {
+      "repo": "codebase-memory-mcp:tests/test_grammar_regression.c",
+      "rev": "6e4a1b2635c35af2c0cf4ec674bd6ba97d0f46f7"
+    }
+  ],
+  "languages": {
+    "blade": {
+      "files": 1,
+      "cbmDefinitions": 0,
+      "satoriDefinitions": 0,
+      "matched": 0,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "cobol": {
+      "files": 1,
+      "cbmDefinitions": 1,
+      "satoriDefinitions": 1,
+      "matched": 1,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "fortran": {
+      "files": 1,
+      "cbmDefinitions": 1,
+      "satoriDefinitions": 1,
+      "matched": 1,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "gitignore": {
+      "files": 1,
+      "cbmDefinitions": 0,
+      "satoriDefinitions": 0,
+      "matched": 0,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "jsdoc": {
+      "files": 1,
+      "cbmDefinitions": 0,
+      "satoriDefinitions": 0,
+      "matched": 0,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "llvm_ir": {
+      "files": 1,
+      "cbmDefinitions": 1,
+      "satoriDefinitions": 1,
+      "matched": 1,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "objective-c": {
+      "files": 1,
+      "cbmDefinitions": 2,
+      "satoriDefinitions": 2,
+      "matched": 2,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "plsql": {
+      "files": 1,
+      "cbmDefinitions": 2,
+      "satoriDefinitions": 2,
+      "matched": 2,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "structured-text": {
+      "files": 1,
+      "cbmDefinitions": 3,
+      "satoriDefinitions": 3,
+      "matched": 3,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "vimscript": {
+      "files": 1,
+      "cbmDefinitions": 1,
+      "satoriDefinitions": 1,
+      "matched": 1,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "visual-basic": {
+      "files": 1,
+      "cbmDefinitions": 2,
+      "satoriDefinitions": 2,
+      "matched": 2,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    },
+    "zsh": {
+      "files": 1,
+      "cbmDefinitions": 2,
+      "satoriDefinitions": 2,
+      "matched": 2,
+      "recall": 1,
+      "precision": 1,
+      "pass": true
+    }
+  }
+}

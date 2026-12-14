@@ -5,23 +5,20 @@ import {
     assertSafeModelArtifactPath,
     ensureModel,
     resolveModelDirectory,
+    verifyModelDirectory,
     type ModelProgressReporter,
     type ModelSpec,
 } from "./model-store.js";
 import type { InstallCommandOptions } from "./install-contracts.js";
 
-// The extended CBM extractor pack (languages beyond the 39 core modules that
-// ship inside @satori-code/core) is published once per extractor build to
-// this Hugging Face repository. The revision pins the exact upload; every file
-// is verified against the sha256 in the installed core package's manifest, so
-// a runtime whose manifest does not match this upload fails integrity and its
-// extended languages stay search-only.
+// Older runtimes kept their extended pack outside @satori-code/core.
 export const CBM_EXTENDED_REPOSITORY = "zokizuan/satori-cbm-extractors";
 export const CBM_EXTENDED_REVISION = "48027a01390d791af6f97f8f3daad46963af95fd";
 const CBM_EXTENDED_ID = "cbm-extractors";
 const CBM_EXTENDED_LABEL = "CBM extended language pack";
 
 type ExtractorManifest = {
+    bundledExtended?: boolean;
     modules?: Array<{ file?: unknown; sizeBytes?: unknown; sha256?: unknown; pack?: unknown }>;
 };
 
@@ -29,6 +26,27 @@ function coreManifestPath(runtimePackageRoot: string): string {
     const coreEntry = createRequire(path.join(runtimePackageRoot, "package.json")).resolve("@satori-code/core");
     // dist/index.js -> package root
     return path.join(path.dirname(path.dirname(coreEntry)), "assets", "cbm-extractor", "manifest.json");
+}
+
+function bundledPack(runtimePackageRoot: string): string | undefined {
+    let manifestPath: string;
+    try {
+        manifestPath = coreManifestPath(runtimePackageRoot);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "MODULE_NOT_FOUND" || code === "ERR_PACKAGE_PATH_NOT_EXPORTED") return undefined;
+        throw error;
+    }
+    const directory = path.join(path.dirname(manifestPath), "extended");
+    if (fs.lstatSync(directory, { throwIfNoEntry: false })) return directory;
+    // A damaged package cannot be repaired from the legacy upload, which has different hashes.
+    if (!fs.existsSync(manifestPath)) return undefined;
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as ExtractorManifest;
+    return manifest.bundledExtended ? directory : undefined;
+}
+
+export function planCbmExtendedPath(homeDir: string, runtimePackageRoot?: string): string | undefined {
+    return runtimePackageRoot && !bundledPack(runtimePackageRoot) ? plannedCbmExtendedDirectory(homeDir) : undefined;
 }
 
 export function readCbmExtendedPackSpec(runtimePackageRoot: string): ModelSpec {
@@ -103,6 +121,12 @@ export async function resolveCbmExtendedPath(input: {
 }): Promise<string | undefined> {
     if (input.options.cbmExtendedPath) return input.options.cbmExtendedPath;
     if (!input.runtimePackageRoot) return undefined;
+    const bundled = bundledPack(input.runtimePackageRoot);
+    if (bundled) {
+        verifyModelDirectory(bundled, readCbmExtendedPackSpec(input.runtimePackageRoot));
+        // The candidate directory moves during promotion. Core resolves its own relative assets.
+        return undefined;
+    }
     const pack = await acquireCbmExtendedPack({
         homeDir: input.homeDir,
         runtimePackageRoot: input.runtimePackageRoot,

@@ -2,17 +2,17 @@
   "abiVersion": 1,
   "upstreamCommit": "9a4da7a314833d8d965b74612e1f25fef5371861",
   "emscriptenVersion": "3.1.64",
-  "semanticSourceDigest": "0c6045e781b9b06f752058e8b1639345097eda885a17dab1d44efa582c07c341",
+  "semanticSourceDigest": "74927284c128dd13fa10d7f763c25f8ab785131fda30d6e4d6fdd7e8402106e3",
   "buildRecipeDigest": "5de71238f132ba46caca61b7331c55fd2b2a46141a96bf83778fd1d5feb1844c",
   "jsSha256": "2def74d7edcd1545d662151ad71129fce793bd2411079f0e9d74e98aea3cbe66",
-  "wasmSha256": "2269d7018ddfaa2c9ad7a019de1b65d683f9aa2f876b222b1657ae2c412a9438",
+  "wasmSha256": "50fece0703fd95a7d7e2075627083c0681f3203b248776961e0df38b74ad4c73",
   "languages": {
     "go": {
       "semanticRevision": "go-v5",
       "grammar": "tree-sitter-go"
     },
     "java": {
-      "semanticRevision": "java-v3",
+      "semanticRevision": "java-v4",
       "grammar": "tree-sitter-java"
     },
     "csharp": {
@@ -24,7 +24,7 @@
       "grammar": "tree-sitter-cpp"
     },
     "rust": {
-      "semanticRevision": "rust-v5",
+      "semanticRevision": "rust-v6",
       "grammar": "tree-sitter-rust"
     },
     "kotlin": {

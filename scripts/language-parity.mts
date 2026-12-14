@@ -17,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import { detectLanguageId } from '../packages/core/src/language/registry';
 import { analyzeWithCbmDefinitions, supportsCbmDefinitions } from '../packages/core/src/language-analysis/cbm-definition-adapter';
 import { CBM_LANGUAGE_MAP_COMMIT } from '../packages/core/src/languages/cbm-language-map';
+import { parseGrammarCases } from "./cbm-grammar-cases.mts";
 
 const __filename = fileURLToPath(import.meta.url);
 const SATORI_ROOT = path.resolve(path.dirname(__filename), '..');
@@ -57,46 +58,6 @@ function run(command: string, args: readonly string[], options: { cwd?: string; 
 }
 
 // ── CBM fixture table ──────────────────────────────────────────────────────
-
-function decodeCString(body: string): string {
-    return body.replace(/\\(x[0-9a-fA-F]{1,2}|[0-7]{1,3}|.)/g, (_, escape: string) => {
-        if (escape[0] === 'x') return String.fromCharCode(parseInt(escape.slice(1), 16));
-        if (/^[0-7]/.test(escape)) return String.fromCharCode(parseInt(escape, 8));
-        return ({ n: '\n', t: '\t', r: '\r', '0': '\0', a: '\x07', b: '\b', f: '\f', v: '\v' } as Record<string, string>)[escape] ?? escape;
-    });
-}
-
-/** Parses CBM_GRAMMAR_CASES into {name, path, src}; adjacent literals concatenate. */
-function parseGrammarCases(source: string): { name: string; path: string; src: string }[] {
-    const start = source.indexOf('CBM_GRAMMAR_CASES[] = {');
-    if (start < 0) fail('CBM_GRAMMAR_CASES table not found');
-    const tokens: string[] = [];
-    const pattern = /\/\*[\s\S]*?\*\/|\/\/[^\n]*|"((?:[^"\\]|\\.)*)"|[{},]|[A-Za-z_0-9]+|\S/g;
-    pattern.lastIndex = source.indexOf('{', start);
-    let depth = 0;
-    for (let match = pattern.exec(source); match; match = pattern.exec(source)) {
-        const token = match[0];
-        if (token.startsWith('/*') || token.startsWith('//')) continue;
-        if (token === '{') depth++;
-        if (token === '}') depth--;
-        if (match[1] !== undefined && tokens.length > 0 && tokens[tokens.length - 1].startsWith('"')) {
-            tokens[tokens.length - 1] += match[1];
-        } else {
-            tokens.push(match[1] !== undefined ? `"${match[1]}` : token);
-        }
-        if (depth === 0) break;
-    }
-    const cases: { name: string; path: string; src: string }[] = [];
-    for (let index = 1; index < tokens.length; index++) {
-        if (tokens[index] !== '{' || !tokens[index + 1]?.startsWith('"')) continue;
-        const fields = [tokens[index + 1], tokens[index + 3], tokens[index + 5], tokens[index + 7]];
-        if (tokens[index + 2] !== ',' || !fields[2]?.startsWith('"') || !fields[3]?.startsWith('"')) continue;
-        const [name, , file, src] = fields.map((field) => decodeCString(field.slice(1)));
-        cases.push({ name, path: file, src });
-    }
-    if (cases.length < 50) fail(`parsed only ${cases.length} grammar cases`);
-    return cases;
-}
 
 function materializeFixtures(): Root {
     const cbmHead = run('git', ['rev-parse', 'HEAD'], { cwd: CBM_ROOT }).trim();
@@ -352,7 +313,7 @@ async function main(): Promise<void> {
     const markdown = [
         `# CBM definition parity — ${options.date}`,
         '',
-        `CBM ${cbmVersion} (${CBM_LANGUAGE_MAP_COMMIT.slice(0, 8)}) vs Satori ${evidence.satoriCommit.slice(0, 8)}; `
+        `CBM binary ${cbmVersion} vs Satori ${evidence.satoriCommit.slice(0, 8)} (CBM grammar sources ${CBM_LANGUAGE_MAP_COMMIT.slice(0, 8)}); `
             + `match key (path, name, start line); pass = recall and precision ≥ ${PASS_THRESHOLD}, with no extractor errors; `
             + 'same-name clauses and overloads that CBM\'s graph collapses into one node are excluded from precision (`collapsedByCbm` in the JSON). '
             + `${passing}/${Object.keys(languages).length} languages pass. Raw data: [${options.date}.json](${options.date}.json).`,

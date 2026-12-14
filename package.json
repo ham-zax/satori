@@ -30,6 +30,8 @@
     "scope:check": "node scripts/check-package-scope.mjs",
     "semantic:build": "node scripts/build-semantic-engine.mjs",
     "semantic:verify": "node scripts/verify-semantic-engine-reproducibility.mjs",
+    "cbm:sync": "node scripts/sync-cbm.mjs",
+    "cbm:verify": "node scripts/verify-semantic-engine-reproducibility.mjs && node scripts/verify-cbm-extractors.mjs && node --liftoff-only --import tsx scripts/verify-cbm-grammars.mts",
     "cbm-extractor:sync": "node scripts/cbm-extractor-sync.mjs",
     "cbm-extractor:build": "node scripts/build-cbm-extractors.mjs",
     "cbm-extractor:verify": "node scripts/verify-cbm-extractors.mjs",

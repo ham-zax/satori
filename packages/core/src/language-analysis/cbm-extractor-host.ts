@@ -1,3 +1,4 @@
+import { brotliDecompressSync } from 'node:zlib';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -33,7 +34,7 @@ interface ExtractorInstance {
     _satori_result_len(): number;
 }
 
-type CreateExtractor = (settings: { locateFile: (name: string) => string }) => Promise<ExtractorInstance>;
+type CreateExtractor = (settings: { wasmBinary: Uint8Array }) => Promise<ExtractorInstance>;
 
 /** One CBM definition record (see third_party/cbm-extractor/satori_extractor.c). */
 export interface CbmDefinitionRecord {
@@ -57,9 +58,7 @@ class CbmExtractorHost {
     private readonly moduleByLanguage = new Map<string, CbmExtractorManifestModule>();
     private readonly instances = new Map<string, Promise<ExtractorInstance>>();
 
-    // Core modules ship beside the manifest; the extended pack is downloaded by
-    // `satori install` and handed to the runtime as SATORI_CBM_EXTENDED_DIR
-    // (source checkouts keep it under <assetRoot>/extended).
+    // New packages ship both packs. Explicit overrides still take precedence.
     private readonly extendedRoot: string;
 
     constructor(private readonly assetRoot: string) {
@@ -95,7 +94,7 @@ class CbmExtractorHost {
         return path.join(this.moduleBaseRoot(entry), entry.file);
     }
 
-    private verifyModuleIntegrity(entry: CbmExtractorManifestModule, wasmPath: string): void {
+    private readModule(entry: CbmExtractorManifestModule, wasmPath: string): Buffer {
         const baseRoot = this.moduleBaseRoot(entry);
         const requireDigest = entry.pack === 'extended'
             || (typeof entry.sha256 === 'string' && Number.isSafeInteger(entry.sizeBytes));
@@ -119,7 +118,7 @@ class CbmExtractorHost {
         if (rel === '' || rel === '..' || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) {
             throw new Error(`CBM extractor module '${wasmPath}' resolves outside its package directory.`);
         }
-        if (!requireDigest) return;
+        if (!requireDigest) return fs.readFileSync(realWasm);
         const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
         const fd = fs.openSync(realWasm, flags);
         try {
@@ -136,6 +135,7 @@ class CbmExtractorHost {
                     `CBM extractor module '${entry.file}' failed SHA-256 checksum verification.`,
                 );
             }
+            return bytes;
         } finally {
             fs.closeSync(fd);
         }
@@ -159,8 +159,10 @@ class CbmExtractorHost {
         if (!fs.lstatSync(wasmPath, { throwIfNoEntry: false })) {
             return Promise.reject(new CbmExtractorUnavailableError(`CBM extractor module missing: ${wasmPath}`));
         }
+        let wasmBinary: Buffer;
         try {
-            this.verifyModuleIntegrity(entry, wasmPath);
+            const bytes = this.readModule(entry, wasmPath);
+            wasmBinary = entry.file.endsWith('.br') ? brotliDecompressSync(bytes) : bytes;
         } catch (error) {
             return Promise.reject(error);
         }
@@ -169,7 +171,7 @@ class CbmExtractorHost {
             return Promise.reject(new CbmExtractorUnavailableError(`CBM extractor glue missing: ${gluePath}`));
         }
         const create = localRequire(gluePath) as CreateExtractor;
-        const loading = create({ locateFile: () => wasmPath });
+        const loading = create({ wasmBinary });
         this.instances.set(language, loading);
         loading.catch(() => this.instances.delete(language));
         return loading;

@@ -58,7 +58,7 @@ import {
     resolveVerifiedLateOnModel,
     resolveVerifiedPotionModel,
 } from "./runtime-selection.js";
-import { plannedCbmExtendedDirectory, resolveCbmExtendedPath } from "./cbm-extractor-store.js";
+import { planCbmExtendedPath, resolveCbmExtendedPath } from "./cbm-extractor-store.js";
 import {
     createInstallPlan,
     resolveDefaultPackageSpecifier,
@@ -233,7 +233,10 @@ export async function executeInstallCommand(
                         : {}),
                     potionAssetsRoot,
                     potionModelPath: plannedPotionModelDirectory(homeDir),
-                    cbmExtendedPath: plannedCbmExtendedDirectory(homeDir),
+                    cbmExtendedPath: options.cbmExtendedPath ?? planCbmExtendedPath(homeDir,
+                        installedRuntimeCommand?.args.length === 1
+                            ? readContainingPackageIdentity(installedRuntimeCommand.args[0], "@satori-code/mcp")?.packageRoot
+                            : undefined),
                     platform: options.platform,
                     architecture: options.architecture,
                     libc: options.libc,

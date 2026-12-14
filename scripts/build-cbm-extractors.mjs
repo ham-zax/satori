@@ -1,12 +1,14 @@
 #!/usr/bin/env node
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { brotliCompressSync, constants } from 'node:zlib';
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript/ast';
 import { API, ModuleKind } from 'typescript/sync';
+import { splitLexer } from './cbm-lexer.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -243,15 +245,18 @@ const plans = targetRows.map((row) => {
     sourceHash.update('\0');
     sourceHash.update(stubs);
     for (const filename of grammarFiles) hashFile(sourceHash, filename, path.relative(dir, filename));
+    const original = readFileSync(path.join(dir, 'parser.c'), 'utf8');
+    const parser = splitLexer(original);
+    if (parser !== original) sourceHash.update(parser);
     const sourceSha256 = sourceHash.digest('hex');
     const pack = coreLanguages.has(row.satoriLanguageId) ? 'core' : 'extended';
-    const file = `${row.cbmLanguage.toLowerCase()}.wasm`;
+    const file = `${row.cbmLanguage.toLowerCase()}.wasm.br`;
     const output = path.join(assetRoot, pack === 'core' ? '' : 'extended', file);
     const previous = oldManifest?.modules?.find((entry) => entry.cbmLanguage === row.cbmLanguage &&
         entry.sourceSha256 === sourceSha256 && entry.pack === pack && entry.file === file);
     const cachedOnDisk = Boolean(previous && existsSync(output) && previous.sizeBytes === statSync(output).size &&
         previous.sha256 === moduleMetadata(output).sha256);
-    return { row, dir, scannerC, stubs, sourceSha256, pack, file, output, previous, cachedOnDisk };
+    return { row, dir, scannerC, stubs, sourceSha256, pack, file, output, cachedOnDisk };
 });
 const initialGlueState = resolveInitialGlue({
     checkOnly,
@@ -270,7 +275,7 @@ if (stagingRoot) {
     mkdirSync(path.join(stagingRoot, 'extended'), { recursive: true });
 }
 for (const plan of plans) {
-    const { row, dir, scannerC, stubs, sourceSha256, pack, file, output, previous, cachedOnDisk } = plan;
+    const { row, dir, scannerC, stubs, sourceSha256, pack, file, output, cachedOnDisk } = plan;
     const stagedOutput = stagingRoot ? path.join(stagingRoot, path.relative(assetRoot, output)) : output;
     const cached = canReuseCache && cachedOnDisk;
     const knownFailure = findKnownFailure(oldManifest?.failures ?? [], row, sourceSha256, memoryFailure, checkOnly);
@@ -278,9 +283,8 @@ for (const plan of plans) {
         failures.push(knownFailure);
         continue;
     }
-    const absentExtended = checkOnly && pack === 'extended' && previous && !existsSync(output);
-    if (checkOnly && !cached && !absentExtended) fail(`${row.cbmLanguage}: source or module is stale`);
-    if (!cached && !absentExtended) {
+    if (checkOnly && !cached) fail(`${row.cbmLanguage}: source or module is stale`);
+    if (!cached) {
         const objects = ensureSharedObjects();
         const tempRoot = mkdtempSync(path.join(os.tmpdir(), 'satori-cbm-extractor-'));
         try {
@@ -290,10 +294,14 @@ for (const plan of plans) {
             writeFileSync(tempStubs, stubs);
             const includes = [...vendorIncludes, dir];
             const sources = perLanguageSources.map((name) => path.join(vendorRoot, name));
+            const original = readFileSync(path.join(dir, 'parser.c'), 'utf8');
+            const parser = splitLexer(original);
+            const parserPath = parser === original ? path.join(dir, 'parser.c') : path.join(tempRoot, 'parser.c');
+            if (parser !== original) writeFileSync(parserPath, parser);
             const command = [
                 ...compileFlags, `-DSATORI_CBM_LANG=CBM_LANG_${row.cbmLanguage}`,
                 ...includes.flatMap((include) => [`-I${include}`]), ...sources, tempStubs,
-                path.join(dir, 'parser.c'), ...(existsSync(scannerC) ? [scannerC] : []),
+                parserPath, ...(existsSync(scannerC) ? [scannerC] : []),
                 ...objects,
                 ...linkFlags, '-o', tempJs,
             ];
@@ -329,19 +337,21 @@ for (const plan of plans) {
                 fail(`${row.cbmLanguage}: emitted JS differs from shared glue at byte ${index < 0 ? Math.min(glue.length, emittedGlue.length) : index}`);
             }
             glue = emittedGlue;
-            copyFileSync(tempWasm, stagedOutput);
+            writeFileSync(stagedOutput, brotliCompressSync(readFileSync(tempWasm), {
+                params: { [constants.BROTLI_PARAM_QUALITY]: 6 },
+            }));
             built++;
             console.log(`built ${row.cbmLanguage} (${pack}, ${(statSync(stagedOutput).size / 1048576).toFixed(2)} MiB)`);
         } finally {
             rmSync(tempRoot, { recursive: true, force: true });
         }
     } else reused++;
-    const metadata = absentExtended ? { sizeBytes: previous.sizeBytes, sha256: previous.sha256 } : moduleMetadata(stagedOutput);
+    const metadata = moduleMetadata(stagedOutput);
     modules.push({ cbmLanguage: row.cbmLanguage, satoriLanguageId: row.satoriLanguageId, file,
         ...metadata, sourceSha256, pack });
 }
 if (!glue) fail('no shared Emscripten glue');
-const manifest = { schemaVersion: 1, cbmCommit: commit, emscripten,
+const manifest = { schemaVersion: 1, cbmCommit: commit, emscripten, bundledExtended: true,
     glue: { file: 'cbm-extractor.js', sha256: sha256(glue) }, modules, failures };
 const rendered = `${JSON.stringify(manifest, null, 2)}\n`;
 if (checkOnly) {

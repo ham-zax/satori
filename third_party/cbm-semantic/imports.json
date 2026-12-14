@@ -1,0 +1,38 @@
+[
+  {
+    "revision": "6d68ffae689758e48a67c9636a7b8564660fbd93",
+    "changed": [
+      "languages/go/go_lsp.h"
+    ]
+  },
+  {
+    "revision": "e00c82dc6a40532fc24cc3c2bb29462de2152c18",
+    "changed": [
+      "common/type_registry.c"
+    ]
+  },
+  {
+    "revision": "10b7b36f5ec467ce0b23b282baad6a6bf1dbfa50",
+    "changed": [
+      "languages/rust/rust_lsp.c"
+    ]
+  },
+  {
+    "revision": "e0e6e8346bb7487f0a18723a10eb837a82ac34f4",
+    "changed": [
+      "grammars/tree-sitter-java/parser.c"
+    ]
+  },
+  {
+    "revision": "2f8bb9958a03abb4bd5debd2b0008bfaa0c36fc8",
+    "changed": [
+      "languages/rust/rust_lsp.c"
+    ]
+  },
+  {
+    "revision": "1c23853d2a5f2db5668956d86a34eac0512822e7",
+    "changed": [
+      "languages/rust/rust_lsp.c"
+    ]
+  }
+]

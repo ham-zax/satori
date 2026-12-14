@@ -1,6 +1,6 @@
 # Batch 4 — Implementation plan
 
-Updated 14 December 2026 · **B1–B3, A1, A3 and A4 implemented.** C graph scan reduction can proceed independently. D still needs integrated qualification with a rebuilt index.
+**Closed 14 December 2026.** See [integrated results and final repairs](batch-4-code-intelligence-2026-12-13.md#41d--integrated-qualification) and [repo replay commands](../../evals/batch-4/README.md).
 
 **Goal.** Get the correct implementation, decisive source and requested relationships to an agent sooner. Count a task as complete only when the answer or edit is correct. A shorter failed investigation is still a failure.
 
@@ -97,12 +97,12 @@ Keep each change independently removable. The large execution and coordinator mo
 
 ## C — Reduce ordinary call graph scan cost
 
-1. [ ] Use the same MCP request before and after. Start with `runExactRegistryFastPath`, both directions, depth 1, limit 20. Include limit 64 as a separate control, `executeSearchAttempt` at 5 and small both/callee-only cases. Record scan reason, files, bytes, authorization/read/hash time, reference matching, total latency and returned facts. Check the actual trigger on the current publication.
-2. [ ] Keep [shouldInspectInboundSourceReferences](../../packages/mcp/src/core/relationship-backed-call-graph.ts) responsible for incomplete inbound coverage. The [existing assertion](../../packages/mcp/src/core/relationship-backed-call-graph.test.ts#L121) requires fallback on truncation even with inbound edges. Removing that warning trigger would also hide partial coverage. [findExactPublishedSourceReferences](../../packages/mcp/src/core/exact-reference-search.ts) visits eligible files before limiting results. A smaller result limit cannot solve this.
-3. [ ] First target redundant work in the [authorized scan](../../packages/mcp/src/core/navigation-handlers.ts) and exact matcher. Measure which work repeats under the same authority. Reuse a validated read only with proof of unchanged publication, file identity, bytes and authorization for the operation. Otherwise use the current reader. If using existing candidate data to omit matching work, prove complete coverage including dirty or unknown files and identical skipped-file diagnostics. No stale postings, unconditional cache, weakened checksum, increased user limit or replacement with bare neighbors.
-4. [ ] If avoiding the scan requires dropping observations, stop that change and present the contract choice separately. The alternative would keep bounded semantic results, explicitly disclose unattempted observational coverage and offer a verified follow-up. It requires approval and consumer review. Until then retain the original scan.
+1. [x] Reproduced on clean `90386b22` (`71b4d2fe`, 1,557 files, 57.25 MB) via MCP: `runExactRegistryFastPath` (`both`, limit 20) took `1,477–1,531 ms` (`1,475 ms` scan, 3,114 opens, 9,342 `fstat`, 1,557 unused `statfs`, 3,114 `realpath`, 1,557 UTF-8 decodes, 3,114 SHA-256 calls), `executeSearchAttempt` (limit 5) took `1,458–1,500 ms`, `markTruncated` (zero-inbound) took `1,403 ms`, and `runExactRegistryFastPath` (limit 50, non-scanning) took `96 ms`.
+2. [x] Kept [shouldInspectInboundSourceReferences](../../packages/mcp/src/core/relationship-backed-call-graph.ts) and its existing truncation/coverage contract completely unchanged.
+3. [x] Eliminated redundant authorized-read, hashing, UTF-8 decoding, and resident relationship scan work via `readStableRegularFileInsideRootNoFollowSync` ([root-bound-fs.ts](../../packages/core/src/sync/root-bound-fs.ts)), `createAuthorizedPublishedSourceReader` ([published-source-reader.ts](../../packages/mcp/src/core/published-source-reader.ts)), 32-file yielding sync batches ([exact-reference-search.ts](../../packages/mcp/src/core/exact-reference-search.ts)), aged-stat `sourceDigestFor` + single-target raw-bytes `indexOf` pre-filter ([navigation-handlers.ts](../../packages/mcp/src/core/navigation-handlers.ts)), and lazy directional buckets on `LoadedRelationshipState` ([store.ts](../../packages/core/src/navigation/store.ts)).
+4. [x] Stopped before changing observational coverage semantics; documented the outbound-only truncation contract decision separately in [batch-4-code-intelligence-2026-12-13.md](batch-4-code-intelligence-2026-12-13.md#c--ordinary-call_graph-scan-reduction-14-december-2026).
 
-**Accept** a measured same-limit reduction with equivalent non-ephemeral payloads and coverage. Compare exact sites, `TESTS`, confidence, ambiguous claims, Python fallback, suppressed and absent callers, warnings, path scope and all pages. Inject changed, unreadable and replaced files, cancellation, publication turnover and a corrupted warm shard. Require the control's failure or partial result, no stale success and released leases. Break any proposed reuse witness to prove the test detects it. If parity or savings fail, remove only the optimization. The 55 ms control at limit 64 is not a target.
+**Status after review on base `90386b22`.** Restored asynchronous authorized reads for multi-seed impact scans. The compiled cancellation probe stopped at 16 of 256 files and drained every started read. All 91 focused MCP tests and `pnpm run check` passed. The [rechecked build](batch-4-code-intelligence-2026-12-13.md#c--ordinary-call_graph-scan-reduction-14-december-2026) retained coverage and saved 1.38–1.48 seconds on the three main warm scanning cases across three alternating pairs. Non-scanning and memory gains did not consistently reproduce. Use `~/.satori/experiments/batch-4-c/recheck/final-build.sha256` to identify the qualified workspace modules.
 
 ## Focused commands
 
@@ -135,15 +135,22 @@ pnpm --filter @satori-code/cli run build:incremental
 
 # C
 (cd packages/mcp && node --import tsx --import ./src/test-state-root.ts --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=8 \
-  src/core/{relationship-backed-call-graph,relationship-continuation,exact-reference-search,call-graph-evidence-projection}.test.ts)
+  src/core/{navigation-handlers.dirty-source,relationship-backed-call-graph,relationship-continuation,exact-reference-search,call-graph-evidence-projection,change-impact,change-impact-omitted-seeds,published-source-reader}.test.ts src/tools/detect_changes.test.ts)
 ```
 
 ## D — Integrated qualification and stop
 
-- [ ] Run `pnpm run check`, `node --test evals/agent-discovery/ergonomics-scorer.test.mjs` and the affected hot-path suites serially. Rebuild matched control and candidate artifacts using the normal managed packaging path. Use isolated state and the same offline models. Verify actual served fingerprints, native worker, watcher and **shared runtime enabled**. The [local ranking harness](../../evals/real-repo-quality/README.md) alone exercises workspace builds.
-- [ ] Replay the 12 tasks at `8cf13ef1` with three alternating cold and warm pairs. Compare corrected B2 alone with B2+B3, including high fanout, the 32,768-byte client window and unchanged scoring alongside raw source checks. Treat the prototype numbers as historical.
-- [ ] Reuse the 177 diagnostic queries, four evidence tasks and same-limit graph probes. Separate A3 from A4, then compare the accepted combination with unchanged production. Do not sum isolated savings. Separate cold, novel warm and repeat data, including the first search and cumulative session time. Use at least three alternating matched pairs per performance claim. Record commands, load, peak process-tree PSS/RSS, p50/p95 where supported, paired deltas, visible UTF-8 bytes, calls, reranked documents and failures.
-- [ ] Exercise simultaneous clients, a second root, changed source, wake, cancellation and stale cursors through actual MCP clients. Check isolation, authority and cleanup. Confirm a correct first hit actually carries the decisive lines. Check the delivered page after grouping and clipping. Keep [Batch 3.7 runtime qualification](batch-3-runtime-and-native-query-2026-12-13.md#37d--installed-acceptance-and-rollback) independent.
-- [ ] Follow the [agent discovery protocol](../../evals/agent-discovery/HARNESS_PROTOCOL.md) for fresh matched tasks on unfamiliar code, including an edit with a focused test. Use equal budgets, native tools as a reference and blinded answer grading. Let every arm follow its recommendations and stop. Count already in-flight calls separately from new calls after sufficiency.
+- [x] Verified managed installation fingerprints, native shared serving and old-index rejection and rollback. Built fresh compatible indexes for 14 pinned repositories. All 633 focused checks and the repository check passed.
+- [x] Compared B2 alone and B2+B3 across 12 tasks and three alternating cold/warm pairs in isolated workspace builds. Ranking signatures matched. The dirty target exposed a separate recommendation defect addressed in E.
+- [x] Replayed 177 diagnostics and four evidence tasks. Compared 36-query sessions and same-limit graph requests in three matched pairs. Excluded runs contaminated by background sync.
+- [x] Verified simultaneous clients, two roots, changed source, idle parking and wake, cancellation, recovery and stale cursors. Preserve existing graph coverage.
+- **Excluded by request.** No OpenCode agent comparison or unfamiliar edit qualification. Conclusions cover scripted evidence, ranking and runtime behavior.
 
-**Decision.** Compare correct completions first, then time to sufficient verified evidence on paired successes, then calls, context and compute. Report all misses, severity of regressions and cold costs. Keep a slice only if it fixes its demonstrated defect or improves the intended user outcome without violating the compatibility boundary. Restore the previous matched behavior for failing slices. Any approved index change needs its own compatible prior state. Record the result in the Batch 4 document, remove disposable state and stop. No automatic release, new experiment, commit or delegation follows this plan.
+## E — Repairs and acceptance
+
+- [x] Suppress graph fallback to an unrelated peer when the requested named target cannot be validated.
+- [x] Require one identified target for writer-query pinning. The readiness helper now ranks first and delivers all eight requirements.
+- [x] Replace elapsed poll counts with verified operation completion and an authoritative publication check. Exercise cancellation during real file reads and require successful follow-ups.
+- [x] Preserve all 177 diagnostic outcomes and pass the four evidence checks. Keep the [qualification suite](../../evals/batch-4/README.md) available for future changes.
+
+Batch 4 is accepted locally. A4 requires new state. Keep the prior runtime and publication paired for rollback. Deployment and migration are separate operations.

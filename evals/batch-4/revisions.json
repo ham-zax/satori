@@ -1,0 +1,16 @@
+{
+  "aistudio2api-source": "df2afe0c11f27608d8d785d9036e91b5ba11e066",
+  "claive": "9b998016fff5202fb85e80f67096bfa7845f8eb0",
+  "fastcontext": "788342a5c1f5ffbd9280fdbc813cc6bdb0024db4",
+  "flask": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+  "gin": "73726dc606796a025971fe451f0aa6f1b9b847f6",
+  "learning-os": "c2c8c5a28f47dbe8ac1f973c82626dedfc9a27aa",
+  "lingua-os": "f345a14f84ec6386734e5772a69e0aa559b67d74",
+  "optiloop": "b279448c69f1645ec8a0daf21421f27fd13d303e",
+  "quickdictate-phonon": "bb3e7cccf7294d539e890353fa20cb369ca9bbb4",
+  "satori": "64e4405290fa9ee9f5b4748ac180ae1b16767203",
+  "semver": "eba527755e4106ea3e098fb21c199ca0a4f93201",
+  "serde": "9339ea4eeaae7d38fac2300bcc5dd0faa565be6d",
+  "tessera": "e9b3328a8afb5281a9c6f0b8c8f7533c3b03f6c8",
+  "trufflehog": "bcfcf73aaf4759d4dadc2783177c245a02792318"
+}

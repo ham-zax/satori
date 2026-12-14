@@ -1,0 +1,449 @@
+[
+  {
+    "name": "optiloop",
+    "queries": [
+      {
+        "id": "opt1",
+        "query": "Where does Clerk authentication validate the Bearer token and decode the JWT session?",
+        "line": 35,
+        "source": "def decode_session(token):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/clerk_auth\\.py$",
+            "symbolRegex": "^decode_session$"
+          }
+        ]
+      },
+      {
+        "id": "opt2",
+        "query": "Where are Authorization headers checked for Bearer prefix and length before Clerk session verification?",
+        "line": 93,
+        "source": "def verify_session(headers):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/clerk_auth\\.py$",
+            "symbolRegex": "^verify_session$"
+          }
+        ]
+      },
+      {
+        "id": "opt3",
+        "query": "How does the server strip thinking tags and robustly parse JSON from plain or markdown-fenced LLM responses?",
+        "line": 20,
+        "source": "def parse_json_response(text: str) -> dict | list:",
+        "acceptable": [
+          {
+            "pathRegex": "^server/llm_json\\.py$",
+            "symbolRegex": "^parse_json_response$"
+          }
+        ]
+      },
+      {
+        "id": "opt4",
+        "query": "Where does the meta-research policy choose the next experiment category while avoiding consecutive failures?",
+        "line": 29,
+        "source": "def choose(policy, experiments):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/meta\\.py$",
+            "symbolRegex": "^choose$"
+          }
+        ]
+      },
+      {
+        "id": "opt5",
+        "query": "Where does the LLM provider layer assemble chat completion payloads and send requests to the configured model?",
+        "line": 49,
+        "source": "def complete(system, prompt):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/providers\\.py$",
+            "symbolRegex": "^complete$"
+          }
+        ]
+      },
+      {
+        "id": "opt6",
+        "query": "Where does the experiment runner inspect local git configuration to block unsafe hooks, fsmonitor, or sshCommand entries?",
+        "line": 49,
+        "source": "def safe_git_config(repo):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/runner\\.py$",
+            "symbolRegex": "^safe_git_config$"
+          }
+        ]
+      },
+      {
+        "id": "opt7",
+        "query": "Where does the runner validate that a requested repository path lies within allowed runner roots?",
+        "line": 56,
+        "source": "def validate_project(data, demo=False):",
+        "acceptable": [
+          {
+            "pathRegex": "^server/runner\\.py$",
+            "symbolRegex": "^validate_project$"
+          }
+        ]
+      },
+      {
+        "id": "opt8",
+        "query": "Where does the Cloudflare worker derive a PBKDF2 password hash using Web Crypto?",
+        "line": 26,
+        "source": "async function passwordHash(password: string, salt: string) {",
+        "acceptable": [
+          {
+            "pathRegex": "^worker/auth\\.ts$",
+            "symbolRegex": "^passwordHash$"
+          }
+        ]
+      },
+      {
+        "id": "opt9",
+        "query": "Where does worker authentication perform a constant-time string equality check?",
+        "line": 30,
+        "source": "function equal(a: string, b: string) {",
+        "acceptable": [
+          {
+            "pathRegex": "^worker/auth\\.ts$",
+            "symbolRegex": "^equal$"
+          }
+        ]
+      },
+      {
+        "id": "opt10",
+        "query": "Where does the worker read a request body stream while enforcing a maximum byte limit?",
+        "line": 36,
+        "source": "async function boundedBody(body: ReadableStream<Uint8Array> | null): Promise<Uint8Array<ArrayBuffer>> {",
+        "acceptable": [
+          {
+            "pathRegex": "^worker/payments\\.ts$",
+            "symbolRegex": "^boundedBody$"
+          }
+        ]
+      },
+      {
+        "id": "opt11",
+        "query": "Where does the payment worker create a Razorpay checkout order for a selected credit pack?",
+        "line": 59,
+        "source": "export async function createOrder(env: PaymentEnv, userId: string, packId: string) {",
+        "acceptable": [
+          {
+            "pathRegex": "^worker/payments\\.ts$",
+            "symbolRegex": "^createOrder$"
+          }
+        ]
+      },
+      {
+        "id": "opt12",
+        "query": "Where does the payment worker verify an incoming Razorpay webhook signature and process the event?",
+        "line": 92,
+        "source": "export async function webhook(request: Request, env: PaymentEnv) {",
+        "acceptable": [
+          {
+            "pathRegex": "^worker/payments\\.ts$",
+            "symbolRegex": "^webhook$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "lingua-os",
+    "queries": [
+      {
+        "id": "lin1",
+        "query": "Where is the speech-to-text ASR attribution policy applied to decide whether an observed error belongs to the learner or transcription noise?",
+        "line": 114,
+        "source": "export function applyAsrAttributionPolicy(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/communication/asr-gate\\.ts$",
+            "symbolRegex": "^applyAsrAttributionPolicy$"
+          }
+        ]
+      },
+      {
+        "id": "lin2",
+        "query": "Where does communication tracking record a language observation after running it through the ASR attribution gate?",
+        "line": 260,
+        "source": "export function recordAsrGatedLanguageObservation(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/communication/observations\\.ts$",
+            "symbolRegex": "^recordAsrGatedLanguageObservation$"
+          }
+        ]
+      },
+      {
+        "id": "lin3",
+        "query": "Where are effective non-invalidated language observations queried from SQLite with revision filtering?",
+        "line": 323,
+        "source": "export function listEffectiveLanguageObservations(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/communication/observations\\.ts$",
+            "symbolRegex": "^listEffectiveLanguageObservations$"
+          }
+        ]
+      },
+      {
+        "id": "lin4",
+        "query": "Where are deterministic promotion decisions computed over natural language observations without writing mastery state?",
+        "line": 524,
+        "source": "export function listObservationPromotionDecisions(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/communication/promotion\\.ts$",
+            "symbolRegex": "^listObservationPromotionDecisions$"
+          }
+        ]
+      },
+      {
+        "id": "lin5",
+        "query": "Where does articulation feedback build a rubric with wording guardrails that avoid requiring exact model phrasing?",
+        "line": 111,
+        "source": "export function buildArticulationRubric(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/language/articulation\\.ts$",
+            "symbolRegex": "^buildArticulationRubric$"
+          }
+        ]
+      },
+      {
+        "id": "lin6",
+        "query": "How does articulation analysis evaluate filler words as a structural pattern rather than penalizing each token?",
+        "line": 228,
+        "source": "export function evaluateFillerPattern(input: FillerPatternInput): FillerPatternAssessment {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/language/articulation\\.ts$",
+            "symbolRegex": "^evaluateFillerPattern$"
+          }
+        ]
+      },
+      {
+        "id": "lin7",
+        "query": "Where are recurring grammar error patterns queried and ordered by frequency for teaching?",
+        "line": 123,
+        "source": "export function listRecurringGrammarPatterns(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/language/grammar\\.ts$",
+            "symbolRegex": "^listRecurringGrammarPatterns$"
+          }
+        ]
+      },
+      {
+        "id": "lin8",
+        "query": "Where is a vocabulary target normalized with language code, lemma, and distinct sense key?",
+        "line": 76,
+        "source": "export function createVocabularyTarget(input: VocabularyTargetInput): VocabularyTarget {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/language/vocabulary\\.ts$",
+            "symbolRegex": "^createVocabularyTarget$"
+          }
+        ]
+      },
+      {
+        "id": "lin9",
+        "query": "Where does the vocabulary store persist a materialized lexical target inside a database transaction?",
+        "line": 189,
+        "source": "export function materializeVocabularyTarget(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/language/vocabulary-store\\.ts$",
+            "symbolRegex": "^materializeVocabularyTarget$"
+          }
+        ]
+      },
+      {
+        "id": "lin10",
+        "query": "Where are explicit course vocabulary entry IDs validated for uniqueness before atomic materialization?",
+        "line": 50,
+        "source": "export function selectCourseVocabulary(loaded: LoadedCourse, entryIds: readonly string[]) {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/knowledge/course-vocabulary\\.ts$",
+            "symbolRegex": "^selectCourseVocabulary$"
+          }
+        ]
+      },
+      {
+        "id": "lin11",
+        "query": "Where is a confirmed onboarding proposal validated and applied to create learner goals and preparation state?",
+        "line": 814,
+        "source": "export function applyConfirmedOnboarding(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/onboarding/apply\\.ts$",
+            "symbolRegex": "^applyConfirmedOnboarding$"
+          }
+        ]
+      },
+      {
+        "id": "lin12",
+        "query": "Where does onboarding resolve a learner intake area against the loaded knowledge catalog?",
+        "line": 300,
+        "source": "export function resolveCatalogArea(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/onboarding/catalog\\.ts$",
+            "symbolRegex": "^resolveCatalogArea$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "aistudio2api-source",
+    "queries": [
+      {
+        "id": "ais1",
+        "query": "Where is an attachment blob's SHA-256 digest computed once and cached using a weak pointer?",
+        "line": 32,
+        "source": "func (blob *Blob) SHA256() [sha256.Size]byte {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/blob_digest\\.go$",
+            "symbolRegex": "^SHA256$"
+          }
+        ]
+      },
+      {
+        "id": "ais2",
+        "query": "Where are Cookie headers, exported JSON cookies, or Netscape cookies.txt parsed into a storage state?",
+        "line": 16,
+        "source": "func ParseCookieText(input string) (StorageState, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/cookie_import\\.go$",
+            "symbolRegex": "^ParseCookieText$"
+          }
+        ]
+      },
+      {
+        "id": "ais3",
+        "query": "Where does cookie import check whether a domain belongs to google.com or one of its subdomains?",
+        "line": 56,
+        "source": "func googleCookieDomain(domain string) bool {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/cookie_import\\.go$",
+            "symbolRegex": "^googleCookieDomain$"
+          }
+        ]
+      },
+      {
+        "id": "ais4",
+        "query": "Where does cookie parsing handle #HttpOnly_ prefixes and session expiry in Netscape cookies.txt format?",
+        "line": 136,
+        "source": "func parseNetscapeCookies(text string) ([]StateCookie, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/cookie_import\\.go$",
+            "symbolRegex": "^parseNetscapeCookies$"
+          }
+        ]
+      },
+      {
+        "id": "ais5",
+        "query": "How does PromptFeedbackError determine whether a request was blocked by safety, blocklist, or prohibited content rules?",
+        "line": 36,
+        "source": "func (e *PromptFeedbackError) InputBlocked() bool {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/decoder\\.go$",
+            "symbolRegex": "^InputBlocked$"
+          }
+        ]
+      },
+      {
+        "id": "ais6",
+        "query": "Where is a CreateDecision RPC request encoded into array wire format along with the proof byte offset?",
+        "line": 139,
+        "source": "func EncodeCreateDecisionRequest(request DecisionRequest) ([]byte, int, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/decision\\.go$",
+            "symbolRegex": "^EncodeCreateDecisionRequest$"
+          }
+        ]
+      },
+      {
+        "id": "ais7",
+        "query": "Where does the client cache discovered Gemini agent API keys per selected account?",
+        "line": 67,
+        "source": "func (c *Client) accountAgentKey(ctx context.Context, accountID, model string) (string, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/agent_keys\\.go$",
+            "symbolRegex": "^accountAgentKey$"
+          }
+        ]
+      },
+      {
+        "id": "ais8",
+        "query": "Where are account benefit tiers mapped to TIER0, TIER1, and TIER2 RPC header values?",
+        "line": 52,
+        "source": "func (tier BenefitTier) HeaderValue() string {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/benefit\\.go$",
+            "symbolRegex": "^HeaderValue$"
+          }
+        ]
+      },
+      {
+        "id": "ais9",
+        "query": "Where does AllCoolingError choose between HTTP 503 for account rejection and HTTP 429 for quota exhaustion?",
+        "line": 111,
+        "source": "func (e *AllCoolingError) HTTPStatus() int {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/accounts\\.go$",
+            "symbolRegex": "^HTTPStatus$"
+          }
+        ]
+      },
+      {
+        "id": "ais10",
+        "query": "Where does the client check user preferences and send UpdateUserPreferences to acknowledge a first-use disclaimer?",
+        "line": 24,
+        "source": "func (c *Client) EnsureDisclaimerAcknowledged(ctx context.Context, accountID string, mode BidiMode) error {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/disclaimer\\.go$",
+            "symbolRegex": "^EnsureDisclaimerAcknowledged$"
+          }
+        ]
+      },
+      {
+        "id": "ais11",
+        "query": "Where is a Gemini countTokens request path and JSON payload encoded for Build proxy calls?",
+        "line": 12,
+        "source": "func EncodeBuildCountTokensRequest(request TokenCountRequest) (string, []byte, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/build_count\\.go$",
+            "symbolRegex": "^EncodeBuildCountTokensRequest$"
+          }
+        ]
+      },
+      {
+        "id": "ais12",
+        "query": "Where are embedding requests split by batch size limit and merged in original input order?",
+        "line": 146,
+        "source": "func (c *Client) embed(ctx context.Context, request EmbeddingRequest) (EmbeddingResult, error) {",
+        "acceptable": [
+          {
+            "pathRegex": "^internal/aistudio/build_embed\\.go$",
+            "symbolRegex": "^embed$"
+          }
+        ]
+      }
+    ]
+  }
+]

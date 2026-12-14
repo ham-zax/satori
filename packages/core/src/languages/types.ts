@@ -60,6 +60,7 @@ export interface ExtractedSymbol {
     readonly label: string;
     readonly qualifiedName?: string;
     readonly parentQualifiedNamePath?: readonly string[];
+    readonly exported?: boolean;
     readonly span: {
         readonly startLine: number;
         readonly endLine: number;

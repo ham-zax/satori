@@ -5,12 +5,19 @@ import { createFileSystemLayer } from './typescript-api';
 import { Utf8SourceMap } from '../language-analysis/source-map';
 import type { SourceSpan } from '../language-analysis/types';
 import {
+    compilerProviderIdForLanguage,
+    JAVASCRIPT_COMPILER_PROVIDER_ID,
     TYPESCRIPT_COMPILER_PROVIDER_ID,
     TYPESCRIPT_COMPILER_PROVIDER_VERSION,
 } from './typescript-provider-identity';
 import type { SemanticProjectInput } from './contracts';
 
-export { TYPESCRIPT_COMPILER_PROVIDER_ID, TYPESCRIPT_COMPILER_PROVIDER_VERSION };
+export {
+    compilerProviderIdForLanguage,
+    JAVASCRIPT_COMPILER_PROVIDER_ID,
+    TYPESCRIPT_COMPILER_PROVIDER_ID,
+    TYPESCRIPT_COMPILER_PROVIDER_VERSION,
+};
 
 const VIRTUAL_ROOT = '/__satori__';
 // Bounded call-site batch size: keeps generator frames small while amortizing
@@ -37,7 +44,7 @@ export type TypeScriptSemanticReason =
     | 'multiple_overload_candidates'
     | 'target_not_indexable';
 
-export type TypeScriptSemanticTargetKind = 'function' | 'method' | 'constructor';
+export type TypeScriptSemanticTargetKind = 'function' | 'method' | 'constructor' | 'class';
 
 export interface TypeScriptSemanticTarget {
     readonly file: string;
@@ -61,7 +68,7 @@ export interface TypeScriptBindingProof {
 export interface TypeScriptCallEvidence {
     readonly sourceFile: string;
     readonly callSpan: SourceSpan;
-    readonly callKind: 'direct' | 'member' | 'constructor';
+    readonly callKind: 'direct' | 'member' | 'constructor' | 'jsx_component';
     readonly calleeName: string;
     readonly calleeText: string;
     readonly decision: TypeScriptSemanticDecision;
@@ -72,9 +79,11 @@ export interface TypeScriptCallEvidence {
     readonly bindingProofs?: readonly TypeScriptBindingProof[];
 }
 
+export type CompilerSemanticLanguage = 'typescript' | 'javascript';
+
 export interface TypeScriptProjectEvidence {
-    readonly language: 'typescript';
-    readonly providerId: typeof TYPESCRIPT_COMPILER_PROVIDER_ID;
+    readonly language: CompilerSemanticLanguage;
+    readonly providerId: typeof TYPESCRIPT_COMPILER_PROVIDER_ID | typeof JAVASCRIPT_COMPILER_PROVIDER_ID;
     readonly providerVersion: typeof TYPESCRIPT_COMPILER_PROVIDER_VERSION;
     readonly compilerVersion: string;
     readonly occurrencesByFile: ReadonlyMap<string, readonly TypeScriptCallEvidence[]>;
@@ -135,12 +144,21 @@ interface ProjectDispatchContext {
     readonly fieldBindingProofs: Map<ts.Symbol, TypeScriptBindingProof[]>;
 }
 
-interface CallWorkItem {
-    readonly call: ts.CallExpression | ts.NewExpression;
-    readonly sourceFile: ts.SourceFile;
-    readonly projectFile: ProjectFile;
-    readonly fileOccurrences: TypeScriptCallEvidence[];
-}
+type CallWorkItem =
+    | {
+        readonly kind: 'call';
+        readonly call: ts.CallExpression | ts.NewExpression;
+        readonly sourceFile: ts.SourceFile;
+        readonly projectFile: ProjectFile;
+        readonly fileOccurrences: TypeScriptCallEvidence[];
+    }
+    | {
+        readonly kind: 'jsx';
+        readonly element: ts.JsxOpeningElement | ts.JsxSelfClosingElement;
+        readonly sourceFile: ts.SourceFile;
+        readonly projectFile: ProjectFile;
+        readonly fileOccurrences: TypeScriptCallEvidence[];
+    };
 
 function bindingProof(
     kind: TypeScriptBindingProof['kind'],
@@ -272,6 +290,9 @@ function enclosingClassName(declaration: ts.Declaration): string | undefined {
         if (ts.isClassLikeDeclaration(current)) {
             return current.name?.text;
         }
+        if (ts.isModuleDeclaration(current) && ts.isIdentifier(current.name)) {
+            return current.name.text;
+        }
         current = current.parent;
     }
     return undefined;
@@ -345,7 +366,11 @@ function registryCompatibleDeclarationStart(
     declaration: ts.Declaration,
     sourceFile: ts.SourceFile,
 ): number {
-    if (!ts.isFunctionDeclaration(declaration) || declaration.parent !== sourceFile) {
+    const isTopOrModuleFunction = ts.isFunctionDeclaration(declaration)
+        && (declaration.parent === sourceFile || declaration.parent.kind === ts.SyntaxKind.ModuleBlock);
+    const isTopOrModuleClass = ts.isClassDeclaration(declaration)
+        && (declaration.parent === sourceFile || declaration.parent.kind === ts.SyntaxKind.ModuleBlock);
+    if (!isTopOrModuleFunction && !isTopOrModuleClass) {
         return declaration.getStart(sourceFile);
     }
 
@@ -355,9 +380,30 @@ function registryCompatibleDeclarationStart(
     ));
     if (semanticModifier) return semanticModifier.getStart(sourceFile);
 
-    const functionKeyword = declaration.getChildren(sourceFile)
-        .find((child) => child.kind === ts.SyntaxKind.FunctionKeyword);
-    return functionKeyword?.getStart(sourceFile) ?? declaration.getStart(sourceFile);
+    const keywordKind = isTopOrModuleClass ? ts.SyntaxKind.ClassKeyword : ts.SyntaxKind.FunctionKeyword;
+    const keyword = declaration.getChildren(sourceFile)
+        .find((child) => child.kind === keywordKind);
+    return keyword?.getStart(sourceFile) ?? declaration.getStart(sourceFile);
+}
+
+function classTargetFromDeclaration(
+    declaration: ts.Declaration,
+    projectFilesByVirtualPath: ReadonlyMap<string, ProjectFile>,
+): TypeScriptSemanticTarget | undefined {
+    if (!ts.isClassDeclaration(declaration) || !declaration.name) return undefined;
+    const sourceFile = declaration.getSourceFile();
+    const projectFile = projectFilesByVirtualPath.get(path.posix.normalize(sourceFile.fileName.replace(/\\/g, '/')));
+    if (!projectFile) return undefined;
+    return {
+        file: projectFile.projectPath,
+        span: projectFile.sourceMap.spanFromUtf16(
+            registryCompatibleDeclarationStart(declaration, sourceFile),
+            declaration.end,
+        ),
+        name: declaration.name.text,
+        kind: 'class',
+        ...(enclosingClassName(declaration) ? { ownerName: enclosingClassName(declaration) } : {}),
+    };
 }
 
 function targetFromDeclaration(
@@ -1584,6 +1630,115 @@ function* directCandidatesGen(
     };
 }
 
+function isIntrinsicJsxTag(tagName: ts.JsxTagNameExpression): boolean {
+    if (ts.isJsxNamespacedName(tagName)) return true;
+    return ts.isIdentifier(tagName) && /^[a-z]/.test(tagName.text);
+}
+
+function jsxComponentCalleeName(tagName: ts.JsxTagNameExpression, sourceFile: ts.SourceFile): string {
+    if (ts.isIdentifier(tagName)) return tagName.text;
+    if (ts.isPropertyAccessExpression(tagName)) return tagName.name.text;
+    return tagName.getText(sourceFile);
+}
+
+function* jsxComponentCandidatesGen(
+    checker: ts.Checker,
+    element: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+    context: AnalysisContext,
+): ts.APIRequestGenerator<CandidateSet> {
+    const tagName = element.tagName;
+    const binding = yield* checker.getSymbolAtLocation.gen(tagName);
+    const symbol = yield* resolvedSymbolGen(checker, binding, context.caches);
+    const [executableTargets, projectDeclarations] = yield* ts.all(
+        implementationsForSymbolGen(checker, symbol, context),
+        resolveHandlesGen(symbol?.declarations ?? [], context, true),
+    );
+    const classTargets: TypeScriptSemanticTarget[] = [];
+    for (const declaration of projectDeclarations) {
+        const classTarget = classTargetFromDeclaration(declaration, context.projectFilesByVirtualPath);
+        if (classTarget) classTargets.push(classTarget);
+    }
+    const targets = uniqueTargets([...executableTargets, ...classTargets]);
+    if (targets.length > 1) {
+        return {
+            decision: 'ambiguous',
+            reason: 'multiple_executable_targets',
+            targets,
+        };
+    }
+    if (targets.length === 1) {
+        const proofs: TypeScriptBindingProof[] = [];
+        if (binding && (binding.flags & ts.SymbolFlags.Alias) !== 0) {
+            const aliasDeclarations = yield* resolveHandlesGen(binding.declarations, context, false);
+            for (let declaration of aliasDeclarations as (ts.Node | undefined)[]) {
+                while (declaration && declaration.kind !== ts.SyntaxKind.ImportDeclaration) {
+                    declaration = declaration.parent;
+                }
+                if (!declaration) continue;
+                const module = (declaration as ts.ImportDeclaration).moduleSpecifier;
+                if (!ts.isStringLiteralLikeNode(module)) continue;
+                proofs.push(...bindingProof(
+                    module.text.startsWith('.') ? 'relative_import' : 'absolute_import',
+                    tagName,
+                    context.projectFilesByVirtualPath,
+                    module.text,
+                ));
+                proofs.push(...bindingProof('alias_binding', tagName, context.projectFilesByVirtualPath, module.text));
+            }
+        } else if (targets[0].file === context.projectFilesByVirtualPath.get(
+            path.posix.normalize(element.getSourceFile().fileName.replace(/\\/g, '/')),
+        )?.projectPath) {
+            proofs.push(...bindingProof('same_file_definition', tagName, context.projectFilesByVirtualPath));
+        }
+        return {
+            decision: 'resolved',
+            reason: 'single_executable_target',
+            targets,
+            bindingProofs: proofs,
+        };
+    }
+    const declHandles = symbol?.declarations ?? [];
+    const declarationCount = context.skipExternalHandles ? declHandles.length : projectDeclarations.length;
+    const hasProjectDeclaration = projectDeclarations.some((declaration) => (
+        declarationBelongsToProject(declaration, context.projectFilesByVirtualPath)
+    ));
+    if (declarationCount === 0) {
+        return {
+            decision: 'unresolved',
+            reason: 'missing_symbol',
+            targets: [],
+        };
+    }
+    return {
+        decision: hasProjectDeclaration ? 'unresolved' : 'unsupported',
+        reason: hasProjectDeclaration ? 'declaration_without_implementation' : 'target_not_indexable',
+        targets: [],
+    };
+}
+
+function* evidenceForJsxComponentGen(
+    checker: ts.Checker,
+    element: ts.JsxOpeningElement | ts.JsxSelfClosingElement,
+    sourceFile: ts.SourceFile,
+    projectFile: ProjectFile,
+    context: AnalysisContext,
+): ts.APIRequestGenerator<TypeScriptCallEvidence> {
+    const candidates = yield* jsxComponentCandidatesGen(checker, element, context);
+    const [target] = candidates.targets;
+    return {
+        sourceFile: projectFile.projectPath,
+        callSpan: projectFile.sourceMap.spanFromUtf16(element.getStart(sourceFile), element.end),
+        callKind: 'jsx_component',
+        calleeName: jsxComponentCalleeName(element.tagName, sourceFile),
+        calleeText: element.tagName.getText(sourceFile),
+        decision: candidates.decision,
+        reason: candidates.reason,
+        ...(candidates.decision === 'resolved' && target ? { target } : {}),
+        ...(candidates.targets.length > 0 ? { candidates: candidates.targets } : {}),
+        ...(candidates.bindingProofs?.length ? { bindingProofs: candidates.bindingProofs } : {}),
+    };
+}
+
 function* evidenceForCallGen(
     checker: ts.Checker,
     call: ts.CallExpression | ts.NewExpression,
@@ -1650,7 +1805,9 @@ function prewarmMemberReceiversForChunk(
 
     const memberEntries: { readonly index: number; readonly receiver: ts.Expression }[] = [];
     for (let index = 0; index < chunk.length; index++) {
-        const expr = chunk[index].call.expression;
+        const item = chunk[index];
+        if (item.kind !== 'call') continue;
+        const expr = item.call.expression;
         const receiver = receiverForExpression(expr);
         if (receiver && propertyNameForExpression(expr)) {
             memberEntries.push({ index, receiver });
@@ -1765,6 +1922,7 @@ function analyzeProgramEvidence(
     explicitApi?: NativeTypeScriptApi,
     executionMode: 'batched' | 'serial' = 'batched',
     declarationTargets?: DeclarationTargets,
+    language: CompilerSemanticLanguage = 'typescript',
 ): TypeScriptProjectEvidence {
     const api = resolveBatchApi(program, explicitApi);
     const batched = executionMode === 'batched' && Boolean(api);
@@ -1845,7 +2003,12 @@ function analyzeProgramEvidence(
 
         const visit = (node: ts.Node): void => {
             if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
-                workItems.push({ call: node, sourceFile, projectFile, fileOccurrences });
+                workItems.push({ kind: 'call', call: node, sourceFile, projectFile, fileOccurrences });
+            } else if (
+                (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))
+                && !isIntrinsicJsxTag(node.tagName)
+            ) {
+                workItems.push({ kind: 'jsx', element: node, sourceFile, projectFile, fileOccurrences });
             }
             node.forEachChild(visit);
         };
@@ -1863,15 +2026,25 @@ function analyzeProgramEvidence(
                 ? prewarmMemberReceiversForChunk(api, checker, chunk, dispatchContext, caches)
                 : undefined;
             const results = api.batch(
-                ...chunk.map((item, index) => evidenceForCallGen(
-                    checker,
-                    item.call,
-                    item.sourceFile,
-                    item.projectFile,
-                    context,
-                    dispatchContext,
-                    prewarmed?.rawByIndex.get(index),
-                    prewarmed?.effectiveByIndex.get(index),
+                ...chunk.map((item, index) => (
+                    item.kind === 'jsx'
+                        ? evidenceForJsxComponentGen(
+                            checker,
+                            item.element,
+                            item.sourceFile,
+                            item.projectFile,
+                            context,
+                        )
+                        : evidenceForCallGen(
+                            checker,
+                            item.call,
+                            item.sourceFile,
+                            item.projectFile,
+                            context,
+                            dispatchContext,
+                            prewarmed?.rawByIndex.get(index),
+                            prewarmed?.effectiveByIndex.get(index),
+                        )
                 )),
             );
             for (let index = 0; index < chunk.length; index++) {
@@ -1897,8 +2070,8 @@ function analyzeProgramEvidence(
     }
 
     return {
-        language: 'typescript',
-        providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+        language,
+        providerId: compilerProviderIdForLanguage(language),
         providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
         compilerVersion: ts.version,
         occurrencesByFile,
@@ -1915,6 +2088,7 @@ export function analyzeTypeScriptProgram(
         readonly declarationTargets?: DeclarationTargets;
         readonly api?: NativeTypeScriptApi;
         readonly executionMode?: 'batched' | 'serial';
+        readonly language?: CompilerSemanticLanguage;
     } = {},
 ): TypeScriptProjectEvidence {
     const startedAt = performance.now();
@@ -1934,6 +2108,7 @@ export function analyzeTypeScriptProgram(
         providerOptions.api,
         providerOptions.executionMode ?? 'batched',
         providerOptions.declarationTargets,
+        providerOptions.language ?? 'typescript',
     );
 }
 
@@ -1944,6 +2119,9 @@ export function analyzeTypeScriptProject(
     } = {},
 ): TypeScriptProjectEvidence {
     const startedAt = performance.now();
+    const language: CompilerSemanticLanguage = input.language.trim().toLowerCase() === 'javascript'
+        ? 'javascript'
+        : 'typescript';
 
     const projectFiles = input.sourceFiles.map((file): ProjectFile => ({
         projectPath: normalizeProjectPath(file.path),
@@ -1971,6 +2149,8 @@ export function analyzeTypeScriptProject(
                 undefined,
                 api,
                 providerOptions.executionMode ?? 'batched',
+                undefined,
+                language,
             );
         } finally { snapshot.dispose(); }
     } finally { api.close(); }

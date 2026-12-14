@@ -46,6 +46,7 @@ export interface CbmDefinitionRecord {
     readonly endLine: number;
     readonly startByte: number;
     readonly endByte: number;
+    readonly exported?: boolean;
 }
 
 export class CbmExtractorUnavailableError extends Error {}
@@ -219,16 +220,34 @@ function parseRecords(output: string): CbmDefinitionRecord[] {
     for (const line of output.split('\n')) {
         if (!line) continue;
         const fields = line.split('\t');
-        if (fields.length !== 8) throw new Error(`Malformed CBM extractor record: ${JSON.stringify(line)}`);
-        const [label, name, qualifiedName, parentClass, ...numbers] = fields;
-        const [startLine, endLine, startByte, endByte] = numbers.map((value) => {
+        if (fields.length !== 8 && fields.length !== 9) {
+            throw new Error(`Malformed CBM extractor record: ${JSON.stringify(line)}`);
+        }
+        const [label, name, qualifiedName, parentClass, startLineText, endLineText, startByteText, endByteText, visibilityText] = fields;
+        const [startLine, endLine, startByte, endByte] = [startLineText, endLineText, startByteText, endByteText].map((value) => {
             const parsed = Number(value);
             if (!Number.isSafeInteger(parsed) || parsed < 0) {
                 throw new Error(`Malformed CBM extractor number: ${JSON.stringify(line)}`);
             }
             return parsed;
         });
-        records.push({ label, name, qualifiedName, parentClass, startLine, endLine, startByte, endByte });
+        let exported: boolean | undefined;
+        if (visibilityText !== undefined && visibilityText !== '') {
+            if (visibilityText === '1') exported = true;
+            else if (visibilityText === '0') exported = false;
+            else throw new Error(`Malformed CBM extractor visibility: ${JSON.stringify(line)}`);
+        }
+        records.push({
+            label,
+            name,
+            qualifiedName,
+            parentClass,
+            startLine,
+            endLine,
+            startByte,
+            endByte,
+            ...(exported !== undefined ? { exported } : {}),
+        });
     }
     return records;
 }

@@ -31,6 +31,7 @@ function ownerMatches(symbol: SymbolRecord, target: TypeScriptSemanticTarget): b
 function targetKindMatches(symbol: SymbolRecord, target: TypeScriptSemanticTarget): boolean {
     if (target.kind === 'constructor') return symbol.kind === 'method';
     if (target.kind === 'method') return symbol.kind === 'method';
+    if (target.kind === 'class') return symbol.kind === 'class';
     return symbol.kind === 'function';
 }
 
@@ -90,6 +91,7 @@ function observedCandidate(
 }
 
 function callConstruct(occurrence: TypeScriptCallEvidence): ResolutionCallConstruct {
+    if (occurrence.callKind === 'jsx_component') return 'jsx_component';
     if (occurrence.callKind === 'constructor') return 'constructor_call';
     if (
         occurrence.reason === 'dynamic_receiver'
@@ -133,16 +135,17 @@ function sourceSpanForSymbol(symbol: SymbolRecord): SourceSpan | undefined {
 function dependencyKeys(
     occurrence: TypeScriptCallEvidence,
     environmentConfigId: string,
+    language: 'typescript' | 'javascript' = 'typescript',
 ): string[] {
     const keys = new Set<string>([
-        `typescript-project:${environmentConfigId}`,
-        `typescript-call:${occurrence.sourceFile}:${occurrence.callSpan.startByte}:${occurrence.callSpan.endByte}:${occurrence.calleeName}`,
+        `${language}-project:${environmentConfigId}`,
+        `${language}-call:${occurrence.sourceFile}:${occurrence.callSpan.startByte}:${occurrence.callSpan.endByte}:${occurrence.calleeName}`,
     ]);
     for (const candidate of occurrence.candidates ?? []) {
-        keys.add(`typescript-target:${candidate.file}:${candidate.span.startByte}:${candidate.span.endByte}`);
+        keys.add(`${language}-target:${candidate.file}:${candidate.span.startByte}:${candidate.span.endByte}`);
     }
     if (occurrence.target) {
-        keys.add(`typescript-target:${occurrence.target.file}:${occurrence.target.span.startByte}:${occurrence.target.span.endByte}`);
+        keys.add(`${language}-target:${occurrence.target.file}:${occurrence.target.span.startByte}:${occurrence.target.span.endByte}`);
     }
     return [...keys].sort();
 }
@@ -212,8 +215,10 @@ export function buildTypeScriptResolutionClaims(input: {
     readonly providerVersion: string;
     readonly occurrencesByFile: ReadonlyMap<string, readonly TypeScriptCallEvidence[]>;
     readonly sourceFiles?: ReadonlySet<string>;
+    readonly language?: 'typescript' | 'javascript';
 }): ReadonlyMap<string, readonly ResolutionClaim[]> {
     const claimsByFile = new Map<string, ResolutionClaim[]>();
+    const language = input.language ?? 'typescript';
 
     for (const [sourceFile, occurrences] of input.occurrencesByFile) {
         if (input.sourceFiles && !input.sourceFiles.has(sourceFile)) continue;
@@ -235,7 +240,13 @@ export function buildTypeScriptResolutionClaims(input: {
                 decision = 'resolved';
                 // The shared proof classifier derives resolved authority below.
                 authority = 'direct_binding';
-                relationshipType = caller ? 'CALLS' : 'REFERENCES';
+                // JSX creates a component element rather than invoking it immediately;
+                // preserve the exact binding as REFERENCES so admission never fabricates CALLS.
+                relationshipType = occurrence.callKind === 'jsx_component'
+                    ? 'REFERENCES'
+                    : caller
+                        ? 'CALLS'
+                        : 'REFERENCES';
                 target = mappedTarget;
             } else if (occurrence.decision === 'ambiguous') {
                 decision = 'ambiguous';
@@ -288,7 +299,7 @@ export function buildTypeScriptResolutionClaims(input: {
                 relationshipType,
                 resolutionAuthority: authority,
                 proofSteps: proof,
-                dependencyKeys: dependencyKeys(occurrence, input.environmentConfigId),
+                dependencyKeys: dependencyKeys(occurrence, input.environmentConfigId, language),
                 flowHops,
             });
         }

@@ -244,3 +244,16 @@ function run() { const local = { localMethod() { return 1; } }; }
     assert.deepEqual(result.symbols.find(symbol => symbol.name === 'helper')?.parentQualifiedNamePath, ['tool', 'execute']);
     assert.ok(!result.symbols.some(symbol => ['dynamic', 'hidden', 'anonymous', 'unbound', 'defaultAnonymous', 'localMethod', 'blockMethod'].includes(symbol.name)));
 });
+
+test('OXC keeps JSX component rendering distinct from ordinary call sites', () => {
+    const jsxOnly = 'function Card() { return null; }\nexport function View() { return <Card />; }\n';
+    const directCall = 'function Card() { return null; }\nexport function View() { return Card(); }\n';
+    const jsxEvidence = analyzeWithOxc({ content: jsxOnly, language: 'typescript', relativePath: 'View.tsx' });
+    const callEvidence = analyzeWithOxc({ content: directCall, language: 'typescript', relativePath: 'View.tsx' });
+    assert.equal(jsxEvidence.complete, true);
+    assert.equal(callEvidence.complete, true);
+    assert.deepEqual(jsxEvidence.symbols.map((symbol) => symbol.name), ['Card', 'View']);
+    assert.deepEqual(callEvidence.symbols.map((symbol) => symbol.name), ['Card', 'View']);
+    assert.equal(jsxEvidence.callSites.length, 0);
+    assert.deepEqual(callEvidence.callSites.map((call) => call.calleeName), ['Card']);
+});

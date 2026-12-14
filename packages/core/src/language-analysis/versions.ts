@@ -48,7 +48,7 @@ export function composeLanguageParserVersion(versions: LanguageParserVersions): 
 // Read once during module initialization so every request observes one identity.
 export const LANGUAGE_PARSER_VERSION = `${composeLanguageParserVersion(readInstalledParserVersions())}+${cbmExtendedPackIdentity()}`;
 // Factory-returned methods and their lexical owners change persisted symbol identities.
-export const SYMBOL_EXTRACTOR_VERSION = `language-analysis-v25+${LANGUAGE_PARSER_VERSION}`;
+export const SYMBOL_EXTRACTOR_VERSION = `language-analysis-v26+${LANGUAGE_PARSER_VERSION}`;
 
 /**
  * Provider revisions are owned by the providers. The aggregate references

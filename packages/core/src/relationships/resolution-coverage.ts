@@ -139,6 +139,15 @@ export function summarizeResolutionConstructCoverage(
                 || compareStrings(left.providerId, right.providerId)
             ));
             const isResolvedForCoverage = (claim: ResolutionClaim): boolean => {
+                // Resolved JSX component references intentionally stay REFERENCES
+                // (never CALLS), so they are satisfied without an admitted CALLS edge.
+                if (
+                    claim.decision === 'resolved'
+                    && claim.relationshipType === 'REFERENCES'
+                    && claim.observation.construct === 'jsx_component'
+                ) {
+                    return true;
+                }
                 const key = exactCallSiteKey({
                     file: claim.sourceFile,
                     sourceInstanceId: claim.sourceInstanceId,

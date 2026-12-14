@@ -66,6 +66,15 @@ static int append_number(uint32_t value) {
     return length > 0 && append_bytes(digits, (size_t)length);
 }
 
+static int append_visibility(const CBMDefinition *definition) {
+    if (SATORI_CBM_LANG == CBM_LANG_ELIXIR && definition->label &&
+        (strcmp(definition->label, "Function") == 0 || strcmp(definition->label, "Class") == 0)) {
+        const char flag = definition->is_exported ? '1' : '0';
+        return append_bytes(&flag, 1);
+    }
+    return 1;
+}
+
 static int append_definition(const CBMDefinition *definition) {
     const char tab = '\t';
     const char newline = '\n';
@@ -76,7 +85,8 @@ static int append_definition(const CBMDefinition *definition) {
            append_number(definition->start_line) && append_bytes(&tab, 1) &&
            append_number(definition->end_line) && append_bytes(&tab, 1) &&
            append_number(definition->start_byte) && append_bytes(&tab, 1) &&
-           append_number(definition->end_byte) && append_bytes(&newline, 1);
+           append_number(definition->end_byte) && append_bytes(&tab, 1) &&
+           append_visibility(definition) && append_bytes(&newline, 1);
 }
 
 int satori_extract(const char *src, int len, const char *rel_path) {

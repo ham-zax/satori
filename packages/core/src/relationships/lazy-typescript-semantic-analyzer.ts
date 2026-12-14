@@ -26,9 +26,10 @@ type SourceControlInput = {
 type WorkerRequestBody =
     | { method: 'analyze'; input: ResolutionProjectInput }
     | { method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
-    | { method: 'importProjectStates'; rootPath: string; states: readonly string[] }
+    | { method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { method: 'getProviderMetadata'; language: string }
-    | { method: 'getSourceControlFiles'; input: SourceControlInput };
+    | { method: 'getSourceControlFiles'; input: SourceControlInput }
+    | { method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
 
 /**
  * Runs the TypeScript compiler analyzer on its own worker thread. Compiler work
@@ -59,8 +60,8 @@ class WorkerTypeScriptResolutionAnalyzer {
         return this.request({ method: 'getProjectJobs', input, shardCount }) as Promise<readonly { key: string; shardIndex: number }[]>;
     }
 
-    async importProjectStates(rootPath: string, states: readonly string[]): Promise<void> {
-        await this.request({ method: 'importProjectStates', rootPath, states });
+    async importProjectStates(rootPath: string, states: readonly string[], language?: string): Promise<void> {
+        await this.request({ method: 'importProjectStates', rootPath, states, language });
     }
 
     getProviderMetadata(language: string) {
@@ -73,6 +74,12 @@ class WorkerTypeScriptResolutionAnalyzer {
 
     getSourceControlFiles(input: SourceControlInput): Promise<readonly string[]> {
         return this.request({ method: 'getSourceControlFiles', input }) as Promise<readonly string[]>;
+    }
+
+    getOwnedSourceFiles(
+        input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
+    ): Promise<ReadonlySet<string> | undefined> {
+        return this.request({ method: 'getOwnedSourceFiles', input }) as Promise<ReadonlySet<string> | undefined>;
     }
 
     async dispose(): Promise<void> {
@@ -155,7 +162,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     private readonly activeJobs = new Set<WorkerTypeScriptResolutionAnalyzer>();
     private disposed = false;
     private analysisTail: Promise<void> = Promise.resolve();
-    private providerMetadata?: Awaited<ReturnType<WorkerTypeScriptResolutionAnalyzer['getProviderMetadata']>>;
+    private readonly providerMetadataByLanguage = new Map<string, Awaited<ReturnType<WorkerTypeScriptResolutionAnalyzer['getProviderMetadata']>>>();
 
     constructor(maxSessions: number, stateDirectory: string | undefined, count: number) {
         this.shards = Array.from({ length: count }, (_, index) => new WorkerTypeScriptResolutionAnalyzer(
@@ -166,7 +173,8 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     }
 
     supportsLanguage(language: string): boolean {
-        return language.trim().toLowerCase() === 'typescript';
+        const canonical = language.trim().toLowerCase();
+        return canonical === 'typescript' || canonical === 'javascript';
     }
 
     analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
@@ -243,7 +251,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
             const states = results.flatMap((result) => result.state ? [result.state] : []);
             // Seed the same in-memory/disk snapshots warm sync already consumes.
             // These workers have no Programs until a delta actually needs one.
-            await Promise.all(this.shards.map((shard) => shard.importProjectStates(input.rootPath, states)));
+            await Promise.all(this.shards.map((shard) => shard.importProjectStates(input.rootPath, states, input.language)));
         }
         return evidence;
     }
@@ -263,14 +271,23 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         // Disposal must still make metadata unavailable so cancellation cannot
         // be mistaken for an optional-provider failure and activate a publication.
         if (this.disposed) throw new Error('TypeScript resolution analyzer was disposed.');
+        const key = language.trim().toLowerCase();
         // Provider identity is fixed for this analyzer's runtime. Retain it across
         // isolate exits so reporting degraded coverage starts no replacement worker.
-        this.providerMetadata ??= await this.shards[0].getProviderMetadata(language);
-        return this.providerMetadata;
+        if (!this.providerMetadataByLanguage.has(key)) {
+            this.providerMetadataByLanguage.set(key, await this.shards[0].getProviderMetadata(language));
+        }
+        return this.providerMetadataByLanguage.get(key);
     }
 
     getSourceControlFiles(input: SourceControlInput): Promise<readonly string[]> {
         return this.shards[0].getSourceControlFiles(input);
+    }
+
+    getOwnedSourceFiles(
+        input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
+    ): Promise<ReadonlySet<string> | undefined> {
+        return this.shards[0].getOwnedSourceFiles(input);
     }
 
     async dispose(): Promise<void> {
@@ -295,7 +312,8 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
     ) {}
 
     supportsLanguage(language: string): boolean {
-        return language.trim().toLowerCase() === 'typescript';
+        const canonical = language.trim().toLowerCase();
+        return canonical === 'typescript' || canonical === 'javascript';
     }
 
     analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
@@ -312,6 +330,14 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
         if (!this.supportsLanguage(input.language)) return [];
         const analyzer = await this.loadAnalyzer();
         return analyzer.getSourceControlFiles?.(input) ?? [];
+    }
+
+    async getOwnedSourceFiles(
+        input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
+    ): Promise<ReadonlySet<string> | undefined> {
+        if (!this.supportsLanguage(input.language)) return undefined;
+        const analyzer = await this.loadAnalyzer();
+        return analyzer.getOwnedSourceFiles?.(input);
     }
 
     async dispose(): Promise<void> {

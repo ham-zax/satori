@@ -1299,3 +1299,123 @@ test("buildTestReferences distinguishes recorded call sites from symbol-start fa
         },
     ]);
 });
+
+test("call graph surfaces resolved JSX component references as reference-only exactReferences without fabricating CALLS edges", async () => {
+    const card = {
+        symbolKey: "card-key",
+        symbolInstanceId: "card-id",
+        language: "typescript",
+        kind: "function",
+        qualifiedName: "Card",
+        name: "Card",
+        label: "function Card()",
+        span: { startLine: 1, endLine: 1 },
+        parentQualifiedNamePath: [],
+        file: "src/ui.tsx",
+        fileHash: "card-hash",
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+    const view = {
+        symbolKey: "view-key",
+        symbolInstanceId: "view-id",
+        language: "typescript",
+        kind: "function",
+        qualifiedName: "View",
+        name: "View",
+        label: "function View()",
+        span: { startLine: 2, endLine: 4 },
+        parentQualifiedNamePath: [],
+        file: "src/app.tsx",
+        fileHash: "view-hash",
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+    const registry = {
+        manifest: { files: [] },
+        symbolsByFile: new Map([[card.file, [card]], [view.file, [view]]]),
+        symbolsByInstanceId: new Map([[card.symbolInstanceId, card], [view.symbolInstanceId, view]]),
+    } as unknown as SymbolRegistry;
+    const relationshipManifest = {
+        schemaVersion: "relationship_v5",
+        symbolRegistryManifestHash: "registry-hash",
+        relationshipVersion: "fixture",
+        builtAt: "2026-12-14T00:00:00.000Z",
+        providerCoverage: [],
+        files: [],
+    };
+    const jsxMatch = {
+        matchKind: "resolved_target" as const,
+        claim: {
+            providerId: "satori-typescript-compiler",
+            providerVersion: "ts-compiler-v14",
+            environmentConfigId: "fixture-env",
+            sourceFile: view.file,
+            sourceInstanceId: view.symbolInstanceId,
+            targetInstanceId: card.symbolInstanceId,
+            targetSymbol: card.qualifiedName,
+            callSpan: { startLine: 3, endLine: 3, startByte: 40, endByte: 48, startColumn: 10, endColumn: 18 },
+            observation: {
+                kind: "call" as const,
+                calleeName: "Card",
+                calleeText: "Card",
+                construct: "jsx_component" as const,
+                candidates: [{
+                    file: card.file,
+                    span: { startLine: 1, endLine: 1, startByte: 7, endByte: 39, startColumn: 7, endColumn: 39 },
+                    name: card.name,
+                    qualifiedName: card.qualifiedName,
+                    symbolInstanceId: card.symbolInstanceId,
+                }],
+            },
+            decision: "resolved" as const,
+            relationshipType: "REFERENCES" as const,
+            resolutionAuthority: "direct_binding" as const,
+            proofSteps: [{ kind: "exact_target_definition" as const, subject: card.qualifiedName }],
+            dependencyKeys: [],
+            flowHops: 0,
+        },
+    };
+    const navigationStore = {
+        getRelationships: async () => ({
+            status: "ok",
+            rootPath: "/repo",
+            manifest: relationshipManifest,
+            records: [],
+            warnings: [],
+        }),
+        getResolutionEvidence: async (input: { sourceInstanceId?: string }) => ({
+            status: "ok",
+            rootPath: "/repo",
+            manifest: relationshipManifest,
+            matches: input.sourceInstanceId ? [] : [jsxMatch],
+            warnings: [],
+        }),
+    };
+    const graph = new RelationshipBackedCallGraph({ navigationStore: navigationStore as never });
+    const result = await graph.build({
+        codebaseRoot: "/repo",
+        publicationId: "publication-1",
+        navigationRoot: "/state/publication-1/navigation",
+        registry,
+        registryManifestHash: "registry-hash",
+        resolvedSymbol: card,
+        direction: "callers",
+        depth: 1,
+        limit: 20,
+    });
+    assert.ok(result);
+    assert.equal(result.edges.length, 0);
+    assert.equal(result.exactReferences?.length, 1);
+    assert.equal(result.exactReferences?.[0]?.construct, "jsx_component");
+    assert.equal(result.exactReferences?.[0]?.sourceSymbolId, view.symbolInstanceId);
+    assert.equal(result.exactReferences?.[0]?.targetSymbolId, card.symbolInstanceId);
+    const projected = projectCallGraphEvidence({
+        status: "ok",
+        path: "/repo",
+        symbolRef: { file: card.file, symbolId: card.symbolInstanceId },
+        ...result,
+    }, { kind: "exact_references", limit: 10 });
+    assert.equal(projected.evidenceSummary?.callEdgeCount, 0);
+    assert.equal(projected.evidenceSummary?.resolvedExactTargetReferenceCount, 1);
+    assert.equal(projected.evidenceSummary?.referenceOnlyOwnerCount, 1);
+    assert.equal(projected.evidencePage?.items.length, 1);
+});

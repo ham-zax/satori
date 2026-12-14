@@ -206,8 +206,8 @@ test('language registry reports deterministic capability extension and filename 
         assert.ok(searchableFilenames.includes(filename), filename);
     }
     assert.deepEqual(getSupportedFilenamesForCapability('owner'), [
-        '.justfile', 'BUILD', 'BUILD.bazel', 'CMakeLists.txt', 'GNUmakefile', 'Justfile', 'Kconfig', 'Makefile',
-        'WORKSPACE', 'WORKSPACE.bazel', 'justfile', 'makefile',
+        '.justfile', '.vimrc', '.zprofile', '.zshenv', '.zshrc', 'BUILD', 'BUILD.bazel', 'CMakeLists.txt',
+        'GNUmakefile', 'Justfile', 'Kconfig', 'Makefile', 'WORKSPACE', 'WORKSPACE.bazel', 'justfile', 'makefile',
     ]);
     assert.ok(!getSupportedFilenamesForCapability('owner').includes('Dockerfile'));
 });

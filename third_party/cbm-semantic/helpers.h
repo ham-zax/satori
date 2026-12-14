@@ -173,4 +173,35 @@ static inline char *cbm_cpp_test_macro_name(CBMArena *a, bool enabled, const cha
     return NULL;
 }
 
+/* Dynamic walk-stack growth helper matching CBM internal/cbm/helpers.c (#2388). */
+#include <limits.h>
+
+static inline bool cbm_walk_stack_reserve(void **items, int *cap, int need, size_t elem_size,
+                                          const void *inline_buf, const char *walker) {
+    (void)walker;
+    if (need <= *cap) return true;
+    size_t new_cap = (size_t)*cap;
+    if (new_cap == 0) new_cap = 16;
+    while (new_cap < (size_t)need) {
+        if (new_cap > (size_t)INT_MAX / 2) return false;
+        new_cap *= 2;
+    }
+    if (new_cap > (size_t)INT_MAX || elem_size == 0 || new_cap > SIZE_MAX / elem_size) return false;
+    void *grown = NULL;
+    if (*items == inline_buf) {
+        grown = cbm_alloc(CBM_MEM_CLASS_EXTRACT, new_cap * elem_size);
+        if (grown) memcpy(grown, inline_buf, (size_t)*cap * elem_size);
+    } else {
+        grown = cbm_realloc(CBM_MEM_CLASS_EXTRACT, *items, new_cap * elem_size);
+    }
+    if (!grown) return false;
+    *items = grown;
+    *cap = (int)new_cap;
+    return true;
+}
+
+static inline void cbm_walk_stack_release(void *items, const void *inline_buf) {
+    if (items != inline_buf) cbm_free(CBM_MEM_CLASS_EXTRACT, items);
+}
+
 #endif /* SATORI_HELPERS_MINIMAL_H */

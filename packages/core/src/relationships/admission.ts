@@ -22,6 +22,7 @@ export function admitAuthoritativeProofBackedCalls(input: {
 
     for (const claim of input.claims) {
         if (!isCanonicalResolutionClaim(claim) || claim.decision !== 'resolved') continue;
+        if (claim.relationshipType !== 'CALLS') continue;
         if (!claim.sourceInstanceId || !claim.targetInstanceId || !claim.targetSymbol) continue;
 
         const { sourceInstanceId, targetInstanceId } = claim;

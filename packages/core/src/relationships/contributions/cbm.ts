@@ -188,12 +188,16 @@ export class CbmSemanticContributionEngine implements CallResolutionEngine {
                     });
                 }
 
-                if (occ.proof.receiverBinding) {
+                const provenReceiverBinding = occ.proof.receiverBinding
+                    && occ.proof.receiverBinding.kind !== 'none'
+                    ? occ.proof.receiverBinding
+                    : undefined;
+                if (provenReceiverBinding) {
                     proofSteps.push({
                         kind: 'receiver_type_binding',
-                        subject: occ.proof.receiverBinding.receiverType,
-                        detail: occ.proof.receiverBinding.kind,
-                        span: occ.proof.receiverBinding.span,
+                        subject: provenReceiverBinding.receiverType,
+                        detail: provenReceiverBinding.kind,
+                        span: provenReceiverBinding.span,
                     });
                 }
 
@@ -280,10 +284,10 @@ export class CbmSemanticContributionEngine implements CallResolutionEngine {
                         calleeText: occ.targetProvenance?.ownerName
                             ? `${occ.targetProvenance.ownerName}.${occ.targetProvenance.name}`
                             : (occ.targetProvenance?.name ?? 'unknown'),
-                        ...(occ.proof.receiverBinding?.receiverType
-                            ? { receiverType: occ.proof.receiverBinding.receiverType }
+                        ...(provenReceiverBinding?.receiverType
+                            ? { receiverType: provenReceiverBinding.receiverType }
                             : {}),
-                        construct: occ.proof.receiverBinding
+                        construct: provenReceiverBinding
                             ? 'typed_member_call'
                             : occ.proof.strategy === 'direct_call'
                                 ? 'direct_call'

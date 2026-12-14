@@ -56,6 +56,7 @@ export function symbolsFromCbmDefinitions(
             label: `${kind} ${record.name}`,
             qualifiedName: [...parents, record.name].join('.'),
             parentQualifiedNamePath: parents,
+            ...(record.exported !== undefined ? { exported: record.exported } : {}),
             span: sourceMap.span(record.startByte, record.endByte),
         });
     }

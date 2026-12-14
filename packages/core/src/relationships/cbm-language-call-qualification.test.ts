@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
@@ -934,5 +936,170 @@ test('Java record patterns accept final components but still diagnose a missing 
                 binding + '); } }',
         }]);
         assert.equal(result.partialFiles?.length ?? 0, binding === 'final int x' ? 0 : 1, binding);
+    }
+});
+
+test('Java A1 compiler-verified interface and concrete receiver dispatch admit declared targets and never guess implementors', async (t) => {
+    const sources: SourceInput[] = [
+        { path: 'src/demo/Task.java', source: 'package demo;\npublic interface Task {\n    int value();\n}\n' },
+        { path: 'src/demo/Only.java', source: 'package demo;\npublic class Only implements Task {\n    public int value() { return 1; }\n}\n' },
+        { path: 'src/demo/Second.java', source: 'package demo;\npublic class Second implements Task {\n    public int value() { return 2; }\n}\n' },
+        { path: 'src/demo/Unrelated.java', source: 'package demo;\npublic class Unrelated {\n    public int value() { return 3; }\n}\n' },
+        {
+            path: 'src/demo/Caller.java',
+            source: 'package demo;\npublic class Caller {\n    int runInterface(Task task) { return task.value(); }\n    int runConcrete(Only only) { return only.value(); }\n}\n',
+        },
+    ];
+    const pom = [{ path: 'pom.xml', role: 'manifest', source: '<project />' }];
+
+    // Verify compiler truth with javac + javap -c in disposable storage.
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-java-a1-'));
+    t.after(() => fs.rmSync(tmpDir, { recursive: true, force: true }));
+    const outDir = path.join(tmpDir, 'classes');
+    fs.mkdirSync(outDir, { recursive: true });
+    const javaPaths: string[] = [];
+    for (const entry of sources) {
+        const full = path.join(tmpDir, entry.path);
+        fs.mkdirSync(path.dirname(full), { recursive: true });
+        fs.writeFileSync(full, entry.source, 'utf8');
+        javaPaths.push(full);
+    }
+    execFileSync('javac', ['-d', outDir, ...javaPaths], { stdio: 'pipe' });
+    const bytecode = execFileSync('javap', ['-c', '-cp', outDir, 'demo.Caller'], { encoding: 'utf8' });
+    assert.match(bytecode, /invokeinterface\s+#\d+,\s+\d+\s+\/\/\s+InterfaceMethod\s+demo\/Task\.value:\(\)I/);
+    assert.match(bytecode, /invokevirtual\s+#\d+\s+\/\/\s+Method\s+demo\/Only\.value:\(\)I/);
+
+    const service = createLanguageAnalysisService();
+    async function resolveJavaCalls(inputSources: readonly SourceInput[]) {
+        const symbols: SymbolRecord[] = [];
+        for (const source of inputSources) {
+            const analysis = await service.analyze({ content: source.source, relativePath: source.path, language: 'java' });
+            symbols.push(...buildSymbolRecordsForFile({
+                relativePath: source.path,
+                language: 'java',
+                content: source.source,
+                fileHash: `hash-${source.path}`,
+                extractorVersion: 'cbm-language-qualification',
+                chunks: [...analysis.chunks],
+                extractedSymbols: analysis.symbols,
+            }));
+        }
+        const evidence = await analyze('java', inputSources, pom);
+        const records = buildRelationshipsForRegistry({
+            registry: createRegistry('java', inputSources, symbols),
+            analysisByFile: new Map(inputSources.map((source) => [
+                source.path,
+                { moduleBindings: [], callSites: [], receiverTypeBindings: [], pythonFlowFacts: [] },
+            ])),
+            semanticEvidenceByLanguage: new Map([['java', evidence]]),
+        });
+        const byId = new Map(symbols.map((entry) => [entry.symbolInstanceId, `${entry.file}#${entry.qualifiedName}`]));
+        const callEdges = records
+            .filter((record) => record.type === 'CALLS')
+            .map((record) => `${byId.get(record.sourceInstanceId!)} -> ${byId.get(record.targetInstanceId!)}`);
+        return { evidence, callEdges };
+    }
+
+    // Multiple implementors + unrelated same-name method: interface call targets Task.value, concrete targets Only.value.
+    const full = await resolveJavaCalls(sources);
+    assert.deepEqual(full.callEdges.sort(), [
+        'src/demo/Caller.java#Caller.runConcrete -> src/demo/Only.java#Only.value',
+        'src/demo/Caller.java#Caller.runInterface -> src/demo/Task.java#Task.value',
+    ]);
+    const callerOccurrences = full.evidence.occurrencesByFile.get('src/demo/Caller.java') ?? [];
+    assert.equal(callerOccurrences.find((o) => o.targetProvenance?.file === 'src/demo/Task.java')?.proof.strategy, 'interface_dispatch');
+    assert.equal(callerOccurrences.find((o) => o.targetProvenance?.file === 'src/demo/Only.java')?.proof.strategy, 'type_dispatch');
+
+    // Single-implementor negative guard: removing Second must NEVER collapse Task.value() into Only.value().
+    const singleImpl = await resolveJavaCalls(sources.filter((s) => s.path !== 'src/demo/Second.java'));
+    assert.deepEqual(singleImpl.callEdges.sort(), [
+        'src/demo/Caller.java#Caller.runConcrete -> src/demo/Only.java#Only.value',
+        'src/demo/Caller.java#Caller.runInterface -> src/demo/Task.java#Task.value',
+    ]);
+
+    // Changing the receiver type replaces the old edge cleanly (no stale edge).
+    const changed = await resolveJavaCalls(sources.map((s) => (
+        s.path === 'src/demo/Caller.java'
+            ? { ...s, source: 'package demo;\npublic class Caller {\n    int runInterface(Second task) { return task.value(); }\n    int runConcrete(Only only) { return only.value(); }\n}\n' }
+            : s
+    )));
+    assert.deepEqual(changed.callEdges.sort(), [
+        'src/demo/Caller.java#Caller.runConcrete -> src/demo/Only.java#Only.value',
+        'src/demo/Caller.java#Caller.runInterface -> src/demo/Second.java#Second.value',
+    ]);
+
+    // Cross-package explicit single-type import resolves; conflicting explicit single-type
+    // imports (in either order), ambiguous dual wildcard imports, and unknown receivers abstain,
+    // while repeated identical explicit imports remain resolved.
+    const importsResult = await resolveJavaCalls([
+        { path: 'src/a/Box.java', source: 'package a;\npublic class Box {\n    public int ping() { return 1; }\n}\n' },
+        { path: 'src/b/Box.java', source: 'package b;\npublic class Box {\n    public int ping() { return 2; }\n}\n' },
+        { path: 'src/c/Explicit.java', source: 'package c;\nimport a.Box;\npublic class Explicit {\n    int run(Box box) { return box.ping(); }\n}\n' },
+        { path: 'src/c/Repeated.java', source: 'package c;\nimport a.Box;\nimport a.Box;\npublic class Repeated {\n    int run(Box box) { return box.ping(); }\n}\n' },
+        { path: 'src/c/ConflictAB.java', source: 'package c;\nimport a.Box;\nimport b.Box;\npublic class ConflictAB {\n    int run(Box box) { return box.ping(); }\n}\n' },
+        { path: 'src/c/ConflictBA.java', source: 'package c;\nimport b.Box;\nimport a.Box;\npublic class ConflictBA {\n    int run(Box box) { return box.ping(); }\n}\n' },
+        { path: 'src/c/Ambiguous.java', source: 'package c;\nimport a.*;\nimport b.*;\npublic class Ambiguous {\n    int run(Box box) { return box.ping(); }\n}\n' },
+        { path: 'src/c/UnknownRecv.java', source: 'package c;\npublic class UnknownRecv {\n    int run(Missing box) { return box.ping(); }\n}\n' },
+    ]);
+    assert.deepEqual(importsResult.callEdges.sort(), [
+        'src/c/Explicit.java#Explicit.run -> src/a/Box.java#Box.ping',
+        'src/c/Repeated.java#Repeated.run -> src/a/Box.java#Box.ping',
+    ]);
+
+    // Multi-field class with parameter shadowing preserves exact field and parameter types (CBM 99fda2aa).
+    const fieldsResult = await resolveJavaCalls([
+        { path: 'src/demo/A.java', source: 'package demo;\npublic class A { public int go() { return 1; } }\n' },
+        { path: 'src/demo/B.java', source: 'package demo;\npublic class B { public int go() { return 2; } }\n' },
+        {
+            path: 'src/demo/Holder.java',
+            source: 'package demo;\npublic class Holder {\n    A first;\n    B second;\n    int f1; int f2; int f3;\n    int callFields() { return first.go() + second.go(); }\n    int callShadowed(B first) { return first.go(); }\n}\n',
+        },
+    ]);
+    assert.deepEqual(fieldsResult.callEdges.sort(), [
+        'src/demo/Holder.java#Holder.callFields -> src/demo/A.java#A.go',
+        'src/demo/Holder.java#Holder.callFields -> src/demo/B.java#B.go',
+        'src/demo/Holder.java#Holder.callShadowed -> src/demo/B.java#B.go',
+    ]);
+});
+
+test('PHP A2 synced member walk, deep constructor stack, cyclic ancestry, and same-namespace resolution', async () => {
+    const composer = [{ path: 'composer.json', role: 'manifest', source: '{}' }];
+    const deepStmts = Array.from({ length: 80 }, (_, i) => `        $x${i} = ${i};`).join('\n');
+    const evidence = await analyze('php', [
+        { path: 'src/App/SameNs.php', source: '<?php\nnamespace App;\nclass Helper { public static function ping(): int { return 1; } }\nfunction local_fn(): int { return 1; }\n' },
+        { path: 'src/Other/SameNs.php', source: '<?php\nnamespace Other;\nclass Helper { public static function ping(): int { return 2; } }\nfunction local_fn(): int { return 2; }\n' },
+        {
+            path: 'src/App/Caller.php',
+            source: `<?php\nnamespace App;\nclass Base { public function fromBase(): int { return 2; } }\nclass Dep { public function hit(): int { return 3; } }\nclass Sub extends Base {\n    private Dep $dep;\n    public function __construct(Dep $dep) {\n${deepStmts}\n        $this->dep = $dep;\n    }\n    public function run(Sub $s): int {\n        return Helper::ping() + local_fn() + $s->fromBase() + $this->dep->hit();\n    }\n}\n`,
+        },
+        {
+            path: 'src/App/Cyclic.php',
+            source: '<?php\nnamespace App;\nclass CycA extends CycB {}\nclass CycB extends CycA { public function go(CycA $a): int { return $a->missing(); } }\n',
+        },
+    ], composer);
+
+    const callerOccs = evidence.occurrencesByFile.get('src/App/Caller.php') ?? [];
+    assert.ok(callerOccs.some((o) => o.proof.strategy === 'direct_call' && o.decision === 'resolved' && o.targetProvenance?.file === 'src/App/SameNs.php' && o.targetProvenance.name === 'ping'));
+    assert.ok(callerOccs.some((o) => o.proof.strategy === 'direct_call' && o.decision === 'resolved' && o.targetProvenance?.file === 'src/App/SameNs.php' && o.targetProvenance.name === 'local_fn'));
+    const fromBaseOcc = callerOccs.find((o) => o.proof.strategy === 'type_dispatch' && o.decision === 'resolved' && o.targetProvenance?.name === 'fromBase');
+    assert.ok(fromBaseOcc);
+    // Declaring owner is Base, but the declared receiver is Sub; unproven receiverBinding must be omitted.
+    assert.equal(fromBaseOcc.targetProvenance?.ownerName, 'Base');
+    assert.equal(fromBaseOcc.proof.receiverBinding, undefined);
+    assert.ok(callerOccs.some((o) => o.proof.strategy === 'type_dispatch' && o.decision === 'resolved' && o.targetProvenance?.name === 'hit'));
+    const cyclicOccs = evidence.occurrencesByFile.get('src/App/Cyclic.php') ?? [];
+    assert.equal(cyclicOccs.some((o) => o.decision === 'resolved'), false);
+});
+
+test('Rust A2 repeated analyses preserve scratch lifetime and seed-type fields without fabricating external calls', async () => {
+    const cargo = [{ path: 'Cargo.toml', role: 'manifest', source: '[package]\nname = "demo"\nversion = "0.1.0"\n' }];
+    const source = 'use reqwest::Client;\nstruct Api { client: Client }\nfn helper() -> usize { 1 }\npub fn run(api: &Api) -> Vec<usize> { let _ = api.client.get("https://example.com"); vec![helper(), 42] }\n';
+    for (let i = 0; i < 3; i++) {
+        const evidence = await analyze('rust', [{ path: 'src/lib.rs', source }], cargo);
+        const resolved = (evidence.occurrencesByFile.get('src/lib.rs') ?? [])
+            .filter((o) => o.decision === 'resolved');
+        assert.equal(resolved.length, 1, `iteration ${i}`);
+        assert.equal(resolved[0]?.proof.strategy, 'direct_call');
+        assert.equal(resolved[0]?.targetProvenance?.name, 'helper');
     }
 });

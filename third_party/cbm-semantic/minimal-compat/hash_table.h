@@ -12,13 +12,19 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "cbm_compat.h"
 
 typedef struct CBMHashTable CBMHashTable;
 
 CBMHashTable *cbm_ht_create(uint32_t initial_capacity);
+static inline CBMHashTable *cbm_ht_create_in(cbm_mem_class_t cls, uint32_t initial_capacity) {
+    (void)cls;
+    return cbm_ht_create(initial_capacity);
+}
 void cbm_ht_free(CBMHashTable *ht);
 void *cbm_ht_set(CBMHashTable *ht, const char *key, void *value);
 void *cbm_ht_get(const CBMHashTable *ht, const char *key);
 bool cbm_ht_has(const CBMHashTable *ht, const char *key);
+uint32_t cbm_ht_count(const CBMHashTable *ht);
 
 #endif /* CBM_HASH_TABLE_H */

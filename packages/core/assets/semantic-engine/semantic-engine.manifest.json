@@ -2,17 +2,17 @@
   "abiVersion": 1,
   "upstreamCommit": "9a4da7a314833d8d965b74612e1f25fef5371861",
   "emscriptenVersion": "3.1.64",
-  "semanticSourceDigest": "74927284c128dd13fa10d7f763c25f8ab785131fda30d6e4d6fdd7e8402106e3",
-  "buildRecipeDigest": "5de71238f132ba46caca61b7331c55fd2b2a46141a96bf83778fd1d5feb1844c",
+  "semanticSourceDigest": "0762639d6d6176ed32ae0d5ee0a78d52798aa13f5231deee4e77a6622484314a",
+  "buildRecipeDigest": "10486f35c80a77adf01caf051265425c058d17dfda15b2bec61dc467b4214d59",
   "jsSha256": "2def74d7edcd1545d662151ad71129fce793bd2411079f0e9d74e98aea3cbe66",
-  "wasmSha256": "50fece0703fd95a7d7e2075627083c0681f3203b248776961e0df38b74ad4c73",
+  "wasmSha256": "8c2a3b2655aafdbd9f97ace8af6cc51b74c5d06c35e13a2f6728c6e33be908cc",
   "languages": {
     "go": {
       "semanticRevision": "go-v5",
       "grammar": "tree-sitter-go"
     },
     "java": {
-      "semanticRevision": "java-v4",
+      "semanticRevision": "java-v5",
       "grammar": "tree-sitter-java"
     },
     "csharp": {
@@ -24,7 +24,7 @@
       "grammar": "tree-sitter-cpp"
     },
     "rust": {
-      "semanticRevision": "rust-v6",
+      "semanticRevision": "rust-v7",
       "grammar": "tree-sitter-rust"
     },
     "kotlin": {
@@ -32,7 +32,7 @@
       "grammar": "tree-sitter-kotlin"
     },
     "php": {
-      "semanticRevision": "php-v3",
+      "semanticRevision": "php-v4",
       "grammar": "tree-sitter-php"
     }
   }

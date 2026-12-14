@@ -3,7 +3,8 @@ import { test } from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { mergeSource, replay, reviewPatch, snapshot, upstreamPath } from './sync-cbm.mjs';
+import { execFileSync } from 'node:child_process';
+import { mergeSource, normalizeUpstreamSource, replay, reviewPatch, showUpstreamFile, snapshot, upstreamPath } from './sync-cbm.mjs';
 
 test('CBM source layout keeps the WASM bridge and local shims outside replay', () => {
     for (const name of ['languages/type_rep.h', 'satori_semantic.c', 'minimal-compat/hash_table.c',
@@ -66,4 +67,48 @@ test('review patch includes binary packs and refuses a changed starting tree', t
     fs.unlinkSync(patch);
     write(root, 3);
     assert.throws(() => reviewPatch(root, candidate, dir, dir));
+});
+
+test('upstream foundation includes normalize to local shims and newly added files replay and roll back cleanly', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbm-newfile-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const raw = Buffer.from('#include "../../../src/foundation/mem_core.h"\n#include "../../../src/foundation/hash_table.h"\n');
+    assert.equal(normalizeUpstreamSource(raw).toString('utf8'), '#include "mem_core.h"\n#include "hash_table.h"\n');
+
+    const dest = 'common/member_walk.c';
+    fs.mkdirSync(path.join(dir, 'common'), { recursive: true });
+    fs.writeFileSync(path.join(dir, dest), Buffer.alloc(0));
+    const added = Buffer.from('int member_walk_ok(void) { return 1; }\n');
+    const change = [{ base: Buffer.alloc(0), next: added, destinations: [dest] }];
+
+    assert.throws(() => replay(dir, change, dir, () => {
+        throw new Error('syntax check failed');
+    }), /syntax check failed/);
+    assert.equal(fs.readFileSync(path.join(dir, dest)).length, 0);
+
+    const applied = replay(dir, change, dir, () => {});
+    assert.deepEqual(applied, [dest]);
+    assert.deepEqual(fs.readFileSync(path.join(dir, dest)), added);
+    assert.deepEqual(replay(dir, change, dir, () => {}), []);
+});
+
+test('showUpstreamFile distinguishes missing parent paths from fatal git errors', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cbm-show-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const repo = path.join(dir, 'repo');
+    const notRepo = path.join(dir, 'not-a-repo');
+    fs.mkdirSync(repo, { recursive: true });
+    fs.mkdirSync(notRepo, { recursive: true });
+    execFileSync('git', ['init', '-q'], { cwd: repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo });
+    fs.writeFileSync(path.join(repo, 'present.c'), '#include "../../../src/foundation/mem_core.h"\n');
+    execFileSync('git', ['add', 'present.c'], { cwd: repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+    const rev = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repo, encoding: 'utf8' }).trim();
+
+    assert.equal(showUpstreamFile(repo, rev, 'present.c').toString('utf8'), '#include "mem_core.h"\n');
+    assert.equal(showUpstreamFile(repo, rev, 'absent.c').length, 0);
+    assert.throws(() => showUpstreamFile(repo, '0000000000000000000000000000000000000000', 'present.c'));
+    assert.throws(() => showUpstreamFile(notRepo, rev, 'present.c'));
 });

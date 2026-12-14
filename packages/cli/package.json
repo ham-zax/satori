@@ -46,7 +46,7 @@
     "mcp": "0.18.0",
     "core": "0.17.0",
     "oxcParser": "0.155.0",
-    "typescript": "7.1.0-beta",
+    "typescript": "7.1.1-rc",
     "lateOn": {
       "tokenizers": "0.2.0",
       "onnxruntimeNode": "1.30.0"
@@ -57,7 +57,7 @@
     "@satori-code/core": "workspace:*",
     "@satori-code/mcp": "workspace:*",
     "tsx": "^4.23.15",
-    "typescript": "7.1.0-beta"
+    "typescript": "7.1.1-rc"
   },
   "files": [
     "dist/**/*.js",

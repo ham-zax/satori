@@ -24,7 +24,7 @@ Check important call sites in source and tests. The graph covers supported langu
 
 > Which functions does this working-tree change touch? Show the direct callers I should inspect and any relevant tests.
 
-Use `detect_changes` to map changed lines to symbols and identify candidate callers. Read the Git diff and the relevant source before judging the impact. A small or empty call graph still leaves room for callers outside the indexed language or supported patterns.
+Use `detect_changes` to map changed lines to symbols and identify candidate callers; pass `includeIndirectTests: true` to also surface persisted tests targeting impacted callers with shortest caller chains. Read the Git diff and the relevant source before judging the impact. A small or empty call graph still leaves room for callers outside the indexed language or supported patterns.
 
 ## Keep the evidence current
 

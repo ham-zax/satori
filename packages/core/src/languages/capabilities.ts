@@ -62,6 +62,7 @@ function directCallsSymbolLanguage(input: {
     readonly languageId: string;
     readonly aliases: readonly string[];
     readonly extensions: readonly string[];
+    readonly typeReceiverAware?: boolean;
     readonly fixtures: Required<Pick<LanguageCapabilityDeclaration['fixtures'], 'navigation' | 'symbols' | 'ownerMetadata' | 'fileOutline' | 'readFileOpenSymbol' | 'calls'>>;
 }): LanguageCapabilityDeclaration {
     return declaration({
@@ -71,9 +72,9 @@ function directCallsSymbolLanguage(input: {
         symbolExtractionCapability: PRODUCTION_READY,
         ownerExtractionCapability: PRODUCTION_READY,
         callsCapability: PRODUCTION_READY,
-        typeReceiverAwareCapability: NONE,
+        typeReceiverAwareCapability: input.typeReceiverAware ? PRODUCTION_READY : NONE,
         testReferenceCapability: NONE,
-        publicClaim: 'calls_v0',
+        publicClaim: input.typeReceiverAware ? 'type_receiver_aware' : 'calls_v0',
     });
 }
 
@@ -322,6 +323,7 @@ const SATORI_DECLARATIONS: readonly LanguageCapabilityDeclaration[] = [
         languageId: 'java',
         aliases: [],
         extensions: ['.java'],
+        typeReceiverAware: true,
         fixtures: {
             navigation: [
                 'fixtures/navigation/java-basic-symbols/expected_symbols.json',

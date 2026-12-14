@@ -248,7 +248,7 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
                         packageBinding: raw.importPath ? {
                             importPath: raw.importPath,
                         } : undefined,
-                        receiverBinding: raw.receiverType ? {
+                        receiverBinding: raw.receiverType && receiverKind !== 'none' ? {
                             kind: receiverKind,
                             receiverType: raw.receiverType,
                         } : undefined,

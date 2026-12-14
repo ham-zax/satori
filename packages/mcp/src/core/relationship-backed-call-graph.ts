@@ -1081,4 +1081,65 @@ export class RelationshipBackedCallGraph {
             ...(inboundCoverageEvidence ? { inboundCoverageEvidence } : {}),
         };
     }
+
+    public async resolveTestReferencesForTargets(input: {
+        codebaseRoot: string;
+        publicationId: string;
+        navigationRoot: string;
+        registry: SymbolRegistry;
+        registryManifestHash: string;
+        targetSymbolIds: readonly string[];
+        pathScope?: PublishedPathScope;
+        signal?: AbortSignal;
+    }): Promise<{
+        status: "ok";
+        testReferencesByTarget: Map<string, CallGraphTestReference[]>;
+        warnings: string[];
+    } | {
+        status: "unavailable";
+        reason: string;
+    }> {
+        const testReferencesByTarget = new Map<string, CallGraphTestReference[]>();
+        const warnings = new Set<string>();
+        const uniqueTargets = [...new Set(input.targetSymbolIds.filter(Boolean))].slice(0, 200);
+        for (const targetSymbolId of uniqueTargets) {
+            input.signal?.throwIfAborted();
+            const testRelationshipResult = await getRelationshipsForSymbol({
+                normalizedRootPath: input.codebaseRoot,
+                publicationId: input.publicationId,
+                navigationRoot: input.navigationRoot,
+                expectedSymbolRegistryManifestHash: input.registryManifestHash,
+                navigationStore: this.host.navigationStore,
+                targetInstanceId: targetSymbolId,
+                direction: "callers",
+                types: ["TESTS"],
+            });
+            input.signal?.throwIfAborted();
+            if (testRelationshipResult.status !== "ok") {
+                return {
+                    status: "unavailable",
+                    reason: testRelationshipResult.reason ?? testRelationshipResult.status,
+                };
+            }
+            for (const warning of testRelationshipResult.warnings ?? []) {
+                warnings.add(warning);
+            }
+            const scopedTestRelationships = testRelationshipResult.records.filter((record) => (
+                relationshipWithinPathScope(record, input.registry, input.pathScope)
+            ));
+            const references = this.buildTestReferences(
+                scopedTestRelationships,
+                input.registry,
+                targetSymbolId,
+            );
+            if (references.length > 0) {
+                testReferencesByTarget.set(targetSymbolId, references);
+            }
+        }
+        return {
+            status: "ok",
+            testReferencesByTarget,
+            warnings: [...warnings].sort(),
+        };
+    }
 }

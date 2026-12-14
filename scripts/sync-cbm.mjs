@@ -27,6 +27,21 @@ export function upstreamPath(name) {
     return 'internal/cbm/lsp/' + (/(stdlib_data|crates_seed)\.c$/.test(base) ? 'generated/' : '') + base;
 }
 
+// Normalize upstream foundation includes to Satori's minimal-compat shim names
+// so three-way merges do not fail on CBM's relative src/foundation/ layout.
+export function normalizeUpstreamSource(bytes) {
+    if (!bytes || !bytes.length) return bytes;
+    const text = bytes.toString('utf8');
+    const rewritten = text.replace(/#include\s+"(?:\.\.\/)+src\/foundation\/([^"]+)"/g, '#include "$1"');
+    return rewritten === text ? bytes : Buffer.from(rewritten, 'utf8');
+}
+
+export function showUpstreamFile(cbm, revision, file) {
+    const entries = git(cbm, 'ls-tree', '-z', revision, '--', file);
+    if (!entries.length) return Buffer.alloc(0);
+    return normalizeUpstreamSource(git(cbm, 'show', revision + ':' + file));
+}
+
 export function mergeSource(current, base, next, scratch) {
     if (current.equals(base) || current.equals(next)) return next;
     const files = [current, base, next].map((bytes, i) => {
@@ -115,8 +130,8 @@ function semantic(candidate, cbm, target, scratch, report) {
         }
         try {
             const changes = sources.map(file => ({
-                base: git(cbm, 'show', revision + '^1:' + file),
-                next: git(cbm, 'show', revision + ':' + file),
+                base: showUpstreamFile(cbm, revision + '^1', file),
+                next: normalizeUpstreamSource(git(cbm, 'show', revision + ':' + file)),
                 destinations: mapping.get(file),
             }));
             const changed = replay(root, changes, scratch, names => syntaxCheck(root, names));

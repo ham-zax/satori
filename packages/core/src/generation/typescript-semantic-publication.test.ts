@@ -1111,3 +1111,230 @@ test('linked workspace source imports resolve only the compiler-selected impleme
         await fixture.close();
     }
 });
+
+test('configured jsconfig JavaScript projects publish compiler CALLS, TESTS, and JSX REFERENCES while keeping excluded JS on syntactic', async () => {
+    const fixture = await createFixture({
+        'jsconfig.json': JSON.stringify({
+            compilerOptions: {
+                module: 'NodeNext',
+                moduleResolution: 'NodeNext',
+                jsx: 'preserve',
+            },
+            include: ['src/**/*', 'tests/**/*'],
+            exclude: ['src/excluded.js'],
+        }),
+        'src/inner.js': 'export function sharedName(x) { return x + 1; }\nexport function uniqueExcluded() { return 9; }\n',
+        'src/decoy.js': 'export function sharedName(x) { return x - 1; }\n',
+        'src/reexport.mjs': 'export { sharedName } from "./inner.js";\n',
+        'src/cjs-lib.cjs': 'function cjsHelper(v) { return v * 2; }\nmodule.exports = { cjsHelper };\n',
+        'src/workers.js': [
+            'export class NominalA { tagA = true; run() { return 1; } }',
+            'export class NominalB { tagB = true; run() { return 2; } }',
+            'export function makeNominalA() { return new NominalA(); }',
+        ].join('\n') + '\n',
+        'src/card.jsx': 'export function Card() { return null; }\n',
+        'src/app.js': [
+            'import { sharedName } from "./reexport.mjs";',
+            'import { NominalA, makeNominalA } from "./workers.js";',
+            'const { cjsHelper } = require("./cjs-lib.cjs");',
+            '/** @param {NominalA} w */',
+            'export function useJsDoc(w) { return w.run(); }',
+            'export function useFactory() { const svc = makeNominalA(); return svc?.run(); }',
+            'export function useReexport(x) { return sharedName(x); }',
+            'export function useCjs(x) { return cjsHelper(x); }',
+            'export function useDynamic(obj, key) { return obj[key](); }',
+        ].join('\n') + '\n',
+        'src/view.jsx': [
+            'import { Card } from "./card.jsx";',
+            'export function View() { return <Card />; }',
+        ].join('\n') + '\n',
+        'src/excluded.js': [
+            'import { uniqueExcluded } from "./inner.js";',
+            'export function runExcluded() { return uniqueExcluded(); }',
+        ].join('\n') + '\n',
+        'tests/app.test.js': [
+            'import { sharedName } from "../src/reexport.mjs";',
+            'export function testShared() { return sharedName(41); }',
+        ].join('\n') + '\n',
+    }, new CapturingTypeScriptSemanticProjectAnalyzer());
+    try {
+        await fixture.context.indexCodebase(fixture.root);
+        const state = await readNavigation(fixture.context, fixture.root);
+        const jsCoverage = state.relationships.manifest.providerCoverage.find(
+            (entry) => entry.language === 'javascript',
+        );
+        assert.equal(jsCoverage?.providerId, 'satori-javascript-compiler');
+        assert.equal(jsCoverage?.status, 'complete');
+        // 9 configured JS files (excluding src/excluded.js).
+        assert.equal(jsCoverage?.sourceFileCount, 9);
+
+        const calls = callTargets(state.relationships.records, state.registry.symbolsByInstanceId);
+        const callEdgeSet = new Set(calls.map(({ source, target, record }) => (
+            `${source.file}:${source.qualifiedName}->${target.file}:${target.qualifiedName}:${record.resolutionAuthority ?? 'heuristic'}`
+        )));
+        assert.ok(callEdgeSet.has('src/app.js:useJsDoc->src/workers.js:NominalA.run:direct_binding'));
+        assert.ok(callEdgeSet.has('src/app.js:useFactory->src/workers.js:makeNominalA:direct_binding'));
+        assert.ok(callEdgeSet.has('src/app.js:useFactory->src/workers.js:NominalA.run:direct_binding'));
+        assert.ok(callEdgeSet.has('src/app.js:useReexport->src/inner.js:sharedName:direct_binding'));
+        assert.ok(callEdgeSet.has('src/app.js:useCjs->src/cjs-lib.cjs:cjsHelper:direct_binding'));
+        assert.ok(callEdgeSet.has('tests/app.test.js:testShared->src/inner.js:sharedName:direct_binding'));
+        // Excluded JS file remains on syntactic fallback without compiler claims.
+        assert.ok(callEdgeSet.has('src/excluded.js:runExcluded->src/inner.js:uniqueExcluded:heuristic'));
+        assert.equal(state.relationships.analysisByFile.get('src/excluded.js')?.resolutionClaims, undefined);
+        // JSX <Card /> stays REFERENCES, never a CALLS edge.
+        assert.equal(calls.some(({ source }) => source.file === 'src/view.jsx'), false);
+        const jsxClaims = state.relationships.analysisByFile.get('src/view.jsx')?.resolutionClaims ?? [];
+        assert.equal(jsxClaims.length, 1);
+        assert.equal(jsxClaims[0]?.providerId, 'satori-javascript-compiler');
+        assert.equal(jsxClaims[0]?.observation.construct, 'jsx_component');
+        assert.equal(jsxClaims[0]?.decision, 'resolved');
+        assert.equal(jsxClaims[0]?.relationshipType, 'REFERENCES');
+        assert.equal(jsxClaims[0]?.targetSymbol, 'Card');
+
+        // Derived TESTS edge preserved for compiler-backed JS test calls.
+        const testsEdges = state.relationships.records.filter((record) => record.type === 'TESTS');
+        assert.equal(testsEdges.length, 1);
+        assert.equal(state.registry.symbolsByInstanceId.get(testsEdges[0]!.targetInstanceId!)?.file, 'src/inner.js');
+
+        // Incremental edit: retarget src/reexport.mjs to decoy.js and confirm sync matches clean rebuild.
+        fs.writeFileSync(
+            path.join(fixture.root, 'src/reexport.mjs'),
+            'export { sharedName } from "./decoy.js";\n',
+        );
+        await fixture.context.reindexByChange(fixture.root);
+        const updated = await readNavigation(fixture.context, fixture.root);
+        const updatedReexportTarget = callTargets(updated.relationships.records, updated.registry.symbolsByInstanceId)
+            .find(({ source }) => source.file === 'src/app.js' && source.qualifiedName === 'useReexport');
+        assert.equal(updatedReexportTarget?.target.file, 'src/decoy.js');
+        const updatedTestTarget = updated.relationships.records.find((record) => record.type === 'TESTS');
+        assert.equal(updated.registry.symbolsByInstanceId.get(updatedTestTarget!.targetInstanceId!)?.file, 'src/decoy.js');
+    } finally {
+        await fixture.close();
+    }
+});
+
+test('mixed allowJs tsconfig resolves cross-language JS/TS calls without widening TS-only tsconfig authority', async () => {
+    const fixture = await createFixture({
+        'mixed/tsconfig.json': JSON.stringify({
+            compilerOptions: {
+                allowJs: true,
+                module: 'NodeNext',
+                moduleResolution: 'NodeNext',
+                strict: true,
+            },
+            include: ['src/**/*'],
+        }),
+        'mixed/src/shared.ts': 'export function sharedTs(n: number): number { return n + 1; }\n',
+        'mixed/src/decoy.ts': 'export function sharedTs(n: number): number { return n - 1; }\n',
+        'mixed/src/caller.js': 'import { sharedTs } from "./shared.js";\nexport function callFromJs(n) { return sharedTs(n); }\n',
+        'ts-only/tsconfig.json': tsconfig(),
+        'ts-only/src/a.ts': 'export function onlyTs(): number { return 1; }\n',
+        'ts-only/src/unconfigured.js': 'export function unconfiguredJs() { return 2; }\n',
+    }, new CapturingTypeScriptSemanticProjectAnalyzer());
+    try {
+        await fixture.context.indexCodebase(fixture.root);
+        const state = await readNavigation(fixture.context, fixture.root);
+        const calls = callTargets(state.relationships.records, state.registry.symbolsByInstanceId);
+        assert.ok(calls.some(({ source, target, record }) => (
+            source.file === 'mixed/src/caller.js'
+            && target.file === 'mixed/src/shared.ts'
+            && record.resolutionAuthority === 'direct_binding'
+        )));
+        // TS-only project's sibling JS file must NOT be pulled into compiler ownership.
+        assert.equal(state.relationships.analysisByFile.get('ts-only/src/unconfigured.js')?.resolutionClaims, undefined);
+        const jsCoverage = state.relationships.manifest.providerCoverage.find(
+            (entry) => entry.language === 'javascript',
+        );
+        assert.equal(jsCoverage?.sourceFileCount, 1);
+    } finally {
+        await fixture.close();
+    }
+});
+
+test('TypeScript compiler-backed calls derive TESTS edges while JSX component references remain REFERENCES', async () => {
+    const fixture = await createFixture({
+        'tsconfig.json': tsconfig({ jsx: 'preserve' }),
+        'src/leaf.ts': 'export function leaf(x: number): number { return x + 1; }\n',
+        'src/wrapper.ts': 'import { leaf } from "./leaf";\nexport function wrapper(x: number): number { return leaf(x); }\n',
+        'src/card.tsx': 'export function Card() { return null; }\n',
+        'tests/leaf.test.tsx': [
+            'import { leaf } from "../src/leaf";',
+            'import { Card } from "../src/card";',
+            'export function testLeaf() { return leaf(1); }',
+            'export function testCardView() { return <Card />; }',
+        ].join('\n') + '\n',
+        'tests/wrapper.test.ts': [
+            'import { wrapper } from "../src/wrapper";',
+            'export function testWrapper() { return wrapper(2); }',
+        ].join('\n') + '\n',
+    }, new CapturingTypeScriptSemanticProjectAnalyzer());
+    try {
+        await fixture.context.indexCodebase(fixture.root);
+        const state = await readNavigation(fixture.context, fixture.root);
+        const testsEdges = state.relationships.records
+            .filter((record) => record.type === 'TESTS')
+            .map((record) => [
+                state.registry.symbolsByInstanceId.get(record.sourceInstanceId!)?.qualifiedName,
+                state.registry.symbolsByInstanceId.get(record.targetInstanceId!)?.qualifiedName,
+            ])
+            .sort((a, b) => `${a[0]}:${a[1]}`.localeCompare(`${b[0]}:${b[1]}`));
+        assert.deepEqual(testsEdges, [
+            ['testLeaf', 'leaf'],
+            ['testWrapper', 'wrapper'],
+        ]);
+        const jsxClaims = (state.relationships.analysisByFile.get('tests/leaf.test.tsx')?.resolutionClaims ?? [])
+            .filter((claim) => claim.observation.construct === 'jsx_component');
+        assert.equal(jsxClaims.length, 1);
+        assert.equal(jsxClaims[0]?.decision, 'resolved');
+        assert.equal(jsxClaims[0]?.relationshipType, 'REFERENCES');
+        assert.equal(jsxClaims[0]?.targetSymbol, 'Card');
+    } finally {
+        await fixture.close();
+    }
+});
+
+test('JavaScript compiler failure withholds configured project calls without suppressing unrelated syntactic JS files', async () => {
+    class FailingJsCompilerAnalyzer extends TypeScriptSemanticProjectAnalyzer {
+        override async analyze(input: Parameters<TypeScriptSemanticProjectAnalyzer['analyze']>[0]) {
+            if (input.language === 'javascript') {
+                throw new Error('simulated javascript compiler crash');
+            }
+            return super.analyze(input);
+        }
+    }
+    const fixture = await createFixture({
+        'configured/jsconfig.json': JSON.stringify({
+            compilerOptions: { module: 'NodeNext', moduleResolution: 'NodeNext' },
+            include: ['src/**/*'],
+        }),
+        'configured/src/target.js': 'export function configuredTarget() { return 1; }\n',
+        'configured/src/caller.js': 'import { configuredTarget } from "./target.js";\nexport function configuredCaller() { return configuredTarget(); }\n',
+        'standalone/helper.js': 'export function standaloneHelper() { return 2; }\n',
+        'standalone/entry.js': 'import { standaloneHelper } from "./helper.js";\nexport function standaloneEntry() { return standaloneHelper(); }\n',
+    }, new FailingJsCompilerAnalyzer());
+    try {
+        await fixture.context.indexCodebase(fixture.root);
+        const state = await readNavigation(fixture.context, fixture.root);
+        const jsCoverage = state.relationships.manifest.providerCoverage.find(
+            (entry) => entry.language === 'javascript',
+        );
+        assert.equal(jsCoverage?.status, 'unavailable');
+        assert.equal(jsCoverage?.providerId, 'satori-javascript-compiler');
+        assert.equal(jsCoverage?.sourceFileCount, 2);
+
+        const calls = callTargets(state.relationships.records, state.registry.symbolsByInstanceId);
+        // Configured JS files must NEVER silently fall back to syntactic calls on compiler failure.
+        assert.equal(calls.some(({ source }) => source.file === 'configured/src/caller.js'), false);
+        // Unrelated standalone JS files outside the configured project retain syntactic CALLS.
+        assert.equal(
+            calls.some(({ source, target }) => (
+                source.file === 'standalone/entry.js'
+                && target.file === 'standalone/helper.js'
+                && target.qualifiedName === 'standaloneHelper'
+            )),
+            true,
+        );
+    } finally {
+        await fixture.close();
+    }
+});

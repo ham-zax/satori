@@ -353,6 +353,61 @@ test("periodic freshness skips a root whose full-index handoff just completed", 
     assert.equal(syncs, 0);
 });
 
+test("periodic freshness skips a root after a watcherless full index until the threshold expires", async (t) => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "satori-handoff-fresh-"));
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const publication = {
+        publicationId: "publication-1",
+        publication: { status: "complete", canonicalRoot: root, policy: {} },
+    };
+    const context = {
+        listCurrentPublications: () => [publication],
+        getCurrentPublication: () => publication,
+        inspectSourceFreshnessCheckpoint: async () => ({
+            status: "valid",
+            observationToken: "checkpoint-observation",
+            publicationId: "publication-1",
+        }),
+        getCurrentPublicationSourceObservation: () => "checkpoint-observation",
+    };
+    const mutationRuntime = {
+        assertCurrent: () => {},
+        getCurrentOperation: () => undefined,
+        updateCurrentOperation: () => { throw new Error("not used"); },
+    };
+    let now = Date.now();
+    const manager = new SyncManager(context as never, {
+        watchEnabled: false,
+        now: () => now,
+        mutationRuntime: mutationRuntime as never,
+    });
+    const internal = manager as unknown as {
+        sourceObservationState: { hasHandoffBarrier(root: string): boolean };
+        syncCodebase: () => Promise<never>;
+    };
+
+    let syncs = 0;
+    internal.syncCodebase = async () => {
+        syncs += 1;
+        throw new Error("periodic pass must not sync a just-published root");
+    };
+
+    const barrier = { publicationId: publication.publicationId };
+    manager.beginFullIndexSourceHandoff(root, barrier);
+    await manager.touchWatchedCodebase(root);
+    assert.equal(manager.captureWatcherBootstrap(root, "policy"), undefined);
+    assert.equal(manager.getWatcherObservation(root).pending, false);
+    manager.finishUncapturedFullIndex(root, barrier);
+    assert.equal(internal.sourceObservationState.hasHandoffBarrier(root), false);
+    now += 5_000;
+    await manager.handleSyncIndex();
+
+    assert.equal(syncs, 0);
+    now += 180_000;
+    await manager.handleSyncIndex();
+    assert.equal(syncs, 1);
+});
+
 test("periodic freshness skips a root that a read just proved unchanged with a full source comparison", async (t) => {
     const root = await mkdtemp(path.join(os.tmpdir(), "satori-full-compare-fresh-"));
     t.after(() => rm(root, { recursive: true, force: true }));

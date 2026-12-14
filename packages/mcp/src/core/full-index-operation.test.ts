@@ -106,6 +106,7 @@ test("parent lifecycle accepts a bounded supervised candidate result", async () 
             beginFullIndexSourceHandoff: () => undefined,
             touchWatchedCodebase: async () => undefined,
             captureWatcherBootstrap: () => undefined,
+            finishUncapturedFullIndex: () => undefined,
         },
         setIndexingStats: (value: { indexedFiles: number; totalChunks: number } | null) => {
             stats = value;
@@ -159,6 +160,9 @@ function watcherOrderFixture(events: string[], current: () => unknown) {
             touchWatchedCodebase: async (_root: string, options: { policyHash: string }) => {
                 events.push(`touch:${options.policyHash}`);
             },
+            finishUncapturedFullIndex: (_root: string, input: { publicationId: string }) => {
+                events.push(`uncaptured:${input.publicationId}`);
+            },
             captureWatcherBootstrap: () => {
                 events.push("capture");
                 return undefined;
@@ -195,6 +199,7 @@ test("candidate watcher starts when the source scan completes", async () => {
 
     await operation.run({ codebasePath: "/repo", forceReindex: true });
 
+    assert.equal(events.at(-1), "uncaptured:op-reindex");
     assert.deepEqual(events.slice(0, 4), ["scan", "touch:policy", "write", "capture"]);
 });
 

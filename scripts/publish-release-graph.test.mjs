@@ -14,12 +14,13 @@ import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-pro
 
 const NAMES = {
   cbmExtractors: '@satori-code/cbm-extractors',
+  languageRuntime: '@satori-code/language-runtime',
   core: '@satori-code/core',
   mcp: '@satori-code/mcp',
   cli: '@satori-code/cli',
 };
 
-const VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
+const VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.2.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
 
 function fakeReport(statuses, extra = {}) {
   return {
@@ -32,6 +33,7 @@ function fakeReport(statuses, extra = {}) {
     ),
     tarballs: extra.tarballs || {
       cbmExtractors: 'verified/@satori-code/cbm-extractors-0.1.0.tgz',
+      languageRuntime: 'verified/@satori-code/language-runtime-0.2.0.tgz',
       core: 'verified/@satori-code/core-3.6.0.tgz',
       mcp: 'verified/@satori-code/mcp-6.8.0.tgz',
       cli: 'verified/@satori-code/cli-1.9.0.tgz',
@@ -40,10 +42,11 @@ function fakeReport(statuses, extra = {}) {
   };
 }
 
-function verifiedTarballFixture(statuses = { cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' }, parent) {
+function verifiedTarballFixture(statuses = { cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' }, parent) {
   const tempDirectory = fs.mkdtempSync(path.join(parent || os.tmpdir(), 'satori-verified-'));
   const tarballs = {
     cbmExtractors: path.join(tempDirectory, 'satori-code-cbm-extractors-0.1.0.tgz'),
+      languageRuntime: path.join(tempDirectory, 'satori-code-language-runtime-0.2.0.tgz'),
     core: path.join(tempDirectory, 'satori-code-core-3.6.0.tgz'),
     mcp: path.join(tempDirectory, 'satori-code-mcp-6.8.0.tgz'),
     cli: path.join(tempDirectory, 'satori-code-cli-1.9.0.tgz'),
@@ -59,6 +62,7 @@ function retainedReport(statuses) {
     const tempDirectory = fs.mkdtempSync(path.join(tempRoot, 'satori-release-check-'));
     const tarballs = {
       cbmExtractors: path.join(tempDirectory, 'satori-code-cbm-extractors-0.1.0.tgz'),
+      languageRuntime: path.join(tempDirectory, 'satori-code-language-runtime-0.2.0.tgz'),
       core: path.join(tempDirectory, 'satori-code-core-3.6.0.tgz'),
       mcp: path.join(tempDirectory, 'satori-code-mcp-6.8.0.tgz'),
       cli: path.join(tempDirectory, 'satori-code-cli-1.9.0.tgz'),
@@ -82,13 +86,13 @@ function runnerOptions(extra = {}) {
   const skippedLatestCalls = [];
   let coreVisibleAfter = 0;
   let mcpDependencies = { '@satori-code/core': VERSIONS.core };
-  let cliManagedRuntime = { core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors };
+  let cliManagedRuntime = { core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors, languageRuntime: VERSIONS.languageRuntime };
   const gitStatusImpl = extra.gitStatusImpl || (() => '');
   const versionsCheckImpl = extra.versionsCheckImpl || (() => '');
   const buildImpl = extra.buildImpl || (() => '');
   const smokeMcpImpl = extra.smokeMcpImpl || (() => '');
   const smokeCliImpl = extra.smokeCliImpl || (() => '');
-  const checkGraphImpl = extra.checkGraphImpl || retainedReport({ cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' });
+  const checkGraphImpl = extra.checkGraphImpl || retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' });
   const options = {
     log: extra.log || (() => {}),
     gitStatusImpl,
@@ -140,7 +144,7 @@ function runnerOptions(extra = {}) {
     options.viewDependenciesImpl = extra.viewDependenciesImpl || ((packageName, version) => {
       viewCalls.push(`deps:${packageName}@${version}`);
       if (packageName === '@satori-code/mcp') return mcpDependencies;
-      if (packageName === '@satori-code/core') return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === '@satori-code/core') return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     });
     options.viewManagedRuntimeImpl = extra.viewManagedRuntimeImpl || ((packageName, version) => {
@@ -163,8 +167,8 @@ function runnerOptions(extra = {}) {
 test('all-unpublished graph publishes cbm-extractors, Core, MCP, CLI in order', async () => {
   const options = runnerOptions();
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/core', '@satori-code/mcp', '@satori-code/cli']);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core', '@satori-code/mcp', '@satori-code/cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
   assert.deepEqual(result.skipped, []);
 });
 
@@ -182,18 +186,19 @@ test('publication waits for dependency visibility and metadata before each depen
     },
     viewDependenciesImpl: (name) => {
       events.push(`metadata:${name}`);
-      if (name === NAMES.core) return { [NAMES.cbmExtractors]: VERSIONS.cbmExtractors };
+      if (name === NAMES.core) return { [NAMES.cbmExtractors]: VERSIONS.cbmExtractors, [NAMES.languageRuntime]: VERSIONS.languageRuntime };
       if (name === NAMES.mcp) return { [NAMES.core]: VERSIONS.core };
       return {};
     },
     viewManagedRuntimeImpl: (name) => {
       events.push(`metadata:${name}`);
-      return { core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors };
+      return { core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors, languageRuntime: VERSIONS.languageRuntime };
     },
   });
   await publishReleaseGraph(options);
   assert.deepEqual(events, [
     `publish:${NAMES.cbmExtractors}`, `version:${NAMES.cbmExtractors}`,
+    `publish:${NAMES.languageRuntime}`, `version:${NAMES.languageRuntime}`,
     `publish:${NAMES.core}`, `version:${NAMES.core}`, `version:${NAMES.core}`, `metadata:${NAMES.core}`,
     `publish:${NAMES.mcp}`, `version:${NAMES.mcp}`, `metadata:${NAMES.mcp}`,
     `publish:${NAMES.cli}`, `version:${NAMES.cli}`, `metadata:${NAMES.cli}`,
@@ -210,7 +215,7 @@ test('final verification failure reports successful commands without claiming la
   await assert.rejects(publishReleaseGraph(options), (error) => {
     assert.match(error.message, /Final release verification failed\.\nCLI latest is stale/);
     assert.match(error.message, /latest closure is not confirmed/);
-    for (const key of ['cbmExtractors', 'core', 'mcp', 'cli']) {
+    for (const key of ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']) {
       assert.ok(error.message.includes(`${NAMES[key]}@${VERSIONS[key]}: exact version and metadata verified`));
     }
     assert.match(error.message, /Check exact versions, dependency metadata, and latest tags before retrying/);
@@ -222,13 +227,13 @@ test('final verification failure reports successful commands without claiming la
 test('final verification reports skipped packages and all-published retries', async () => {
   for (const alreadyPublished of [false, true]) {
     const options = runnerOptions({
-      checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'published-identical' }),
+      checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'published-identical' }),
       verifyReleaseImpl: () => { throw new Error('latest is stale'); },
     });
     if (alreadyPublished) options.alreadyPublishedImpl = () => VERSIONS;
     await assert.rejects(publishReleaseGraph(options), (error) => {
       assert.match(error.message, /Final release verification failed/);
-      for (const key of ['cbmExtractors', 'core', 'mcp', 'cli']) {
+      for (const key of ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']) {
         assert.ok(error.message.includes(`${NAMES[key]}@${VERSIONS[key]}: already published; skipped`));
       }
       return true;
@@ -241,17 +246,17 @@ test('success output lists each package including packages skipped as identical'
   const logs = [];
   const options = runnerOptions({
     log: (line) => logs.push(line),
-    checkGraphImpl: retainedReport({ cbmExtractors: 'unpublished', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
+    checkGraphImpl: retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
   });
   await publishReleaseGraph(options);
-  for (const key of ['cbmExtractors', 'core', 'mcp', 'cli']) {
+  for (const key of ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']) {
     assert.ok(logs.includes(`Release verified: ${NAMES[key]}@${VERSIONS[key]} (exact version, metadata, latest).`));
   }
 });
 
 test('partial release reports skipped, uncertain, and unattempted packages separately', async () => {
   const options = runnerOptions({
-    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
+    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
     publishImpl: () => { throw new Error('Connection lost after upload'); },
   });
   await assert.rejects(publishReleaseGraph(options), (error) => {
@@ -264,7 +269,7 @@ test('partial release reports skipped, uncertain, and unattempted packages separ
 });
 
 test('a package release publishes only its selected package', async () => {
-  for (const packageKey of ['cbmExtractors', 'core', 'mcp', 'cli']) {
+  for (const packageKey of ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']) {
     const options = runnerOptions();
     options.packageKey = packageKey;
     const result = await publishReleaseGraph(options);
@@ -289,12 +294,35 @@ test('a CLI release refuses an incompatible published MCP before publishing', as
   const options = runnerOptions({
     viewDependenciesImpl: (packageName) => {
       if (packageName === NAMES.mcp) return { '@satori-code/core': '0.0.1' };
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
   options.packageKey = 'cli';
   await assert.rejects(publishReleaseGraph(options), /Published MCP does not pin the selected Core version/);
+  assert.deepEqual(options.records.publishCalls, []);
+});
+
+test('a wrong languageRuntime pin in Core prevents MCP and CLI publication', async () => {
+  const options = runnerOptions({
+    viewDependenciesImpl: (packageName) => {
+      if (packageName === NAMES.core) {
+        return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': '0.0.0' };
+      }
+      if (packageName === NAMES.mcp) return { '@satori-code/core': VERSIONS.core };
+      return {};
+    },
+  });
+  await assert.rejects(publishReleaseGraph(options), /@satori-code\/language-runtime is "0\.0\.0", expected 0\.2\.0/);
+  assert.deepEqual(options.records.publishCalls, [NAMES.cbmExtractors, NAMES.languageRuntime, NAMES.core]);
+});
+
+test('a Core release refuses a missing languageRuntime prerequisite before publishing', async () => {
+  const options = runnerOptions({
+    viewVersionImpl: (name, version) => name === NAMES.languageRuntime ? null : version,
+  });
+  options.packageKey = 'core';
+  await assert.rejects(publishReleaseGraph(options), /prerequisite @satori-code\/language-runtime@0\.2\.0.*must already be published/);
   assert.deepEqual(options.records.publishCalls, []);
 });
 
@@ -308,17 +336,17 @@ test('an unknown package is rejected before source or registry operations', asyn
 
 test('published-identical Core is skipped while MCP/CLI publish', async () => {
   const options = runnerOptions({
-    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
+    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
   });
   const result = await publishReleaseGraph(options);
   assert.deepEqual(options.records.publishCalls, ['@satori-code/mcp', '@satori-code/cli']);
-  assert.deepEqual(options.records.skippedLatestCalls, [{ packageKeys: ['cbmExtractors', 'core'], localVersions: VERSIONS }]);
-  assert.deepEqual(result.skipped, ['cbmExtractors', 'core']);
+  assert.deepEqual(options.records.skippedLatestCalls, [{ packageKeys: ['cbmExtractors', 'languageRuntime', 'core'], localVersions: VERSIONS }]);
+  assert.deepEqual(result.skipped, ['cbmExtractors', 'languageRuntime', 'core']);
 });
 
 test('stale latest on a skipped package prevents the first registry write', async () => {
   const options = runnerOptions({
-    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
+    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'unpublished', cli: 'unpublished' }),
     verifySkippedLatestImpl: () => {
       throw new Error('@satori-code/core@latest is stale');
     },
@@ -329,11 +357,11 @@ test('stale latest on a skipped package prevents the first registry write', asyn
 
 test('CLI-only release skips Core and MCP', async () => {
   const options = runnerOptions({
-    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'unpublished' }),
+    checkGraphImpl: retainedReport({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'unpublished' }),
   });
   const result = await publishReleaseGraph(options);
   assert.deepEqual(options.records.publishCalls, ['@satori-code/cli']);
-  assert.deepEqual(result.skipped, ['cbmExtractors', 'core', 'mcp']);
+  assert.deepEqual(result.skipped, ['cbmExtractors', 'languageRuntime', 'core', 'mcp']);
 });
 
 test('stale graph publishes nothing', async () => {
@@ -348,11 +376,11 @@ test('stale graph publishes nothing', async () => {
 
 test('async check graph results are awaited', async () => {
   const options = runnerOptions({
-    checkGraphImpl: (cwd, tempRoot) => Promise.resolve(retainedReport({ cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot)),
+    checkGraphImpl: (cwd, tempRoot) => Promise.resolve(retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot)),
   });
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/core', '@satori-code/mcp', '@satori-code/cli']);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core', '@satori-code/mcp', '@satori-code/cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
 });
 
 for (const mode of ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'E401', 'malformed npm output']) {
@@ -423,7 +451,7 @@ test('explicit emergency override permits only a locally-ahead master', async ()
     allowUnpushedHead: true,
   });
   const result = await publishReleaseGraph(options);
-  assert.equal(result.published.length, 4);
+  assert.equal(result.published.length, 5);
   assert.equal(options.records.fetchCalls.length, 2);
   assert.equal(options.records.ancestorCalls.length, 2);
 });
@@ -466,7 +494,7 @@ test('Core registry verification failure after cbm-extractors succeeds prevents 
     },
   });
   await assert.rejects(publishReleaseGraph(options), /not visible on the registry/);
-  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/core']);
+  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core']);
   assert.equal(options.records.sleepCalls.length, 180);
 });
 
@@ -476,18 +504,18 @@ test('MCP dependency mismatch prevents CLI publication', async () => {
       if (packageName === '@satori-code/mcp') {
         return { '@satori-code/core': '3.5.0' };
       }
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
   await assert.rejects(publishReleaseGraph(options), /expected 3\.6\.0/);
-  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/core', '@satori-code/mcp']);
+  assert.deepEqual(options.records.publishCalls, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core', '@satori-code/mcp']);
 });
 
 test('CLI managed-runtime verification succeeds', async () => {
   const options = runnerOptions();
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
   const cliRuntimeCalls = options.records.viewCalls.filter((call) => call.includes('@satori-code/cli') && call.startsWith('runtime:'));
   assert.equal(cliRuntimeCalls.length, 1);
 });
@@ -506,7 +534,7 @@ test('publish command failure reports uncertain registry state and prior verific
     publishReleaseGraph(options),
     /The publish command for @satori-code\/mcp@6\.8\.0 failed\.[\s\S]*registry state of @satori-code\/mcp@6\.8\.0 may be unknown[\s\S]*Query the exact version before retrying[\s\S]*Registry-verified packages:[\s\S]*@satori-code\/core@3\.6\.0/,
   );
-  assert.deepEqual(recordedCalls, ['@satori-code/cbm-extractors', '@satori-code/core', '@satori-code/mcp']);
+  assert.deepEqual(recordedCalls, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core', '@satori-code/mcp']);
 });
 
 test('registry visibility retries are bounded', async () => {
@@ -538,7 +566,7 @@ test('registry visibility may arrive after the legacy one-minute window', async 
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
   assert.equal(coreVersionCalls, 14);
   assert.equal(options.records.sleepCalls.length, 13);
   assert.ok(logs.some((line) => line.includes('Waiting for npm registry processing')));
@@ -597,12 +625,12 @@ test('default publish uses the exact verified tarballs in graph order', async ()
     if (command === 'npm' && args[0] === 'view') {
       if (args.includes('dependencies')) {
         if (args[1].startsWith('@satori-code/core@')) {
-          return JSON.stringify({ '@satori-code/cbm-extractors': VERSIONS.cbmExtractors });
+          return JSON.stringify({ '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime });
         }
         return JSON.stringify({ '@satori-code/core': VERSIONS.core });
       }
       if (args.includes('satoriManagedRuntime')) {
-        return JSON.stringify({ core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors });
+        return JSON.stringify({ core: VERSIONS.core, mcp: VERSIONS.mcp, cbmExtractors: VERSIONS.cbmExtractors, languageRuntime: VERSIONS.languageRuntime });
       }
       return JSON.stringify(args[1].slice(args[1].lastIndexOf('@') + 1));
     }
@@ -622,15 +650,16 @@ test('default publish uses the exact verified tarballs in graph order', async ()
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.equal(result.published.length, 4);
+  assert.equal(result.published.length, 5);
   const { tarballs } = fixture;
   const expectedEnv = createNpmChildEnvironment(process.env);
   const publishCalls = calls.filter((call) => call.command === 'npm' && call.args[0] === 'publish');
-  assert.equal(publishCalls.length, 4);
+  assert.equal(publishCalls.length, 5);
   assert.deepEqual(
     publishCalls.map((call) => call.args),
     [
       ['publish', tarballs.cbmExtractors, '--registry', 'https://registry.npmjs.org/', '--tag', 'latest', '--access', 'public'],
+      ['publish', tarballs.languageRuntime, '--registry', 'https://registry.npmjs.org/', '--tag', 'latest', '--access', 'public'],
       ['publish', tarballs.core, '--registry', 'https://registry.npmjs.org/', '--tag', 'latest', '--access', 'public'],
       ['publish', tarballs.mcp, '--registry', 'https://registry.npmjs.org/', '--tag', 'latest', '--access', 'public'],
       ['publish', tarballs.cli, '--registry', 'https://registry.npmjs.org/', '--tag', 'latest', '--access', 'public'],
@@ -643,7 +672,7 @@ test('default publish uses the exact verified tarballs in graph order', async ()
     assert.equal(call.callOptions.cwd, process.cwd());
   }
   const probeCalls = calls.filter((call) => call.command === 'npm' && call.args[0] === 'view');
-  assert.equal(probeCalls.length, 7);
+  assert.equal(probeCalls.length, 8);
   for (const call of probeCalls) {
     assert.deepEqual(call.callOptions.stdio, REGISTRY_PROBE_STDIO);
     assert.deepEqual(call.callOptions.env, expectedEnv);
@@ -690,9 +719,9 @@ test('EOTP failure on a later package retains prior registry verification', asyn
   });
   await assert.rejects(
     publishReleaseGraph(options),
-    /The publish command for @satori-code\/mcp@6\.8\.0 failed\.[\s\S]*Publish commands that succeeded:\n- @satori-code\/cbm-extractors@0\.1\.0\n- @satori-code\/core@3\.6\.0\n/,
+    /The publish command for @satori-code\/mcp@6\.8\.0 failed\.[\s\S]*Publish commands that succeeded:\n- @satori-code\/cbm-extractors@0\.1\.0\n- @satori-code\/language-runtime@0\.2\.0\n- @satori-code\/core@3\.6\.0\n/,
   );
-  assert.deepEqual(publishAttempts, ['@satori-code/cbm-extractors', '@satori-code/core', '@satori-code/mcp']);
+  assert.deepEqual(publishAttempts, ['@satori-code/cbm-extractors', '@satori-code/language-runtime', '@satori-code/core', '@satori-code/mcp']);
   const coreVerifications = options.records.viewCalls.filter(
     (call) => call.startsWith('version:') && call.includes('@satori-code/core')
   );
@@ -709,7 +738,7 @@ test('build and release smokes run before graph validation', async () => {
     smokeCliImpl: () => order.push('smokeCli'),
     checkGraphImpl: (cwd, tempRoot) => {
       order.push('checkGraph');
-      return retainedReport({ cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
+      return retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
     },
     publishImpl: () => order.push('publish'),
   });
@@ -733,11 +762,11 @@ test('graph validation sees the post-build state', async () => {
         if (!fs.existsSync(builtMarker)) {
           throw new Error('graph validated before build completed');
         }
-        return retainedReport({ cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
+        return retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
       },
     });
     const result = await publishReleaseGraph(options);
-    assert.equal(result.published.length, 4);
+    assert.equal(result.published.length, 5);
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }
@@ -753,7 +782,7 @@ test('dirty tree after build or smokes prevents every publish call', async () =>
     },
     checkGraphImpl: (cwd, tempRoot) => {
       graphChecked = true;
-      return retainedReport({ cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
+      return retainedReport({ cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' })(cwd, tempRoot);
     },
   });
   await assert.rejects(
@@ -789,10 +818,10 @@ test('verified tarballs exist during publishing and publisher-owned storage is c
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.equal(result.published.length, 4);
+  assert.equal(result.published.length, 5);
   assert.deepEqual(
     seen.map((entry) => entry.exists),
-    [true, true, true, true]
+    [true, true, true, true, true]
   );
   assert.equal(fs.existsSync(receivedTempRoot), false);
   assert.equal(fs.existsSync(createdRetainedDir), false);
@@ -831,7 +860,7 @@ test('a successful publish with failed registry verification is reported without
       if (packageName === NAMES.mcp) {
         return { '@satori-code/core': '3.5.0' };
       }
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
@@ -839,7 +868,7 @@ test('a successful publish with failed registry verification is reported without
     publishReleaseGraph(options),
     /The publish command succeeded for @satori-code\/mcp@6\.8\.0,[\s\S]*registry verification failed[\s\S]*Publish commands that succeeded:[\s\S]*@satori-code\/core@3\.6\.0[\s\S]*@satori-code\/mcp@6\.8\.0[\s\S]*Registry-verified packages:[\s\S]*@satori-code\/core@3\.6\.0/,
   );
-  assert.deepEqual(options.records.publishCalls, [NAMES.cbmExtractors, NAMES.core, NAMES.mcp]);
+  assert.deepEqual(options.records.publishCalls, [NAMES.cbmExtractors, NAMES.languageRuntime, NAMES.core, NAMES.mcp]);
   assert.equal(options.records.viewCalls.filter((call) => call.startsWith('version:') && call.includes(NAMES.cli)).length, 0);
 });
 
@@ -851,12 +880,12 @@ test('dependency metadata that appears after the version is polled until it matc
         dependencyCalls += 1;
         return dependencyCalls < 3 ? {} : { '@satori-code/core': VERSIONS.core };
       }
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
   assert.equal(dependencyCalls, 3);
   assert.equal(options.records.sleepCalls.length, 2);
 });
@@ -869,14 +898,14 @@ test('incorrect dependency pins remain bounded and fail after all verification a
         dependencyCalls += 1;
         return { '@satori-code/core': '3.5.0' };
       }
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
   await assert.rejects(publishReleaseGraph(options), /expected 3\.6\.0/);
   assert.equal(dependencyCalls, 181);
   assert.equal(options.records.sleepCalls.length, 180);
-  assert.deepEqual(options.records.publishCalls, [NAMES.cbmExtractors, NAMES.core, NAMES.mcp]);
+  assert.deepEqual(options.records.publishCalls, [NAMES.cbmExtractors, NAMES.languageRuntime, NAMES.core, NAMES.mcp]);
 });
 
 test('a malformed report is rejected and its foreign temp path is never deleted', async () => {
@@ -934,6 +963,7 @@ test('the real checker receives the publisher root and its retained child is del
         createdRetainedDir = fs.mkdtempSync(path.join(tempRoot, 'satori-release-check-'));
         const tarballs = {
           cbmExtractors: path.join(createdRetainedDir, 'satori-code-cbm-extractors-0.1.0.tgz'),
+          languageRuntime: path.join(createdRetainedDir, 'satori-code-language-runtime-0.2.0.tgz'),
           core: path.join(createdRetainedDir, 'satori-code-core-3.6.0.tgz'),
           mcp: path.join(createdRetainedDir, 'satori-code-mcp-6.8.0.tgz'),
           cli: path.join(createdRetainedDir, 'satori-code-cli-1.9.0.tgz'),
@@ -942,7 +972,7 @@ test('the real checker receives the publisher root and its retained child is del
           fs.writeFileSync(file, 'verified tarball');
         }
         return fakeReport(
-          { cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' },
+          { cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' },
           { tarballs, tempDirectory: createdRetainedDir },
         );
       },
@@ -997,6 +1027,7 @@ test('a foreign tarball with the expected filename is rejected without publishin
       const tempDirectory = fs.mkdtempSync(path.join(tempRoot, 'satori-release-check-'));
       const tarballs = {
         cbmExtractors: path.join(tempDirectory, 'satori-code-cbm-extractors-0.1.0.tgz'),
+      languageRuntime: path.join(tempDirectory, 'satori-code-language-runtime-0.2.0.tgz'),
         core: foreignTarball,
         mcp: path.join(tempDirectory, 'satori-code-mcp-6.8.0.tgz'),
         cli: path.join(tempDirectory, 'satori-code-cli-1.9.0.tgz'),
@@ -1007,7 +1038,7 @@ test('a foreign tarball with the expected filename is rejected without publishin
         }
       }
       return fakeReport(
-        { cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' },
+        { cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'unpublished', cli: 'unpublished' },
         { tarballs, tempDirectory },
       );
     },
@@ -1026,6 +1057,7 @@ test('a report with an unknown status publishes nothing', async () => {
       valid: true,
       packages: {
         cbmExtractors: { key: 'cbmExtractors', name: NAMES.cbmExtractors, localVersion: VERSIONS.cbmExtractors, status: 'unpublished' },
+        languageRuntime: { key: 'languageRuntime', name: NAMES.languageRuntime, localVersion: VERSIONS.languageRuntime, status: 'unpublished' },
         core: { key: 'core', name: NAMES.core, localVersion: VERSIONS.core, status: 'unpublished' },
         mcp: { key: 'mcp', name: NAMES.mcp, localVersion: VERSIONS.mcp, status: 'unknown' },
         cli: { key: 'cli', name: NAMES.cli, localVersion: VERSIONS.cli, status: 'unpublished' },
@@ -1042,6 +1074,7 @@ test('a report with a wrong package key publishes nothing', async () => {
       valid: true,
       packages: {
         cbmExtractors: { key: 'cbmExtractors', name: NAMES.cbmExtractors, localVersion: VERSIONS.cbmExtractors, status: 'unpublished' },
+        languageRuntime: { key: 'languageRuntime', name: NAMES.languageRuntime, localVersion: VERSIONS.languageRuntime, status: 'unpublished' },
         core: { key: 'core', name: NAMES.core, localVersion: VERSIONS.core, status: 'unpublished' },
         mcp: { key: 'mcp', name: NAMES.mcp, localVersion: VERSIONS.mcp, status: 'unpublished' },
         cli: { key: 'not-cli', name: NAMES.cli, localVersion: VERSIONS.cli, status: 'unpublished' },
@@ -1058,6 +1091,7 @@ test('a report with a wrong package name publishes nothing', async () => {
       valid: true,
       packages: {
         cbmExtractors: { key: 'cbmExtractors', name: NAMES.cbmExtractors, localVersion: VERSIONS.cbmExtractors, status: 'unpublished' },
+        languageRuntime: { key: 'languageRuntime', name: NAMES.languageRuntime, localVersion: VERSIONS.languageRuntime, status: 'unpublished' },
         core: { key: 'core', name: 'wrong-core', localVersion: VERSIONS.core, status: 'unpublished' },
         mcp: { key: 'mcp', name: NAMES.mcp, localVersion: VERSIONS.mcp, status: 'unpublished' },
         cli: { key: 'cli', name: NAMES.cli, localVersion: VERSIONS.cli, status: 'unpublished' },
@@ -1074,6 +1108,7 @@ test('a truthy non-boolean valid flag publishes nothing', async () => {
       valid: 'yes',
       packages: {
         cbmExtractors: { key: 'cbmExtractors', name: NAMES.cbmExtractors, localVersion: VERSIONS.cbmExtractors, status: 'unpublished' },
+        languageRuntime: { key: 'languageRuntime', name: NAMES.languageRuntime, localVersion: VERSIONS.languageRuntime, status: 'unpublished' },
         core: { key: 'core', name: NAMES.core, localVersion: VERSIONS.core, status: 'unpublished' },
         mcp: { key: 'mcp', name: NAMES.mcp, localVersion: VERSIONS.mcp, status: 'unpublished' },
         cli: { key: 'cli', name: NAMES.cli, localVersion: VERSIONS.cli, status: 'unpublished' },
@@ -1098,7 +1133,7 @@ test('transient version-lookup failures retry within the bounded window', async 
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
   assert.equal(coreVersionCalls, 4);
   assert.equal(options.records.sleepCalls.length, 3);
 });
@@ -1118,7 +1153,7 @@ test('HTTP 5xx and ECONNRESET during verification are transient', async () => {
     },
   });
   const result = await publishReleaseGraph(options);
-  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(result.published.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
 });
 
 test('authentication failures during verification fail immediately', async () => {
@@ -1142,7 +1177,7 @@ test('authentication failures during dependency verification fail immediately', 
         dependencyCalls += 1;
         throw { status: 1, stderr: 'npm error code E403\nForbidden' };
       }
-      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors };
+      if (packageName === NAMES.core) return { '@satori-code/cbm-extractors': VERSIONS.cbmExtractors, '@satori-code/language-runtime': VERSIONS.languageRuntime };
       return {};
     },
   });
@@ -1165,11 +1200,11 @@ test('publisher rejects a verified tarball outside the retained verification dir
     },
     checkGraphImpl: (cwd, tempRoot) => {
       const fixture = verifiedTarballFixture(
-        { cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'published-identical', cli: 'published-identical' },
+        { cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'published-identical', cli: 'published-identical' },
         tempRoot,
       );
       return fakeReport(
-        { cbmExtractors: 'unpublished', core: 'unpublished', mcp: 'published-identical', cli: 'published-identical' },
+        { cbmExtractors: 'unpublished', languageRuntime: 'unpublished', core: 'unpublished', mcp: 'published-identical', cli: 'published-identical' },
         { tarballs: { ...fixture.tarballs, core: outsideTarball }, tempDirectory: fixture.tempDirectory },
       );
     },
@@ -1212,7 +1247,7 @@ test('publisher rejects a symlink tarball before publishing', async () => {
 
 test('published-identical graph cleans publisher-owned verification storage', async () => {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-publish-parent-'));
-  const fixture = verifiedTarballFixture({ cbmExtractors: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'published-identical' }, parent);
+  const fixture = verifiedTarballFixture({ cbmExtractors: 'published-identical', languageRuntime: 'published-identical', core: 'published-identical', mcp: 'published-identical', cli: 'published-identical' }, parent);
   const options = runnerOptions({ tempRoot: parent, checkGraphImpl: () => fixture.report });
   const result = await publishReleaseGraph(options);
   assert.deepEqual(result.published, []);
@@ -1228,10 +1263,10 @@ test('already-published local versions skip qualification and only verify the re
       throw new Error('qualification must not run');
     },
   });
-  options.alreadyPublishedImpl = () => ({ cbmExtractors: '1.0.0', core: '1.0.0', mcp: '1.0.0', cli: '1.0.0' });
+  options.alreadyPublishedImpl = () => ({ cbmExtractors: '1.0.0', languageRuntime: '1.0.0', core: '1.0.0', mcp: '1.0.0', cli: '1.0.0' });
   const result = await publishReleaseGraph(options);
   assert.equal(qualified, false);
   assert.deepEqual(options.records.publishCalls, []);
-  assert.deepEqual(options.records.verifyReleaseCalls, [{ cbmExtractors: '1.0.0', core: '1.0.0', mcp: '1.0.0', cli: '1.0.0' }]);
-  assert.deepEqual(result.skipped, ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(options.records.verifyReleaseCalls, [{ cbmExtractors: '1.0.0', languageRuntime: '1.0.0', core: '1.0.0', mcp: '1.0.0', cli: '1.0.0' }]);
+  assert.deepEqual(result.skipped, ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
 });

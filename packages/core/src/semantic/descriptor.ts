@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { resolveSemanticEngineDir } from '../language-analysis/language-runtime-assets';
 import { normalizeLanguageId } from '../language';
 
 export interface SemanticAuxiliaryPattern {
@@ -165,18 +166,11 @@ function matchPattern(filePath: string, pattern: string): boolean {
 }
 
 function resolveDescriptorPath(): string {
-    const candidatePaths = [
-        path.resolve(__dirname, '../../../assets/semantic-engine/semantic-languages.json'),
-        path.resolve(__dirname, '../../assets/semantic-engine/semantic-languages.json'),
-        path.resolve(__dirname, '../assets/semantic-engine/semantic-languages.json'),
-        path.resolve(__dirname, './assets/semantic-engine/semantic-languages.json'),
-    ];
-    for (const p of candidatePaths) {
-        if (fs.existsSync(p)) {
-            return p;
-        }
+    const descriptorPath = path.join(resolveSemanticEngineDir(), 'semantic-languages.json');
+    if (!fs.existsSync(descriptorPath)) {
+        throw new Error(`Semantic language descriptor configuration file missing at ${descriptorPath}`);
     }
-    throw new Error(`Semantic language descriptor configuration file missing. Searched: ${candidatePaths.join(', ')}`);
+    return descriptorPath;
 }
 
 function loadDefaultLanguagesConfig(): { languages: SemanticLanguageDescriptor[] } {

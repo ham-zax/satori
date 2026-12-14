@@ -6,7 +6,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 
-test('Packed @satori-code/core contains semantic engine assets and executes WASM Go analysis in clean temp dir', async () => {
+test('Packed @satori-code/core excludes semantic engine assets (owned by language-runtime) and executes WASM Go analysis in clean temp dir', async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-packed-core-test-'));
     try {
         const corePkgDir = path.resolve(__dirname, '../../..');
@@ -39,8 +39,12 @@ test('Packed @satori-code/core contains semantic engine assets and executes WASM
 
         const packageRoot = path.join(appDir, 'package');
         assert.ok(fs.existsSync(path.join(packageRoot, 'package.json')));
-        assert.ok(fs.existsSync(path.join(packageRoot, 'assets', 'semantic-engine', 'semantic-engine.manifest.json')));
-        assert.ok(fs.existsSync(path.join(packageRoot, 'assets', 'semantic-engine', 'satori-semantic-engine.js')));
+        assert.equal(fs.existsSync(path.join(packageRoot, 'assets', 'semantic-engine')), false);
+        assert.equal(fs.existsSync(path.join(packageRoot, 'assets', 'tree-sitter')), false);
+        const packedManifest = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
+            dependencies?: Record<string, string>;
+        };
+        assert.equal(packedManifest.dependencies?.['@satori-code/language-runtime'], '0.1.0');
 
         // Link core's node_modules so packed require can resolve production dependencies
         fs.symlinkSync(path.join(corePkgDir, 'node_modules'), path.join(packageRoot, 'node_modules'), 'junction');

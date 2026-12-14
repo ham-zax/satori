@@ -18,7 +18,7 @@ const { WasmSemanticEngine } = require(path.join(ROOT, 'packages/core/dist/seman
 (async () => {
     const args = process.argv.slice(2);
     const engineAt = args.indexOf('--engine');
-    const enginePath = engineAt >= 0 ? path.resolve(args.splice(engineAt, 2)[1]) : path.join(ROOT, 'packages/core/assets/semantic-engine/satori-semantic-engine.js');
+    const enginePath = engineAt >= 0 ? path.resolve(args.splice(engineAt, 2)[1]) : path.join(ROOT, 'packages/language-runtime/assets/semantic-engine/satori-semantic-engine.js');
     const [repoArg, language = 'go', extension = '.go'] = args;
     const repo = path.resolve(repoArg);
     const native = await require(enginePath)();

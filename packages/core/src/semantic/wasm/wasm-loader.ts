@@ -1,5 +1,6 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
 
 const localRequire = createRequire(__filename);
 
@@ -38,19 +39,7 @@ export interface NativeSemanticEngine {
 let enginePromise: Promise<NativeSemanticEngine> | undefined;
 
 function resolveAssetPath(): string {
-    const candidatePaths = [
-        path.resolve(__dirname, '../../../assets/semantic-engine/satori-semantic-engine.js'),
-        path.resolve(__dirname, '../../assets/semantic-engine/satori-semantic-engine.js'),
-        path.resolve(__dirname, '../assets/semantic-engine/satori-semantic-engine.js'),
-    ];
-    for (const p of candidatePaths) {
-        try {
-            return localRequire.resolve(p);
-        } catch {
-            // try next
-        }
-    }
-    return candidatePaths[0];
+    return path.join(resolveSemanticEngineDir(), 'satori-semantic-engine.js');
 }
 
 export async function loadSemanticEngine(): Promise<NativeSemanticEngine> {

@@ -1,5 +1,5 @@
 import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
-import { writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
+import { writeValidLanguageRuntimeAssets, writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -45,6 +45,13 @@ const cbmExtractorsVersion = (JSON.parse(fs.readFileSync(path.resolve(
     "..",
     "..",
     "cbm-extractors",
+    "package.json",
+), "utf8")) as { version: string }).version;
+const languageRuntimeVersion = (JSON.parse(fs.readFileSync(path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "language-runtime",
     "package.json",
 ), "utf8")) as { version: string }).version;
 
@@ -176,7 +183,7 @@ test("rejects a host without a managed TypeScript compiler target", () => {
     );
 });
 
-test("runtime closure manifest pins formatVersion 7, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
+test("runtime closure manifest pins formatVersion 8, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-"));
     try {
         const nativeClosure = {
@@ -225,8 +232,9 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         };
         writeManagedRuntimeClosureManifest(runtimeRoot, closure);
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
-        assert.equal(manifest.formatVersion, 7);
+        assert.equal(manifest.formatVersion, 8);
         assert.equal(manifest.cbmExtractorsPackage, `@satori-code/cbm-extractors@${cbmExtractorsVersion}`);
+        assert.equal(manifest.languageRuntimePackage, `@satori-code/language-runtime@${languageRuntimeVersion}`);
         assert.equal(manifest.vectorStore, "Native");
         assert.equal("lanceDbNativePackage" in manifest, false);
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-x64-gnu@${oxcParserVersion}`);
@@ -329,7 +337,10 @@ test("split Core closure verification fails closed when cbm-extractors assets ar
         fs.writeFileSync(corePackageJsonPath, JSON.stringify({
             name: "@satori-code/core",
             version: "0.0.0-test",
-            dependencies: { "@satori-code/cbm-extractors": cbmExtractorsVersion },
+            dependencies: {
+                "@satori-code/cbm-extractors": cbmExtractorsVersion,
+                "@satori-code/language-runtime": languageRuntimeVersion,
+            },
         }));
         const resolved = resolveManagedRuntimeDependencyClosure(closure);
         for (const dep of resolved.expectedDependencies) {
@@ -338,6 +349,9 @@ test("split Core closure verification fails closed when cbm-extractors assets ar
             fs.writeFileSync(pkgPath, JSON.stringify({ name: dep.name, version: dep.version }));
             fs.writeFileSync(path.join(path.dirname(pkgPath), "index.js"), "");
         }
+        writeValidLanguageRuntimeAssets(path.join(
+            runtimeRoot, "node_modules", "@satori-code", "language-runtime",
+        ));
         const cbmRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "cbm-extractors");
         const cbmAssets = path.join(cbmRoot, "assets");
         // The split package is present but its assets are absent: fail closed.

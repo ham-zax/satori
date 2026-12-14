@@ -1,9 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
 import { WasmSemanticEngine, type WasmSemanticSession } from './wasm-engine';
 import type { NativeSemanticEngine } from './wasm-loader';
 
-const createNative = require('../../../assets/semantic-engine/satori-semantic-engine.js') as () => Promise<NativeSemanticEngine>;
+const createNative = require(path.join(resolveSemanticEngineDir(), 'satori-semantic-engine.js')) as () => Promise<NativeSemanticEngine>;
 
 type Source = Readonly<{ path: string; source: string }>;
 type Auxiliary = Readonly<{ role: string; path: string; source: string }>;

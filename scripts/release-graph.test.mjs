@@ -38,10 +38,15 @@ function standardWorkspace(overrides = {}) {
       version: '0.1.0',
       dependencies: {},
     },
+    'packages/language-runtime/package.json': {
+      name: '@satori-code/language-runtime',
+      version: '0.1.0',
+      dependencies: {},
+    },
     'packages/core/package.json': {
       name: '@satori-code/core',
       version: '3.6.0',
-      dependencies: { '@satori-code/cbm-extractors': 'workspace:*', 'oxc-parser': '0.139.0' },
+      dependencies: { '@satori-code/cbm-extractors': 'workspace:*', '@satori-code/language-runtime': 'workspace:*', 'oxc-parser': '0.139.0' },
     },
     'packages/mcp/package.json': {
       name: '@satori-code/mcp',
@@ -60,6 +65,7 @@ function standardWorkspace(overrides = {}) {
         mcp: '6.8.0',
         core: '3.6.0',
         cbmExtractors: '0.1.0',
+        languageRuntime: '0.1.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
       },
@@ -121,6 +127,7 @@ test('stable versions compare numerically rather than lexically', () => {
 
 test('affectedReleasePackages returns reverse dependency closure', () => {
   assert.deepEqual(affectedReleasePackages('cbmExtractors'), ['cbmExtractors', 'core', 'mcp', 'cli']);
+  assert.deepEqual(affectedReleasePackages('languageRuntime'), ['languageRuntime', 'core', 'mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('core'), ['core', 'mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('mcp'), ['mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('cli'), ['cli']);
@@ -136,6 +143,7 @@ test('readLocalReleaseGraph reads manifests and server.json', () => {
   assert.equal(graph.serverJson.version, '6.8.0');
   assert.equal(graph.packages.core.name, RELEASE_PACKAGES.core.name);
   assert.equal(graph.packages.cbmExtractors.versionString, '0.1.0');
+  assert.equal(graph.packages.languageRuntime.versionString, '0.1.0');
   assert.equal(graph.packages.cli.directory, 'packages/cli');
 });
 
@@ -151,6 +159,7 @@ test('stale TypeScript compiler metadata is rejected', () => {
       version: '3.6.0',
       dependencies: {
         '@satori-code/cbm-extractors': 'workspace:*',
+        '@satori-code/language-runtime': 'workspace:*',
         'oxc-parser': '0.139.0',
         typescript: '7.1.0-beta',
       },
@@ -180,6 +189,7 @@ test('CLI bootstrap dependency on managed runtime is rejected', () => {
         mcp: '6.8.0',
         core: '3.6.0',
         cbmExtractors: '0.1.0',
+        languageRuntime: '0.1.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
       },
@@ -207,7 +217,8 @@ test('wrong package names and unstable versions are rejected', () => {
 function packedManifests(overrides = {}) {
   return {
     cbmExtractors: { name: '@satori-code/cbm-extractors', version: '0.1.0', dependencies: {} },
-    core: { name: '@satori-code/core', version: '3.6.0', dependencies: { '@satori-code/cbm-extractors': '0.1.0' } },
+    languageRuntime: { name: '@satori-code/language-runtime', version: '0.1.0', dependencies: {} },
+    core: { name: '@satori-code/core', version: '3.6.0', dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' } },
     mcp: {
       name: '@satori-code/mcp',
       version: '6.8.0',
@@ -217,7 +228,7 @@ function packedManifests(overrides = {}) {
       name: '@satori-code/cli',
       version: '1.9.0',
       dependencies: {},
-      satoriManagedRuntime: { core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0' },
+      satoriManagedRuntime: { core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
     },
     ...overrides,
   };
@@ -225,14 +236,16 @@ function packedManifests(overrides = {}) {
 
 test('exact packed dependency graph is accepted', () => {
   const result = validatePackedDependencyGraph({
-    localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+    localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
     packedManifests: packedManifests(),
   });
   assert.deepEqual(result.edges, [
     { from: 'core', to: 'cbmExtractors', kind: 'dependency', version: '0.1.0' },
+    { from: 'core', to: 'languageRuntime', kind: 'dependency', version: '0.1.0' },
     { from: 'mcp', to: 'core', kind: 'dependency', version: '3.6.0' },
     { from: 'cli', to: 'mcp', kind: 'managed-runtime', version: '6.8.0' },
     { from: 'cli', to: 'core', kind: 'managed-runtime', version: '3.6.0' },
+    { from: 'cli', to: 'languageRuntime', kind: 'managed-runtime', version: '0.1.0' },
     { from: 'cli', to: 'cbmExtractors', kind: 'managed-runtime', version: '0.1.0' },
   ]);
 });
@@ -241,7 +254,7 @@ test('packed MCP with stale Core pin is rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({
           mcp: { name: '@satori-code/mcp', version: '6.8.0', dependencies: { '@satori-code/core': '3.5.0' } },
         }),
@@ -254,13 +267,13 @@ test('packed CLI with stale MCP pin is rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({
           cli: {
             name: '@satori-code/cli',
             version: '1.9.0',
             dependencies: {},
-            satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0' },
+            satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
           },
         }),
       }),
@@ -272,13 +285,13 @@ test('packed CLI with stale Core pin is rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({
           cli: {
             name: '@satori-code/cli',
             version: '1.9.0',
             dependencies: {},
-            satoriManagedRuntime: { core: '3.5.0', mcp: '6.8.0', cbmExtractors: '0.1.0' },
+            satoriManagedRuntime: { core: '3.5.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
           },
         }),
       }),
@@ -291,7 +304,7 @@ test('dependency ranges and workspace syntax in packed manifests are rejected', 
     assert.throws(
       () =>
         validatePackedDependencyGraph({
-          localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+          localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
           packedManifests: packedManifests({
             mcp: { name: '@satori-code/mcp', version: '6.8.0', dependencies: { '@satori-code/core': badDependency } },
           }),
@@ -306,7 +319,7 @@ test('missing packed managed-runtime target is rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({
           cli: {
             name: '@satori-code/cli',
@@ -324,7 +337,7 @@ test('packed version mismatches and prereleases are rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({ core: { name: '@satori-code/core', version: '3.5.0', dependencies: {} } }),
       }),
     /does not match local version 3\.6\.0/
@@ -332,7 +345,7 @@ test('packed version mismatches and prereleases are rejected', () => {
   assert.throws(
     () =>
       validatePackedDependencyGraph({
-        localVersions: { cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
+        localVersions: { cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' },
         packedManifests: packedManifests({ core: { name: '@satori-code/core', version: '3.6.0-beta.1', dependencies: {} } }),
       }),
     /major\.minor\.patch/
@@ -463,6 +476,7 @@ function reportInput(overrides = {}) {
   return {
     packages: {
       cbmExtractors: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
+      languageRuntime: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
       core: { localVersion: '3.6.0', localPackedSnapshot: [], published: null },
       mcp: { localVersion: '6.8.0', localPackedSnapshot: [], published: null },
       cli: { localVersion: '1.9.0', localPackedSnapshot: [], published: null },
@@ -474,6 +488,7 @@ function reportInput(overrides = {}) {
 test('unpublished package is classified correctly', () => {
   const report = buildReleaseGraphReport(reportInput());
   assert.equal(report.packages.cbmExtractors.status, 'unpublished');
+  assert.equal(report.packages.languageRuntime.status, 'unpublished');
   assert.equal(report.packages.core.status, 'unpublished');
   assert.equal(report.packages.mcp.status, 'unpublished');
   assert.equal(report.packages.cli.status, 'unpublished');
@@ -486,6 +501,7 @@ test('published identical package is classified correctly', () => {
     reportInput({
       packages: {
         cbmExtractors: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
+      languageRuntime: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
         core: { localVersion: '3.6.0', localPackedSnapshot: snapshot, published: { version: '3.6.0', packedSnapshot: snapshot, packedManifest: {} } },
         mcp: { localVersion: '6.8.0', localPackedSnapshot: [], published: null },
         cli: { localVersion: '1.9.0', localPackedSnapshot: [], published: null },
@@ -510,6 +526,7 @@ test('published same-version changed package is classified as stale', () => {
     reportInput({
       packages: {
         cbmExtractors: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
+      languageRuntime: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
         core: { localVersion: '3.6.0', localPackedSnapshot: localSnapshot, published: { version: '3.6.0', packedSnapshot: publishedSnapshot, packedManifest: {} } },
         mcp: { localVersion: '6.8.0', localPackedSnapshot: [], published: null },
         cli: { localVersion: '1.9.0', localPackedSnapshot: [], published: null },
@@ -550,6 +567,7 @@ test('Core change is detectable through stale same-version MCP and CLI packed ma
     reportInput({
       packages: {
         cbmExtractors: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
+      languageRuntime: { localVersion: '0.1.0', localPackedSnapshot: [], published: null },
         core: { localVersion: '3.6.0', localPackedSnapshot: [], published: null },
         mcp: { localVersion: '6.8.0', localPackedSnapshot: localMcp, published: { version: '6.8.0', packedSnapshot: publishedMcp, packedManifest: {} } },
         cli: { localVersion: '1.9.0', localPackedSnapshot: localCli, published: { version: '1.9.0', packedSnapshot: publishedCli, packedManifest: {} } },
@@ -569,13 +587,14 @@ const asset = {
 };
 const extendedDescriptors = [
   RELEASE_PACKAGES.cbmExtractors,
+  RELEASE_PACKAGES.languageRuntime,
   { ...RELEASE_PACKAGES.core, optionalDependencies: ['native'] },
   RELEASE_PACKAGES.mcp, RELEASE_PACKAGES.cli, asset,
 ];
 
 test('optional and managed edges order a fourth package and enforce its exact pins', () => {
   const graph = defineReleaseGraph(extendedDescriptors);
-  assert.deepEqual(graph.order, ['cbmExtractors', 'native', 'core', 'mcp', 'cli']);
+  assert.deepEqual(graph.order, ['cbmExtractors', 'languageRuntime', 'native', 'core', 'mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('native', graph), ['native', 'core', 'mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('cbmExtractors', graph), ['cbmExtractors', 'core', 'mcp', 'cli']);
   assert.deepEqual(affectedReleasePackages('core', graph), ['core', 'mcp', 'cli']);
@@ -586,7 +605,7 @@ test('optional and managed edges order a fourth package and enforce its exact pi
     localVersions: Object.fromEntries(graph.order.map((key) => [key, manifests[key].version])),
     packedManifests: manifests,
   };
-  assert.equal(validatePackedDependencyGraph(input, graph).edges.length, 7);
+  assert.equal(validatePackedDependencyGraph(input, graph).edges.length, 9);
   manifests.core.optionalDependencies[asset.name] = '^0.1.0';
   assert.throws(() => validatePackedDependencyGraph(input, graph), /exact version/);
   manifests.core.optionalDependencies[asset.name] = '0.1.0';

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { Language, Parser, type Node } from 'web-tree-sitter';
 
 import type { ExtractedSymbol, ExtractedSymbolKind } from '../languages';
+import { resolveTreeSitterDir } from './language-runtime-assets';
 import { Utf8SourceMap } from './source-map';
 import type {
     CallSite,
@@ -98,7 +99,7 @@ function languageAssetPath(language: string, assetRoot?: string): string {
     const name = ASSET_NAMES[language];
     if (!name) throw new Error(`Unsupported Tree-sitter WASM language: ${language}`);
     if (language === 'scala') {
-        return path.join(assetRoot ?? path.resolve(__dirname, '../../assets/tree-sitter'), name);
+        return path.join(assetRoot ?? resolveTreeSitterDir(), name);
     }
     return path.join(assetRoot ?? parserAssetRoot(), name);
 }

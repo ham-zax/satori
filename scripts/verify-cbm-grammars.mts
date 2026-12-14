@@ -9,12 +9,22 @@ import { createLanguageAnalysisService } from '../packages/core/src/language-ana
 import { detectLanguageId, isLanguageCapabilitySupportedForLanguage } from '../packages/core/src/language/registry';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages/cbm-extractors/assets/manifest.json'), 'utf8'));
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages/cbm-extractors/maintainer-manifest.json'), 'utf8'));
 const fixtures = JSON.parse(fs.readFileSync(path.join(root, 'scripts/cbm-grammar-fixtures.json'), 'utf8'));
 if (manifest.cbmCommit !== CBM_LANGUAGE_MAP_COMMIT || fixtures.commit !== CBM_LANGUAGE_MAP_COMMIT) {
     throw new Error('Grammar fixture, build and language map pins do not agree');
 }
-const host = cbmExtractorHost();
+const productionHost = cbmExtractorHost();
+const maintainerHost = cbmExtractorHost(path.join(root, 'packages/cbm-extractors/maintainer-assets'));
+// Grammar fixtures cover the full maintainer corpus: promoted languages
+// extract from the production package, qualification-only languages from
+// maintainer-assets. Production has no fallback into the maintainer tree.
+const host = {
+    supports: (language: string) => productionHost.supports(language) || maintainerHost.supports(language),
+    extractInProcess: (language: string, relativePath: string, source: string) => (
+        productionHost.supports(language) ? productionHost : maintainerHost
+    ).extractInProcess(language, relativePath, source),
+};
 const service = createLanguageAnalysisService();
 const failures: string[] = [];
 const routing: string[] = [];

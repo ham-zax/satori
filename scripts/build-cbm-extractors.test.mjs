@@ -25,6 +25,7 @@ function loadProductionPredicates() {
       'findKnownFailure',
       'isMemoryFailureReason',
       'resolveInitialGlue',
+      'pruneStagedModuleFiles',
       'publishBundle',
     ]);
     const functions = new Map();
@@ -39,20 +40,22 @@ function loadProductionPredicates() {
     assert.deepEqual([...functions.keys()].sort(), [...requiredNames].sort(), 'production predicates must remain available');
     const declarations = [...functions.values()].join('\n');
     return vm.runInNewContext(
-      `(() => { ${declarations}\nreturn { fail, sha256, findKnownFailure, isMemoryFailureReason, resolveInitialGlue, publishBundle }; })()`,
+      `(() => { ${declarations}\nreturn { fail, sha256, findKnownFailure, isMemoryFailureReason, resolveInitialGlue, pruneStagedModuleFiles, publishBundle }; })()`,
       {
         createHash,
         execFileSync,
         existsSync: fs.existsSync,
+        readdirSync: fs.readdirSync,
         renameSync: fs.renameSync,
         rmSync: fs.rmSync,
+        path,
         process,
       },
     );
   } finally { api.close(); }
 }
 
-const { sha256, findKnownFailure, isMemoryFailureReason, resolveInitialGlue, publishBundle } = loadProductionPredicates();
+const { sha256, findKnownFailure, isMemoryFailureReason, resolveInitialGlue, pruneStagedModuleFiles, publishBundle } = loadProductionPredicates();
 
 test('check mode accepts source-matched memory failures across budgets', () => {
   const recordedSixGigFailures = [
@@ -144,6 +147,37 @@ test('resolveInitialGlue enforces strict --check while recovering from interrupt
   });
   assert.equal(reusable.glue, oldGlue);
   assert.equal(reusable.canReuseCache, true);
+});
+
+test('staging prune removes modules whose promotion status changed', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-cbm-prune-'));
+  try {
+    const staging = path.join(dir, 'staging');
+    fs.mkdirSync(path.join(staging, 'extended'), { recursive: true });
+    // kotlin stays production; odin was demoted to the maintainer tree, so its
+    // stale extended file in this production staging copy must be pruned.
+    for (const relative of [
+      'manifest.json',
+      'cbm-extractor.js',
+      'THIRD_PARTY_NOTICES.txt',
+      'kotlin.wasm.br',
+      'extended/odin.wasm.br',
+      'extended/cairo.wasm.br',
+    ]) {
+      fs.writeFileSync(path.join(staging, relative), 'staged');
+    }
+    pruneStagedModuleFiles(staging, [
+      'manifest.json',
+      'cbm-extractor.js',
+      'THIRD_PARTY_NOTICES.txt',
+      'kotlin.wasm.br',
+      'extended/cairo.wasm.br',
+    ]);
+    assert.deepEqual(fs.readdirSync(staging).sort(), ['THIRD_PARTY_NOTICES.txt', 'cbm-extractor.js', 'extended', 'kotlin.wasm.br', 'manifest.json']);
+    assert.deepEqual(fs.readdirSync(path.join(staging, 'extended')), ['cairo.wasm.br']);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test('publishBundle exchanges the entire staging and asset directories', () => {

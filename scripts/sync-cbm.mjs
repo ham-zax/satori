@@ -238,7 +238,7 @@ function run() {
         const target = git(cbm, 'rev-parse', 'HEAD').toString().trim();
         const base = PINNED_UPSTREAM_COMMIT;
         git(cbm, 'merge-base', '--is-ancestor', base, target);
-        const manifest = 'packages/cbm-extractors/assets/manifest.json';
+        const manifest = 'packages/cbm-extractors/maintainer-manifest.json';
         const previous = JSON.parse(read(path.join(REPO_ROOT, manifest)));
         git(cbm, 'merge-base', '--is-ancestor', previous.cbmCommit, target);
         const report = { base, target, commits: lines(git(cbm, 'rev-list', base + '..' + target)), changes: [] };

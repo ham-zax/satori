@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import * as ts from 'typescript/ast';
 import { API, ModuleKind } from 'typescript/sync';
 import { splitLexer } from './cbm-lexer.mjs';
+import { assertPromotedModulesPresent, partitionCbmModules, readPromotedCbmLanguageIds } from './cbm-production-modules.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -20,7 +21,10 @@ const cbmRoot = path.resolve(args.find((arg) => arg !== '--check') ?? '/home/ham
 const vendorRoot = path.join(repoRoot, 'third_party/cbm-extractor');
 const grammarRoot = path.join(cbmRoot, 'internal/cbm/vendored/grammars');
 const assetRoot = path.join(repoRoot, 'packages/cbm-extractors/assets');
+const maintainerAssetRoot = path.join(repoRoot, 'packages/cbm-extractors/maintainer-assets');
 const manifestPath = path.join(assetRoot, 'manifest.json');
+const maintainerManifestPath = path.join(maintainerAssetRoot, 'manifest.json');
+const packageMaintainerManifestPath = path.join(repoRoot, 'packages/cbm-extractors/maintainer-manifest.json');
 const gluePath = path.join(assetRoot, 'cbm-extractor.js');
 const emscripten = '3.1.64';
 const existingAnalyzers = new Set(['typescript', 'javascript', 'python', 'go', 'rust', 'java', 'csharp', 'cpp', 'scala']);
@@ -84,6 +88,18 @@ function resolveInitialGlue({ checkOnly, oldManifest, diskGlue, commit, hasReusa
         return { glue: null, canReuseCache: false };
     }
     return { glue: diskGlue, canReuseCache: true };
+}
+function pruneStagedModuleFiles(stagingRoot, keepRelativePaths) {
+    const keep = new Set(keepRelativePaths);
+    const walk = (dir, relativeDir) => {
+        for (const entry of readdirSync(dir, { withFileTypes: true })) {
+            const relative = relativeDir ? `${relativeDir}/${entry.name}` : entry.name;
+            const absolute = path.join(dir, entry.name);
+            if (entry.isDirectory()) walk(absolute, relative);
+            else if (entry.isFile() && !keep.has(relative)) rmSync(absolute);
+        }
+    };
+    walk(stagingRoot, '');
 }
 function publishBundle(stagingRoot, assetRoot) {
     if (existsSync(assetRoot)) {
@@ -159,10 +175,27 @@ sharedHash.update(JSON.stringify(compileFlags));
 sharedHash.update(JSON.stringify(linkFlags));
 sharedHash.update(emscripten);
 
+const promotedLanguageIds = readPromotedCbmLanguageIds(repoRoot);
+// Cache authority is the union of the on-disk manifests: the package-root
+// maintainer manifest alone covers the full corpus once it exists, otherwise
+// the production and maintainer manifests together do.
 let oldManifest = null;
-if (existsSync(manifestPath)) {
-    try { oldManifest = JSON.parse(readFileSync(manifestPath, 'utf8')); }
-    catch (error) { fail(`invalid existing manifest: ${error.message}`); }
+{
+    const candidates = [];
+    for (const candidatePath of [packageMaintainerManifestPath, maintainerManifestPath, manifestPath]) {
+        if (!existsSync(candidatePath)) continue;
+        try { candidates.push(JSON.parse(readFileSync(candidatePath, 'utf8'))); }
+        catch (error) { fail(`invalid existing manifest at ${candidatePath}: ${error.message}`); }
+    }
+    if (candidates.length > 0) {
+        const byLanguage = new Map();
+        for (const candidate of candidates) {
+            for (const entry of candidate.modules ?? []) {
+                if (!byLanguage.has(entry.cbmLanguage)) byLanguage.set(entry.cbmLanguage, entry);
+            }
+        }
+        oldManifest = { ...candidates[0], modules: [...byLanguage.values()] };
+    }
 }
 const diskGlue = existsSync(gluePath) ? readFileSync(gluePath) : null;
 if (!checkOnly) {
@@ -251,7 +284,8 @@ const plans = targetRows.map((row) => {
     const sourceSha256 = sourceHash.digest('hex');
     const pack = coreLanguages.has(row.satoriLanguageId) ? 'core' : 'extended';
     const file = `${row.cbmLanguage.toLowerCase()}.wasm.br`;
-    const output = path.join(assetRoot, pack === 'core' ? '' : 'extended', file);
+    const outputRoot = promotedLanguageIds.has(row.satoriLanguageId) ? assetRoot : maintainerAssetRoot;
+    const output = path.join(outputRoot, pack === 'core' ? '' : 'extended', file);
     const previous = oldManifest?.modules?.find((entry) => entry.cbmLanguage === row.cbmLanguage &&
         entry.sourceSha256 === sourceSha256 && entry.pack === pack && entry.file === file);
     const cachedOnDisk = Boolean(previous && existsSync(output) && previous.sizeBytes === statSync(output).size &&
@@ -269,14 +303,23 @@ let glue = initialGlueState.glue;
 const canReuseCache = initialGlueState.canReuseCache;
 
 const stagingRoot = checkOnly ? null : mkdtempSync(path.join(path.dirname(assetRoot), '.cbm-extractor-'));
+const maintainerStagingRoot = checkOnly ? null : mkdtempSync(path.join(path.dirname(assetRoot), '.cbm-maintainer-'));
 try {
 if (stagingRoot) {
     if (existsSync(assetRoot)) cpSync(assetRoot, stagingRoot, { recursive: true });
     mkdirSync(path.join(stagingRoot, 'extended'), { recursive: true });
 }
+if (maintainerStagingRoot) {
+    if (existsSync(maintainerAssetRoot)) cpSync(maintainerAssetRoot, maintainerStagingRoot, { recursive: true });
+    mkdirSync(path.join(maintainerStagingRoot, 'extended'), { recursive: true });
+}
 for (const plan of plans) {
     const { row, dir, scannerC, stubs, sourceSha256, pack, file, output, cachedOnDisk } = plan;
-    const stagedOutput = stagingRoot ? path.join(stagingRoot, path.relative(assetRoot, output)) : output;
+    const outputInMaintainer = output.startsWith(maintainerAssetRoot + path.sep);
+    const stagedOutput = !stagingRoot ? output
+        : outputInMaintainer
+            ? path.join(maintainerStagingRoot, path.relative(maintainerAssetRoot, output))
+            : path.join(stagingRoot, path.relative(assetRoot, output));
     const cached = canReuseCache && cachedOnDisk;
     const knownFailure = findKnownFailure(oldManifest?.failures ?? [], row, sourceSha256, memoryFailure, checkOnly);
     if (knownFailure) {
@@ -351,21 +394,55 @@ for (const plan of plans) {
         ...metadata, sourceSha256, pack });
 }
 if (!glue) fail('no shared Emscripten glue');
-const manifest = { schemaVersion: 1, cbmCommit: commit, emscripten, bundledExtended: true,
-    glue: { file: 'cbm-extractor.js', sha256: sha256(glue) }, modules, failures };
-const rendered = `${JSON.stringify(manifest, null, 2)}\n`;
+const { production, maintainerOnly } = partitionCbmModules(modules, promotedLanguageIds);
+// A subset build (SATORI_BUILD_ONLY) partitions only what it built; a full
+// build must cover every promoted language or the production manifest would
+// silently shrink the published package.
+if (!only) assertPromotedModulesPresent(production, promotedLanguageIds);
+const languageByCbm = new Map(plans.map((plan) => [plan.row.cbmLanguage, plan.row.satoriLanguageId]));
+const failureBelongsToProduction = (entry) => {
+    const languageId = entry.satoriLanguageId ?? languageByCbm.get(entry.cbmLanguage);
+    return languageId ? promotedLanguageIds.has(languageId) : false;
+};
+const productionFailures = failures.filter(failureBelongsToProduction);
+const maintainerFailures = failures.filter((entry) => !failureBelongsToProduction(entry));
+// Without SATORI_BUILD_ONLY the build covers the full corpus; a subset build
+// partitions whatever it built, exactly like the manifest it replaces.
+const manifestHeader = { schemaVersion: 1, cbmCommit: commit, emscripten, bundledExtended: true,
+    glue: { file: 'cbm-extractor.js', sha256: sha256(glue) } };
+const rendered = `${JSON.stringify({ ...manifestHeader, modules: production, failures: productionFailures }, null, 2)}\n`;
+const renderedMaintainer = `${JSON.stringify({ ...manifestHeader, modules: maintainerOnly, failures: maintainerFailures }, null, 2)}\n`;
+const renderedFull = `${JSON.stringify({ ...manifestHeader, modules, failures }, null, 2)}\n`;
 if (checkOnly) {
-    if (readFileSync(manifestPath, 'utf8') !== rendered) fail('manifest is stale');
-    console.log(`Manifest current: ${modules.length} modules`);
+    if (!existsSync(packageMaintainerManifestPath)) fail('full maintainer manifest is missing');
+    if (readFileSync(manifestPath, 'utf8') !== rendered) fail('production manifest is stale');
+    if (readFileSync(maintainerManifestPath, 'utf8') !== renderedMaintainer) fail('maintainer manifest is stale');
+    if (readFileSync(packageMaintainerManifestPath, 'utf8') !== renderedFull) {
+        fail('package maintainer manifest is stale');
+    }
+    console.log(`Manifest current: ${production.length} production modules, ${maintainerOnly.length} maintainer-only modules`);
 } else {
     const buildErrors = failures.filter((entry) => !isMemoryFailureReason(entry.reason));
     if (buildErrors.length > 0) fail(`emcc failed for ${buildErrors.map((entry) => entry.cbmLanguage).join(', ')}`);
     writeFileSync(path.join(stagingRoot, 'cbm-extractor.js'), glue);
     writeFileSync(path.join(stagingRoot, 'manifest.json'), rendered);
+    writeFileSync(path.join(maintainerStagingRoot, 'cbm-extractor.js'), glue);
+    writeFileSync(path.join(maintainerStagingRoot, 'manifest.json'), renderedMaintainer);
+    // Staging starts as a copy of the previous tree for cache reuse. When a
+    // language changes promotion status its stale file would otherwise remain
+    // in the old tree and ship as an orphan, so each published tree keeps
+    // exactly its listed modules plus glue, notices, and manifest.
+    const listedPath = (entry) => entry.pack === 'core' ? entry.file : `extended/${entry.file}`;
+    const sharedKeep = ['manifest.json', 'cbm-extractor.js', 'THIRD_PARTY_NOTICES.txt'];
+    pruneStagedModuleFiles(stagingRoot, [...sharedKeep, ...production.map(listedPath)]);
+    pruneStagedModuleFiles(maintainerStagingRoot, [...sharedKeep, ...maintainerOnly.map(listedPath)]);
     publishBundle(stagingRoot, assetRoot);
-    console.log(`Manifest written: ${modules.length} modules, ${built} built, ${reused} reused, ${((Date.now() - startTime) / 1000).toFixed(1)} s`);
+    publishBundle(maintainerStagingRoot, maintainerAssetRoot);
+    writeFileSync(packageMaintainerManifestPath, renderedFull);
+    console.log(`Manifest written: ${production.length} production modules, ${maintainerOnly.length} maintainer-only modules, ${built} built, ${reused} reused, ${((Date.now() - startTime) / 1000).toFixed(1)} s`);
 }
 } finally {
     if (sharedObjRoot) rmSync(sharedObjRoot, { recursive: true, force: true });
     if (stagingRoot) rmSync(stagingRoot, { recursive: true, force: true });
+    if (maintainerStagingRoot) rmSync(maintainerStagingRoot, { recursive: true, force: true });
 }

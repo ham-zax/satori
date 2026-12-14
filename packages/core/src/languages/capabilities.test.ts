@@ -265,7 +265,10 @@ test('CBM symbol languages are exactly the manifest languages that pass the pari
         };
         Object.assign(languages, evidence.languages);
     }
-    const manifest = JSON.parse(fs.readFileSync(resolveRepoPath('packages/cbm-extractors/assets/manifest.json'), 'utf8')) as {
+    // The evidence intersection runs against the full maintainer corpus, so a
+    // newly passing qualification-only language fails here until it is
+    // promoted; the production manifest must then equal the promoted set.
+    const manifest = JSON.parse(fs.readFileSync(resolveRepoPath('packages/cbm-extractors/maintainer-manifest.json'), 'utf8')) as {
         modules: { satoriLanguageId: string; pack: 'core' | 'extended' }[];
     };
     const withModule = new Set(manifest.modules.map((entry) => entry.satoriLanguageId));
@@ -274,6 +277,13 @@ test('CBM symbol languages are exactly the manifest languages that pass the pari
         .map(([language]) => language)
         .sort();
     assert.deepEqual([...CBM_SYMBOL_LANGUAGE_IDS].sort(), passing);
+    const productionManifest = JSON.parse(fs.readFileSync(resolveRepoPath('packages/cbm-extractors/assets/manifest.json'), 'utf8')) as {
+        modules: { satoriLanguageId: string }[];
+    };
+    assert.deepEqual(
+        productionManifest.modules.map((entry) => entry.satoriLanguageId).sort(),
+        [...CBM_SYMBOL_LANGUAGE_IDS].sort(),
+    );
     for (const language of CBM_SYMBOL_LANGUAGE_IDS) {
         const expected = CBM_CALLS_LANGUAGE_IDS.includes(language) ? 'calls_v0' : 'symbol_only';
         assert.equal(getLanguageCapabilityDeclaration(language)?.publicClaim, expected, language);

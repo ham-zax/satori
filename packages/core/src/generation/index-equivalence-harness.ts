@@ -232,7 +232,7 @@ export async function assertResourcePlanEquivalence(files: Files, plans: readonl
     const originalResolution = LazyTypeScriptSemanticProjectAnalyzer.prototype.analyze;
     let expected: IndexingResourcePlan;
     let pipelineCalls = 0;
-    let resolutionCalls = 0;
+    const resolutionCalls: string[] = [];
     IndexingPipeline.prototype.processFileList = function (input) {
         assert.equal(input.resourcePlan, expected, 'pipeline must receive the frozen operation plan');
         pipelineCalls++;
@@ -240,7 +240,7 @@ export async function assertResourcePlanEquivalence(files: Files, plans: readonl
     };
     LazyTypeScriptSemanticProjectAnalyzer.prototype.analyze = function (input) {
         assert.equal(input.resourcePlan, expected, 'resolution must receive the same operation plan');
-        resolutionCalls++;
+        resolutionCalls.push(input.language);
         return originalResolution.call(this, input);
     };
     try {
@@ -249,9 +249,11 @@ export async function assertResourcePlanEquivalence(files: Files, plans: readonl
             expected = plan;
             const result = await withContext(tempRoot, async (context, database, embedding) => {
                 await context.indexCodebase(root);
+                assert.deepEqual(resolutionCalls.splice(0).sort(), ['javascript', 'typescript']);
                 const full = await snapshotPublication(context, database, root);
                 fs.appendFileSync(path.join(root, 'loose.ts'), '\nexport const edited = 42;\n');
                 await context.reindexByChange(root);
+                assert.deepEqual(resolutionCalls.splice(0).sort(), ['javascript', 'typescript']);
                 const synced = await snapshotPublication(context, database, root);
                 writeTree(root, files);
                 return { full, synced, embeddedTexts: [...embedding.embeddedTexts].sort() };
@@ -260,7 +262,6 @@ export async function assertResourcePlanEquivalence(files: Files, plans: readonl
             else assert.deepEqual(result, baseline, 'resource limits must not change published evidence or embedded text');
         }
         assert.equal(pipelineCalls, plans.length * 2);
-        assert.equal(resolutionCalls, plans.length * 2);
     } finally {
         IndexingPipeline.prototype.processFileList = originalPipeline;
         LazyTypeScriptSemanticProjectAnalyzer.prototype.analyze = originalResolution;

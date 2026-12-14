@@ -2,6 +2,7 @@ import { encodeShard, packSnapshot } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
 import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
+import { traceRelationshipPath } from './trace-path';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -913,4 +914,71 @@ test('packed symbols preserve shard fields, key order and exceptional values acr
     }
     assert.deepEqual(view.symbols, records);
     assert.equal(view.symbols[1], view.symbolsByInstanceId.get('second'));
+});
+
+test('traceRelationshipPath uses indexed snapshot adjacency lazily without hydrating full relationships', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-trace-snap-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await createPublicationFixture(root, 'pub-trace-snap');
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+
+    // Warm once to persist the indexed binary snapshot.
+    const writer = new JsonNavigationStore({ persistentSnapshots: true });
+    assert.equal((await writer.getManifest(input)).status, 'ok');
+    assert.equal((await writer.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash })).status, 'ok');
+    assert.equal((await writer.getRelationshipAdjacency(input)).status, 'ok');
+    await writer.drainPendingSnapshotWrites();
+
+    const slowStore = new JsonNavigationStore({ persistentSnapshots: false });
+    const manifest = await slowStore.getManifest(input);
+    assert.equal(manifest.status, 'ok');
+    const [a, b] = manifest.registry.symbols;
+    assert(a && b);
+
+    const indexedStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const reopened = await indexedStore.getManifest(input);
+    assert.equal(reopened.status, 'ok');
+    const index = snapshotSymbols.get(reopened.registry);
+    assert(index, 'reader must reopen a packed symbol index');
+    const registry = new Proxy(reopened.registry, {
+        get(target, key, receiver) {
+            assert.equal(Object.getOwnPropertyDescriptor(target, key)?.get, undefined, `bulk registry read: ${String(key)}`);
+            return Reflect.get(target, key, receiver);
+        },
+    });
+    snapshotSymbols.set(registry, index);
+    t.mock.method(indexedStore, 'getManifest', async () => ({ ...reopened, registry }));
+    const fullLoadSpy = t.mock.method(indexedStore, 'getRelationships');
+
+    const traceReq = {
+        ...fx.baseInput,
+        sourceSymbolId: a.symbolInstanceId,
+        targetSymbolId: b.symbolInstanceId,
+        allowedTypes: ['CALLS'] as const,
+        maxDepth: 3,
+        maxVisitedNodes: 100,
+        maxTraversedEdges: 500,
+    };
+
+    const indexedResult = await traceRelationshipPath({ ...traceReq, navigationStore: indexedStore });
+    const slowResult = await traceRelationshipPath({ ...traceReq, navigationStore: slowStore });
+
+    for (const variant of [
+        { maxVisitedNodes: 1 },
+        { sourceSymbolId: b.symbolInstanceId, targetSymbolId: a.symbolInstanceId },
+        { scopeSubtree: 'other' },
+        { allowedTypes: ['IMPORTS'] as const },
+    ]) {
+        const request = { ...traceReq, ...variant };
+        assert.deepEqual(
+            await traceRelationshipPath({ ...request, navigationStore: indexedStore }),
+            await traceRelationshipPath({ ...request, navigationStore: slowStore }),
+        );
+    }
+    assert.equal(fullLoadSpy.mock.callCount(), 0, 'indexed snapshot trace_path must not call full getRelationships');
+    assert.deepEqual(indexedResult, slowResult);
+    assert.equal(indexedResult.status, 'ok');
+    if (indexedResult.status === 'ok') {
+        assert.deepEqual(indexedResult.path?.nodes.map((node) => node.symbolInstanceId), [a.symbolInstanceId, b.symbolInstanceId]);
+    }
 });

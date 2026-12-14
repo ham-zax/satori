@@ -1,8 +1,10 @@
 import type { RelationshipRecord, SymbolRecord } from '../symbols/contracts';
 import { compareContractStrings } from '../utils/compare-contract-strings';
+import { lookupRegistrySymbol, selectSnapshotEdges } from './snapshot-index';
 import { JsonNavigationStore } from './store';
 
-type NavigationReader = Pick<JsonNavigationStore, 'getManifest' | 'getRelationships'>;
+type NavigationReader = Pick<JsonNavigationStore, 'getManifest' | 'getRelationships'>
+    & Partial<Pick<JsonNavigationStore, 'getIndexedAdjacency'>>;
 
 export const TRACE_PATH_RELATIONSHIP_KINDS = ['CALLS', 'IMPORTS', 'EXPORTS', 'TESTS'] as const;
 export type TracePathRelationshipKind = typeof TRACE_PATH_RELATIONSHIP_KINDS[number];
@@ -118,9 +120,9 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
         return { status: registryState.status, reason: registryState.reason };
     }
 
-    const symbols = registryState.registry.symbolsByInstanceId;
-    const source = symbols.get(input.sourceSymbolId);
-    const target = symbols.get(input.targetSymbolId);
+    const symbol = (id: string) => lookupRegistrySymbol(registryState.registry, id);
+    const source = symbol(input.sourceSymbolId);
+    const target = symbol(input.targetSymbolId);
     if (!source || !inScope(source.file, input.scopeSubtree)) {
         return { status: 'missing_symbol', symbol: 'source' };
     }
@@ -128,32 +130,62 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
         return { status: 'missing_symbol', symbol: 'target' };
     }
 
-    const relationshipState = await store.getRelationships({
+    const allowedTypes: ReadonlySet<string> = new Set(input.allowedTypes);
+    const includeRecord = (record: RelationshipRecord): boolean => {
+        input.signal?.throwIfAborted();
+        if (!allowedTypes.has(record.type) || !record.sourceInstanceId || !record.targetInstanceId) return false;
+        const from = symbol(record.sourceInstanceId);
+        const to = symbol(record.targetInstanceId);
+        if (!from || !to) return false;
+        return inScope(from.file, input.scopeSubtree)
+            && inScope(to.file, input.scopeSubtree)
+            && inScope(record.file, input.scopeSubtree)
+            && (!record.targetPath || inScope(record.targetPath, input.scopeSubtree));
+    };
+
+    const indexedAdjacency = await store.getIndexedAdjacency?.({
         ...address,
         expectedSymbolRegistryManifestHash: registryState.manifestHash,
     });
     input.signal?.throwIfAborted();
-    if (relationshipState.status !== 'ok') {
-        return { status: relationshipState.status, reason: relationshipState.reason };
-    }
 
-    const allowedTypes: ReadonlySet<string> = new Set(input.allowedTypes);
-    const outgoing = new Map<string, RelationshipRecord[]>();
-    for (const record of relationshipState.records) {
+    let relationshipWarnings: readonly string[];
+    let getOutgoing: (nodeId: string) => readonly RelationshipRecord[];
+    if (indexedAdjacency) {
+        relationshipWarnings = indexedAdjacency.warnings;
+        const lazyOutgoing = new Map<string, readonly RelationshipRecord[]>();
+        getOutgoing = (nodeId: string): readonly RelationshipRecord[] => {
+            const cached = lazyOutgoing.get(nodeId);
+            if (cached !== undefined) return cached;
+            input.signal?.throwIfAborted();
+            const selected = selectSnapshotEdges(indexedAdjacency.adjacency, nodeId) ?? [];
+            const filtered = selected.filter((record) => (
+                record.sourceInstanceId === nodeId && includeRecord(record)
+            ));
+            filtered.sort(compareEdges);
+            lazyOutgoing.set(nodeId, filtered);
+            return filtered;
+        };
+    } else {
+        const relationshipState = await store.getRelationships({
+            ...address,
+            expectedSymbolRegistryManifestHash: registryState.manifestHash,
+        });
         input.signal?.throwIfAborted();
-        if (!allowedTypes.has(record.type) || !record.sourceInstanceId || !record.targetInstanceId) continue;
-        const from = symbols.get(record.sourceInstanceId);
-        const to = symbols.get(record.targetInstanceId);
-        if (!from || !to) continue;
-        if (!inScope(from.file, input.scopeSubtree)
-            || !inScope(to.file, input.scopeSubtree)
-            || !inScope(record.file, input.scopeSubtree)
-            || (record.targetPath && !inScope(record.targetPath, input.scopeSubtree))) continue;
-        const records = outgoing.get(record.sourceInstanceId) ?? [];
-        records.push(record);
-        outgoing.set(record.sourceInstanceId, records);
+        if (relationshipState.status !== 'ok') {
+            return { status: relationshipState.status, reason: relationshipState.reason };
+        }
+        relationshipWarnings = relationshipState.warnings;
+        const outgoing = new Map<string, RelationshipRecord[]>();
+        for (const record of relationshipState.records) {
+            if (!includeRecord(record)) continue;
+            const records = outgoing.get(record.sourceInstanceId!) ?? [];
+            records.push(record);
+            outgoing.set(record.sourceInstanceId!, records);
+        }
+        for (const records of outgoing.values()) records.sort(compareEdges);
+        getOutgoing = (nodeId: string): readonly RelationshipRecord[] => outgoing.get(nodeId) ?? [];
     }
-    for (const records of outgoing.values()) records.sort(compareEdges);
 
     const maxDepth = bounded(input.maxDepth, 6);
     const maxVisitedNodes = bounded(input.maxVisitedNodes, 500);
@@ -164,12 +196,12 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
     const truncatedBy = new Set<'maxDepth' | 'maxVisitedNodes' | 'maxTraversedEdges'>();
     const callsEnabled = allowedTypes.has('CALLS');
     const sourceSelfRecursive = callsEnabled
-        ? (outgoing.get(source.symbolInstanceId) ?? []).some((record) => (
+        ? getOutgoing(source.symbolInstanceId).some((record) => (
             record.type === 'CALLS' && record.targetInstanceId === source.symbolInstanceId
         ))
         : null;
     const targetSelfRecursive = callsEnabled
-        ? (outgoing.get(target.symbolInstanceId) ?? []).some((record) => (
+        ? getOutgoing(target.symbolInstanceId).some((record) => (
             record.type === 'CALLS' && record.targetInstanceId === target.symbolInstanceId
         ))
         : null;
@@ -180,7 +212,7 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
     search: for (let index = 0; index < queue.length && !found; index += 1) {
         input.signal?.throwIfAborted();
         const current = queue[index]!;
-        const records = outgoing.get(current.id) ?? [];
+        const records = getOutgoing(current.id);
         if (current.depth >= maxDepth) {
             if (records.some((record) => !visited.has(record.targetInstanceId!))) truncatedBy.add('maxDepth');
             continue;
@@ -225,7 +257,7 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
             ids.unshift(previous.from);
             edges.unshift(previous.edge);
         }
-        path = { nodes: ids.map((id) => symbols.get(id)!), edges };
+        path = { nodes: ids.map((id) => symbol(id)!), edges };
     }
 
     const reasons = [...truncatedBy].sort(compareContractStrings);
@@ -260,6 +292,6 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
         // Sidecar warnings can name files outside a requested subtree.
         warnings: input.scopeSubtree
             ? []
-            : [...new Set([...registryState.warnings, ...relationshipState.warnings])].sort(compareContractStrings),
+            : [...new Set([...registryState.warnings, ...relationshipWarnings])].sort(compareContractStrings),
     };
 }

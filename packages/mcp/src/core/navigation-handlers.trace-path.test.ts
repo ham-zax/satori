@@ -6,6 +6,8 @@ import type {
     SymbolRecord,
     TraceRelationshipPathInput,
 } from '@satori-code/core';
+import { JsonNavigationStore } from '@satori-code/core';
+import { ToolHandlers } from './handlers.js';
 import { NavigationHandlers } from './navigation-handlers.js';
 
 type Host = ConstructorParameters<typeof NavigationHandlers>[0];
@@ -248,4 +250,32 @@ test('trace_path forwards additive recursion and possibleOverrides diagnostics w
     const payload = JSON.parse(response.content[0]!.text);
     assert.equal(payload.status, 'ok');
     assert.deepEqual(payload.diagnostics, diagnostics);
+});
+
+test('trace_path uses the runtime navigation store for the admitted publication', async t => {
+    const store = new JsonNavigationStore({ persistentSnapshots: true });
+    const manifest = t.mock.method(store, 'getManifest', async () => ({
+        status: 'missing' as const, rootPath: '/repo', reason: 'fixture',
+    }));
+    const lease = { id: 'pub', publication: { canonicalRoot: '/repo' }, release() {} };
+    const context = {
+        acquirePublicationRead: () => lease,
+        isPublicationReadAdmitted: async () => true,
+        getPublicationNavigationAddress: () => ({ publicationId: 'pub', navigationRoot: '/snap/pub/navigation' }),
+    };
+    t.mock.method(ToolHandlers.prototype as unknown as Pick<Host, 'prepareNavigationRead'>,
+        'prepareNavigationRead', async () => ({
+            state: 'ready', root: { path: '/repo', info: { status: 'indexed' } }, publication: { id: lease.id }, navigationStatus: 'valid',
+        } as Awaited<ReturnType<Host['prepareNavigationRead']>>));
+    const handlers = new ToolHandlers(context as never, {} as never, {} as never, {} as never,
+        {} as never, undefined, undefined, undefined, store);
+    const response = await handlers.handleTracePath({
+        path: '/repo', sourceSymbolId: 'a', targetSymbolId: 'b', relationshipKinds: ['CALLS'],
+        maxDepth: 3, maxVisitedNodes: 100, maxTraversedEdges: 500,
+    });
+    assert.equal(manifest.mock.callCount(), 1);
+    assert.deepEqual(manifest.mock.calls[0]!.arguments[0], {
+        normalizedRootPath: '/repo', publicationId: 'pub', navigationRoot: '/snap/pub/navigation',
+    });
+    assert.equal(JSON.parse(response.content[0]!.text).reason, 'missing_navigation');
 });

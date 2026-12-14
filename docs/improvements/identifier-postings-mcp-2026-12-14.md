@@ -2,16 +2,20 @@
 
 ## Decision and provenance
 
-The reported gain is largest for warm exact references. Historical change analysis
-also improved on both repositories. These results support retaining the prototype
-for correctness review. They do not establish release readiness or the benefit of
-another index.
+The candidate (`681825fa`) is **GO for release**. Whole-file identifier
+postings retain large warm exact-reference and change-impact gains after the
+synchronization hash-reuse repair, pass 26/26 normalized output equivalence
+checks against `8adb9de2`, pass the full workspace suite and package-graph
+checks, and handle both Native upgrades and legacy LanceDB migration cleanly. No
+further identifier-postings optimization is warranted before shipping.
 
-Source is Neon's Stage 5 report supplied in the review conversation. The disposable
-`qualify-mcp.mjs`, `supplement.mjs` and raw trials under `/tmp/neon-stage5` were
-removed. The tables preserve reported medians. The benchmark was not rerun during
-review. Exact target lists, WebHarness revision, process-tree sampling scope and
-per-trial outputs are unavailable.
+The Stage 5 tables below preserve Neon's initial prototype benchmark on the
+pre-repair checkout. The disposable `qualify-mcp.mjs`, `supplement.mjs` and raw
+trials under `/tmp/neon-stage5` were removed. That run was not replayed verbatim;
+exact target lists, WebHarness revision, process-tree sampling scope and
+per-trial outputs are unavailable. Post-repair verification, package-graph
+checks, upgrade/migration qualification and a fresh two-repository benchmark on
+committed `681825fa` are recorded separately below.
 
 - Baseline was `8adb9de2e72965a00834efb3e3cc3d6c4ac4ad6b`. The candidate was the
   uncommitted identifier-postings implementation with capture-time and EIO fixes.
@@ -121,8 +125,135 @@ publications can fall back to source scans. A full reindex can populate postings
 when within budget. Upgrade recovery, larger repositories, multiple roots,
 LanceDB, the full workspace suite and packed release remain outside this run.
 
-Post-repair verification on the working tree passed the workspace suite
-(3,597 passed, 6 skipped), build, repository checks and sequential MCP and CLI
+Post-repair verification on `681825fa` passed `pnpm run check`, clean build,
+the workspace suite (`3,597 passed, 6 skipped`), and sequential MCP and CLI
 packed smoke tests. The sync regression also restores the refreshed checkpoint
-and verifies that the next unchanged scan hashes zero files. These checks did
-not repeat the latency trials or exercise an installed upgrade.
+and verifies that the next unchanged scan hashes zero files.
+
+## Post-repair release qualification (`681825fa`)
+
+Independent post-repair checks, benchmark comparisons against `8adb9de2`
+(`origin/master`), and disposable-home migration tests ran on committed
+`681825fa` (`@satori-code/core@0.18.0`, `@satori-code/mcp@0.19.0`,
+`@satori-code/cli@0.16.0`). The disposable `/tmp/satori-final.mbTrF17V`
+workspace was removed after collecting results.
+
+### Package graph and repository gates
+
+- `pnpm run release:check:packed`: valid (`@satori-code/core@0.18.0`,
+  `@satori-code/mcp@0.19.0`, and `@satori-code/cli@0.16.0` unpublished; packed
+  edges `mcp → core@0.18.0` and `cli (managed) → mcp@0.19.0, core@0.18.0`).
+- `pnpm run test:scripts`: `738 passed` across 54 files.
+- `pnpm -C packages/mcp docs:check` and `manifest:check`: up to date.
+
+### Post-repair MCP benchmark (`8adb9de2` → `681825fa`)
+
+Latency values are milliseconds (baseline → candidate). Warm symbol, graph,
+`detect_changes`, single-edit sync, `editedRefs`, and `rescan` entries are
+medians of 3 warm trials; `create` and `first refs` are single trials (`n=1`).
+Normalized JSON output comparison across `first`, `refs0–2`, `graph0–2`,
+`impact0–2`, and `editedRefs0–2` matched **26/26** files identically across both
+repositories after stripping `publicationId`, timestamp fields, and
+`relationshipManifestSha256`.
+
+| Workload | WebHarness | Satori |
+|---|---:|---:|
+| `create` (`n=1`, ms) | 8,589 → 9,045 | 58,415 → 75,829 |
+| `first refs` (`n=1`, ms) | 554 → 91 | 1,406 → 109 |
+| Warm `find_references` (ms) | 534 → 71 | 1,479 → 82 |
+| Warm `call_graph` (ms) | 62 → 53 | 91 → 52 |
+| Warm `detect_changes` (ms) | 1,334 → 864 | 4,265 → 2,551 |
+| Single-edit sync (ms) | 3,746 → 3,588 | 21,522 → 18,121 |
+| Edited `find_references` (ms) | 534 → 50 | 1,340 → 105 |
+| Rescan after edit (ms) | 845 → 847 | 1,727 → 1,898 |
+| Peak MCP main RSS / PSS (MB) | 353 / 309 → 327 / 280 | 562 / 512 → 556 / 511 |
+| `identifier-postings.v1.bin` size | 0 → 816,842 B (0.78 MiB) | 0 → 4,133,642 B (3.94 MiB) |
+| Publications directory size | 8.4M → 9.2M | 38M → 42M |
+
+Methodology and scope limits:
+
+- Arms ran sequentially (`new webharness`, `new satori`, `base webharness`,
+  `base satori`) rather than interleaved, with system load drifting upward across
+  the Satori runs (WebHarness new `1.71/2.69/3.75`→`2.05/2.69/3.71`, base
+  `1.74/2.8/3.82`→`1.71/2.69/3.75`; Satori new `2.05/2.69/3.71`→`4.94/4.95/4.51`,
+  base `4.94/4.95/4.51`→`6.92/6.24/5.13`). Warm 3-trial medians are the
+  reliable signal.
+- The single-trial Satori `create` delta (`+29.8%`) ran candidate first on a cold
+  filesystem cache and baseline second on a warm cache. In the earlier
+  3-trial alternating Stage 5 run, full-index median overhead was `+4.1%` on
+  Satori and `+6.0%` on WebHarness. Index-construction cost is directionally
+  higher, with exact steady-state magnitude deferred to alternating trials.
+- Peak RSS/PSS covers the MCP main process only (excluding mutation-index
+  workers and Potion helpers).
+- Fresh benchmark clones recorded safe capture-time witnesses, so these timings
+  do not measure first-sync rehashing overhead on upgraded legacy checkpoints.
+- No new cancellation experiment ran; Stage 5's `~60 s` completion interval in
+  both arms remains unattributed and pre-existing in `8adb9de2`.
+
+### Upgrade and migration qualification
+
+Tests ran in a sandboxed disposable `HOME` on a 2-line TypeScript fixture.
+Because `0.18.0`/`0.19.0`/`0.16.0` are unpublished, candidate activation used the
+local build via `scripts/install-local-mcp-runtime.mjs --no-build` rather than
+an npm-packed install; packed dependency resolution was verified separately via
+`release:check:packed`.
+
+- **Legacy LanceDB migration (published `@satori-code/mcp@0.18.0` / `@satori-code/core@0.17.0`):**
+  1. Legacy runtime indexed the fixture with `VECTOR_STORE_PROVIDER=LanceDB`
+     (publication `8a3ff2fa-3c1a-4984-8427-dd4693dbf818`, 2 references verified).
+  2. `executeManagedRuntimeUpgrade` rejected in-place upgrade as designed
+     (`Managed launcher uses unsupported VECTOR_STORE_PROVIDER=LanceDB; Satori uses the native vector store. Reinstall with npx -y @satori-code/cli@latest install and reindex your repositories.`),
+     leaving launcher and Codex config SHA-256 digests unchanged.
+  3. Two disposable-harness prep errors triggered fail-closed refusals cleanly
+     without corrupting config or runtime state:
+     - Shorthand `command = <launcher>` in Codex config (instead of the real
+       managed form `command = node, args = [<launcher>]`) failed with
+       `Refusing to overwrite unmanaged Satori config in <home>/.codex/config.toml. The existing mcp_servers.satori entry uses a custom command or URL instead of this home's Satori launcher. Keep it, or explicitly remove that entry before retrying.`
+     - Copying host `~/.satori/mcp-runtime` also copied a live `.leases` lock
+       pointing at the host PID and failed activation with
+       `Cannot safely activate a Satori runtime while managed launcher leases are unverified: Live managed runtime lease points outside the runtime store: <home>/.satori/mcp-runtime/.leases/<id>.json.`
+  4. After normalizing the disposable Codex config and clearing only the copied
+     disposable lease (leaving host `~/.satori` untouched), `install-local-mcp-runtime.mjs --no-build --client codex --no-skill`
+     passed MCP preflight, activated a `Native` launcher, preserved
+     `model = "preserve-setting"`, reindexed (`a50154d1-3ede-4af8-b884-44de85537e62`),
+     served `search_codebase` and `find_references`, completed edit/sync
+     (`b8963a0f-91b5-49f8-8290-801f9ab498af`, emitting `identifier-postings.v1.bin`,
+     274 B) and rescan, and left the legacy `lancedb` directory untouched.
+- **Native upgrade compatibility (`8adb9de2` → `681825fa` on shared state):**
+  1. Baseline indexed the fresh fixture (`e66bb419-7399-4fce-a5c4-072dc065e4d9`,
+     2 references).
+  2. Candidate opened and reused the existing Native publication (`reused=true`)
+     and served `find_references` cleanly via source fallback before any reindex.
+  3. Edit/sync produced generation `90419a8f-7899-47a2-8883-b30ab7bac1ee` (3
+     references), and explicit `reindex` built `identifier-postings.v1.bin`
+     (`db2adad8-d017-48f5-b8bb-46032484269e`, 3 references).
+
+### Independent review error and caveat disposition
+
+Independent review confirmed **GO for release** on `681825fa`. None of the
+surfaced errors or caveats represent a defect in the release candidate:
+
+- **Prior P0 code defects:** All resolved before commit `681825fa` (query and
+  synchronization capture-time freshness witnesses, optional artifact `EIO`
+  handling, and oversized-file coverage parity).
+- **Disposable migration refusals:** The `LanceDB` upgrade rejection is by
+  design, and the two installer errors (`Refusing to overwrite unmanaged Satori config ...`
+  and `Live managed runtime lease points outside the runtime store`) were
+  harness-prep artifacts verifying fail-closed protection.
+- **Benchmark caveats (`create` `+29.8%`, `~60 s` cancellation completion):**
+  Deferred as non-blocking post-release follow-ups (`n=1` cold-cache ordering and
+  pre-existing `8adb9de2` cancellation behavior).
+- **Qualification runner note:** An external parent-thread `"Usage limit reached"`
+  failure interrupted only the orchestrating Codex session after the benchmark
+  and qualification subagent had already completed cleanly.
+
+## Follow-up priorities (post-release)
+
+| Priority | Investigation | Reason |
+|---|---|---|
+| P1 | `file_outline` and symbol-context profiling | Remaining impact-analysis bottleneck |
+| P1 | Cancellation acknowledgement | Unresolved ~60-second completion interval |
+| P2 | Index construction overhead | Establish actual cost through alternating trials |
+| P2 | Legacy checkpoint rehash cost | Quantify first-sync overhead after upgrade |
+| P2 | Large-repository and multi-root memory | Validate scaling beyond 1,600 files |
+| P3 | Identifier storage redesign | Not currently justified |

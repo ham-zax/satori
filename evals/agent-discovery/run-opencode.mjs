@@ -68,7 +68,6 @@ const ARM_ORDER = Object.freeze([
 ]);
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_TASKS_FILE = path.join(SCRIPT_DIR, "evaluator-tasks.json");
-const WORKING_TREE_TASK_KEYS_FILE = path.join(SCRIPT_DIR, "working-tree-task-keys.json");
 const INSTRUCTIONS_FILE = path.join(SCRIPT_DIR, "AGENT_INSTRUCTIONS.md");
 const GUARD_PLUGIN_FILE = path.join(SCRIPT_DIR, "opencode-plugin.mjs");
 
@@ -287,7 +286,7 @@ function requireString(value, label) {
     return value;
 }
 
-export function loadTaskManifest(file = DEFAULT_TASKS_FILE, { frozen = false } = {}) {
+export function loadTaskManifest(file = DEFAULT_TASKS_FILE) {
     const manifest = readJson(file);
     if (!isRecord(manifest)
         || manifest.version !== TASK_MANIFEST_VERSION
@@ -311,16 +310,6 @@ export function loadTaskManifest(file = DEFAULT_TASKS_FILE, { frozen = false } =
         const expectedKeys = Object.keys(task.expected.taskFacts ?? {}).sort();
         if (stableJson(templateKeys) !== stableJson(expectedKeys)) {
             throw new Error(`${task.id} task fact template does not match the hidden key.`);
-        }
-    }
-    if (!frozen && file === DEFAULT_TASKS_FILE && fs.existsSync(WORKING_TREE_TASK_KEYS_FILE)) {
-        const workingKeys = readJson(WORKING_TREE_TASK_KEYS_FILE);
-        for (const [id, key] of Object.entries(workingKeys)) {
-            const task = manifest.tasks.find((candidate) => candidate.id === id);
-            if (!task || !Number.isSafeInteger(key.ownerSpan?.startLine) || !Number.isSafeInteger(key.ownerSpan?.endLine)) {
-                throw new Error(`Invalid working-tree task span for '${id}'.`);
-            }
-            task.expected.ownerSpan = key.ownerSpan;
         }
     }
     return manifest;
@@ -395,10 +384,11 @@ function declarationCalls(sourceFile, declaration, targetName) {
     return called;
 }
 
-export function validateTaskKey(repoRoot, task) {
+/** Validate task structure and AST call edges against repoRoot, enforcing static spans unless deriveOwnerSpan is set. */
+export function validateTaskKey(repoRoot, task, { deriveOwnerSpan = false } = {}) {
     const expected = task.expected;
     const owner = inspectNamedSymbol(repoRoot, expected.ownerFile, expected.ownerSymbol);
-    if (stableJson(owner.span) !== stableJson(expected.ownerSpan)) {
+    if (!deriveOwnerSpan && stableJson(owner.span) !== stableJson(expected.ownerSpan)) {
         throw new Error(
             `Stale task key '${task.id}': expected ${expected.ownerSymbol} `
             + `${expected.ownerSpan.startLine}-${expected.ownerSpan.endLine}, `
@@ -407,7 +397,7 @@ export function validateTaskKey(repoRoot, task) {
     }
     for (const relation of expected.requiredRelations ?? []) {
         const related = inspectNamedSymbol(repoRoot, relation.file, relation.symbol);
-        if (relation.span && stableJson(related.span) !== stableJson(relation.span)) {
+        if (!deriveOwnerSpan && relation.span && stableJson(related.span) !== stableJson(relation.span)) {
             throw new Error(
                 `Stale task key '${task.id}': expected ${relation.symbol} `
                 + `${relation.span.startLine}-${relation.span.endLine}, `
@@ -429,6 +419,17 @@ export function validateTaskKey(repoRoot, task) {
         }
     }
     return { taskId: task.id, ownerSpan: owner.span };
+}
+
+/** Validate tasks against repoRoot and bind AST-derived owner spans when deriveOwnerSpan is enabled. */
+export function prepareTasksForRepo(repoRoot, tasks, { deriveOwnerSpan = false } = {}) {
+    return tasks.map((task) => {
+        const validation = validateTaskKey(repoRoot, task, { deriveOwnerSpan });
+        if (deriveOwnerSpan && isRecord(task.expected)) {
+            task.expected.ownerSpan = validation.ownerSpan;
+        }
+        return validation;
+    });
 }
 
 export function rejectReusedSessions(runs) {
@@ -2275,10 +2276,12 @@ export async function main(argv = process.argv.slice(2)) {
         "benchmarks",
         "agent-discovery",
     );
-    const manifest = loadTaskManifest(options.tasksFile, { frozen: options.acceptanceBaseline });
+    const manifest = loadTaskManifest(options.tasksFile);
     const tasks = selectTasks(manifest, options.taskIds);
     await requireCleanWorktree(options.repoRoot);
-    const taskValidation = tasks.map((task) => validateTaskKey(options.repoRoot, task));
+    const taskValidation = prepareTasksForRepo(options.repoRoot, tasks, {
+        deriveOwnerSpan: !options.acceptanceBaseline,
+    });
     const schedule = buildRunSchedule(tasks, options.repetitions, options.arms);
     const repositoryIdentity = await getRepositoryIdentity(options.repoRoot);
     const { gitRevision } = repositoryIdentity;
@@ -2337,7 +2340,7 @@ export async function main(argv = process.argv.slice(2)) {
         setup.toolDefinitions,
     );
     const instructionsText = fs.readFileSync(INSTRUCTIONS_FILE, "utf8");
-    const tasksText = !options.acceptanceBaseline && options.tasksFile === DEFAULT_TASKS_FILE
+    const tasksText = !options.acceptanceBaseline
         ? JSON.stringify(manifest)
         : fs.readFileSync(options.tasksFile, "utf8");
     const immutableEnvironment = {

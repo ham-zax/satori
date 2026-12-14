@@ -5,7 +5,6 @@ docs/release/artifacts/*.json
 evals/agent-discovery/bounded-symbol-context-phase-0.json
 evals/agent-discovery/bounded-symbol-context-baseline.json
 evals/agent-discovery/evaluator-tasks.json
-evals/agent-discovery/working-tree-task-keys.json
 
 # Satori's own native extractor and semantic sources live under third_party/;
 # re-include them past the overridable third-party default.

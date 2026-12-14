@@ -5,6 +5,7 @@ import {
     type PublicationLease,
     type PublicationRef,
     JsonNavigationStore,
+    traceRelationshipPath,
     type Reranker,
     getSupportedExtensionsForCapability,
     isLanguageCapabilitySupportedForExtension,
@@ -487,6 +488,7 @@ export class ToolHandlers {
 
         const navigationHandlersHost: ConstructorParameters<typeof NavigationHandlers>[0] = {
             trackedRootReadiness: this.trackedRootReadiness,
+            tracePath: (input) => traceRelationshipPath({ ...input, navigationStore: this.navigationStore }),
             prepareNavigationRead: this.prepareNavigationRead.bind(this),
             acquirePublicationLease: this.acquirePublicationLease.bind(this),
             isPublicationAdmitted: (publication) => this.context.isPublicationReadAdmitted(publication),

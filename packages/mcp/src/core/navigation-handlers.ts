@@ -13,7 +13,7 @@ import {
     isProofBackedAuthoritativeCall,
     summarizeResolutionConstructCoverage,
     tokenizeNativeLexicalTerms,
-    traceRelationshipPath,
+    type traceRelationshipPath,
     type CandidatePathsForTermsResult,
     type PublicationLease,
     type PublicationPackageOwnership,
@@ -392,7 +392,7 @@ type NavigationHandlersHost = {
         termGroups: readonly (readonly string[])[],
         signal?: AbortSignal,
     ): Promise<CandidatePathsForTermsResult | null>;
-    tracePath?: (input: TraceRelationshipPathInput) => ReturnType<typeof traceRelationshipPath>;
+    tracePath: typeof traceRelationshipPath;
     loadPreparedNavigationSymbolsByFile(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
         file: string,
@@ -875,7 +875,7 @@ export class NavigationHandlers {
             } catch {
                 return respond({ status: "error", reason: "path_outside_indexed_root", path: requestedPath });
             }
-            const result = await (this.host.tracePath ?? traceRelationshipPath)({
+            const result = await this.host.tracePath({
                 normalizedRootPath: lease.publication.canonicalRoot,
                 publicationId: lease.id,
                 navigationRoot: navigation.navigationRoot,

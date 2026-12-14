@@ -50,7 +50,7 @@ const inputSchema = z.object({
 
 export const detectChangesTool: McpTool = {
     name: "detect_changes",
-    description: () => "Diff a Git revision against the tracked working tree, map changed lines to indexed symbols (reporting spanBasis=current|published), and traverse bounded inbound CALLS. Separates seeds from direct/transitive callers with causal paths and evidenceClass=proof_backed|heuristic, and reports uncertainCallReferences and completeness bounds. When space permits, includes candidate tests in directSeedTestReferences with testReferenceCoverage; pass includeIndirectTests=true to also inspect persisted TESTS edges on impacted callers with callerChain explanations. Advisory, not exhaustive blast-radius proof.",
+    description: () => "Map tracked Git changes to symbols (spanBasis=current|published). Follow bounded inbound CALLS from seeds to direct/transitive callers with causal paths, evidenceClass=proof_backed|heuristic, uncertainCallReferences and completeness bounds. When space permits, directSeedTestReferences lists candidate tests with testReferenceCoverage. Use includeIndirectTests=true for persisted TESTS on impacted callers with callerChain explanations. Advisory, not exhaustive blast-radius proof.",
     inputSchemaZod: () => inputSchema,
     execute: async (args, ctx) => {
         const parsed = inputSchema.safeParse(args);

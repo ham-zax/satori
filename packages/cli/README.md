@@ -15,6 +15,8 @@ The default offline runtime downloads Potion and LateOn models, then uses local 
 
 Run `install --dry-run` to see the planned changes. Use `--index` inside a Git repository to index it during setup. Restart your coding agent after installation.
 
+**Migrating from LanceDB or Milvus** requires a fresh install and reindex. Run the commands above and restart your client. Let automatic indexing rebuild each repository or ask your agent to run `manage_index` with action `reindex`. The `upgrade` command cannot convert legacy vector collections.
+
 For a persistent command, run `npm install -g @satori-code/cli@latest`. The examples below use the global command. With a temporary install, replace `satori` with `npx -y @satori-code/cli@latest`.
 
 ## Commands

@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawnSync } from "node:child_process";
+import * as nodeModule from "node:module";
+import * as nodeUrl from "node:url";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
@@ -273,8 +275,8 @@ async function installAndVerifyPackedReleaseClosure(
     );
     const { default: getTypeScriptExePath } = (await import(
         pathToFileURL(typeScriptGetExePath).href
-    )) as { default: () => string };
-    const typeScriptExe = getTypeScriptExePath();
+    )) as { default: (modules: { fs: typeof fs; module: typeof nodeModule; path: typeof path; url: typeof nodeUrl }) => string };
+    const typeScriptExe = getTypeScriptExePath({ fs, module: nodeModule, path, url: nodeUrl });
     if (!isPathWithin(installRoot, typeScriptExe)) {
         throw new Error("TypeScript resolved its host compiler outside the installed release closure.");
     }
@@ -815,36 +817,42 @@ async function assertOfflineJourneySearch(
         );
     }
 
-    const search = readToolJson(await session.callTool("search_codebase", {
-        path: fixtureRepo,
-        query: "Where does the code parse incoming HTTP request headers?",
-        scope: "runtime",
-        resultMode: "grouped",
-        groupBy: "symbol",
-        limit: 10,
-        disclosureLimit: 10,
-        debugMode: "full",
-    }));
-    if (search.status !== "ok") {
-        throw new Error(`Packed offline journey search returned status ${JSON.stringify(search.status)}.`);
-    }
-    const results = Array.isArray(search.results) ? search.results : [];
-    if (results.length === 0) {
-        throw new Error("Packed offline journey search returned no results.");
-    }
-    const files = results.map((result) => asRecord(asRecord(result)?.target)?.file);
-    if (!files.includes("src/http.ts")) {
-        throw new Error(
-            `Packed offline journey search did not return src/http.ts; received ${JSON.stringify(files)}.`,
-        );
-    }
+    const searchHttp = async (query: string) => {
+        const search = readToolJson(await session.callTool("search_codebase", {
+            path: fixtureRepo,
+            query,
+            scope: "runtime",
+            resultMode: "grouped",
+            groupBy: "symbol",
+            limit: 10,
+            disclosureLimit: 10,
+            debugMode: "full",
+        }));
+        if (search.status !== "ok") {
+            throw new Error(`Packed offline journey search returned status ${JSON.stringify(search.status)}.`);
+        }
+        const results = Array.isArray(search.results) ? search.results : [];
+        if (results.length === 0) {
+            throw new Error("Packed offline journey search returned no results.");
+        }
+        const files = results.map((result) => asRecord(asRecord(result)?.target)?.file);
+        if (!files.includes("src/http.ts")) {
+            throw new Error(
+                `Packed offline journey search did not return src/http.ts; received ${JSON.stringify(files)}.`,
+            );
+        }
+        return search;
+    };
+    await searchHttp("Where does the code parse incoming HTTP request headers?");
+    // An exact owner can bypass inference. Exercise LateOn with a behavioral query.
+    const search = await searchHttp("Where are names lowercased and values trimmed after splitting on a colon?");
     const rerank = asRecord(asRecord(asRecord(search.hints)?.debugSearch)?.rerank);
     const applied = rerank?.applied;
     const expectedApplied = expectedProvider === "lateon";
     if (applied !== expectedApplied) {
         throw new Error(
             `Packed offline journey reranker applied=${JSON.stringify(applied ?? null)}; `
-            + `expected ${String(expectedApplied)} for ${expectedProvider}.`,
+            + `expected ${String(expectedApplied)} for ${expectedProvider}. Rerank details: ${JSON.stringify(rerank)}`,
         );
     }
     return publication;

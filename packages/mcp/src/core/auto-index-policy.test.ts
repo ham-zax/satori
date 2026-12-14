@@ -110,8 +110,8 @@ test("probeRepositoryScale measures untracked and modified working-tree files an
     assert.equal(initial.status, "complete");
     assert.equal(initial.capped, false);
     assert.equal(initial.isGitRepository, true);
-    assert.equal(initial.eligibleFiles, 1); // a.ts only (.satoriignore is not a supported source/config extension)
-    assert.equal(initial.eligibleBytes, Buffer.byteLength("export const a = 1;\n"));
+    assert.equal(initial.eligibleFiles, 2); // a.ts and the searchable nested .gitignore
+    assert.equal(initial.eligibleBytes, Buffer.byteLength("export const a = 1;\nignored.ts\n"));
 
     // Add 10 untracked 1 MiB .ts files -> explicit 8 MiB demand budget must immediately reject without git add.
     const oneMiBChunk = "export const payload = '" + "a".repeat(1024 * 1024 - 32) + "';\n";
@@ -162,7 +162,7 @@ test("probeRepositoryScale measures untracked and modified working-tree files an
     fs.writeFileSync(path.join(dir, "data.json"), "{\"k\":1}\n");
     fs.writeFileSync(path.join(dir, "satori.toml"), "[index]\nprofile = \"default\"\n");
     const defaultProfileProbe = probeRepositoryScale(dir);
-    assert.equal(defaultProfileProbe.eligibleFiles, 4);
+    assert.equal(defaultProfileProbe.eligibleFiles, 5);
     fs.writeFileSync(path.join(dir, "satori.toml"), "[index]\nprofile = \"minimal\"\n");
     const minimalProfileProbe = probeRepositoryScale(dir);
     assert.equal(minimalProfileProbe.eligibleFiles, 3);

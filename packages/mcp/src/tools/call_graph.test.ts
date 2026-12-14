@@ -447,7 +447,7 @@ test("call_graph cancellation stops source scanning and releases the publication
     } as unknown as SymbolRegistry;
     let released = false;
     let published = false;
-    let sourceReads = 0;
+    let scanRootChecks = 0;
     let scanning = false;
     const controller = new AbortController();
     const abortReason = new Error("deterministic scan cancellation");
@@ -486,12 +486,13 @@ test("call_graph cancellation stops source scanning and releases the publication
         requestSignal: controller.signal,
         workspacePolicy: {
             ...policy,
-            authorizePath(file: string) {
+            // Each scan batch reauthorizes the root even when the parent is cached.
+            authorizeRoot(candidate: string) {
                 if (scanning) {
-                    sourceReads += 1;
+                    scanRootChecks += 1;
                     controller.abort(abortReason);
                 }
-                return policy.authorizePath(file);
+                return policy.authorizeRoot(candidate);
             },
         },
     } as unknown as ToolContext;
@@ -500,7 +501,7 @@ test("call_graph cancellation stops source scanning and releases the publication
     }, ctx), (error: unknown) => error === abortReason);
     assert.equal(released, true);
     assert.equal(published, false);
-    assert.equal(sourceReads, 1);
+    assert.equal(scanRootChecks, 1);
 });
 
 test("call_graph rejects symbolRef missing both symbolId and symbolLabel", async () => {

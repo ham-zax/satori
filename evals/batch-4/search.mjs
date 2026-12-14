@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { loadTaskManifest, validateTaskKey } from '../agent-discovery/run-opencode.mjs';
+import { loadTaskManifest, prepareTasksForRepo } from '../agent-discovery/run-opencode.mjs';
 import { scoreEvidenceTrajectory } from '../agent-discovery/ergonomics-scorer.mjs';
 import { normalizeHit, scoreQuery } from '../real-repo-quality/score.mjs';
 import { settleSync } from '../reranker-benchmark/run.mjs';
@@ -106,7 +106,7 @@ async function main([launcher, root, ...names]) {
     assert.ok(cases.has(name) || name === 'satori', name);
     const repo = path.resolve(root, name);
     checkFixture(repo, pins[name]);
-    if (name === 'satori') for (const task of tasks) if (task.expected) validateTaskKey(repo, task);
+    if (name === 'satori') prepareTasksForRepo(repo, tasks.filter(task => task.expected), { deriveOwnerSpan: true });
   }
   if (launcher === '--check') return console.log('Verified fixtures:', selected.join(', '));
   const rows = [];

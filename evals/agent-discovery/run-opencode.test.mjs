@@ -23,6 +23,7 @@ import {
     loadTaskManifest,
     observationalStats,
     parseArgs,
+    prepareTasksForRepo,
     PROTOCOL_VERSION,
     recordMcpToolDefinitions,
     rejectReusedSessions,
@@ -352,19 +353,43 @@ test("task-key validation aborts when a versioned source span is stale", () => {
 
 test("versioned task keys match the current production source", () => {
     const repoRoot = path.resolve(import.meta.dirname, "../..");
-    const manifest = loadTaskManifest();
+    const manifests = [
+        loadTaskManifest(),
+        loadTaskManifest(path.join(import.meta.dirname, "evaluator-tasks-exploratory.json")),
+    ];
 
-    for (const task of manifest.tasks) {
-        assert.doesNotThrow(() => validateTaskKey(repoRoot, task));
+    for (const manifest of manifests) {
+        for (const task of manifest.tasks) {
+            assert.doesNotThrow(() => validateTaskKey(repoRoot, task, { deriveOwnerSpan: true }));
+        }
     }
 });
 
-test("the default manifest loads its frozen keys when the working-tree key file is absent", (t) => {
-    const fileExists = fs.existsSync;
-    const workingKeys = path.join(import.meta.dirname, "working-tree-task-keys.json");
-    t.mock.method(fs, "existsSync", (file) => file !== workingKeys && fileExists(file));
+test("non-frozen task preparation derives AST owner spans without mutating frozen keys", () => {
+    const repoRoot = path.resolve(import.meta.dirname, "../..");
+    const manifest = loadTaskManifest();
+    const knownExact = manifest.tasks.find((task) => task.id === "known-exact-target");
+    const frozenSpan = { ...knownExact.expected.ownerSpan };
+    const expectedAstSpan = inspectNamedSymbol(
+        repoRoot,
+        knownExact.expected.ownerFile,
+        knownExact.expected.ownerSymbol,
+    ).span;
 
-    assert.deepEqual(loadTaskManifest(), loadTaskManifest(undefined, { frozen: true }));
+    const derived = validateTaskKey(repoRoot, knownExact, { deriveOwnerSpan: true });
+    assert.deepEqual(derived.ownerSpan, expectedAstSpan);
+    assert.deepEqual(knownExact.expected.ownerSpan, frozenSpan);
+
+    const [prepared] = prepareTasksForRepo(repoRoot, [knownExact], { deriveOwnerSpan: true });
+    assert.deepEqual(prepared.ownerSpan, expectedAstSpan);
+    assert.deepEqual(knownExact.expected.ownerSpan, expectedAstSpan);
+
+    const staleCopy = structuredClone(knownExact);
+    staleCopy.expected.ownerSpan = { startLine: 1, endLine: 2 };
+    assert.throws(
+        () => prepareTasksForRepo(repoRoot, [staleCopy], { deriveOwnerSpan: false }),
+        /Stale task key/,
+    );
 });
 
 test("unknown-target prompt explicitly requests every graded relationship", () => {

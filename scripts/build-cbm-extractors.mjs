@@ -19,7 +19,7 @@ const checkOnly = args.includes('--check');
 const cbmRoot = path.resolve(args.find((arg) => arg !== '--check') ?? '/home/hamza/repo/codebase-memory-mcp');
 const vendorRoot = path.join(repoRoot, 'third_party/cbm-extractor');
 const grammarRoot = path.join(cbmRoot, 'internal/cbm/vendored/grammars');
-const assetRoot = path.join(repoRoot, 'packages/core/assets/cbm-extractor');
+const assetRoot = path.join(repoRoot, 'packages/cbm-extractors/assets');
 const manifestPath = path.join(assetRoot, 'manifest.json');
 const gluePath = path.join(assetRoot, 'cbm-extractor.js');
 const emscripten = '3.1.64';

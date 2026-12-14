@@ -53,7 +53,7 @@ test('review patch includes binary packs and refuses a changed starting tree', t
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const root = path.join(dir, 'root');
     const candidate = path.join(dir, 'candidate');
-    const relative = 'packages/core/assets/cbm-extractor/extended/one.wasm';
+    const relative = 'packages/cbm-extractors/assets/extended/one.wasm';
     const write = (base, value) => {
         fs.mkdirSync(path.dirname(path.join(base, relative)), { recursive: true });
         fs.writeFileSync(path.join(base, relative), Buffer.from([0, value]));

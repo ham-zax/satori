@@ -5,7 +5,12 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { CliError } from "./errors.js";
 import type { InstallVectorStore } from "./args.js";
-import { readManagedRuntimeRelease } from "./managed-package.js";
+import {
+    CBM_EXTRACTORS_PACKAGE_NAME,
+    readManagedRuntimeRelease,
+    resolveManagedCbmExtractorsSpecifier,
+} from "./managed-package.js";
+import { validateSplitCbmExtractorAssets } from "./cbm-extractor-store.js";
 
 const OXC_PARSER_NATIVE_PACKAGES = new Map<string, string>([
     ["darwin-arm64-", "@oxc-parser/binding-darwin-arm64"],
@@ -54,15 +59,17 @@ export interface ManagedRuntimeClosure {
 
 export type ManagedRuntimeClosureIdentity = Readonly<{
     // Format 6 retires LanceDB native package entries and uses Core's built-in
-    // native vector runtime. Older manifests fail closed so legacy runtimes are
-    // never reused.
-    formatVersion: 6;
+    // native vector runtime. Format 7 additionally pins the split
+    // @satori-code/cbm-extractors package. Older manifests fail closed so
+    // legacy runtimes are never reused.
+    formatVersion: 7;
     omitOptional: true;
     vectorStore: "Native";
     oxcParserNativePackage: string;
     typeScriptNativePackage: string;
     tokenizersPackage: string;
     onnxruntimeNodePackage: string;
+    cbmExtractorsPackage: string;
 }>;
 
 export type ManagedRuntimePackageRequirement = Readonly<{
@@ -163,24 +170,27 @@ export function resolveManagedRuntimeDependencyClosure(
     const typeScriptNativePackage = resolveTypeScriptNativePackage(closure);
     const tokenizersPackage = `@huggingface/tokenizers@${release.lateOn.tokenizers}`;
     const onnxruntimeNodePackage = `onnxruntime-node@${release.lateOn.onnxruntimeNode}`;
+    const cbmExtractorsPackage = resolveManagedCbmExtractorsSpecifier();
     const nativeInstallTargets = Object.freeze([
         oxcParserNativePackage,
         typeScriptNativePackage,
     ]);
     const identity: ManagedRuntimeClosureIdentity = Object.freeze({
-        formatVersion: 6,
+        formatVersion: 7,
         omitOptional: true,
         vectorStore: "Native",
         oxcParserNativePackage,
         typeScriptNativePackage,
         tokenizersPackage,
         onnxruntimeNodePackage,
+        cbmExtractorsPackage,
     });
     const expectedDependencies = Object.freeze([
         parsePinnedPackageSpecifier(oxcParserNativePackage),
         parsePinnedPackageSpecifier(typeScriptNativePackage),
         parsePinnedPackageSpecifier(tokenizersPackage),
         parsePinnedPackageSpecifier(onnxruntimeNodePackage),
+        parsePinnedPackageSpecifier(cbmExtractorsPackage),
     ]);
     return Object.freeze({
         identity,
@@ -229,7 +239,9 @@ export function managedRuntimeClosureMatches(
             && (actual as Record<string, unknown>).tokenizersPackage
                 === expected.tokenizersPackage
             && (actual as Record<string, unknown>).onnxruntimeNodePackage
-                === expected.onnxruntimeNodePackage;
+                === expected.onnxruntimeNodePackage
+            && (actual as Record<string, unknown>).cbmExtractorsPackage
+                === expected.cbmExtractorsPackage;
     } catch {
         return false;
     }
@@ -389,6 +401,11 @@ export function verifyManagedRuntimeDependencyClosure(
     }
     const encoderPackages = new Map<string, string>();
     for (const dependency of resolved.expectedDependencies) {
+        // The split extractor package is owned by Core's dependency root, not
+        // by the MCP entry: a hoisted copy at the runtime root must never
+        // shadow (or reject) the copy Core itself resolves. It is verified
+        // from Core below.
+        if (dependency.name === CBM_EXTRACTORS_PACKAGE_NAME) continue;
         const installed = findInstalledPackageJson(runtimeRoot, runtimeEntry, dependency.name);
         if (!installed) {
             throw new Error(
@@ -417,6 +434,48 @@ export function verifyManagedRuntimeDependencyClosure(
     const core = findInstalledPackageJson(runtimeRoot, runtimeEntry, "@satori-code/core");
     if (!core) throw new Error("Managed runtime is missing required dependency '@satori-code/core'.");
     const root = path.dirname(core.packageJsonPath);
+    // Split Core layouts carry their CBM extractors in a sibling package that
+    // Core resolves itself. Verify that exact package from Core's own
+    // dependency root and fail closed when it is missing or corrupt. A legacy
+    // Core without the dependency keeps its bundled-asset layout.
+    const coreManifest = JSON.parse(fs.readFileSync(core.packageJsonPath, "utf8")) as {
+        dependencies?: Record<string, string>;
+    };
+    if (Object.hasOwn(coreManifest.dependencies ?? {}, CBM_EXTRACTORS_PACKAGE_NAME)) {
+        const expectedCbmVersion = readManagedRuntimeRelease().cbmExtractors;
+        const declaredCbmPin = coreManifest.dependencies?.[CBM_EXTRACTORS_PACKAGE_NAME];
+        if (declaredCbmPin !== expectedCbmVersion) {
+            throw new Error(
+                `Managed runtime candidate Core declares '${CBM_EXTRACTORS_PACKAGE_NAME}@${String(declaredCbmPin)}'; expected '${CBM_EXTRACTORS_PACKAGE_NAME}@${expectedCbmVersion}'.`,
+            );
+        }
+        let cbmPackageJsonPath: string;
+        try {
+            cbmPackageJsonPath = createRequire(core.packageJsonPath)
+                .resolve(`${CBM_EXTRACTORS_PACKAGE_NAME}/package.json`);
+        } catch (error) {
+            throw new Error(
+                `Managed runtime candidate is missing required dependency '${CBM_EXTRACTORS_PACKAGE_NAME}@${expectedCbmVersion}' resolvable from Core.`,
+                { cause: error },
+            );
+        }
+        if (!isPathInsideRoot(runtimeRoot, cbmPackageJsonPath)) {
+            throw new Error(
+                `Managed runtime candidate resolved '${CBM_EXTRACTORS_PACKAGE_NAME}' outside the runtime closure (${cbmPackageJsonPath}).`,
+            );
+        }
+        const cbmManifest = JSON.parse(fs.readFileSync(cbmPackageJsonPath, "utf8")) as {
+            name?: unknown;
+            version?: unknown;
+        };
+        if (cbmManifest.name !== CBM_EXTRACTORS_PACKAGE_NAME || cbmManifest.version !== expectedCbmVersion) {
+            throw new Error(
+                `Managed runtime candidate dependency '${CBM_EXTRACTORS_PACKAGE_NAME}' resolved version '${String(cbmManifest.version)}'; expected '${expectedCbmVersion}'.`,
+            );
+        }
+        const cbmAssets = path.join(path.dirname(cbmPackageJsonPath), "assets");
+        validateSplitCbmExtractorAssets(cbmAssets);
+    }
     const asset = path.join(root, "assets", "local-query", (closure.platform ?? process.platform)
         + "-" + (closure.architecture ?? process.arch));
     const executable = path.join(asset, "query");

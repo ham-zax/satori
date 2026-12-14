@@ -288,7 +288,7 @@ async function main(): Promise<void> {
         };
     }
     const cbmVersion = run('codebase-memory-mcp', ['--version']).trim().split(/\s+/).pop();
-    const manifest = fs.readFileSync(path.join(SATORI_ROOT, 'packages/core/assets/cbm-extractor/manifest.json'));
+    const manifest = fs.readFileSync(path.join(SATORI_ROOT, 'packages/cbm-extractors/assets/manifest.json'));
     const evidence = {
         cbmVersion,
         cbmCommit: CBM_LANGUAGE_MAP_COMMIT,

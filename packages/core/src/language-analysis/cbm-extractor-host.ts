@@ -52,7 +52,31 @@ export interface CbmDefinitionRecord {
 export class CbmExtractorUnavailableError extends Error {}
 
 const localRequire = createRequire(__filename);
-const DEFAULT_ASSET_ROOT = path.resolve(__dirname, '../../assets/cbm-extractor');
+
+/**
+ * The single owner of the default CBM asset root. Resolution is relative to
+ * Core (this module's require), never to a caller or the process cwd, and it
+ * fails closed: a Core install without its split extractor package is broken
+ * and must not silently fall back to any other location or a download.
+ */
+export function resolveDefaultCbmAssetRoot(): string {
+    let packageJsonPath: string;
+    try {
+        packageJsonPath = localRequire.resolve('@satori-code/cbm-extractors/package.json');
+    } catch (error) {
+        throw new Error(
+            '@satori-code/cbm-extractors is not installed alongside @satori-code/core; reinstall Satori.',
+            { cause: error },
+        );
+    }
+    const assetRoot = path.join(path.dirname(packageJsonPath), 'assets');
+    if (!fs.existsSync(path.join(assetRoot, 'manifest.json'))) {
+        throw new Error(
+            `CBM extractor manifest is missing from the split extractor package at '${assetRoot}'; reinstall Satori.`,
+        );
+    }
+    return assetRoot;
+}
 
 class CbmExtractorHost {
     private manifest: CbmExtractorManifest | null | undefined;
@@ -261,13 +285,13 @@ function resolveExtendedRoot(assetRoot: string): string {
  * absent holds those languages as search-only, so acquiring the pack later
  * must invalidate it.
  */
-export function cbmExtendedPackIdentity(assetRoot: string = DEFAULT_ASSET_ROOT): string {
+export function cbmExtendedPackIdentity(assetRoot: string = resolveDefaultCbmAssetRoot()): string {
     return fs.existsSync(resolveExtendedRoot(assetRoot)) ? 'cbm-extended-present' : 'cbm-extended-absent';
 }
 
 const hosts = new Map<string, CbmExtractorHost>();
 
-export function cbmExtractorHost(assetRoot: string = DEFAULT_ASSET_ROOT): CbmExtractorHost {
+export function cbmExtractorHost(assetRoot: string = resolveDefaultCbmAssetRoot()): CbmExtractorHost {
     let host = hosts.get(assetRoot);
     if (!host) {
         host = new CbmExtractorHost(assetRoot);

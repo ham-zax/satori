@@ -164,7 +164,7 @@ function semantic(candidate, cbm, target, scratch, report) {
 }
 
 const outputs = [vendor, 'third_party/cbm-extractor', 'packages/core/assets/semantic-engine', 'scripts/cbm-grammar-fixtures.json',
-    'packages/core/assets/cbm-extractor', 'packages/core/src/languages/cbm-language-map.ts'];
+    'packages/cbm-extractors', 'packages/core/src/languages/cbm-language-map.ts'];
 
 export function snapshot(root, dest) {
     for (const name of outputs) {
@@ -238,16 +238,34 @@ function run() {
         const target = git(cbm, 'rev-parse', 'HEAD').toString().trim();
         const base = PINNED_UPSTREAM_COMMIT;
         git(cbm, 'merge-base', '--is-ancestor', base, target);
-        const manifest = 'packages/core/assets/cbm-extractor/manifest.json';
+        const manifest = 'packages/cbm-extractors/assets/manifest.json';
         const previous = JSON.parse(read(path.join(REPO_ROOT, manifest)));
         git(cbm, 'merge-base', '--is-ancestor', previous.cbmCommit, target);
         const report = { base, target, commits: lines(git(cbm, 'rev-list', base + '..' + target)), changes: [] };
         const candidate = path.join(out, 'candidate');
         const copy = name => fs.cpSync(path.join(REPO_ROOT, name), path.join(candidate, name), { recursive: true });
         for (const name of ['third_party', 'packages/core/src', 'packages/core/package.json', 'packages/core/assets/tree-sitter', 'packages/core/assets/semantic-engine',
-            'packages/core/assets/cbm-extractor', 'scripts', 'package.json']) copy(name);
-        for (const dir of ['', 'packages/core']) {
-            fs.symlinkSync(path.join(REPO_ROOT, dir, 'node_modules'), path.join(candidate, dir, 'node_modules'), 'dir');
+            'packages/cbm-extractors', 'scripts', 'package.json']) copy(name);
+        fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(candidate, 'node_modules'), 'dir');
+        // Core resolves @satori-code/cbm-extractors from its own node_modules,
+        // so the candidate must link that one package to the candidate copy;
+        // every other Core dependency keeps the workspace link.
+        const candidateCoreModules = path.join(candidate, 'packages/core/node_modules');
+        const sourceCoreModules = path.join(REPO_ROOT, 'packages/core/node_modules');
+        fs.mkdirSync(path.join(candidateCoreModules, '@satori-code'), { recursive: true });
+        fs.symlinkSync(path.join(candidate, 'packages/cbm-extractors'),
+            path.join(candidateCoreModules, '@satori-code/cbm-extractors'), 'dir');
+        for (const entry of fs.readdirSync(sourceCoreModules, { withFileTypes: true })) {
+            if (entry.name === '@satori-code') {
+                for (const scoped of fs.readdirSync(path.join(sourceCoreModules, '@satori-code'), { withFileTypes: true })) {
+                    if (scoped.name !== 'cbm-extractors') {
+                        fs.symlinkSync(path.join(sourceCoreModules, '@satori-code', scoped.name),
+                            path.join(candidateCoreModules, '@satori-code', scoped.name), 'dir');
+                    }
+                }
+                continue;
+            }
+            fs.symlinkSync(path.join(sourceCoreModules, entry.name), path.join(candidateCoreModules, entry.name), 'dir');
         }
         if (build) snapshot(candidate, path.join(scratch, 'before'));
         const node = (...args) => execFileSync(process.execPath, args, { cwd: candidate, stdio: 'inherit' });

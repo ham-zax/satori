@@ -34,4 +34,4 @@ const notices = ['LICENSE', 'internal/cbm/vendored/ts_runtime/LICENSE', 'interna
     'vendored/xxhash/LICENSE', ...licenses];
 const text = ['https://github.com/DeusData/codebase-memory-mcp/tree/' + commit,
     ...notices.map(file => file + '\n\n' + source(file).trim().replace(/[ \t]+$/gm, ''))].join('\n\n');
-fs.writeFileSync(path.join(root, 'packages/core/assets/cbm-extractor/THIRD_PARTY_NOTICES.txt'), text + '\n');
+fs.writeFileSync(path.join(root, 'packages/cbm-extractors/assets/THIRD_PARTY_NOTICES.txt'), text + '\n');

@@ -9,7 +9,7 @@ import { createLanguageAnalysisService } from '../packages/core/src/language-ana
 import { detectLanguageId, isLanguageCapabilitySupportedForLanguage } from '../packages/core/src/language/registry';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages/core/assets/cbm-extractor/manifest.json'), 'utf8'));
+const manifest = JSON.parse(fs.readFileSync(path.join(root, 'packages/cbm-extractors/assets/manifest.json'), 'utf8'));
 const fixtures = JSON.parse(fs.readFileSync(path.join(root, 'scripts/cbm-grammar-fixtures.json'), 'utf8'));
 if (manifest.cbmCommit !== CBM_LANGUAGE_MAP_COMMIT || fixtures.commit !== CBM_LANGUAGE_MAP_COMMIT) {
     throw new Error('Grammar fixture, build and language map pins do not agree');

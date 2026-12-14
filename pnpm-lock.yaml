@@ -44,6 +44,8 @@ importers:
         specifier: npm:typescript@7.1.1-rc
         version: typescript@7.1.1-rc
 
+  packages/cbm-extractors: {}
+
   packages/cli:
     dependencies:
       '@modelcontextprotocol/client':
@@ -74,6 +76,9 @@ importers:
 
   packages/core:
     dependencies:
+      '@satori-code/cbm-extractors':
+        specifier: workspace:*
+        version: link:../cbm-extractors
       '@vscode/tree-sitter-wasm':
         specifier: 0.3.1
         version: 0.3.1

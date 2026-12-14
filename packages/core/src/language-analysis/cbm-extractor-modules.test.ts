@@ -48,7 +48,7 @@ const localRequire = createRequire(__filename);
 const repoRoot = fs.existsSync(path.join(process.cwd(), 'packages/core/src/language-analysis'))
     ? process.cwd()
     : path.resolve(process.cwd(), '../..');
-const assetRoot = path.join(repoRoot, 'packages/core/assets/cbm-extractor');
+const assetRoot = path.join(repoRoot, 'packages/cbm-extractors/assets');
 const manifest = JSON.parse(fs.readFileSync(path.join(assetRoot, 'manifest.json'), 'utf8')) as Manifest;
 const createExtractor = localRequire(path.join(assetRoot, manifest.glue.file)) as
     (settings: { wasmBinary: Uint8Array; locateFile: (name: string) => string }) => Promise<ExtractorModule>;

@@ -5,6 +5,7 @@ import { execFileSync } from 'node:child_process';
 import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-process.mjs';
 import {
   RELEASE_ORDER,
+  RELEASE_EDGES,
   RELEASE_PACKAGES,
   affectedReleasePackages,
   compareStableVersions,
@@ -222,9 +223,9 @@ export function applyReleaseBump(options) {
   output('Applying release bump plan:');
   printBumpPlan(plan, output);
 
-  const runtimeTargetsChanged = plan.changed.some((entry) => entry.key === 'core' || entry.key === 'mcp');
+  const managed = RELEASE_EDGES.filter((edge) => edge.kind === 'managed-runtime');
   const entriesToWrite = plan.entries.filter((entry) => (
-    entry.to !== entry.from || (entry.key === 'cli' && runtimeTargetsChanged)
+    entry.to !== entry.from || managed.some(({ from, to }) => from === entry.key && plan.changed.some((change) => change.key === to))
   ));
   const originals = new Map();
   for (const entry of entriesToWrite) {
@@ -240,12 +241,11 @@ export function applyReleaseBump(options) {
       const manifestPath = path.join(cwd, entry.directory, 'package.json');
       const manifest = JSON.parse(originals.get(manifestPath));
       manifest.version = entry.to;
-      if (entry.key === 'cli') {
+      for (const { to, field } of managed.filter(({ from }) => from === entry.key)) {
         if (!manifest.satoriManagedRuntime || typeof manifest.satoriManagedRuntime !== 'object') {
           throw new Error('CLI package.json must define satoriManagedRuntime before release bumping.');
         }
-        manifest.satoriManagedRuntime.mcp = targetVersions.mcp;
-        manifest.satoriManagedRuntime.core = targetVersions.core;
+        manifest.satoriManagedRuntime[field] = targetVersions[to];
       }
       writeJsonAtomically(manifestPath, manifest);
     }
@@ -284,7 +284,7 @@ export async function runReleaseBump(options = {}) {
       positional.unshift('core');
     }
     if (positional.length !== 2) {
-      throw new Error('Usage: pnpm release:bump [core|mcp|cli] <major|minor|patch> [--apply]');
+      throw new Error(`Usage: pnpm release:bump [${RELEASE_ORDER.join('|')}] <major|minor|patch> [--apply]`);
     }
     targets = [positional[0]];
     bump = positional[1];

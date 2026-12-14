@@ -3,11 +3,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 
-const DEFAULT_PACKAGE_JSON_PATHS = [
-  'packages/core/package.json',
-  'packages/mcp/package.json',
-  'packages/cli/package.json',
-];
+import { RELEASE_MANIFESTS, RELEASE_ORDER, RELEASE_PACKAGES } from './release-graph.mjs';
+
+const DEFAULT_PACKAGE_JSON_PATHS = RELEASE_MANIFESTS;
 
 const DEFAULT_SCAN_PATHS = [
   'README.md',
@@ -17,11 +15,7 @@ const DEFAULT_SCAN_PATHS = [
   'packages/mcp/src/config.ts',
 ];
 
-const PUBLISHABLE_PACKAGE_NAMES = new Set([
-  '@satori-code/core',
-  '@satori-code/mcp',
-  '@satori-code/cli',
-]);
+const PUBLISHABLE_PACKAGE_NAMES = new Set(RELEASE_ORDER.map((key) => RELEASE_PACKAGES[key].name));
 
 function readFiles(filePaths, cwd = process.cwd()) {
   const files = new Map();

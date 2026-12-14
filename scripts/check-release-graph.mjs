@@ -128,16 +128,14 @@ export async function checkReleaseGraph(options = {}) {
         workDirectory,
       });
     }
-    const packedManifests = Object.freeze({
-      core: packed.core.manifest,
-      mcp: packed.mcp.manifest,
-      cli: packed.cli.manifest,
-    });
+    const packedManifests = Object.fromEntries(RELEASE_ORDER.map((key) => [key, packed[key].manifest]));
     const graphValidation = validatePackedDependencyGraph({ localVersions, packedManifests });
 
     const packages = {};
     for (const key of RELEASE_ORDER) {
       const acquired = fetchPublishedImpl({
+        cwd,
+        local: packed[key],
         packageName: RELEASE_PACKAGES[key].name,
         version: localVersions[key],
         workDirectory: path.join(tempDirectory, `${key}-published`),
@@ -162,11 +160,7 @@ export async function checkReleaseGraph(options = {}) {
       graphEdges: graphValidation.edges,
       ...(options.keepTempDirectory === true
         ? {
-            tarballs: Object.freeze({
-              core: packed.core.tarballPath,
-              mcp: packed.mcp.tarballPath,
-              cli: packed.cli.tarballPath,
-            }),
+            tarballs: Object.freeze(Object.fromEntries(RELEASE_ORDER.map((key) => [key, packed[key].tarballPath]))),
             tempDirectory,
           }
         : {}),

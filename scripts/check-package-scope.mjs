@@ -1,3 +1,4 @@
+import { RELEASE_MANIFESTS } from './release-graph.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -25,7 +26,7 @@ const activeFiles = trackedFiles.filter((file) => (
 ));
 
 const stale = [];
-for (const file of activeFiles) {
+for (const file of new Set([...activeFiles, ...RELEASE_MANIFESTS])) {
   const fullPath = path.join(root, file);
   if (!fs.existsSync(fullPath)) continue;
   const content = fs.readFileSync(fullPath, 'utf8');

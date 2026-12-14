@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
-import { RELEASE_PACKAGES } from './release-graph.mjs';
+import { execFileSync } from 'node:child_process';
+import { RELEASE_PACKAGES, releaseClosure, validatePackedDependencyGraph } from './release-graph.mjs';
 
 function readJson(filePath, label) {
   try {
@@ -11,11 +12,74 @@ function readJson(filePath, label) {
   }
 }
 
+export function packPackage(packageRoot, smokePackDir) {
+  const before = new Set(fs.readdirSync(smokePackDir));
+  execFileSync('pnpm', ['pack', '--pack-destination', smokePackDir], {
+    cwd: packageRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const files = fs.readdirSync(smokePackDir).filter((file) => file.endsWith('.tgz') && !before.has(file));
+  if (files.length !== 1) throw new Error(`Expected one packed tarball for ${packageRoot}`);
+  return path.join(smokePackDir, files[0]);
+}
+
+export function smokeTarballs(cwd, target, workDirectory, args = process.argv.slice(2)) {
+  if (args[0] === '--') args = args.slice(1);
+  const supplied = args[0] === '--tarball-dir' ? args[1] : args[0];
+  if (args.length && (!supplied || supplied.startsWith('-'))) throw new Error('Expected --tarball-dir <directory>');
+  const directory = supplied ? path.resolve(process.env.INIT_CWD ?? process.cwd(), supplied) : workDirectory;
+  const graph = releaseClosure(target);
+  const keys = graph.order;
+  if (!supplied) {
+    assertReleaseWorkspaceLinks(cwd);
+    for (const key of keys) packPackage(path.join(cwd, RELEASE_PACKAGES[key].directory), directory);
+  }
+  /** @type {Record<string, string>} */
+  const files = {};
+  const manifests = {};
+  for (const file of fs.readdirSync(directory).filter((name) => name.endsWith('.tgz'))) {
+    const absolute = path.join(directory, file);
+    const manifest = JSON.parse(execFileSync('tar', ['-xOzf', absolute, 'package/package.json'], { encoding: 'utf8' }));
+    const key = keys.find((candidate) => RELEASE_PACKAGES[candidate].name === manifest.name);
+    if (!key) continue;
+    if (files[key]) throw new Error(`Duplicate smoke tarball for ${manifest.name}`);
+    files[key] = absolute;
+    manifests[key] = manifest;
+  }
+  const host = currentHost();
+  const assets = [];
+  const localVersions = {};
+  for (const key of keys) {
+    const meta = RELEASE_PACKAGES[key];
+    const source = readJson(path.join(cwd, meta.directory, 'package.json'), meta.name);
+    localVersions[key] = source.version;
+    if (meta.kind === 'asset' && compatible(source, host)) assets.push(files[key]);
+  }
+  validatePackedDependencyGraph({ localVersions, packedManifests: manifests }, graph);
+  return { files, assets };
+}
+
 function dependencyPath(packageRoot, dependencyName) {
   return path.join(packageRoot, 'node_modules', ...dependencyName.split('/'));
 }
 
-export function assertReleaseWorkspaceLinks(cwd = process.cwd()) {
+function currentHost() {
+  const libc = process.platform === 'linux'
+    ? (process.report.getReport().header.glibcVersionRuntime ? 'glibc' : 'musl')
+    : undefined;
+  return { os: process.platform, cpu: process.arch, libc };
+}
+
+function compatible(manifest, host) {
+  return ['os', 'cpu', 'libc'].every((field) => {
+    const rules = manifest[field];
+    if (!rules) return true;
+    const values = Array.isArray(rules) ? rules : [rules];
+    return !values.includes(`!${host[field]}`)
+      && (values.every((value) => value.startsWith('!')) || values.includes(host[field]) || values.includes('any'));
+  });
+}
+
+export function assertReleaseWorkspaceLinks(cwd = process.cwd(), host = currentHost()) {
   const packages = Object.values(RELEASE_PACKAGES).map((meta) => {
     const root = path.join(cwd, meta.directory);
     return {
@@ -35,6 +99,7 @@ export function assertReleaseWorkspaceLinks(cwd = process.cwd()) {
         if (typeof specifier !== 'string' || !specifier.startsWith('workspace:')) continue;
         const target = packageByName.get(dependencyName);
         if (!target || seenDependencies.has(dependencyName)) continue;
+        if (section === 'optionalDependencies' && !compatible(target.manifest, host)) continue;
         seenDependencies.add(dependencyName);
 
         const expectedRoot = fs.realpathSync(target.root);

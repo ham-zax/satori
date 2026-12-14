@@ -30,14 +30,20 @@ if [[ -z "${CHANGED_FILES}" ]]; then
   exit 0
 fi
 
-declare -A PACKAGE_DIRS=(
-  [core]="packages/core"
-  [mcp]="packages/mcp"
-  [cli]="packages/cli"
-)
+graph="$(node --input-type=module -e '
+import { RELEASE_ORDER, RELEASE_PACKAGES, affectedReleasePackages } from "./scripts/release-graph.mjs";
+for (const key of RELEASE_ORDER) console.log(key, RELEASE_PACKAGES[key].directory, ...affectedReleasePackages(key));
+')"
+declare -A PACKAGE_DIRS=() CLOSURES=()
+keys=()
+while read -r key directory closure; do
+  keys+=("$key")
+  PACKAGE_DIRS[$key]="$directory"
+  CLOSURES[$key]="$closure"
+done <<< "$graph"
 
 declare -A PACKAGE_RELEVANT_FILES=()
-for key in core mcp cli; do
+for key in "${keys[@]}"; do
   directory="${PACKAGE_DIRS[${key}]}"
   # Test files never ship: every package's "files" list has "!dist/**/*.test.*".
   relevant="$(printf '%s\n' "${CHANGED_FILES}" \
@@ -55,21 +61,15 @@ if [[ ${#PACKAGE_RELEVANT_FILES[@]} -eq 0 ]]; then
 fi
 
 declare -A REQUIRED_KEYS=()
-if [[ -n "${PACKAGE_RELEVANT_FILES[core]:-}" ]]; then
-  REQUIRED_KEYS[core]=1
-  REQUIRED_KEYS[mcp]=1
-  REQUIRED_KEYS[cli]=1
-fi
-if [[ -n "${PACKAGE_RELEVANT_FILES[mcp]:-}" ]]; then
-  REQUIRED_KEYS[mcp]=1
-  REQUIRED_KEYS[cli]=1
-fi
-if [[ -n "${PACKAGE_RELEVANT_FILES[cli]:-}" ]]; then
-  REQUIRED_KEYS[cli]=1
-fi
+for key in "${!PACKAGE_RELEVANT_FILES[@]}"; do
+  read -ra affected <<< "${CLOSURES[$key]}"
+  for target in "${affected[@]}"; do
+    REQUIRED_KEYS[$target]=1
+  done
+done
 
 failed=0
-for key in core mcp cli; do
+for key in "${keys[@]}"; do
   [[ -n "${REQUIRED_KEYS[${key}]:-}" ]] || continue
   package_path="${PACKAGE_DIRS[${key}]}/package.json"
   if ! git cat-file -e "${BASE_SHA}:${package_path}" 2>/dev/null; then
@@ -92,7 +92,7 @@ process.stdout.write(String(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
     echo "Base version: ${base_version}"
     echo "Head version: ${head_version}"
     echo "Changed files requiring the release closure:"
-    for changed_key in core mcp cli; do
+    for changed_key in "${keys[@]}"; do
       [[ -n "${PACKAGE_RELEVANT_FILES[${changed_key}]:-}" ]] || continue
       printf ' - %s:\n%s\n' "${changed_key}" "${PACKAGE_RELEVANT_FILES[${changed_key}]}"
     done
@@ -101,7 +101,7 @@ process.stdout.write(String(JSON.parse(fs.readFileSync(process.argv[1], "utf8"))
 done
 
 if [[ ${failed} -ne 0 ]]; then
-  echo "Run: pnpm release:bump -- <core|mcp|cli> <major|minor|patch> --apply"
+  echo "Run: pnpm release:bump -- <$(IFS="|"; echo "${keys[*]}")> <major|minor|patch> --apply"
   exit 1
 fi
 

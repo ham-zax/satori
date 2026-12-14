@@ -2,6 +2,7 @@ import process from 'node:process';
 import { execFileSync } from 'node:child_process';
 import {
   RELEASE_ORDER,
+  RELEASE_EDGES,
   RELEASE_PACKAGES,
   compareStableVersions,
   parseStableVersion,
@@ -13,7 +14,7 @@ export const PRODUCTION_NPM_REGISTRY = 'https://registry.npmjs.org/';
 export const PRODUCTION_NPM_TAG = 'latest';
 const REGISTRY_STATE_NOT_READY_CODE = 'SATORI_REGISTRY_STATE_NOT_READY';
 
-function parseJsonOutput(output, description) {
+export function parseJsonOutput(output, description) {
   try {
     return JSON.parse(String(output).trim());
   } catch {
@@ -127,9 +128,9 @@ export function createReleaseRegistryClient(options = {}) {
       );
     },
 
-    viewDependencies(packageName, version) {
+    viewDependencies(packageName, version, section = 'dependencies') {
       return parseNpmViewDependenciesOutput(
-        runNpmView(['view', `${packageName}@${version}`, 'dependencies', '--json']),
+        runNpmView(['view', `${packageName}@${version}`, section, '--json']),
         `npm view dependencies for ${packageName}@${version}`,
       );
     },
@@ -165,6 +166,30 @@ export function verifyPublishedIdenticalLatest(options) {
   }
 }
 
+export function publishedPinMismatch(key, localVersions, registry) {
+  const { name } = RELEASE_PACKAGES[key];
+  const version = localVersions[key];
+  const metadata = new Map();
+  for (const { from, to, section, field } of RELEASE_EDGES) {
+    if (from !== key) continue;
+    const managed = section === 'satoriManagedRuntime';
+    if (!metadata.has(section)) {
+      metadata.set(section, managed
+        ? registry.viewManagedRuntime(name, version)
+        : registry.viewDependencies(name, version, section));
+    }
+    const actual = metadata.get(section)?.[field];
+    if (actual !== localVersions[to]) {
+      const label = managed ? section : 'dependency';
+      return {
+        to,
+        message: `Published ${name}@${version} ${label} ${field} is ${JSON.stringify(actual)}, expected ${localVersions[to]}`,
+      };
+    }
+  }
+  return null;
+}
+
 export async function verifyReleaseRegistry(options = {}) {
   const localGraph = options.localGraph || readLocalReleaseGraph(options.cwd || process.cwd());
   const localVersions = options.localVersions || Object.freeze(
@@ -189,19 +214,8 @@ export async function verifyReleaseRegistry(options = {}) {
         if (latestVersion !== version) {
           throw registryStateNotReady(`${packageName}@${PRODUCTION_NPM_TAG} is ${JSON.stringify(latestVersion)}; expected ${version}`);
         }
-        if (key === 'mcp') {
-          const dependencies = registry.viewDependencies(packageName, version);
-          if (dependencies?.[RELEASE_PACKAGES.core.name] !== localVersions.core) {
-            throw registryStateNotReady(`Published MCP must pin ${RELEASE_PACKAGES.core.name}@${localVersions.core}`);
-          }
-        } else if (key === 'cli') {
-          const runtime = registry.viewManagedRuntime(packageName, version);
-          if (runtime?.core !== localVersions.core || runtime?.mcp !== localVersions.mcp) {
-            throw registryStateNotReady(
-              `Published CLI satoriManagedRuntime must target Core ${localVersions.core} and MCP ${localVersions.mcp}`,
-            );
-          }
-        }
+        const mismatch = publishedPinMismatch(key, localVersions, registry);
+        if (mismatch) throw registryStateNotReady(mismatch.message);
       }
       return Object.freeze({ verified: true, localVersions });
     } catch (error) {

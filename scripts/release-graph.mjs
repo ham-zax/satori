@@ -3,28 +3,51 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import process from 'node:process';
 
-export const RELEASE_PACKAGES = Object.freeze({
-  core: Object.freeze({
-    key: 'core',
-    name: '@satori-code/core',
-    directory: 'packages/core',
-    dependencies: Object.freeze([]),
-  }),
-  mcp: Object.freeze({
-    key: 'mcp',
-    name: '@satori-code/mcp',
-    directory: 'packages/mcp',
-    dependencies: Object.freeze(['core']),
-  }),
-  cli: Object.freeze({
-    key: 'cli',
-    name: '@satori-code/cli',
-    directory: 'packages/cli',
-    dependencies: Object.freeze(['core', 'mcp']),
-  }),
-});
+export function defineReleaseGraph(descriptors) {
+  const packages = {};
+  const edges = [];
+  for (const descriptor of descriptors) {
+    const { key, dependencies = [], optionalDependencies = [] } = descriptor;
+    if (Object.hasOwn(packages, key)) throw new Error(`Duplicate release package: ${key}`);
+    packages[key] = Object.freeze({
+      ...descriptor, dependencies: Object.freeze(dependencies), optionalDependencies: Object.freeze(optionalDependencies),
+    });
+    for (const to of dependencies) edges.push({ from: key, to, section: 'dependencies', kind: 'dependency' });
+    for (const to of optionalDependencies) edges.push({ from: key, to, section: 'optionalDependencies', kind: 'optional-dependency' });
+    if (descriptor.kind === 'cli') {
+      for (const target of descriptors.toReversed()) {
+        if (target.managedRuntimeKey) edges.push({ from: key, to: target.key, section: 'satoriManagedRuntime', kind: 'managed-runtime' });
+      }
+    }
+  }
+  for (const edge of edges) {
+    const target = packages[edge.to];
+    if (!target) throw new Error(`Unknown release dependency: ${edge.to}`);
+    edge.field = edge.section === 'satoriManagedRuntime' ? target.managedRuntimeKey : target.name;
+    Object.freeze(edge);
+  }
+  const order = [];
+  const visiting = new Set();
+  function visit(key) {
+    if (order.includes(key)) return;
+    if (visiting.has(key)) throw new Error(`Release dependency cycle at ${key}`);
+    visiting.add(key);
+    for (const edge of edges) if (edge.from === key) visit(edge.to);
+    visiting.delete(key);
+    order.push(key);
+  }
+  for (const key of Object.keys(packages)) visit(key);
+  return Object.freeze({ packages: Object.freeze(packages), order: Object.freeze(order), edges: Object.freeze(edges) });
+}
 
-export const RELEASE_ORDER = Object.freeze(['core', 'mcp', 'cli']);
+export const RELEASE_GRAPH = defineReleaseGraph([
+  { key: 'core', name: '@satori-code/core', directory: 'packages/core', kind: 'runtime', managedRuntimeKey: 'core' },
+  { key: 'mcp', name: '@satori-code/mcp', directory: 'packages/mcp', kind: 'runtime', dependencies: ['core'], managedRuntimeKey: 'mcp' },
+  { key: 'cli', name: '@satori-code/cli', directory: 'packages/cli', kind: 'cli' },
+]);
+export const { packages: RELEASE_PACKAGES, order: RELEASE_ORDER, edges: RELEASE_EDGES } = RELEASE_GRAPH;
+export const RELEASE_MANIFESTS = Object.freeze(RELEASE_ORDER.map((key) => `${RELEASE_PACKAGES[key].directory}/package.json`));
+export const RELEASE_FILES = Object.freeze([...RELEASE_MANIFESTS, 'server.json']);
 
 const STABLE_VERSION_PATTERN = /^([0-9]+)\.([0-9]+)\.([0-9]+)$/;
 
@@ -93,25 +116,20 @@ export function compareStableVersions(left, right) {
   return 0;
 }
 
-export function affectedReleasePackages(changedPackageKey) {
-  if (!Object.prototype.hasOwnProperty.call(RELEASE_PACKAGES, changedPackageKey)) {
+export function releaseClosure(target, graph = RELEASE_GRAPH) {
+  const order = graph.order.filter((key) => affectedReleasePackages(key, graph).includes(target));
+  return { packages: graph.packages, order, edges: graph.edges.filter(({ from }) => order.includes(from)) };
+}
+
+export function affectedReleasePackages(changedPackageKey, graph = RELEASE_GRAPH) {
+  if (!Object.hasOwn(graph.packages, changedPackageKey)) {
     throw new Error(`Unknown release package key: ${JSON.stringify(changedPackageKey)}`);
   }
   const affected = new Set([changedPackageKey]);
-  let grew = true;
-  while (grew) {
-    grew = false;
-    for (const key of RELEASE_ORDER) {
-      if (affected.has(key)) {
-        continue;
-      }
-      if (RELEASE_PACKAGES[key].dependencies.some((dependency) => affected.has(dependency))) {
-        affected.add(key);
-        grew = true;
-      }
-    }
+  for (const key of graph.order) {
+    if (graph.edges.some(({ from, to }) => from === key && affected.has(to))) affected.add(key);
   }
-  return Object.freeze(RELEASE_ORDER.filter((key) => affected.has(key)));
+  return Object.freeze(graph.order.filter((key) => affected.has(key)));
 }
 
 function readJsonFile(filePath, description) {
@@ -143,23 +161,21 @@ export function readLocalReleaseGraph(cwd = process.cwd()) {
     });
   }
 
-  const mcpDependencies = packages.mcp.manifest.dependencies || {};
-  const cliDependencies = packages.cli.manifest.dependencies || {};
-  const cliRuntime = packages.cli.manifest.satoriManagedRuntime || {};
-  if (mcpDependencies['@satori-code/core'] !== 'workspace:*') {
-    throw new Error(`MCP source dependency on @satori-code/core must remain workspace:*; received ${JSON.stringify(mcpDependencies['@satori-code/core'])}`);
-  }
-  for (const dependency of ['@satori-code/core', '@satori-code/mcp']) {
-    if (Object.prototype.hasOwnProperty.call(cliDependencies, dependency)) {
-      throw new Error(`CLI bootstrap must not install managed runtime dependency ${dependency}.`);
+  for (const { from, to, section, field } of RELEASE_EDGES) {
+    const manifest = packages[from].manifest;
+    if (section === 'satoriManagedRuntime') {
+      const name = packages[to].name;
+      if (Object.hasOwn(manifest.dependencies ?? {}, name) || Object.hasOwn(manifest.optionalDependencies ?? {}, name)) {
+        throw new Error(`CLI bootstrap must not install managed runtime dependency ${name}.`);
+      }
+      if (manifest[section]?.[field] !== packages[to].versionString) {
+        throw new Error(`CLI satoriManagedRuntime must target ${name} ${packages[to].versionString}`);
+      }
+    } else if (manifest[section]?.[field] !== 'workspace:*') {
+      throw new Error(`${manifest.name} source dependency on ${field} must remain workspace:*`);
     }
   }
-  if (cliRuntime.mcp !== packages.mcp.versionString || cliRuntime.core !== packages.core.versionString) {
-    throw new Error(
-      `CLI satoriManagedRuntime must target MCP ${packages.mcp.versionString} and Core ${packages.core.versionString}; `
-      + `received MCP ${JSON.stringify(cliRuntime.mcp)} and Core ${JSON.stringify(cliRuntime.core)}`
-    );
-  }
+  const cliRuntime = packages.cli.manifest.satoriManagedRuntime || {};
   if (
     cliRuntime.oxcParser !== packages.core.manifest.dependencies?.['oxc-parser']
     || cliRuntime.typescript !== packages.core.manifest.dependencies?.['typescript']
@@ -185,11 +201,10 @@ export function readLocalReleaseGraph(cwd = process.cwd()) {
   });
 }
 
-export function validatePackedDependencyGraph(input) {
-  const localVersions = input.localVersions;
-  const packedManifests = input.packedManifests;
-  for (const key of RELEASE_ORDER) {
-    const meta = RELEASE_PACKAGES[key];
+export function validatePackedDependencyGraph(input, graph = RELEASE_GRAPH) {
+  const { localVersions, packedManifests } = input;
+  for (const key of graph.order) {
+    const meta = graph.packages[key];
     const manifest = packedManifests[key];
     if (!manifest || typeof manifest !== 'object') {
       throw new Error(`Missing packed manifest for ${meta.name}`);
@@ -207,33 +222,18 @@ export function validatePackedDependencyGraph(input) {
     }
   }
 
-  const edges = [
-    { from: 'mcp', to: 'core', kind: 'dependency', actual: packedManifests.mcp.dependencies?.['@satori-code/core'] },
-    { from: 'cli', to: 'mcp', kind: 'managed-runtime', actual: packedManifests.cli.satoriManagedRuntime?.mcp },
-    { from: 'cli', to: 'core', kind: 'managed-runtime', actual: packedManifests.cli.satoriManagedRuntime?.core },
-  ];
-  for (const edge of edges) {
-    const fromMeta = RELEASE_PACKAGES[edge.from];
-    const toMeta = RELEASE_PACKAGES[edge.to];
-    const expected = localVersions[edge.to];
-    if (edge.actual !== expected) {
-      const contract = edge.from === 'cli' ? 'satoriManagedRuntime target' : 'dependency';
+  const edges = graph.edges.map(({ from, to, kind, section, field }) => {
+    const expected = localVersions[to];
+    const actual = packedManifests[from][section]?.[field];
+    if (actual !== expected) {
+      const contract = kind === 'managed-runtime' ? 'satoriManagedRuntime target' : 'dependency';
       throw new Error(
-        `Packed ${fromMeta.name} ${contract} ${toMeta.name} must be exact version ${expected}; received ${JSON.stringify(edge.actual)}`
+        `Packed ${graph.packages[from].name} ${contract} ${graph.packages[to].name} must be exact version ${expected}; received ${JSON.stringify(actual)}`
       );
     }
-  }
-
-  return Object.freeze({
-    edges: Object.freeze(
-      edges.map((edge) => ({
-        from: edge.from,
-        to: edge.to,
-        kind: edge.kind,
-        version: localVersions[edge.to],
-      }))
-    ),
+    return { from, to, kind, version: expected };
   });
+  return Object.freeze({ edges: Object.freeze(edges) });
 }
 
 export function createFileTreeSnapshot(rootDirectory) {

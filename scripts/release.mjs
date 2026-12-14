@@ -9,14 +9,8 @@ import {
   CANONICAL_RELEASE_REPOSITORY,
   publishReleaseGraph,
 } from './publish-release-graph.mjs';
-import { RELEASE_ORDER } from './release-graph.mjs';
+import { RELEASE_FILES, RELEASE_ORDER } from './release-graph.mjs';
 
-const RELEASE_FILES = [
-  'packages/core/package.json',
-  'packages/mcp/package.json',
-  'packages/cli/package.json',
-  'server.json',
-];
 const BUMP_KINDS = ['major', 'minor', 'patch'];
 const DEFAULT_BUMP = 'minor';
 

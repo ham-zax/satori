@@ -1,4 +1,5 @@
 import test from 'node:test';
+import crypto from 'node:crypto';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -373,4 +374,36 @@ test('pnpm pack keeps the original environment while npm probes are sanitized', 
   assert.deepEqual(npmPackCall.options.env, expectedSanitized);
   assert.deepEqual(npmPackCall.options.stdio, ['ignore', 'pipe', 'pipe']);
   assert.deepEqual(npmPackCall.args.slice(-2), ['--registry', 'https://registry.npmjs.org/']);
+});
+
+test('only an exact SHA-512 match skips acquisition, otherwise compare a verified snapshot', (t) => {
+  const cwd = localFixture('3.6.0');
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const digest = (bytes) => `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`;
+  const tarballPath = path.join(cwd, 'local.tgz');
+  fs.writeFileSync(tarballPath, 'local');
+  const local = { tarballPath, ...loadPackedPackageSnapshot({ rootDirectory: path.join(cwd, 'package') }) };
+  const fixture = publishedFixture('@satori-code/core', '3.6.0', {});
+  t.after(() => fs.rmSync(fixture, { recursive: true, force: true }));
+  function acquire(integrity, downloads) {
+    const runner = createRunner({
+      viewRaw: JSON.stringify([{ version: '3.6.0', 'dist.integrity': integrity }]),
+      fixtures: { 'satori-code-core-3.6.0.tgz': fixture },
+    });
+    const result = fetchPublishedPackage({
+      packageName: '@satori-code/core', version: '3.6.0', cwd, local,
+      workDirectory: fs.mkdtempSync(path.join(cwd, 'work-')), execFileSyncImpl: runner,
+    });
+    assert.ok(runner.calls[0].args.includes('dist.integrity'));
+    assert.equal(runner.calls.filter(({ args }) => args[0] === 'pack').length, downloads);
+    assert.deepEqual(result.snapshot, local.snapshot);
+  }
+  acquire(digest('local'), 0);
+  acquire(digest('placeholder'), 1);
+  acquire(digest('placeholder'), 0);
+  const cache = path.join(cwd, 'node_modules/.cache/satori-release');
+  fs.writeFileSync(path.join(cache, fs.readdirSync(cache)[0]), '{"snapshot":[]}');
+  acquire(digest('placeholder'), 1);
+  acquire(undefined, 1);
+  assert.throws(() => acquire(digest('different registry bytes'), 1), /integrity mismatch/);
 });

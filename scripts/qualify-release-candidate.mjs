@@ -1,3 +1,4 @@
+import { RELEASE_FILES } from './release-graph.mjs';
 import process from 'node:process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -22,12 +23,7 @@ export const RELEASE_QUALIFICATION_COMMANDS = Object.freeze([
 // Files a version bump rewrites. They are excluded from the qualification key so
 // a bump-only release commit reuses the qualification of the source it bumps;
 // version checks, the build and the packed release graph always rerun.
-const VERSION_BUMP_FILES = new Set([
-  'packages/core/package.json',
-  'packages/mcp/package.json',
-  'packages/cli/package.json',
-  'server.json',
-]);
+const VERSION_BUMP_FILES = new Set(RELEASE_FILES);
 
 function stripVersionFields(source) {
   // Formatting and exact x.y.z version strings are what a bump changes.

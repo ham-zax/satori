@@ -24,12 +24,18 @@ export function mergeTypeScriptShardEvidence(shards: readonly TypeScriptShardEvi
     const claimsByFile = new Map<string, readonly ResolutionClaim[]>();
     const moduleTargetsByFile = new Map<string, ReadonlyMap<string, string | undefined>>();
     const affectedSourceFiles = new Set<string>();
+    const ownedSourceFiles = new Set<string>();
+    let hasOwnedSourceFiles = false;
     let sourceFileCount = 0;
     let analyzedSourceFileCount = 0;
     for (const { evidence } of shards) {
         for (const [file, targets] of evidence.moduleTargetsByFile ?? []) moduleTargetsByFile.set(file, targets);
         for (const [file, claims] of evidence.claimsByFile) claimsByFile.set(file, claims);
         for (const file of evidence.affectedSourceFiles ?? []) affectedSourceFiles.add(file);
+        if (evidence.ownedSourceFiles !== undefined) {
+            hasOwnedSourceFiles = true;
+            for (const file of evidence.ownedSourceFiles) ownedSourceFiles.add(file);
+        }
         sourceFileCount += evidence.coverage?.sourceFileCount ?? 0;
         analyzedSourceFileCount += evidence.coverage?.analyzedSourceFileCount ?? 0;
     }
@@ -38,6 +44,7 @@ export function mergeTypeScriptShardEvidence(shards: readonly TypeScriptShardEvi
         claimsByFile,
         moduleTargetsByFile,
         affectedSourceFiles,
+        ...(hasOwnedSourceFiles ? { ownedSourceFiles } : {}),
         ...(first.evidence.coverage ? {
             coverage: {
                 ...first.evidence.coverage,

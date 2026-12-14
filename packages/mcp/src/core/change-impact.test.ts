@@ -1176,3 +1176,384 @@ test("a large change retains caller paths and the seeds they explain within the 
         assert.equal(caller.causalPath[0].calleeSymbolId, caller.seedSymbolId);
     }
 });
+
+test("detect_changes opt-in includeIndirectTests explains wrapper tests, heuristic chains, fan-in, cycles, stale/deleted files, budget trimming, cancellation, and corrupt shards", async (t) => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "satori-impact-indirect-tests-"));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: repo });
+    execFileSync("git", ["config", "user.name", "Fixture"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "leaf.ts"), "export function leaf() { return 1; }\nexport function leaf2() { return 2; }\n");
+    fs.writeFileSync(path.join(repo, "wrapper.ts"), "export function wrapper() { return leaf() + leaf2(); }\nexport function cycleA() { return cycleB(); }\nexport function cycleB() { return cycleA() + wrapper(); }\nexport function heuristicCaller() { return (leaf as () => number)(); }\n");
+    fs.writeFileSync(path.join(repo, "unrelated.ts"), "export function leaf() { return 99; }\n");
+    fs.writeFileSync(path.join(repo, "leaf.test.ts"), "test('leaf', () => { leaf(); });\n");
+    fs.writeFileSync(path.join(repo, "wrapper.test.ts"), "test('wrapper', () => { wrapper(); });\n");
+    fs.writeFileSync(path.join(repo, "unrelated.test.ts"), "test('unrelated', () => { leaf(); });\n");
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["commit", "-qm", "base"], { cwd: repo });
+    fs.writeFileSync(path.join(repo, "leaf.ts"), "export function leaf() { return 10; }\nexport function leaf2() { return 20; }\n");
+
+    const leaf = { ...node("leaf", "leaf.ts"), span: { startLine: 1, endLine: 1 } };
+    const leaf2 = { ...node("leaf2", "leaf.ts"), span: { startLine: 2, endLine: 2 } };
+    const wrapper = { ...node("wrapper", "wrapper.ts"), span: { startLine: 1, endLine: 1 } };
+    const cycleA = { ...node("cycleA", "wrapper.ts"), span: { startLine: 2, endLine: 2 } };
+    const cycleB = { ...node("cycleB", "wrapper.ts"), span: { startLine: 3, endLine: 3 } };
+    const heuristicCaller = { ...node("heuristicCaller", "wrapper.ts"), span: { startLine: 4, endLine: 4 } };
+
+    const basePorts = {
+        outline: async () => ({
+            status: "ok",
+            path: repo,
+            file: "leaf.ts",
+            outline: {
+                symbols: [
+                    { ...leaf, kind: "function" },
+                    { ...leaf2, kind: "function" },
+                ],
+            },
+            hasMore: false,
+        } as FileOutlineResponseEnvelope),
+        callers: async (_root: string, seed: CallGraphNodeResult) => {
+            if (seed.symbolId === "leaf") {
+                return {
+                    status: "ok",
+                    path: repo,
+                    symbolRef: { file: seed.file, symbolId: seed.symbolId },
+                    supported: true,
+                    direction: "callers",
+                    depth: 3,
+                    limit: 50,
+                    nodes: [leaf, wrapper, cycleA, cycleB, heuristicCaller],
+                    edges: [
+                        {
+                            srcSymbolId: wrapper.symbolId,
+                            dstSymbolId: leaf.symbolId,
+                            kind: "call",
+                            site: { file: "wrapper.ts", startLine: 1 },
+                            confidence: 1,
+                            resolutionAuthority: "direct_binding",
+                        },
+                        {
+                            srcSymbolId: cycleB.symbolId,
+                            dstSymbolId: wrapper.symbolId,
+                            kind: "call",
+                            site: { file: "wrapper.ts", startLine: 3 },
+                            confidence: 1,
+                            resolutionAuthority: "direct_binding",
+                        },
+                        {
+                            srcSymbolId: cycleA.symbolId,
+                            dstSymbolId: cycleB.symbolId,
+                            kind: "call",
+                            site: { file: "wrapper.ts", startLine: 2 },
+                            confidence: 1,
+                            resolutionAuthority: "direct_binding",
+                        },
+                        {
+                            srcSymbolId: cycleB.symbolId,
+                            dstSymbolId: cycleA.symbolId,
+                            kind: "call",
+                            site: { file: "wrapper.ts", startLine: 3 },
+                            confidence: 1,
+                            resolutionAuthority: "direct_binding",
+                        },
+                        {
+                            srcSymbolId: heuristicCaller.symbolId,
+                            dstSymbolId: leaf.symbolId,
+                            kind: "call",
+                            site: { file: "wrapper.ts", startLine: 4 },
+                            confidence: 0.4,
+                            strategy: "heuristic",
+                            resolutionAuthority: "heuristic_reference",
+                        },
+                    ],
+                    notes: [],
+                    exactReferences: [],
+                    testReferences: [
+                        {
+                            file: "leaf.test.ts",
+                            symbolId: "testLeaf",
+                            symbolLabel: "test('leaf')",
+                            span: { startLine: 1, endLine: 1 },
+                            site: { file: "leaf.test.ts", startLine: 1 },
+                            siteProvenance: "recorded_call_site",
+                            targetSymbolId: "leaf",
+                            kind: "call",
+                            confidence: 0.95,
+                        },
+                    ],
+                } as unknown as CallGraphResponseEnvelope;
+            }
+            return {
+                status: "ok",
+                path: repo,
+                symbolRef: { file: seed.file, symbolId: seed.symbolId },
+                supported: true,
+                direction: "callers",
+                depth: 3,
+                limit: 50,
+                nodes: [leaf2, wrapper],
+                edges: [
+                    {
+                        srcSymbolId: wrapper.symbolId,
+                        dstSymbolId: leaf2.symbolId,
+                        kind: "call",
+                        site: { file: "wrapper.ts", startLine: 1 },
+                        confidence: 1,
+                        resolutionAuthority: "direct_binding",
+                    },
+                ],
+                notes: [],
+                exactReferences: [],
+            } as unknown as CallGraphResponseEnvelope;
+        },
+    };
+
+    // Default call without includeIndirectTests leaves payload completely unchanged.
+    const defaultResult = await detectChangeImpact(
+        { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 3, limit: 50 },
+        basePorts,
+    );
+    assert.equal("indirectTestReferences" in defaultResult, false);
+    assert.equal("indirectTestReferenceCoverage" in defaultResult, false);
+    assert.equal("indirectTestReferenceCount" in defaultResult.completeness, false);
+    assert.equal("indirectTestReferences" in defaultResult.omitted, false);
+    assert.deepEqual(defaultResult.directSeedTestReferences?.map((r) => r.symbolId), ["testLeaf"]);
+
+    // Opt-in includeIndirectTests surfaces wrapper tests with shortest chains,
+    // retains distinct seed causes (leaf and leaf2 -> wrapper), ranks proof-backed
+    // before heuristic, keeps recorded vs fallback provenance distinct, flags stale
+    // tests, and omits deleted test files while disclosing them.
+    const indirectResult = await detectChangeImpact(
+        { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 3, limit: 50, includeIndirectTests: true },
+        {
+            ...basePorts,
+            callerTests: async (_root, callerIds) => {
+                assert.deepEqual(callerIds, ["wrapper", "heuristicCaller", "cycleB", "cycleA"]);
+                return {
+                    status: "ok",
+                    warnings: ["IMPACT_INDIRECT_TESTS_MISSING_FILES", "IMPACT_INDIRECT_TESTS_STALE"],
+                    testReferencesByTarget: new Map([
+                        ["wrapper", [
+                            {
+                                file: "wrapper.test.ts",
+                                symbolId: "testWrapper",
+                                symbolLabel: "test('wrapper')",
+                                span: { startLine: 1, endLine: 1 },
+                                site: { file: "wrapper.test.ts", startLine: 1, endLine: 1 },
+                                siteProvenance: "recorded_call_site",
+                                targetSymbolId: "wrapper",
+                                kind: "call",
+                                confidence: 0.95,
+                                sourceState: "fresh",
+                            },
+                            // Duplicate entry for wrapper must deduplicate per (seed, caller, test, site)
+                            {
+                                file: "wrapper.test.ts",
+                                symbolId: "testWrapper",
+                                symbolLabel: "test('wrapper')",
+                                span: { startLine: 1, endLine: 1 },
+                                site: { file: "wrapper.test.ts", startLine: 1, endLine: 1 },
+                                siteProvenance: "recorded_call_site",
+                                targetSymbolId: "wrapper",
+                                kind: "call",
+                                confidence: 0.95,
+                                sourceState: "fresh",
+                            },
+                            {
+                                file: "deleted.test.ts",
+                                symbolId: "testDeleted",
+                                symbolLabel: "test('deleted')",
+                                span: { startLine: 1, endLine: 1 },
+                                site: { file: "deleted.test.ts", startLine: 1 },
+                                siteProvenance: "recorded_call_site",
+                                targetSymbolId: "wrapper",
+                                kind: "call",
+                                confidence: 0.95,
+                                sourceState: "missing",
+                            },
+                        ]],
+                        ["cycleB", [
+                            {
+                                file: "cycle.test.ts",
+                                symbolId: "testCycleB",
+                                symbolLabel: "test('cycleB')",
+                                span: { startLine: 4, endLine: 8 },
+                                site: { file: "cycle.test.ts", startLine: 4 },
+                                siteProvenance: "symbol_start_fallback",
+                                targetSymbolId: "cycleB",
+                                kind: "call",
+                                confidence: 0.65,
+                                sourceState: "stale",
+                            },
+                        ]],
+                        ["heuristicCaller", [
+                            {
+                                file: "a-heuristic.test.ts",
+                                symbolId: "testHeuristic",
+                                symbolLabel: "test('heuristic')",
+                                span: { startLine: 1, endLine: 2 },
+                                site: { file: "a-heuristic.test.ts", startLine: 2 },
+                                siteProvenance: "recorded_call_site",
+                                targetSymbolId: "heuristicCaller",
+                                kind: "call",
+                                confidence: 0.95,
+                                sourceState: "fresh",
+                            },
+                        ]],
+                    ]),
+                };
+            },
+        },
+    );
+
+    assert.deepEqual(
+        indirectResult.indirectTestReferences?.map((r) => ({
+            seed: r.seedSymbolId,
+            caller: r.callerSymbolId,
+            test: r.symbolId,
+            distance: r.distance,
+            evidence: r.evidenceClass,
+            provenance: r.siteProvenance,
+            hasCallSite: "callSite" in r,
+            sourceState: r.sourceState,
+        })),
+        [
+            {
+                seed: "leaf",
+                caller: "wrapper",
+                test: "testWrapper",
+                distance: 1,
+                evidence: "proof_backed",
+                provenance: "recorded_call_site",
+                hasCallSite: true,
+                sourceState: undefined,
+            },
+            {
+                seed: "leaf2",
+                caller: "wrapper",
+                test: "testWrapper",
+                distance: 1,
+                evidence: "proof_backed",
+                provenance: "recorded_call_site",
+                hasCallSite: true,
+                sourceState: undefined,
+            },
+            {
+                seed: "leaf",
+                caller: "cycleB",
+                test: "testCycleB",
+                distance: 2,
+                evidence: "proof_backed",
+                provenance: "symbol_start_fallback",
+                hasCallSite: false,
+                sourceState: "stale",
+            },
+            {
+                seed: "leaf",
+                caller: "heuristicCaller",
+                test: "testHeuristic",
+                distance: 1,
+                evidence: "heuristic",
+                provenance: "recorded_call_site",
+                hasCallSite: true,
+                sourceState: undefined,
+            },
+        ],
+    );
+    assert.deepEqual(
+        indirectResult.indirectTestReferences?.[2]?.callerChain.map((e) => `${e.callerSymbolId}->${e.calleeSymbolId}`),
+        ["wrapper->leaf", "cycleB->wrapper"],
+    );
+    assert.equal(indirectResult.completeness.indirectTestReferenceCount, 4);
+    assert.equal(indirectResult.indirectTestReferenceCoverage?.scope, "impacted_caller_persisted_tests_only");
+    assert.equal(indirectResult.indirectTestReferenceCoverage?.exhaustive, false);
+    assert.equal(indirectResult.indirectTestReferenceCoverage?.inspectedCallerCount, 4);
+    assert.equal(indirectResult.indirectTestReferenceCoverage?.staleTestFileCount, 1);
+    assert.equal(indirectResult.indirectTestReferenceCoverage?.missingTestFileCount, 1);
+    assert.ok(indirectResult.warnings.includes("IMPACT_INDIRECT_TESTS_STALE"));
+    assert.ok(indirectResult.warnings.includes("IMPACT_INDIRECT_TESTS_MISSING_FILES"));
+
+    // Corrupt shard disclosure: never fabricates test suggestions and surfaces corrupt_navigation.
+    const corruptResult = await detectChangeImpact(
+        { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 3, limit: 50, includeIndirectTests: true },
+        {
+            ...basePorts,
+            callerTests: async () => ({ status: "unavailable", reason: "corrupt_relationship_navigation" }),
+        },
+    );
+    assert.deepEqual(corruptResult.indirectTestReferences, []);
+    assert.ok(corruptResult.warnings.includes("IMPACT_INDIRECT_TESTS_UNAVAILABLE"));
+    assert.ok(corruptResult.completeness.reasons.includes("corrupt_navigation"));
+    assert.equal(corruptResult.indirectTestReferenceCoverage?.unavailableReason, "corrupt_relationship_navigation");
+
+    // 20 KiB byte budget trims indirectTestReferences without evicting seeds, impacted, or directSeedTestReferences.
+    const manyIndirectTests = Array.from({ length: 400 }, (_, i) => ({
+        file: `tests/indirect-${String(i).padStart(4, "0")}-long-suite-path-name.test.ts`,
+        symbolId: `indirect-test-${i}`,
+        symbolLabel: `test('indirect ${i}')`,
+        span: { startLine: 1, endLine: 5 },
+        site: { file: `tests/indirect-${String(i).padStart(4, "0")}-long-suite-path-name.test.ts`, startLine: 2 },
+        siteProvenance: "recorded_call_site" as const,
+        targetSymbolId: "wrapper",
+        kind: "call" as const,
+        confidence: 0.95,
+        sourceState: "fresh" as const,
+    }));
+    const budgetedResult = await detectChangeImpact(
+        { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 3, limit: 50, includeIndirectTests: true },
+        {
+            ...basePorts,
+            callerTests: async () => ({
+                status: "ok",
+                testReferencesByTarget: new Map([["wrapper", manyIndirectTests]]),
+            }),
+        },
+    );
+    assert.ok(Buffer.byteLength(JSON.stringify(budgetedResult), "utf8") <= DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES);
+    assert.deepEqual(budgetedResult.seeds, defaultResult.seeds);
+    assert.deepEqual(budgetedResult.impacted, defaultResult.impacted);
+    assert.deepEqual(budgetedResult.directSeedTestReferences, defaultResult.directSeedTestReferences);
+    assert.ok((budgetedResult.omitted.indirectTestReferences ?? 0) > 0);
+    assert.ok(budgetedResult.warnings.includes("IMPACT_RESPONSE_BYTE_LIMIT"));
+
+    // Cancellation propagates cleanly without publishing partial results.
+    const abortController = new AbortController();
+    await assert.rejects(
+        detectChangeImpact(
+            { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 3, limit: 50, includeIndirectTests: true },
+            {
+                ...basePorts,
+                callerTests: async () => {
+                    abortController.abort(new Error("cancelled during callerTests"));
+                    return { status: "ok", testReferencesByTarget: new Map() };
+                },
+            },
+            abortController.signal,
+        ),
+        /cancelled during callerTests/,
+    );
+
+    // Cross-root callers are excluded from indirect test queries.
+    let crossRootQueried = false;
+    const crossRootResult = await detectChangeImpact(
+        { path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 1, limit: 50, includeIndirectTests: true },
+        {
+            outline: async () => ({
+                status: "ok",
+                path: path.join(repo, "..", "other-root"),
+                file: "leaf.ts",
+                outline: { symbols: [{ ...leaf, kind: "function" }] },
+                hasMore: false,
+            } as FileOutlineResponseEnvelope),
+            callers: basePorts.callers,
+            callerTests: async () => {
+                crossRootQueried = true;
+                return { status: "ok", testReferencesByTarget: new Map() };
+            },
+        },
+    );
+    assert.equal(crossRootQueried, false);
+    assert.deepEqual(crossRootResult.indirectTestReferences, []);
+});

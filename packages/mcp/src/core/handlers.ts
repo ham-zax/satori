@@ -538,6 +538,7 @@ export class ToolHandlers {
                 readAuthorizedSourceLines?: (codebaseRoot: string, relativeFilePath: string) => Promise<string[] | undefined>;
                 findExactSourceReferences?: (target: SymbolRecord) => Promise<ExactReferenceSearchResult>;
             }),
+            buildCallerTestReferences: (input) => this.relationshipBackedCallGraph.resolveTestReferencesForTargets(input),
         };
         this.navigationHandlers = new NavigationHandlers(navigationHandlersHost);
 
@@ -2122,6 +2123,10 @@ export class ToolHandlers {
 
     public async resolveUnprojectedCallGraph(args: ToolArgs, workspacePolicy: SessionWorkspacePolicy, signal?: AbortSignal, sourceOptions?: NavigationSourceOptions) {
         return this.navigationHandlers.resolveUnprojectedCallGraph(args, workspacePolicy, signal, sourceOptions);
+    }
+
+    public async resolveCallerTestReferences(args: { path: string; callerSymbolIds: readonly string[] }, workspacePolicy: SessionWorkspacePolicy, signal?: AbortSignal) {
+        return this.navigationHandlers.resolveCallerTestReferences(args, workspacePolicy, signal);
     }
 
     public async handleTracePath(args: ToolArgs, signal?: AbortSignal) {

@@ -99,3 +99,7 @@ bool cbm_ht_has(const CBMHashTable *ht, const char *key) {
     if (!ht || !key) return false;
     return find_slot(ht->entries, ht->capacity, key)->key != NULL;
 }
+
+uint32_t cbm_ht_count(const CBMHashTable *ht) {
+    return ht ? ht->count : 0;
+}

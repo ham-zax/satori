@@ -103,6 +103,7 @@ import type {
     CallGraphHint,
     CallGraphResponseEnvelope,
     CallGraphSymbolRef,
+    CallGraphTestReferenceResult,
     FileOutlineInput,
     FileOutlineResponseEnvelope,
     FileOutlineStatus,
@@ -505,6 +506,24 @@ type NavigationHandlersHost = {
         readAuthorizedSourceLines?: (codebaseRoot: string, relativeFilePath: string) => Promise<string[] | undefined>;
         findExactSourceReferences?: (target: SymbolRecord) => Promise<ExactReferenceSearchResult>;
     }): Promise<RelationshipBackedCallGraphResult | null>;
+
+    buildCallerTestReferences?(input: {
+        codebaseRoot: string;
+        publicationId: string;
+        navigationRoot: string;
+        registry: SymbolRegistry;
+        registryManifestHash: string;
+        targetSymbolIds: readonly string[];
+        pathScope?: PublishedPathScope;
+        signal?: AbortSignal;
+    }): Promise<{
+        status: "ok";
+        testReferencesByTarget: Map<string, CallGraphTestReferenceResult[]>;
+        warnings: string[];
+    } | {
+        status: "unavailable";
+        reason: string;
+    }>;
 };
 
 function buildSourceStateUnverifiedFileOutlinePayload(
@@ -2056,6 +2075,175 @@ export class NavigationHandlers {
     ): Promise<CallGraphResponseEnvelope> {
         const result = await this.executeCallGraph(args, workspacePolicy, signal, sourceOptions, false);
         return result.payload;
+    }
+
+    public async resolveCallerTestReferences(
+        args: { path: string; callerSymbolIds: readonly string[] },
+        workspacePolicy: SessionWorkspacePolicy,
+        signal?: AbortSignal,
+    ): Promise<{
+        status: "ok";
+        testReferencesByTarget: ReadonlyMap<string, readonly (CallGraphTestReferenceResult & { sourceState?: "fresh" | "stale" | "missing" | "unknown" })[]>;
+        warnings?: readonly string[];
+    } | {
+        status: "unavailable";
+        reason: string;
+    }> {
+        signal?.throwIfAborted();
+        const uniqueIds = [...new Set(args.callerSymbolIds.filter((id) => typeof id === "string" && id.trim().length > 0))].slice(0, 200);
+        if (uniqueIds.length === 0) {
+            return { status: "ok", testReferencesByTarget: new Map() };
+        }
+        const absolutePathResult = requireAbsoluteFilesystemPath(args.path, "path");
+        if (!absolutePathResult.ok) {
+            return { status: "unavailable", reason: "not_indexed" };
+        }
+        const absolutePath = absolutePathResult.absolutePath;
+        if (!fs.existsSync(absolutePath) || !fs.statSync(absolutePath).isDirectory()) {
+            return { status: "unavailable", reason: "not_indexed" };
+        }
+        const buildCallerTestReferences = this.host.buildCallerTestReferences;
+        if (typeof buildCallerTestReferences !== "function") {
+            return { status: "unavailable", reason: "unsupported" };
+        }
+
+        const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
+            prepareReadiness: () => this.host.prepareNavigationRead(absolutePath),
+            acquirePublicationLease: (prepared) => (
+                prepared.state === "ready"
+                    ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
+                    : null
+            ),
+            isLeaseAdmitted: (_prepared, lease) => this.host.isPublicationAdmitted(lease),
+        });
+        const outcome = await session.read(async (trackedRootState, lease): Promise<{
+            status: "ok";
+            testReferencesByTarget: ReadonlyMap<string, readonly (CallGraphTestReferenceResult & { sourceState?: "fresh" | "stale" | "missing" | "unknown" })[]>;
+            warnings?: readonly string[];
+        } | {
+            status: "unavailable";
+            reason: string;
+        }> => {
+            signal?.throwIfAborted();
+            if (trackedRootState.state !== "ready" || lease === null) {
+                return { status: "unavailable", reason: trackedRootState.state };
+            }
+            const leasedRootState: Extract<TrackedRootReadinessState, { state: "ready" }> = {
+                ...trackedRootState,
+                publication: lease,
+                navigationStatus: await this.host.getPublicationNavigationStatus(lease),
+            };
+            const effectiveRoot = leasedRootState.root.path;
+            if (this.host.isPartialIndexNavigationUnavailable(leasedRootState.root.info)) {
+                return { status: "unavailable", reason: "partial_index_navigation_unavailable" };
+            }
+            const requestedSubdirectory = resolveRequestedSearchSubdirectory({
+                indexedRoot: effectiveRoot,
+                requestedPath: absolutePath,
+            });
+            const pathScope: PublishedPathScope | undefined = requestedSubdirectory
+                ? { subtree: requestedSubdirectory.relativePrefix }
+                : undefined;
+            const servingNavigation = this.host.getPublicationNavigationAddress(lease);
+            if (!servingNavigation) {
+                return { status: "unavailable", reason: "missing_relationship_navigation" };
+            }
+            const registryState = await this.host.loadPreparedNavigationSymbolsByFile(leasedRootState, "");
+            if (registryState.status !== "ok") {
+                return {
+                    status: "unavailable",
+                    reason: registryState.status === "missing" ? "missing_symbol_registry" : "incompatible_symbol_registry",
+                };
+            }
+            const scopedCallerIds = uniqueIds.filter((id) => {
+                const sym = registryState.registry.symbolsByInstanceId.get(id);
+                return sym !== undefined && candidateWithinRequestedSubdirectory(sym.file, requestedSubdirectory);
+            });
+            if (scopedCallerIds.length === 0) {
+                return { status: "ok", testReferencesByTarget: new Map() };
+            }
+            const resolved = await buildCallerTestReferences({
+                codebaseRoot: effectiveRoot,
+                publicationId: servingNavigation.publicationId,
+                navigationRoot: servingNavigation.navigationRoot,
+                registry: registryState.registry,
+                registryManifestHash: registryState.manifestHash,
+                targetSymbolIds: scopedCallerIds,
+                ...(pathScope ? { pathScope } : {}),
+                signal,
+            });
+            if (resolved.status !== "ok") {
+                return resolved;
+            }
+            const publishedRelativePaths = new Set(registryState.registry.manifest.files.map((file) => file.path));
+            const publishedSourceReader = createAuthorizedPublishedSourceReader({
+                workspacePolicy,
+                codebaseRoot: effectiveRoot,
+                publishedRelativePaths,
+                maxBytes: this.host.readFileMaxBytes,
+            });
+            const warnings = new Set<string>(resolved.warnings);
+            const fileSourceState = new Map<string, "fresh" | "stale" | "missing" | "unknown">();
+            const checkFileState = async (relativeFile: string): Promise<"fresh" | "stale" | "missing" | "unknown"> => {
+                const cached = fileSourceState.get(relativeFile);
+                if (cached) return cached;
+                signal?.throwIfAborted();
+                const absFile = path.resolve(effectiveRoot, relativeFile);
+                let state: "fresh" | "stale" | "missing" | "unknown" = "unknown";
+                try {
+                    state = await publishedSourceReader.withRead({ requestedPath: absFile, signal }, (sourceRead) => (
+                        this.host.getRegistryFileFreshness({
+                            symbols: registryState.registry.symbolsByFile.get(relativeFile) ?? [],
+                            absoluteFile: absFile,
+                            sourceBytes: sourceRead.bytes,
+                        }).status === "stale" ? "stale" : "fresh"
+                    ));
+                } catch (error) {
+                    if (error instanceof AuthorizedSourceReadError) {
+                        state = "missing";
+                    } else if (!(error instanceof PublishedFileAuthorizationError) && !(error instanceof WorkspaceAuthorizationError)) {
+                        throw error;
+                    }
+                }
+                fileSourceState.set(relativeFile, state);
+                return state;
+            };
+
+            for (const callerId of scopedCallerIds) {
+                const callerSym = registryState.registry.symbolsByInstanceId.get(callerId);
+                if (!callerSym) continue;
+                const callerState = await checkFileState(callerSym.file);
+                if (callerState === "stale" || callerState === "missing") {
+                    warnings.add("IMPACT_INDIRECT_TESTS_STALE");
+                }
+            }
+
+            const annotated = new Map<string, (CallGraphTestReferenceResult & { sourceState?: "fresh" | "stale" | "missing" | "unknown" })[]>();
+            for (const [targetId, refs] of resolved.testReferencesByTarget) {
+                const nextRefs: (CallGraphTestReferenceResult & { sourceState?: "fresh" | "stale" | "missing" | "unknown" })[] = [];
+                for (const ref of refs) {
+                    const state = await checkFileState(ref.file);
+                    if (state === "missing") {
+                        warnings.add("IMPACT_INDIRECT_TESTS_MISSING_FILES");
+                    } else if (state === "stale") {
+                        warnings.add("IMPACT_INDIRECT_TESTS_STALE");
+                    }
+                    nextRefs.push({ ...ref, sourceState: state });
+                }
+                if (nextRefs.length > 0) {
+                    annotated.set(targetId, nextRefs);
+                }
+            }
+            return {
+                status: "ok",
+                testReferencesByTarget: annotated,
+                ...(warnings.size > 0 ? { warnings: [...warnings].sort() } : {}),
+            };
+        }, { signal });
+        signal?.throwIfAborted();
+        return outcome.status === "stale"
+            ? { status: "unavailable", reason: "source_state_unverified" }
+            : outcome.result;
     }
 
     private async executeCallGraph(

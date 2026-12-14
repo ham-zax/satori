@@ -24,6 +24,12 @@ export type ChangeImpactInput = {
     baseRef: string;
     depth: number;
     limit: number;
+    /** Opt in to persisted TESTS edges targeting impacted callers (indirectTestReferences). */
+    includeIndirectTests?: boolean;
+};
+
+export type CallerTestReferenceInput = CallGraphTestReferenceResult & {
+    sourceState?: "fresh" | "stale" | "missing" | "unknown";
 };
 
 export type ChangeImpactPorts = {
@@ -36,6 +42,14 @@ export type ChangeImpactPorts = {
     outline(file: string, publishedSource?: Buffer): Promise<FileOutlineResponseEnvelope>;
     callers(root: string, symbol: CallGraphNodeResult, publishedSource: Buffer | undefined,
         seedIds: readonly string[]): Promise<CallGraphResponseEnvelope>;
+    callerTests?(root: string, callerIds: readonly string[]): Promise<{
+        status: "ok";
+        testReferencesByTarget: ReadonlyMap<string, readonly CallerTestReferenceInput[]>;
+        warnings?: readonly string[];
+    } | {
+        status: "unavailable";
+        reason: string;
+    }>;
 };
 
 type ImpactPathEdge = Readonly<{
@@ -67,6 +81,24 @@ export type DirectSeedTestReference = {
     siteProvenance: CallGraphTestSiteProvenance;
     callSite?: CallGraphTestReferenceResult["site"];
     confidence: number;
+};
+
+export type IndirectTestReference = {
+    seedSymbolId: string;
+    callerSymbolId: string;
+    callerFile: string;
+    callerSymbolLabel?: string;
+    distance: number;
+    evidenceClass: ImpactEvidenceClass;
+    callerChain: ImpactPathEdge[];
+    file: string;
+    symbolId: string;
+    symbolLabel?: string;
+    span: SearchSpan;
+    siteProvenance: CallGraphTestSiteProvenance;
+    callSite?: CallGraphTestReferenceResult["site"];
+    confidence: number;
+    sourceState?: "stale" | "unknown";
 };
 
 function isProofBackedImpactEdge(edge: ImpactPathEdge): boolean {
@@ -252,6 +284,8 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     if (seedsDroppedByBudget) truncated = true;
     const seedKeys = new Set(seeds.map(symbol => `${symbol.codebaseRoot}\0${symbol.symbolId}`));
     const impacted = new Map<string, ImpactNode>();
+    const bestPathBySeedAndCaller = new Map<string, ImpactNode>();
+    const allEligibleCallerIds = new Set<string>();
     const uncertainCallReferences = new Map<string, {
         seedSymbolId: string;
         sourceSymbolId?: string;
@@ -435,6 +469,22 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
                     seedSymbolId: seed.symbolId,
                     causalPath,
                 };
+                if (input.includeIndirectTests) {
+                    allEligibleCallerIds.add(caller.symbolId);
+                    const pairKey = `${seed.symbolId}\0${caller.symbolId}`;
+                    const prevPair = bestPathBySeedAndCaller.get(pairKey);
+                    if (
+                        !prevPair
+                        || candidate.distance < prevPair.distance
+                        || (
+                            candidate.distance === prevPair.distance
+                            && candidate.evidenceClass === "proof_backed"
+                            && prevPair.evidenceClass !== "proof_backed"
+                        )
+                    ) {
+                        bestPathBySeedAndCaller.set(pairKey, candidate);
+                    }
+                }
                 const existing = impacted.get(key);
                 if (existing) {
                     const candidateHasShorterPath = candidate.distance < existing.distance;
@@ -475,6 +525,103 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         || compareContractStrings(a.file, b.file)
         || a.span.startLine - b.span.startLine
         || compareContractStrings(a.symbolId, b.symbolId));
+
+    const includeIndirectTestsRequested = input.includeIndirectTests === true;
+    const uniqueEligibleCallerIds = includeIndirectTestsRequested
+        ? [...new Set(impactedValues
+            .filter((node) => node.codebaseRoot === input.codebaseRoot)
+            .map((node) => node.symbolId))]
+        : [];
+    const omittedCallerCount = includeIndirectTestsRequested
+        ? Math.max(0, allEligibleCallerIds.size - uniqueEligibleCallerIds.length)
+        : 0;
+    if (omittedCallerCount > 0) {
+        truncated = true;
+    }
+    const indirectTestReferences = new Map<string, IndirectTestReference>();
+    const missingIndirectTestFiles = new Set<string>();
+    const staleIndirectTestFiles = new Set<string>();
+    let indirectTestsUnavailableReason: string | undefined;
+    if (includeIndirectTestsRequested && uniqueEligibleCallerIds.length > 0) {
+        if (!ports.callerTests) {
+            indirectTestsUnavailableReason = "unsupported";
+            warnings.add("IMPACT_INDIRECT_TESTS_UNAVAILABLE");
+        } else {
+            signal?.throwIfAborted();
+            const callerTestsResult = await ports.callerTests(input.codebaseRoot, uniqueEligibleCallerIds);
+            signal?.throwIfAborted();
+            if (callerTestsResult.status !== "ok") {
+                indirectTestsUnavailableReason = callerTestsResult.reason;
+                warnings.add("IMPACT_INDIRECT_TESTS_UNAVAILABLE");
+            } else {
+                for (const warning of callerTestsResult.warnings ?? []) {
+                    warnings.add(warning);
+                }
+                const eligibleCallerSet = new Set(uniqueEligibleCallerIds);
+                for (const chainNode of bestPathBySeedAndCaller.values()) {
+                    if (!eligibleCallerSet.has(chainNode.symbolId)) continue;
+                    for (const reference of callerTestsResult.testReferencesByTarget.get(chainNode.symbolId) ?? []) {
+                        if (reference.sourceState === "missing") {
+                            missingIndirectTestFiles.add(reference.file);
+                            continue;
+                        }
+                        if (reference.sourceState === "stale") {
+                            staleIndirectTestFiles.add(reference.file);
+                        }
+                        const siteProvenance: CallGraphTestSiteProvenance = reference.siteProvenance ?? "symbol_start_fallback";
+                        const callSite = siteProvenance === "recorded_call_site" && reference.site
+                            ? {
+                                file: reference.site.file,
+                                startLine: reference.site.startLine,
+                                ...(reference.site.endLine !== undefined ? { endLine: reference.site.endLine } : {}),
+                            }
+                            : undefined;
+                        const key = [
+                            chainNode.seedSymbolId,
+                            chainNode.symbolId,
+                            reference.symbolId,
+                            reference.file,
+                            siteProvenance,
+                            callSite?.file ?? "",
+                            callSite ? String(callSite.startLine) : "",
+                        ].join("\0");
+                        indirectTestReferences.set(key, {
+                            seedSymbolId: chainNode.seedSymbolId,
+                            callerSymbolId: chainNode.symbolId,
+                            callerFile: chainNode.file,
+                            ...(chainNode.symbolLabel ? { callerSymbolLabel: chainNode.symbolLabel } : {}),
+                            distance: chainNode.distance,
+                            evidenceClass: chainNode.evidenceClass,
+                            callerChain: chainNode.causalPath,
+                            file: reference.file,
+                            symbolId: reference.symbolId,
+                            ...(reference.symbolLabel ? { symbolLabel: reference.symbolLabel } : {}),
+                            span: {
+                                startLine: reference.span.startLine,
+                                endLine: reference.span.endLine,
+                            },
+                            siteProvenance,
+                            ...(callSite ? { callSite } : {}),
+                            confidence: reference.confidence,
+                            ...(reference.sourceState && reference.sourceState !== "fresh"
+                                ? { sourceState: reference.sourceState }
+                                : {}),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    const indirectTestValues = [...indirectTestReferences.values()].sort((a, b) =>
+        ((a.evidenceClass === "proof_backed" ? 0 : 1) - (b.evidenceClass === "proof_backed" ? 0 : 1))
+        || (a.distance - b.distance)
+        || compareContractStrings(a.file, b.file)
+        || (a.span.startLine - b.span.startLine)
+        || compareContractStrings(a.symbolId, b.symbolId)
+        || compareContractStrings(a.callerSymbolId, b.callerSymbolId)
+        || compareContractStrings(a.seedSymbolId, b.seedSymbolId)
+        || compareContractStrings(a.callSite?.file ?? "", b.callSite?.file ?? "")
+        || ((a.callSite?.startLine ?? Number.POSITIVE_INFINITY) - (b.callSite?.startLine ?? Number.POSITIVE_INFINITY)));
     const uncertainValues = [...uncertainCallReferences.values()].sort((a, b) =>
         compareContractStrings(a.file, b.file)
         || a.startLine - b.startLine
@@ -547,6 +694,7 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     // Visible prefix lengths for the byte-budgeted lists; the full arrays
     // stay available for areaImpact and completeness counts above.
     let visibleDirectSeedTestCount = 0;
+    let visibleIndirectTestCount = 0;
     let visibleUncertainCount = uncertainValues.length;
     let visibleImpactedCount = impactedValues.length;
     let visibleSeeds = seedValues;
@@ -556,13 +704,15 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     // so omitted.seeds + seeds.length always equals the total seed
     // candidates and matches the seedOmittedFiles list.
     const seedBudgetOmittedCount = seedOmittedFiles.reduce((sum, entry) => sum + entry.omittedSeedCount, 0);
-    const renderPayload = (includeTests = false) => {
+    const renderPayload = (includeTests = false, includeIndirectTests = false) => {
         const omittedTests = directSeedTestValues.length - visibleDirectSeedTestCount;
+        const omittedIndirectTests = indirectTestValues.length - visibleIndirectTestCount;
         const omitted = {
             changedFiles: changedFiles.length - visibleChangedFileCount,
             impacted: impactedValues.length - visibleImpactedCount,
             uncertainCallReferences: uncertainValues.length - visibleUncertainCount,
             ...(includeTests ? { directSeedTestReferences: omittedTests } : {}),
+            ...(includeIndirectTests ? { indirectTestReferences: omittedIndirectTests } : {}),
             seeds: seedBudgetOmittedCount + (seedValues.length - visibleSeeds.length),
         };
         const finalWarnings = new Set(warnings);
@@ -572,11 +722,15 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         if (hasPublishedSpans) finalWarnings.add("IMPACT_PUBLISHED_SPANS");
         if (hasCurrentSpans && !hasPublishedSpans) finalWarnings.add("IMPACT_CURRENT_SYMBOLS_ONLY");
         if (hasCurrentSpans && hasPublishedSpans) finalWarnings.add("IMPACT_MIXED_SYMBOL_SPANS");
+        if (includeIndirectTestsRequested && !includeIndirectTests) {
+            finalWarnings.add("IMPACT_INDIRECT_TESTS_BYTE_LIMIT");
+        }
         let finalTruncated = truncated;
         const byteBudgetTrimmed = changedFiles.length - visibleChangedFileCount > 0
             || impactedValues.length - visibleImpactedCount > 0
             || uncertainValues.length - visibleUncertainCount > 0
             || (includeTests && omittedTests > 0)
+            || (includeIndirectTests && omittedIndirectTests > 0)
             || seedValues.length - visibleSeeds.length > 0;
         if (byteBudgetTrimmed) {
             finalTruncated = true;
@@ -586,8 +740,12 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         const completenessReasons = new Set<string>(["depth_bound"]);
         if (finalTruncated) completenessReasons.add("limit");
         if (seedsDroppedByBudget) completenessReasons.add("seed_limit");
-        if (unavailableFiles.length > 0 || unavailableSeeds.length > 0) {
-            completenessReasons.add("unavailable_navigation");
+        if (unavailableFiles.length > 0 || unavailableSeeds.length > 0 || indirectTestsUnavailableReason !== undefined) {
+            completenessReasons.add(
+                indirectTestsUnavailableReason?.includes("corrupt")
+                    ? "corrupt_navigation"
+                    : "unavailable_navigation",
+            );
         }
         if (uncertainValues.length > 0) completenessReasons.add("uncertain_references");
         if (warnings.has("IMPACT_UNMAPPED_HUNKS")) completenessReasons.add("unmapped_hunks");
@@ -610,6 +768,7 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
                 unavailableSeedCount: unavailableSeeds.length,
                 uncertainReferenceCount: uncertainValues.length,
                 ...(includeTests ? { directSeedTestReferenceCount: directSeedTestValues.length } : {}),
+                ...(includeIndirectTests ? { indirectTestReferenceCount: indirectTestValues.length } : {}),
                 heuristicImpactCount,
             },
             ...(includeTests ? { testReferenceCoverage: {
@@ -621,12 +780,27 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
                 omittedCount: directSeedTestValues.length - visibleDirectSeedTestCount,
                 disclosure: "Direct seed candidate test/fixture references from persisted TESTS edges only (JS/TS/Python/Go). Transitive caller tests and dynamic test discovery are excluded; edited or deleted test files may invalidate published locations; an empty list does not prove no tests cover the change.",
             } } : {}),
+            ...(includeIndirectTests ? { indirectTestReferenceCoverage: {
+                scope: "impacted_caller_persisted_tests_only" as const,
+                exhaustive: false as const,
+                supportedLanguages: ["javascript", "typescript", "python", "go"] as const,
+                inspectedCallerCount: uniqueEligibleCallerIds.length,
+                omittedCallerCount,
+                totalCandidateCount: indirectTestValues.length,
+                returnedCount: visibleIndirectTestCount,
+                omittedCount: indirectTestValues.length - visibleIndirectTestCount,
+                ...(staleIndirectTestFiles.size > 0 ? { staleTestFileCount: staleIndirectTestFiles.size } : {}),
+                ...(missingIndirectTestFiles.size > 0 ? { missingTestFileCount: missingIndirectTestFiles.size } : {}),
+                ...(indirectTestsUnavailableReason ? { unavailableReason: indirectTestsUnavailableReason } : {}),
+                disclosure: "Candidate test/fixture references from persisted TESTS edges targeting bounded impacted callers (JS/TS/Python/Go). Unindexed languages, dynamic test discovery, omitted callers, and edited or deleted test files are not covered; an empty list does not prove no tests cover the change.",
+            } } : {}),
             changedFiles: changedFiles.slice(0, visibleChangedFileCount),
             seeds: visibleSeeds,
             impacted: impactedValues.slice(0, visibleImpactedCount),
             areaImpact,
             uncertainCallReferences: uncertainValues.slice(0, visibleUncertainCount),
             ...(includeTests ? { directSeedTestReferences: directSeedTestValues.slice(0, visibleDirectSeedTestCount) } : {}),
+            ...(includeIndirectTests ? { indirectTestReferences: indirectTestValues.slice(0, visibleIndirectTestCount) } : {}),
             unavailableFiles, unavailableSeeds, warnings: [...finalWarnings].sort(),
             seedOmittedFiles, omitted,
         };
@@ -678,13 +852,36 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     // Optional TESTS metadata and rows share the space left by the frozen projection.
     const baseline = renderPayload();
     visibleDirectSeedTestCount = directSeedTestValues.length;
-    const complete = renderPayload(true);
-    if (responseFits(complete)) return complete;
-    visibleDirectSeedTestCount = 0;
-    if (!responseFits(renderPayload(true))) return baseline;
-    visibleDirectSeedTestCount = longestFittingCount(directSeedTestValues.length, (count) => {
-        visibleDirectSeedTestCount = count;
-        return responseFits(renderPayload(true));
+    let withDirectTests = renderPayload(true, false);
+    let hasDirectTests = true;
+    if (!responseFits(withDirectTests)) {
+        visibleDirectSeedTestCount = 0;
+        if (!responseFits(renderPayload(true, false))) {
+            withDirectTests = baseline;
+            hasDirectTests = false;
+        } else {
+            visibleDirectSeedTestCount = longestFittingCount(directSeedTestValues.length, (count) => {
+                visibleDirectSeedTestCount = count;
+                return responseFits(renderPayload(true, false));
+            });
+            withDirectTests = renderPayload(true, false);
+        }
+    }
+    if (!includeIndirectTestsRequested) {
+        return withDirectTests;
+    }
+    visibleIndirectTestCount = indirectTestValues.length;
+    const withIndirectComplete = renderPayload(hasDirectTests, true);
+    if (responseFits(withIndirectComplete)) {
+        return withIndirectComplete;
+    }
+    visibleIndirectTestCount = 0;
+    if (!responseFits(renderPayload(hasDirectTests, true))) {
+        return renderPayload(hasDirectTests, false);
+    }
+    visibleIndirectTestCount = longestFittingCount(indirectTestValues.length, (count) => {
+        visibleIndirectTestCount = count;
+        return responseFits(renderPayload(hasDirectTests, true));
     });
-    return renderPayload(true);
+    return renderPayload(hasDirectTests, true);
 }

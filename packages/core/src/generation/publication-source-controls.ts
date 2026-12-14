@@ -3,6 +3,7 @@ import type { ResolutionProjectAnalyzer } from '../relationships';
 import { discoverPackageOwnership } from '../packages/ownership';
 
 const TYPESCRIPT_RESOLUTION_SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts'] as const;
+const JAVASCRIPT_RESOLUTION_SOURCE_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs'] as const;
 
 /** Shared control discovery keeps publication and read comparisons on the same policy. */
 export async function collectPublicationSourceControls(
@@ -14,20 +15,27 @@ export async function collectPublicationSourceControls(
     packageOwnershipSourceControls: string[];
     publicationSourceControls: string[];
 }> {
-    let resolutionSourceControls: string[] = [];
-    if (analyzer?.getSourceControlFiles && analyzer.supportsLanguage('typescript')) {
-        const typeScriptFiles = sourcePaths
-            .map((filePath) => filePath.replace(/\\/g, '/').replace(/^\/+/, ''))
-            .filter((filePath) => TYPESCRIPT_RESOLUTION_SOURCE_EXTENSIONS.some((extension) =>
+    const resolutionControls = new Set<string>();
+    if (analyzer?.getSourceControlFiles) {
+        const normalizedPaths = sourcePaths.map((filePath) => filePath.replace(/\\/g, '/').replace(/^\/+/, ''));
+        for (const [language, extensions] of [
+            ['typescript', TYPESCRIPT_RESOLUTION_SOURCE_EXTENSIONS],
+            ['javascript', JAVASCRIPT_RESOLUTION_SOURCE_EXTENSIONS],
+        ] as const) {
+            if (!analyzer.supportsLanguage(language)) continue;
+            const matchingFiles = normalizedPaths.filter((filePath) => extensions.some((extension) =>
                 filePath.toLowerCase().endsWith(extension)));
-        if (typeScriptFiles.length > 0) {
-            resolutionSourceControls = [...new Set(await analyzer.getSourceControlFiles({
+            if (matchingFiles.length === 0) continue;
+            for (const control of await analyzer.getSourceControlFiles({
                 rootPath: codebasePath,
-                language: 'typescript',
-                sourceFiles: typeScriptFiles,
-            }))].sort();
+                language,
+                sourceFiles: matchingFiles,
+            })) {
+                resolutionControls.add(control);
+            }
         }
     }
+    const resolutionSourceControls = [...resolutionControls].sort();
     const packageOwnershipSourceControls = discoverPackageOwnership(codebasePath).controlFiles
         .map(([filePath]) => filePath)
         .filter((filePath) => path.posix.basename(filePath) !== 'Cargo.toml');

@@ -363,3 +363,51 @@ test('CbmSemanticContributionEngine admits only direct-call evidence for Go Tier
         assert.equal(claims[0]?.targetInstanceId, undefined);
     }
 });
+
+test('CbmSemanticContributionEngine omits unproven kind=none receiverBinding from proofSteps while admitting justified direct targets', () => {
+    const registry = createMockRegistryWithDecoy();
+    const engine = new CbmSemanticContributionEngine('go');
+    const semanticEvidence: SemanticProjectEvidence = {
+        language: 'go',
+        occurrencesByFile: new Map([
+            [
+                'main.go',
+                [
+                    {
+                        sourceFile: 'main.go',
+                        callSpan: { startByte: 70, endByte: 85, startLine: 7, endLine: 7, startColumn: 4, endColumn: 19 },
+                        targetProvenance: {
+                            file: 'main.go',
+                            span: { startByte: 10, endByte: 45, startLine: 1, endLine: 4, startColumn: 0, endColumn: 1 },
+                            name: 'Process',
+                            kind: 'function',
+                        },
+                        proof: {
+                            strategy: 'direct_call',
+                            receiverBinding: {
+                                kind: 'none',
+                                receiverType: 'Base',
+                            },
+                        },
+                        decision: 'resolved',
+                        confidence: 1.0,
+                    },
+                ],
+            ],
+        ]),
+    };
+
+    const result = engine.resolveCalls({
+        registry,
+        analysisByFile: new Map(),
+        semanticEvidence,
+    });
+    assert.equal(result.records.length, 1);
+    const claim = result.claimsByFile?.get('main.go')?.[0];
+    assert.ok(claim);
+    assert.equal(claim.decision, 'resolved');
+    assert.equal(claim.observation.receiverType, undefined);
+    assert.equal(claim.observation.construct, 'direct_call');
+    assert.equal(claim.proofSteps.some((step) => step.kind === 'receiver_type_binding'), false);
+    assert.equal(claim.proofSteps.some((step) => step.kind === 'exact_target_definition'), true);
+});

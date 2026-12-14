@@ -119,6 +119,7 @@ typedef struct {
     uint32_t site_start_byte;      /* start byte of call occurrence */
     uint32_t site_end_byte;        /* end byte of call occurrence */
     CBMSourceOrigin source_origin; /* raw or preprocessed */
+    const char *callee_sig;        /* optional overload signature suffix */
 } CBMResolvedCall;
 
 typedef struct {
@@ -185,7 +186,21 @@ typedef struct {
     const char *structural_profile;
     const char *body_tokens;
     const char *impl_trait;
+    const struct CBMDefTypeFacts *type_facts;
 } CBMDefinition;
+
+typedef struct CBMDefTypeFacts {
+    const char *type_params;
+    const char *value_type;
+    const char *go_embedded;
+    const char *class_bindings;
+    const char *global_names;
+    const char *base_kinds;
+    const char **base_fqns;
+    const char **mixins;
+    const char *mixin_kinds;
+    const char *member_rules;
+} CBMDefTypeFacts;
 
 typedef struct {
     CBMDefinition *items;
@@ -222,9 +237,17 @@ static inline void *cbm_memmem(const void *haystack, size_t haystack_len, const 
     return NULL;
 }
 
+typedef enum {
+    CBM_IMPORT_KIND_DEFAULT = 0,
+    CBM_IMPORT_KIND_FUNCTION,
+    CBM_IMPORT_KIND_CONST,
+    CBM_IMPORT_KIND_TEMPLATE,
+} CBMImportKind;
+
 typedef struct {
     const char *local_name;
     const char *module_path;
+    CBMImportKind kind;
 } CBMImport;
 
 typedef struct {
@@ -280,11 +303,26 @@ static inline bool cbm_label_is_type_like(const char* label) {
  * optimization for its multi-threaded native indexer. */
 #include <stdlib.h>
 
-typedef enum { CBM_MEM_CLASS_OTHER = 0 } cbm_mem_class_t;
+typedef enum {
+    CBM_MEM_CLASS_OTHER = 0,
+    CBM_MEM_CLASS_EXTRACT,
+    CBM_MEM_CLASS_RESOLVE,
+    CBM_MEM_CLASS_LSP,
+} cbm_mem_class_t;
+
+static inline void *cbm_alloc(cbm_mem_class_t cls, size_t size) {
+    (void)cls;
+    return malloc(size);
+}
 
 static inline void *cbm_calloc(cbm_mem_class_t cls, size_t size) {
     (void)cls;
     return calloc(1, size);
+}
+
+static inline void *cbm_realloc(cbm_mem_class_t cls, void *ptr, size_t size) {
+    (void)cls;
+    return realloc(ptr, size);
 }
 
 static inline void cbm_free(cbm_mem_class_t cls, void *ptr) {

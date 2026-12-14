@@ -347,6 +347,7 @@ function buildRecordForExtractedSymbol(input: {
         file: input.relativePath,
         span,
         parentQualifiedNamePath,
+        ...(input.symbol.exported !== undefined ? { exported: input.symbol.exported } : {}),
         fileHash: input.fileHash,
         extractorVersion: input.extractorVersion,
     };

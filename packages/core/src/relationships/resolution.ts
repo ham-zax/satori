@@ -129,6 +129,7 @@ export const RESOLUTION_CALL_CONSTRUCTS = [
     'typed_member_call',
     'callback_flow',
     'dynamic_receiver',
+    'jsx_component',
     'unknown_call',
 ] as const;
 
@@ -201,6 +202,12 @@ export interface ResolutionProjectEvidence {
      * Omit for whole-language fallback.
      */
     readonly affectedSourceFiles?: ReadonlySet<string>;
+    /**
+     * Exact set of repository-relative source files owned by this provider.
+     * When present, only owned files route through this provider's claims;
+     * unowned files of the same language remain on the fallback strategy.
+     */
+    readonly ownedSourceFiles?: ReadonlySet<string>;
     /** Non-indexed source inputs whose content can change semantic identity. */
     readonly sourceControlFiles?: readonly string[];
     /** Truthful provider coverage for capability/status projection. */
@@ -224,6 +231,8 @@ export interface ResolutionProjectAnalyzer {
         readonly language: string;
         readonly sourceFiles: readonly string[];
     }): Promise<readonly string[]>;
+    getOwnedSourceFiles?(input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>):
+        Promise<ReadonlySet<string> | undefined> | ReadonlySet<string> | undefined;
     dispose?(): Promise<void>;
 }
 

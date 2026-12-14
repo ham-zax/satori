@@ -35,7 +35,7 @@
         ".java"
       ],
       "strategy": "cbm_semantic",
-      "semanticRevision": "java-v4",
+      "semanticRevision": "java-v5",
       "grammar": "tree-sitter-java",
       "auxiliaryFiles": [
         {
@@ -52,8 +52,8 @@
         }
       ],
       "providerId": "satori-cbm-semantic-java",
-      "providerVersion": "cbm-9a4da7a3+satori-java-semantic-v4",
-      "environmentConfigId": "cbm-java-semantic-v4"
+      "providerVersion": "cbm-9a4da7a3+satori-java-semantic-v5",
+      "environmentConfigId": "cbm-java-semantic-v5"
     },
     {
       "language": "csharp",
@@ -105,7 +105,7 @@
         ".rs"
       ],
       "strategy": "cbm_semantic",
-      "semanticRevision": "rust-v6",
+      "semanticRevision": "rust-v7",
       "grammar": "tree-sitter-rust",
       "auxiliaryFiles": [
         {
@@ -118,8 +118,8 @@
         }
       ],
       "providerId": "satori-cbm-semantic-rust",
-      "providerVersion": "cbm-9a4da7a3+satori-rust-semantic-v6",
-      "environmentConfigId": "cbm-rust-semantic-v6"
+      "providerVersion": "cbm-9a4da7a3+satori-rust-semantic-v7",
+      "environmentConfigId": "cbm-rust-semantic-v7"
     },
     {
       "language": "kotlin",
@@ -156,7 +156,7 @@
         ".php"
       ],
       "strategy": "cbm_semantic",
-      "semanticRevision": "php-v3",
+      "semanticRevision": "php-v4",
       "grammar": "tree-sitter-php",
       "auxiliaryFiles": [
         {
@@ -165,8 +165,8 @@
         }
       ],
       "providerId": "satori-cbm-semantic-php",
-      "providerVersion": "cbm-9a4da7a3+satori-php-semantic-v3",
-      "environmentConfigId": "cbm-php-semantic-v3"
+      "providerVersion": "cbm-9a4da7a3+satori-php-semantic-v4",
+      "environmentConfigId": "cbm-php-semantic-v4"
     }
   ]
 }

@@ -1,7 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { analyzeWithCbmDefinitions, supportsCbmDefinitions, symbolsFromCbmDefinitions } from './cbm-definition-adapter';
 import { detectLanguageId } from '../language/registry';
+import { buildSymbolRecordsForFile, buildSymbolRegistry, SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/registry';
+import { writeSymbolRegistrySidecar } from '../symbols/sidecar-writes';
+import { JsonNavigationStore } from '../navigation/store';
+import { SYMBOL_EXTRACTOR_VERSION } from './versions';
 
 test('CBM records map to Satori symbols with parents and UTF-8 byte spans', () => {
     const source = '// é\nclass Shop {\n  fun add() {}\n}\n';
@@ -283,4 +290,149 @@ test('Swift class, nested struct, and labeled/typed methods preserve parentQuali
     assert.deepEqual(byQn.get('Outer.Inner')?.parentQualifiedNamePath, ['Outer']);
     assert.deepEqual(byQn.get('Outer.Inner.run')?.parentQualifiedNamePath, ['Outer', 'Inner']);
     assert.deepEqual(byQn.get('Outer.greet')?.parentQualifiedNamePath, ['Outer']);
+});
+
+test('Elixir visibility metadata carries explicit true/false while unknown languages omit exported, surviving sidecar reopen and incremental visibility edits', async (context) => {
+    if (!supportsCbmDefinitions('elixir') || !supportsCbmDefinitions('kotlin')) {
+        context.skip('Elixir or Kotlin CBM extractor module is not built');
+        return;
+    }
+
+    const elixirV1 = [
+        '# café header',
+        'defmodule Outer do',
+        '  defmodule Inner do',
+        '    def shared(x), do: x + 1',
+        '    defp secret(x), do: x - 1',
+        '  end',
+        '',
+        '  def shared(x), do: x * 2',
+        '  defp helper(0), do: 0',
+        '  defp helper(n), do: n',
+        '  def multi(0), do: 0',
+        '  defp multi(n), do: n',
+        'end',
+        '',
+    ].join('\n');
+
+    const extractedV1 = await analyzeWithCbmDefinitions({
+        content: elixirV1,
+        relativePath: 'lib/outer.ex',
+        language: 'elixir',
+    });
+    const byNameLine = (syms: readonly { name: string; span: { startLine: number }; exported?: boolean }[]) =>
+        syms.map((s) => ({ name: s.name, line: s.span.startLine, exported: s.exported }));
+    assert.deepEqual(byNameLine(extractedV1), [
+        { name: 'Outer', line: 2, exported: true },
+        { name: 'Inner', line: 3, exported: true },
+        { name: 'shared', line: 4, exported: true },
+        { name: 'secret', line: 5, exported: false },
+        { name: 'shared', line: 8, exported: true },
+        { name: 'helper', line: 9, exported: false },
+        { name: 'multi', line: 11, exported: true },
+    ]);
+
+    // Verify Unicode byte spans stay exact.
+    const bytesV1 = Buffer.from(elixirV1, 'utf8');
+    const secretSym = extractedV1.find((s) => s.name === 'secret');
+    assert.ok(secretSym?.span.startByte !== undefined && secretSym.span.endByte !== undefined);
+    assert.equal(
+        bytesV1.subarray(secretSym.span.startByte, secretSym.span.endByte).toString('utf8'),
+        'defp secret(x), do: x - 1',
+    );
+
+    // Language without syntax-driven visibility omits exported rather than defaulting to false/true.
+    const kotlinSyms = await analyzeWithCbmDefinitions({
+        content: 'class Box {\n  fun run() {}\n}\n',
+        relativePath: 'src/Box.kt',
+        language: 'kotlin',
+    });
+    assert.ok(kotlinSyms.length > 0);
+    for (const sym of kotlinSyms) {
+        assert.equal(sym.exported, undefined);
+    }
+
+    // Symbol IDs, spans, and qualified names are preserved across exported presence/absence;
+    // sidecar persistence preserves exported across a cold reopen.
+    const recordsV1 = buildSymbolRecordsForFile({
+        relativePath: 'lib/outer.ex',
+        language: 'elixir',
+        content: elixirV1,
+        fileHash: 'hash-v1',
+        extractorVersion: SYMBOL_EXTRACTOR_VERSION,
+        chunks: [],
+        extractedSymbols: extractedV1,
+    });
+    const recordsWithoutVisibility = buildSymbolRecordsForFile({
+        relativePath: 'lib/outer.ex',
+        language: 'elixir',
+        content: elixirV1,
+        fileHash: 'hash-v1',
+        extractorVersion: SYMBOL_EXTRACTOR_VERSION,
+        chunks: [],
+        extractedSymbols: extractedV1.map(({ exported: _ignored, ...rest }) => rest),
+    });
+    assert.deepEqual(
+        recordsV1.map((r) => [r.symbolKey, r.symbolInstanceId, r.qualifiedName, r.span]),
+        recordsWithoutVisibility.map((r) => [r.symbolKey, r.symbolInstanceId, r.qualifiedName, r.span]),
+    );
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-stageb-sidecar-'));
+    context.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+    const navRoot = path.join(tmpRoot, 'pub-v1', 'navigation');
+    const registryV1 = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: tmpRoot,
+            rootFingerprint: 'stageb-fp',
+            indexPolicyHash: 'stageb-policy',
+            languageRouterVersion: 'stageb-router',
+            extractorVersion: SYMBOL_EXTRACTOR_VERSION,
+            relationshipVersion: 'stageb-rel',
+            builtAt: '2026-12-14T00:00:00.000Z',
+            files: [{
+                path: 'lib/outer.ex',
+                hash: 'hash-v1',
+                language: 'elixir',
+                symbolCount: recordsV1.length,
+                definitionStatus: 'definitions_present',
+            }],
+        },
+        symbols: recordsV1,
+    });
+    await writeSymbolRegistrySidecar({
+        registry: registryV1,
+        navigationRoot: navRoot,
+    });
+
+    // Cold reopen via a fresh store instance.
+    const reopened = await new JsonNavigationStore().getSymbolRegistrySidecarRead({
+        normalizedRootPath: tmpRoot,
+        publicationId: 'pub-v1',
+        navigationRoot: navRoot,
+    });
+    assert.equal(reopened.status, 'ok');
+    const reopenedHelper = reopened.registry.symbols.find((s) => s.name === 'helper');
+    const reopenedSecret = reopened.registry.symbols.find((s) => s.name === 'secret');
+    assert.equal(reopenedHelper?.exported, false);
+    assert.equal(reopenedSecret?.exported, false);
+
+    // Incremental visibility change: promote helper from defp to def.
+    const elixirV2 = elixirV1.replace('  defp helper(0), do: 0', '  def helper(0), do: 0');
+    const extractedV2 = await analyzeWithCbmDefinitions({
+        content: elixirV2,
+        relativePath: 'lib/outer.ex',
+        language: 'elixir',
+    });
+    const recordsV2 = buildSymbolRecordsForFile({
+        relativePath: 'lib/outer.ex',
+        language: 'elixir',
+        content: elixirV2,
+        fileHash: 'hash-v2',
+        extractorVersion: SYMBOL_EXTRACTOR_VERSION,
+        chunks: [],
+        extractedSymbols: extractedV2,
+    });
+    assert.equal(recordsV2.find((s) => s.name === 'helper')?.exported, true);
+    assert.equal(recordsV2.find((s) => s.name === 'secret')?.exported, false);
 });

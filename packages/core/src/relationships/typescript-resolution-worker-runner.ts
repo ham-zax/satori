@@ -6,9 +6,10 @@ import type { TypeScriptResourceFailureRank } from './typescript-resolution-shar
 export type TypeScriptResolutionWorkerRequest =
     | { id: number; method: 'analyze'; input: ResolutionProjectInput }
     | { id: number; method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
-    | { id: number; method: 'importProjectStates'; rootPath: string; states: readonly string[] }
+    | { id: number; method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { id: number; method: 'getProviderMetadata'; language: string }
-    | { id: number; method: 'getSourceControlFiles'; input: { rootPath: string; language: string; sourceFiles: readonly string[] } };
+    | { id: number; method: 'getSourceControlFiles'; input: { rootPath: string; language: string; sourceFiles: readonly string[] } }
+    | { id: number; method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
 
 export type TypeScriptResolutionWorkerResponse =
     | { id: number; ok: true; value: unknown }
@@ -36,14 +37,15 @@ if (parentPort) {
                 case 'analyze': {
                     const result = await analyzer.analyzeShard(request.input);
                     value = options.projectKey === undefined ? result : {
-                        ...result, state: analyzer.exportRootState(request.input.rootPath),
+                        ...result, state: analyzer.exportRootState(request.input.rootPath, request.input.language),
                     };
                     break;
                 }
                 case 'getProjectJobs': value = analyzer.getProjectJobs(request.input, request.shardCount); break;
-                case 'importProjectStates': value = analyzer.importProjectStates(request.rootPath, request.states); break;
+                case 'importProjectStates': value = analyzer.importProjectStates(request.rootPath, request.states, request.language); break;
                 case 'getProviderMetadata': value = analyzer.getProviderMetadata(request.language); break;
                 case 'getSourceControlFiles': value = await analyzer.getSourceControlFiles(request.input); break;
+                case 'getOwnedSourceFiles': value = analyzer.getOwnedSourceFiles(request.input); break;
             }
             port.postMessage({ id: request.id, ok: true, value } satisfies TypeScriptResolutionWorkerResponse);
         } catch (error) {

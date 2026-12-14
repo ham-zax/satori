@@ -154,7 +154,10 @@ async function extract(entry: ModuleEntry, source: string, relativePath: string)
         const lines = result.trimEnd().split('\n');
         const records = resultLength === 0 ? [] : lines.map((line) => {
             const fields = line.split('\t');
-            assert.equal(fields.length, 8, `${entry.cbmLanguage}: TSV fields`);
+            assert.ok(fields.length === 8 || fields.length === 9, `${entry.cbmLanguage}: TSV fields`);
+            if (fields.length === 9) {
+                assert.ok(fields[8] === '' || fields[8] === '0' || fields[8] === '1', `${entry.cbmLanguage}: TSV visibility`);
+            }
             return { label: fields[0], name: fields[1], qualifiedName: fields[2], parentClass: fields[3],
                 startLine: Number(fields[4]), endLine: Number(fields[5]),
                 startByte: Number(fields[6]), endByte: Number(fields[7]) };

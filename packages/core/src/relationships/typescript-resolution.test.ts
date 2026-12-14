@@ -7,6 +7,9 @@ import { SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/contracts';
 import { buildSymbolRecordsForFile, buildSymbolRegistry } from '../symbols/registry';
 import { buildTypeScriptResolutionClaims } from './typescript-resolution';
 import { isCanonicalResolutionClaim } from './resolution-claim-validation';
+import { admitAuthoritativeProofBackedCalls } from './admission';
+import { summarizeResolutionConstructCoverage } from './resolution-coverage';
+import * as ts from '../semantic/typescript-api';
 
 const sources = [
     { path: 'targets.ts', source: `
@@ -216,4 +219,160 @@ test('unsupported non-indexable targets retain their unsupported authority', () 
     assert.equal(claim.decision, 'unresolved');
     assert.equal(claim.resolutionAuthority, 'unsupported');
     assert.equal(isCanonicalResolutionClaim(claim), true);
+});
+
+test('JSX component references resolve exact component targets as REFERENCES without fabricating CALLS', () => {
+    const jsxSources = [
+        { path: 'ui.tsx', source: [
+            'export function Card() { return null; }',
+            'export namespace UI { export function Badge() { return null; } }',
+            'export const Panel = () => null;',
+            'export class Widget { render() { return null; } }',
+        ].join('\n') + '\n' },
+        { path: 'app.tsx', source: [
+            'import { Card, Card as AliasedCard, UI, Panel, Widget } from "./ui";',
+            'function LocalComp() { return null; }',
+            'export function View() {',
+            '  return (',
+            '    <>',
+            '      <div className="box">',
+            '        <Card />',
+            '        <AliasedCard>hello</AliasedCard>',
+            '        <UI.Badge />',
+            '        <Panel />',
+            '        <Widget />',
+            '        <LocalComp />',
+            '        <Missing />',
+            '      </div>',
+            '    </>',
+            '  );',
+            '}',
+            'export function Shadowed(Card: any) {',
+            '  return <Card />;',
+            '}',
+            'export function DirectCall() {',
+            '  return Card();',
+            '}',
+        ].join('\n') + '\n' },
+    ];
+    const sourceFiles = jsxSources.map((file) => ({ ...file, sourceHash: file.path }));
+    const evidence = analyzeTypeScriptProject({ language: 'typescript', sourceFiles, auxiliaryFiles: [] });
+    const symbols = jsxSources.flatMap((file) => buildSymbolRecordsForFile({
+        relativePath: file.path,
+        language: 'typescript',
+        content: file.source,
+        fileHash: file.path,
+        extractorVersion: 'test',
+        chunks: [],
+        extractedSymbols: analyzeWithOxc({
+            content: file.source, language: 'typescript', relativePath: file.path,
+        }).symbols,
+    }));
+    const registry = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: '/test', rootFingerprint: 'test', indexPolicyHash: 'test',
+            languageRouterVersion: 'test', extractorVersion: 'test', relationshipVersion: 'test',
+            builtAt: '2026-12-14T00:00:00.000Z',
+            files: jsxSources.map((file) => ({
+                path: file.path, hash: file.path, language: 'typescript', symbolCount: 0,
+                definitionStatus: 'definitions_present' as const,
+            })),
+        },
+        symbols,
+    });
+    const claims = buildTypeScriptResolutionClaims({
+        registry, environmentConfigId: 'test', providerId: evidence.providerId,
+        providerVersion: evidence.providerVersion, occurrencesByFile: evidence.occurrencesByFile,
+    }).get('app.tsx')!;
+    for (const claim of claims) {
+        assert.equal(isCanonicalResolutionClaim(claim), true, `${claim.observation.calleeText} (${claim.decision})`);
+    }
+
+    const jsxClaims = claims.filter((claim) => claim.observation.construct === 'jsx_component');
+    // Lowercase <div>, fragments <></>, and closing </AliasedCard> must not emit claims.
+    assert.deepEqual(
+        jsxClaims.map((claim) => [
+            registry.symbolsByInstanceId.get(claim.sourceInstanceId!)?.qualifiedName,
+            claim.observation.calleeText,
+            claim.decision,
+            claim.relationshipType,
+            claim.targetSymbol ?? null,
+        ]),
+        [
+            ['View', 'Card', 'resolved', 'REFERENCES', 'Card'],
+            ['View', 'AliasedCard', 'resolved', 'REFERENCES', 'Card'],
+            ['View', 'UI.Badge', 'resolved', 'REFERENCES', 'UI.Badge'],
+            ['View', 'Panel', 'resolved', 'REFERENCES', 'Panel'],
+            ['View', 'Widget', 'resolved', 'REFERENCES', 'Widget'],
+            ['View', 'LocalComp', 'resolved', 'REFERENCES', 'LocalComp'],
+            ['View', 'Missing', 'unresolved', 'REFERENCES', null],
+            ['Shadowed', 'Card', 'unresolved', 'REFERENCES', null],
+        ],
+    );
+
+    const admitted = admitAuthoritativeProofBackedCalls({ registry, claims });
+    // Only ordinary Card() becomes a CALLS edge; zero JSX elements become CALLS.
+    assert.equal(admitted.length, 1);
+    assert.equal(registry.symbolsByInstanceId.get(admitted[0]!.sourceInstanceId!)?.qualifiedName, 'DirectCall');
+    assert.equal(registry.symbolsByInstanceId.get(admitted[0]!.targetInstanceId!)?.qualifiedName, 'Card');
+
+    const jsxCoverage = summarizeResolutionConstructCoverage(claims, { relationships: admitted })
+        .find((entry) => entry.construct === 'jsx_component');
+    assert.ok(jsxCoverage);
+    assert.equal(jsxCoverage.observedCount, 8);
+    assert.equal(jsxCoverage.resolvedCount, 6);
+    assert.equal(jsxCoverage.unresolvedCount, 2);
+    assert.equal(jsxCoverage.withheldResolvedCount, undefined);
+});
+
+test('JavaScript compiler analysis retains JavaScript provenance for calls and JSX components', () => {
+    const jsSources = [
+        { path: 'card.jsx', source: 'export function Card() { return null; }\n' },
+        { path: 'view.jsx', source: 'import { Card } from "./card.jsx";\nexport function View() { return <Card />; }\nexport function callIt() { return Card(); }\n' },
+    ];
+    const evidence = analyzeTypeScriptProject(
+        { language: 'javascript', sourceFiles: jsSources.map((file) => ({ ...file, sourceHash: file.path })), auxiliaryFiles: [] },
+        { compilerOptions: { allowJs: true, checkJs: false, jsx: ts.JsxEmit.Preserve } },
+    );
+    assert.equal(evidence.language, 'javascript');
+    assert.equal(evidence.providerId, 'satori-javascript-compiler');
+    const symbols = jsSources.flatMap((file) => buildSymbolRecordsForFile({
+        relativePath: file.path,
+        language: 'javascript',
+        content: file.source,
+        fileHash: file.path,
+        extractorVersion: 'test',
+        chunks: [],
+        extractedSymbols: analyzeWithOxc({
+            content: file.source, language: 'javascript', relativePath: file.path,
+        }).symbols,
+    }));
+    const registry = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: '/test', rootFingerprint: 'test', indexPolicyHash: 'test',
+            languageRouterVersion: 'test', extractorVersion: 'test', relationshipVersion: 'test',
+            builtAt: '2026-12-14T00:00:00.000Z',
+            files: jsSources.map((file) => ({
+                path: file.path, hash: file.path, language: 'javascript', symbolCount: 0,
+                definitionStatus: 'definitions_present' as const,
+            })),
+        },
+        symbols,
+    });
+    const claims = buildTypeScriptResolutionClaims({
+        registry, environmentConfigId: 'js-env', providerId: evidence.providerId,
+        providerVersion: evidence.providerVersion, occurrencesByFile: evidence.occurrencesByFile,
+        language: 'javascript',
+    }).get('view.jsx')!;
+    assert.ok(claims.every((claim) => claim.providerId === 'satori-javascript-compiler'));
+    assert.ok(claims.every((claim) => claim.dependencyKeys.every((key) => key.startsWith('javascript-'))));
+    const jsxClaim = claims.find((claim) => claim.observation.construct === 'jsx_component')!;
+    assert.equal(jsxClaim.decision, 'resolved');
+    assert.equal(jsxClaim.relationshipType, 'REFERENCES');
+    assert.equal(jsxClaim.targetSymbol, 'Card');
+    const admitted = admitAuthoritativeProofBackedCalls({ registry, claims });
+    assert.equal(admitted.length, 1);
+    assert.equal(registry.symbolsByInstanceId.get(admitted[0]!.sourceInstanceId!)?.qualifiedName, 'callIt');
 });

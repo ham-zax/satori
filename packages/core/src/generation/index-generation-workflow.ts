@@ -630,7 +630,9 @@ export class IndexGenerationWorkflow {
                         sourceFileCount,
                         analyzedSourceFileCount: sourceFileCount,
                     };
-                    providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                    if (!(language === 'javascript' && coverage.sourceFileCount === 0 && coverage.status === 'complete')) {
+                        providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                    }
                 } catch (error) {
                     let metadata: Awaited<ReturnType<NonNullable<ResolutionProjectAnalyzer['getProviderMetadata']>>>;
                     try {
@@ -639,6 +641,28 @@ export class IndexGenerationWorkflow {
                         metadata = undefined;
                     }
                     if (!metadata) throw error;
+                    let ownedFiles: ReadonlySet<string> | undefined;
+                    if (language === 'javascript') {
+                        const errorOwned = (error as { ownedSourceFiles?: ReadonlySet<string> } | undefined)?.ownedSourceFiles;
+                        if (errorOwned) {
+                            ownedFiles = errorOwned;
+                        } else {
+                            try {
+                                ownedFiles = await this.ports.resolutionAnalyzer.getOwnedSourceFiles?.({
+                                    rootPath: canonicalRoot,
+                                    language,
+                                    registry,
+                                });
+                            } catch {
+                                ownedFiles = undefined;
+                            }
+                        }
+                    }
+                    const unavailableLanguageFiles = ownedFiles ?? new Set(
+                        manifestFiles
+                            .filter((file) => file.language === language)
+                            .map((file) => file.path),
+                    );
                     const coverage = unavailableProviderCoverage({
                         language,
                         providerId: metadata.providerId,
@@ -646,7 +670,7 @@ export class IndexGenerationWorkflow {
                         ...(metadata.environmentConfigId
                             ? { environmentConfigId: metadata.environmentConfigId }
                             : {}),
-                        sourceFileCount,
+                        sourceFileCount: unavailableLanguageFiles.size,
                         error,
                     });
                     providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
@@ -656,11 +680,8 @@ export class IndexGenerationWorkflow {
                         providerVersion: coverage.providerVersion,
                         environmentConfigId: coverage.environmentConfigId ?? `unavailable:${coverage.providerId}`,
                         claimsByFile: new Map(),
-                        affectedSourceFiles: new Set(
-                            manifestFiles
-                                .filter((file) => file.language === language)
-                                .map((file) => file.path),
-                        ),
+                        affectedSourceFiles: unavailableLanguageFiles,
+                        ...(language === 'javascript' ? { ownedSourceFiles: unavailableLanguageFiles } : {}),
                         coverage,
                     });
                     console.warn(
@@ -2249,7 +2270,9 @@ export class IndexGenerationWorkflow {
                             sourceFileCount: languageFiles.length,
                             analyzedSourceFileCount: languageFiles.length,
                         };
-                        providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                        if (!(language === 'javascript' && coverage.sourceFileCount === 0 && coverage.status === 'complete')) {
+                            providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                        }
                     } catch (error) {
                         let metadata: Awaited<ReturnType<NonNullable<ResolutionProjectAnalyzer['getProviderMetadata']>>>;
                         try {
@@ -2258,6 +2281,24 @@ export class IndexGenerationWorkflow {
                             metadata = undefined;
                         }
                         if (!metadata) throw error;
+                        let ownedFiles: ReadonlySet<string> | undefined;
+                        if (language === 'javascript') {
+                            const errorOwned = (error as { ownedSourceFiles?: ReadonlySet<string> } | undefined)?.ownedSourceFiles;
+                            if (errorOwned) {
+                                ownedFiles = errorOwned;
+                            } else {
+                                try {
+                                    ownedFiles = await this.ports.resolutionAnalyzer.getOwnedSourceFiles?.({
+                                        rootPath: this.ports.canonicalizeCodebasePath(codebasePath),
+                                        language,
+                                        registry,
+                                    });
+                                } catch {
+                                    ownedFiles = undefined;
+                                }
+                            }
+                        }
+                        const unavailableLanguageFiles = ownedFiles ?? new Set(languageFiles);
                         const coverage = unavailableProviderCoverage({
                             language,
                             providerId: metadata.providerId,
@@ -2265,7 +2306,7 @@ export class IndexGenerationWorkflow {
                             ...(metadata.environmentConfigId
                                 ? { environmentConfigId: metadata.environmentConfigId }
                                 : {}),
-                            sourceFileCount: languageFiles.length,
+                            sourceFileCount: unavailableLanguageFiles.size,
                             error,
                         });
                         providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
@@ -2275,7 +2316,8 @@ export class IndexGenerationWorkflow {
                             providerVersion: coverage.providerVersion,
                             environmentConfigId: coverage.environmentConfigId ?? `unavailable:${coverage.providerId}`,
                             claimsByFile: new Map(),
-                            affectedSourceFiles: new Set(languageFiles),
+                            affectedSourceFiles: unavailableLanguageFiles,
+                            ...(language === 'javascript' ? { ownedSourceFiles: unavailableLanguageFiles } : {}),
                             coverage,
                         });
                         console.warn(

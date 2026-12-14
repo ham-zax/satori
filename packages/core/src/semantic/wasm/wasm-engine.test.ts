@@ -241,6 +241,7 @@ func main() {
     assert.equal(occ.targetProvenance.kind, 'method');
     assert.equal(occ.targetProvenance.ownerName, 'Service');
     assert.equal(occ.proof.strategy, 'type_dispatch');
-    assert.equal(occ.proof.receiverBinding?.receiverType, 'Service');
+    // Bridge extracts target declaring owner with SATORI_BINDING_NONE; unproven receiverBinding is omitted.
+    assert.equal(occ.proof.receiverBinding, undefined);
     assert.equal(occ.decision, 'resolved');
 });

@@ -24,6 +24,7 @@ export const COMPILE_UNITS = [
     'common/scope.c',
     'common/type_rep.c',
     'common/type_registry.c',
+    'common/member_walk.c',
     'minimal-compat/hash_table.c',
     'languages/go/go_lsp.c',
     'languages/go/go_stdlib_data.c',

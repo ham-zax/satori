@@ -14,6 +14,7 @@ import {
 
 import type { ResolutionClaim, ResolutionProjectEvidence } from './resolution';
 import { admitAuthoritativeProofBackedCalls } from './admission';
+import { isTestOrFixturePath } from './test-path';
 import { pythonResolutionContributionEngine } from './contributions/python';
 import { syntacticResolutionContributionEngine } from './contributions/syntactic';
 import { CbmSemanticContributionEngine } from './contributions/cbm';
@@ -207,10 +208,23 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
     for (const file of input.registry.manifest.files) {
         if (input.sourceFiles && !input.sourceFiles.has(file.path)) continue;
 
-        const strategy = strategyRegistry.strategyForLanguage(file.language);
+        let strategy = strategyRegistry.strategyForLanguage(file.language);
         const isEligible = isLanguageCapabilitySupportedForLanguage(file.language, 'callGraphBuild')
             || (input.mode?.kind === 'qualification' && input.mode.enabledUnpromotedCallLanguages.has(file.language));
         if (!isEligible) continue;
+
+        // JavaScript files inside an explicitly JS-enabled configured compiler project
+        // route solely through compiler claims (no dual engine and no silent fallback).
+        if (strategy === 'syntactic' && file.language === 'javascript') {
+            const jsEvidence = resolutionEvidence(input, 'javascript');
+            if (jsEvidence && (
+                jsEvidence.ownedSourceFiles !== undefined
+                    ? jsEvidence.ownedSourceFiles.has(file.path)
+                    : jsEvidence.claimsByFile.has(file.path)
+            )) {
+                strategy = 'typescript_semantic';
+            }
+        }
 
         let langMap = filesByStrategyAndLanguage.get(strategy);
         if (!langMap) {
@@ -300,11 +314,19 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
                 }
                 allClaimsByFile.set(file, [...fileClaims]);
             }
+            const deriveTests = isLanguageCapabilitySupportedForLanguage(language, 'testLinks');
             for (const record of admitAuthoritativeProofBackedCalls({
                 registry: input.registry,
                 claims,
             })) {
                 recordsByKey.set(relationshipKey(record), record);
+                if (deriveTests && record.targetInstanceId && isTestOrFixturePath(record.file)) {
+                    const target = input.registry.symbolsByInstanceId.get(record.targetInstanceId);
+                    if (target && !isTestOrFixturePath(target.file)) {
+                        const testRecord: RelationshipRecord = { ...record, type: 'TESTS' };
+                        recordsByKey.set(relationshipKey(testRecord), testRecord);
+                    }
+                }
             }
         }
     }
@@ -371,7 +393,8 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
 
 function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForRegistryInput): RelationshipRecord[] {
     const fileOwners = getFileOwners(input.registry.symbols);
-    const moduleTargets = resolutionEvidence(input, 'typescript')?.moduleTargetsByFile;
+    const tsModuleTargets = resolutionEvidence(input, 'typescript')?.moduleTargetsByFile;
+    const jsModuleTargets = resolutionEvidence(input, 'javascript')?.moduleTargetsByFile;
     const symbolsByFile = input.registry.symbolsByFile;
     const availableFiles = new Set(input.registry.manifest.files.map((file) => file.path));
     const recordsByKey = new Map<string, RelationshipRecord>();
@@ -389,8 +412,10 @@ function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForR
                         source.file, `${specifier}${binding.importedName}`, input.registry, availableFiles,
                     )
                     : undefined;
-                const workspaceTarget = source.language === 'typescript' && specifier && !specifier.startsWith('.')
-                    ? moduleTargets?.get(source.file)?.get(specifier) : undefined;
+                const workspaceTarget = (source.language === 'typescript' || source.language === 'javascript')
+                    && specifier && !specifier.startsWith('.')
+                    ? (source.language === 'javascript' ? jsModuleTargets : tsModuleTargets)?.get(source.file)?.get(specifier)
+                    : undefined;
                 const targetPath = submodulePath ?? workspaceTarget ?? (specifier
                     ? source.language === 'python'
                         ? resolvePythonModulePath(source.file, specifier, input.registry, availableFiles)
@@ -574,13 +599,19 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         }
     }
 
-    const semanticOwners = resolutionEvidence(input, 'typescript')?.affectedSourceFiles;
+    const tsSemanticOwners = resolutionEvidence(input, 'typescript')?.affectedSourceFiles;
+    const jsSemanticOwners = resolutionEvidence(input, 'javascript')?.affectedSourceFiles;
     const retained = input.existingRecords.filter((record) => {
         if (!affectedFiles.has(record.file)) return true;
         // A same-name edit can select an unchanged caller whose compiler
         // evidence was reused. Its package bindings are still authoritative.
+        const prevLanguage = previousFilesByPath.get(record.file)?.language;
+        const semanticOwners = prevLanguage === 'typescript'
+            ? tsSemanticOwners
+            : prevLanguage === 'javascript'
+                ? jsSemanticOwners
+                : undefined;
         if (!semanticOwners || semanticOwners.has(record.file) || input.changedFiles.has(record.file)
-            || previousFilesByPath.get(record.file)?.language !== 'typescript'
             || (record.type !== 'IMPORTS' && record.type !== 'EXPORTS')
             || !record.targetInstanceId || !input.registry.symbolsByInstanceId.has(record.targetInstanceId)) return false;
         return getEvidence(input.analysisByFile, record.file)?.moduleBindings.some(binding =>

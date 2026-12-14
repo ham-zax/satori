@@ -34,5 +34,70 @@
     "changed": [
       "languages/rust/rust_lsp.c"
     ]
+  },
+  {
+    "revision": "886bd5123c98905c444da7412ad7720e9d4a0965",
+    "changed": [
+      "languages/go/go_lsp.h",
+      "common/member_walk.c",
+      "common/member_walk.h",
+      "languages/php/php_lsp.c",
+      "languages/php/php_lsp.h",
+      "common/type_registry.h"
+    ]
+  },
+  {
+    "revision": "5179c5c0512aa9f231fcccf11429ddfd59b531ba",
+    "changed": [
+      "common/member_walk.c",
+      "common/member_walk.h"
+    ]
+  },
+  {
+    "revision": "0fe8b0cfff5da9fde3ada990889d4ad9a2957791",
+    "changed": [
+      "languages/java/java_lsp.c",
+      "languages/java/java_lsp.h"
+    ]
+  },
+  {
+    "revision": "8633025aa97c99c1a8f75c2ec2af59a5ffd54eaa",
+    "changed": [
+      "languages/rust/rust_stdlib_data.c",
+      "languages/rust/rust_lsp.c",
+      "languages/rust/rust_lsp.h"
+    ]
+  },
+  {
+    "revision": "99fda2aae3c103eb94d17b69d30f57f34c014732",
+    "changed": [
+      "languages/java/java_lsp.c"
+    ]
+  },
+  {
+    "revision": "869c0305949d005dac9eaa2f9b5934dad0cb3e28",
+    "changed": [
+      "languages/java/java_lsp.c"
+    ]
+  },
+  {
+    "revision": "c705624b9163d519f7ba78c040f552669f3ffd30",
+    "changed": [
+      "languages/php/php_lsp.c"
+    ]
+  },
+  {
+    "revision": "93709101c4dee5fca118254e272d67d00edce785",
+    "changed": [
+      "languages/rust/rust_crates_seed.c",
+      "languages/rust/rust_lsp.c"
+    ]
+  },
+  {
+    "revision": "84e0ca448b492f89c273609aa8669bdf9598a8ba",
+    "changed": [
+      "languages/php/php_lsp.c",
+      "languages/php/php_lsp.h"
+    ]
   }
 ]

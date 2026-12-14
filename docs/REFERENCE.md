@@ -167,7 +167,7 @@ Review the preview before applying it. Active runtime owners can prevent Publica
 | `call_graph` | Inspect supported callers and callees for a concrete symbol. |
 | `trace_path` | Find one bounded relationship path between published symbols. |
 | `find_references` | Locate exact textual occurrences of a canonical symbol independently of ranking. |
-| `detect_changes` | Map a Git diff to changed symbols and bounded caller evidence. |
+| `detect_changes` | Map a Git diff to changed symbols, bounded caller evidence, and optional `includeIndirectTests` caller test candidates. |
 | `continue_search` | Reveal another page of a frozen search ranking. |
 | `list_codebases` | List known repositories and index readiness. |
 | `run_script` | Run bounded JavaScript and return selected results from computation or nested tool calls. |

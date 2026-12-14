@@ -12,6 +12,11 @@
 #include "languages/csharp/cs_lsp.h"
 #include "languages/cpp/c_lsp.h"
 #include "languages/rust/rust_lsp.h"
+
+/* Satisfies upstream java_lsp.c telemetry hook without linking CBM's pipeline. */
+void cbm_pxc_count_perfile_defs(uint64_t defs) {
+    (void)defs;
+}
 #include "languages/rust/rust_cargo.h"
 #include "minimal-compat/cbm_compat.h"
 #include "tree_sitter/api.h"
@@ -727,6 +732,7 @@ typedef struct {
     const char *import_path;
     const char *authority_root;
     uint8_t target_kind;
+    bool owner_is_interface;
 } SatoriDefLoc;
 
 typedef struct {
@@ -766,6 +772,7 @@ static int def_locs_add(SatoriDefLocArray *arr, const char *qn, const char *path
     arr->items[arr->count].import_path = import_path;
     arr->items[arr->count].authority_root = NULL;
     arr->items[arr->count].target_kind = target_kind;
+    arr->items[arr->count].owner_is_interface = false;
     arr->count++;
     arr->sorted = false;
     return SATORI_SEMANTIC_OK;
@@ -1933,6 +1940,9 @@ static int java_extract_type_definitions(CBMArena *arena, SatoriLspDefArray *def
                                              module_qn, package_name && package_name[0] ? package_name : NULL,
                                              SATORI_TARGET_METHOD, authority_root);
         if (status != SATORI_SEMANTIC_OK) return status;
+        if (def_locs->count > 0) {
+            def_locs->items[def_locs->count - 1].owner_is_interface = type_def.is_interface;
+        }
     }
     return SATORI_SEMANTIC_OK;
 }
@@ -2098,6 +2108,43 @@ static int append_semantic_results_with_visibility(SatoriSession *s, const Sator
             dst->target_start_byte = target->start_byte;
             dst->target_end_byte = target->end_byte;
             dst->target_kind = target->target_kind;
+            if (strcmp(s->language, "java") == 0 &&
+                dst->strategy == (uint8_t)SATORI_STRATEGY_TYPE_DISPATCH &&
+                target->owner_is_interface) {
+                dst->strategy = (uint8_t)SATORI_STRATEGY_INTERFACE_DISPATCH;
+            }
+            if (dst->strategy == (uint8_t)SATORI_STRATEGY_TYPE_DISPATCH ||
+                dst->strategy == (uint8_t)SATORI_STRATEGY_EMBED_DISPATCH ||
+                dst->strategy == (uint8_t)SATORI_STRATEGY_INTERFACE_DISPATCH) {
+                /* CBMResolvedCall carries the target method's declaring owner in
+                 * callee_qn, not the call-site receiver's declared type. Store it
+                 * with SATORI_BINDING_NONE so the host uses it only as
+                 * targetProvenance.ownerName and omits unproven receiverBinding. */
+                const char *receiver_start = rc->callee_qn;
+                if (target->package_qn && target->package_qn[0]) {
+                    size_t pkg_len = strlen(target->package_qn);
+                    if (strncmp(rc->callee_qn, target->package_qn, pkg_len) == 0 &&
+                        rc->callee_qn[pkg_len] == '.') {
+                        receiver_start = rc->callee_qn + pkg_len + 1;
+                    }
+                }
+                const char *last_dot = strrchr(receiver_start, '.');
+                if (last_dot && last_dot > receiver_start) {
+                    uint32_t rlen = (uint32_t)(last_dot - receiver_start);
+                    char recv_buf[256];
+                    if (rlen < sizeof(recv_buf)) {
+                        memcpy(recv_buf, receiver_start, rlen);
+                        recv_buf[rlen] = '\0';
+                        if (!str_table_intern_checked(&s->str_table, recv_buf, rlen,
+                                                      &dst->receiver_type_offset,
+                                                      &dst->receiver_type_length)) {
+                            set_session_error(s, "String table resource limit exceeded");
+                            return SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
+                        }
+                        dst->receiver_binding_kind = (uint8_t)SATORI_BINDING_NONE;
+                    }
+                }
+            }
             dst->decision = (uint8_t)SATORI_DECISION_RESOLVED;
         } else if (lookup == SATORI_DEF_LOOKUP_AMBIGUOUS) {
             dst->decision = (uint8_t)SATORI_DECISION_AMBIGUOUS;
@@ -2216,17 +2263,70 @@ static int resolve_java_project(SatoriSession *s) {
     }
 
     {
-        CBMTypeRegistry registry;
-        cbm_registry_init(&registry, &s->arena);
-        cbm_java_stdlib_register(&registry, &s->arena);
-        cbm_java_register_lsp_defs(&s->arena, &registry, defs.items, (int)defs.count);
-        cbm_registry_finalize(&registry);
-        registry.read_only = true;
+        /* Deduplicate identical type QNs across distinct authority roots so
+         * sibling projects do not trigger false ambiguity while keeping
+         * same-root duplicate types ambiguous for cbm_java_mark_ambiguous_types. */
+        CBMLSPDef *reg_defs = defs.items;
+        int reg_def_count = (int)defs.count;
+        CBMLSPDef *filtered_defs = NULL;
+        bool multi_root = false;
+        const char *first_root = NULL;
+        for (uint32_t i = 0; i < s->source_count; i++) {
+            if (!meta[i].calls_eligible) continue;
+            if (!first_root) first_root = meta[i].authority_root;
+            else if (nullable_strcmp(first_root, meta[i].authority_root) != 0) {
+                multi_root = true;
+                break;
+            }
+        }
+        if (multi_root && defs.count > 0) {
+            filtered_defs = (CBMLSPDef *)malloc(defs.count * sizeof(CBMLSPDef));
+            if (!filtered_defs) {
+                set_session_error(s, "Out of memory filtering Java definitions");
+                status = SATORI_SEMANTIC_ERR_OUT_OF_MEMORY;
+                goto cleanup;
+            }
+            CBMHashTable *seen_type_qn = cbm_ht_create((uint32_t)(defs.count / 2 + 16));
+            int kept = 0;
+            for (uint32_t d = 0; d < defs.count; d++) {
+                const CBMLSPDef *item = &defs.items[d];
+                bool is_type = item->label &&
+                    (strcmp(item->label, "Class") == 0 || strcmp(item->label, "Interface") == 0 ||
+                     strcmp(item->label, "Enum") == 0 || strcmp(item->label, "Type") == 0);
+                if (is_type && item->qualified_name && seen_type_qn) {
+                    const SatoriDefLoc *probe = NULL;
+                    /* Only deduplicate if the type is unique within its own root;
+                     * if any root has duplicates, preserve both entries. */
+                    if (cbm_ht_has(seen_type_qn, item->qualified_name)) {
+                        const char *item_root = d < def_locs.count ? def_locs.items[d].authority_root : NULL;
+                        SatoriDefLookupState st = def_locs_find_unique(&def_locs, item->qualified_name,
+                                                                       item_root, &probe);
+                        if (st == SATORI_DEF_LOOKUP_UNIQUE) {
+                            continue;
+                        }
+                    } else {
+                        cbm_ht_set(seen_type_qn, item->qualified_name, (void *)1);
+                    }
+                }
+                filtered_defs[kept++] = *item;
+            }
+            cbm_ht_free(seen_type_qn);
+            reg_defs = filtered_defs;
+            reg_def_count = kept;
+        }
+
+        CBMTypeRegistry *registry = cbm_java_build_cross_registry(&s->arena, reg_defs, reg_def_count);
+        free(filtered_defs);
+        if (!registry) {
+            set_session_error(s, "Out of memory building Java semantic registry");
+            status = SATORI_SEMANTIC_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
 
         uint64_t total_call_sites = 0;
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (!meta[i].calls_eligible) continue;
-            /* The walk reads the registry through a const pointer, so per-file
+            /* The walk reads the shared registry through an overlay, so per-file
              * resolver state and the parse tree can go with the file. */
             CBMArena file_arena;
             cbm_arena_init(&file_arena);
@@ -2238,10 +2338,102 @@ static int resolve_java_project(SatoriSession *s) {
                 status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
                 goto cleanup;
             }
-            JavaLSPContext ctx;
-            java_lsp_init(&ctx, &file_arena, s->sources[i].source, (int)s->sources[i].source_len,
-                          &registry, meta[i].package_name, meta[i].module_qn, &resolved);
-            java_lsp_process_file(&ctx, ts_tree_root_node(trees[i]));
+            TSNode root = ts_tree_root_node(trees[i]);
+            /* Collect single-type imports verified uniquely in this authority root
+             * so 0fe8b0cf's CBM_JAVA_IMPORT_IDENTITY contract resolves cross-package
+             * project types while keeping unverified, wildcard, and conflicting
+             * explicit single-type imports closed (JLS 7.5.1). */
+            typedef struct {
+                const char *local_name;
+                const char *imp_path;
+                bool conflicted;
+            } SatoriJavaRawImport;
+            SatoriJavaRawImport *raw_imports = NULL;
+            int raw_import_count = 0;
+            int raw_import_cap = 0;
+            uint32_t child_count = ts_node_named_child_count(root);
+            for (uint32_t c = 0; c < child_count; c++) {
+                TSNode imp = ts_node_named_child(root, c);
+                if (strcmp(ts_node_type(imp), "import_declaration") != 0) continue;
+                bool is_static = false;
+                bool is_wildcard = false;
+                const char *imp_path = NULL;
+                uint32_t icn = ts_node_child_count(imp);
+                for (uint32_t j = 0; j < icn; j++) {
+                    TSNode ic = ts_node_child(imp, j);
+                    if (!ts_node_is_named(ic)) {
+                        char *tok = cbm_node_text(&file_arena, ic, s->sources[i].source);
+                        if (tok && strcmp(tok, "static") == 0) is_static = true;
+                        if (tok && strcmp(tok, "*") == 0) is_wildcard = true;
+                    } else {
+                        const char *ik = ts_node_type(ic);
+                        if (strcmp(ik, "asterisk") == 0) is_wildcard = true;
+                        else if (strcmp(ik, "scoped_identifier") == 0 || strcmp(ik, "identifier") == 0) {
+                            imp_path = cbm_node_text(&file_arena, ic, s->sources[i].source);
+                        }
+                    }
+                }
+                if (is_static || is_wildcard || !imp_path || !imp_path[0]) continue;
+                const char *dot = strrchr(imp_path, '.');
+                const char *local_name = dot ? dot + 1 : imp_path;
+                bool found = false;
+                for (int r = 0; r < raw_import_count; r++) {
+                    if (strcmp(raw_imports[r].local_name, local_name) == 0) {
+                        if (strcmp(raw_imports[r].imp_path, imp_path) != 0) {
+                            raw_imports[r].conflicted = true;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (found) continue;
+                if (raw_import_count >= raw_import_cap) {
+                    int new_cap = raw_import_cap == 0 ? 16 : raw_import_cap * 2;
+                    SatoriJavaRawImport *nr = (SatoriJavaRawImport *)cbm_arena_alloc(
+                        &file_arena, (size_t)new_cap * sizeof(SatoriJavaRawImport));
+                    if (!nr) break;
+                    if (raw_import_count > 0) {
+                        memcpy(nr, raw_imports, (size_t)raw_import_count * sizeof(SatoriJavaRawImport));
+                    }
+                    raw_imports = nr;
+                    raw_import_cap = new_cap;
+                }
+                raw_imports[raw_import_count].local_name = local_name;
+                raw_imports[raw_import_count].imp_path = imp_path;
+                raw_imports[raw_import_count].conflicted = false;
+                raw_import_count++;
+            }
+            const char **import_names = NULL;
+            const char **import_qns = NULL;
+            int import_count = 0;
+            if (raw_import_count > 0) {
+                import_names = (const char **)cbm_arena_alloc(
+                    &file_arena, (size_t)raw_import_count * sizeof(const char *));
+                import_qns = (const char **)cbm_arena_alloc(
+                    &file_arena, (size_t)raw_import_count * sizeof(const char *));
+                for (int r = 0; import_names && import_qns && r < raw_import_count; r++) {
+                    if (raw_imports[r].conflicted) continue;
+                    const char *imp_path = raw_imports[r].imp_path;
+                    const SatoriDefLoc *imp_target = NULL;
+                    if (def_locs_find_unique(&def_locs, imp_path, meta[i].authority_root, &imp_target) !=
+                            SATORI_DEF_LOOKUP_UNIQUE ||
+                        !imp_target || imp_target->target_kind != SATORI_TARGET_NONE ||
+                        !cbm_registry_lookup_type(registry, imp_path)) {
+                        continue;
+                    }
+                    import_names[import_count] = raw_imports[r].local_name;
+                    import_qns[import_count] = imp_path;
+                    import_count++;
+                }
+            }
+
+            CBMFileResult empty_result;
+            memset(&empty_result, 0, sizeof(empty_result));
+            cbm_run_java_lsp_cross_with_registry(&file_arena, &empty_result,
+                                                 s->sources[i].source, (int)s->sources[i].source_len,
+                                                 meta[i].module_qn, registry,
+                                                 import_names, import_qns, import_count,
+                                                 trees[i], NULL, &resolved);
             ts_tree_delete(trees[i]);
             trees[i] = NULL;
             if (resolved.count < 0 ||
@@ -2626,6 +2818,15 @@ static int resolve_scoped_project(SatoriSession *s, SatoriScopedLanguage languag
     }
 
     {
+    CBMPHPCrossRegistry *shared_php = NULL;
+    if (!kotlin) {
+        shared_php = cbm_php_build_cross_registry(&s->arena, defs.items, (int)defs.count);
+        if (!shared_php) {
+            set_session_error(s, "Out of memory building PHP semantic registry");
+            status = SATORI_SEMANTIC_ERR_OUT_OF_MEMORY;
+            goto cleanup;
+        }
+    }
     uint64_t total_call_sites = 0;
     for (uint32_t i = 0; i < s->source_count; i++) {
         if (!meta[i].eligible) continue;
@@ -2662,15 +2863,11 @@ static int resolve_scoped_project(SatoriSession *s, SatoriScopedLanguage languag
             kotlin_lsp_process_file(&ctx, root);
             cbm_ht_free(field_map);
         } else {
-            cbm_php_stdlib_register(&registry, &file_arena);
-            cbm_php_register_lsp_defs(&file_arena, &file_arena, &registry, defs.items, (int)defs.count);
-            cbm_registry_finalize(&registry);
-            const char *php_source = cbm_php_mask_inline_html(&file_arena, s->sources[i].source,
-                                                              (int)s->sources[i].source_len);
-            PHPLSPContext ctx;
-            php_lsp_init(&ctx, &file_arena, php_source, (int)s->sources[i].source_len,
-                         &registry, meta[i].scope_qn, &resolved);
-            php_lsp_process_file(&ctx, root);
+            registry.fallback = &shared_php->reg;
+            cbm_run_php_lsp_cross_with_registry(&file_arena, s->sources[i].source,
+                                                (int)s->sources[i].source_len, meta[i].scope_qn,
+                                                &registry, shared_php, NULL, 0, NULL, NULL, 0,
+                                                trees[i], &resolved, NULL);
         }
         ts_tree_delete(trees[i]);
         trees[i] = NULL;
@@ -4595,6 +4792,8 @@ int satori_semantic_resolve(SatoriSemanticHandle handle) {
                     dst->strategy == SATORI_STRATEGY_EMBED_DISPATCH ||
                     dst->strategy == SATORI_STRATEGY_INTERFACE_DISPATCH) {
                     dst->target_kind = (uint8_t)SATORI_TARGET_METHOD;
+                    /* Stores target declaring owner from callee_qn with SATORI_BINDING_NONE;
+                     * the host uses it as targetProvenance.ownerName without asserting receiverBinding. */
                     if (rc->callee_qn && dl && dl->package_qn) {
                         size_t package_len = strlen(dl->package_qn);
                         if (strncmp(rc->callee_qn, dl->package_qn, package_len) == 0 &&

@@ -180,7 +180,7 @@ export function isCanonicalResolutionClaim(value: unknown): value is ResolutionC
         if (
             value.relationshipType === 'CALLS'
                 ? !isNonEmptyString(value.sourceInstanceId)
-                : value.sourceInstanceId !== undefined
+                : value.observation.construct !== 'jsx_component' && value.sourceInstanceId !== undefined
         ) {
             return false;
         }

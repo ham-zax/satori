@@ -45,11 +45,12 @@ const inputSchema = z.object({
     baseRef: z.string().trim().min(1).max(256).default("HEAD").describe("Git commit/ref compared with the tracked working tree, e.g. HEAD~5. Includes staged and unstaged tracked changes; excludes untracked files."),
     depth: z.number().int().min(1).max(3).default(3).describe("Maximum transitive caller depth."),
     limit: z.number().int().min(1).max(200).default(25).describe("Maximum returned impacted symbols. At most 50 files and 50 seeds are inspected."),
+    includeIndirectTests: z.boolean().default(false).describe("Opt in to persisted TESTS edges targeting impacted callers (indirectTestReferences) with caller-chain explanations."),
 }).strict();
 
 export const detectChangesTool: McpTool = {
     name: "detect_changes",
-    description: () => "Diff a Git revision against the tracked working tree, map changed lines to indexed symbols (reporting spanBasis=current|published), and traverse bounded inbound CALLS. Separates seeds from direct/transitive callers with causal paths and evidenceClass=proof_backed|heuristic, and reports uncertainCallReferences and completeness bounds. When space permits, includes candidate tests in directSeedTestReferences with testReferenceCoverage. Advisory, not exhaustive blast-radius proof.",
+    description: () => "Diff a Git revision against the tracked working tree, map changed lines to indexed symbols (reporting spanBasis=current|published), and traverse bounded inbound CALLS. Separates seeds from direct/transitive callers with causal paths and evidenceClass=proof_backed|heuristic, and reports uncertainCallReferences and completeness bounds. When space permits, includes candidate tests in directSeedTestReferences with testReferenceCoverage; pass includeIndirectTests=true to also inspect persisted TESTS edges on impacted callers with callerChain explanations. Advisory, not exhaustive blast-radius proof.",
     inputSchemaZod: () => inputSchema,
     execute: async (args, ctx) => {
         const parsed = inputSchema.safeParse(args);
@@ -95,6 +96,15 @@ export const detectChangesTool: McpTool = {
                     const response = await handlers.handleCallGraph(callGraphArgs, ctx.workspacePolicy, ctx.requestSignal, sourceOptions);
                     return JSON.parse(response.content[0].text) as CallGraphResponseEnvelope;
                 },
+                ...(parsed.data.includeIndirectTests && typeof handlers.resolveCallerTestReferences === "function"
+                    ? {
+                        callerTests: (root, callerIds) => handlers.resolveCallerTestReferences(
+                            { path: root, callerSymbolIds: callerIds },
+                            ctx.workspacePolicy,
+                            ctx.requestSignal,
+                        ),
+                    }
+                    : {}),
             }, ctx.requestSignal);
             return { content: [{ type: "text", text: JSON.stringify(result) }] };
         } catch (error) {

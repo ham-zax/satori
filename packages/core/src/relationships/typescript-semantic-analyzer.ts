@@ -9,9 +9,10 @@ import { TypeScriptReferenceDeclarationCache, REFERENCE_DECLARATION_FORMAT, DEFA
 import { TypeScriptFsObservationRecorder, verifyTypeScriptFsObservation } from '../semantic/typescript-fs-observation';
 
 import {
-    TYPESCRIPT_COMPILER_PROVIDER_ID,
+    compilerProviderIdForLanguage,
     TYPESCRIPT_COMPILER_PROVIDER_VERSION,
     analyzeTypeScriptProgram,
+    type CompilerSemanticLanguage,
     type TypeScriptProjectEvidence,
     type TypeScriptSemanticTarget,
     type TypeScriptProgramSourceFile,
@@ -35,6 +36,14 @@ import { perfTrace } from '../utils/perf-trace';
 import { readTypeScriptFileBytes, TypeScriptReadLimitError, TYPESCRIPT_METADATA_FILE_BYTES } from '../semantic/typescript-bounded-reader';
 
 const TYPESCRIPT_SOURCE_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts'] as const;
+const JAVASCRIPT_SOURCE_EXTENSIONS = ['.js', '.jsx', '.mjs', '.cjs'] as const;
+
+function normalizeCompilerLanguage(language: string): CompilerSemanticLanguage | undefined {
+    const canonical = language.trim().toLowerCase();
+    if (canonical === 'typescript') return 'typescript';
+    if (canonical === 'javascript') return 'javascript';
+    return undefined;
+}
 const ROOT_MODULE_CONTROL_FILES = [
     'package.json',
     'pnpm-lock.yaml',
@@ -265,13 +274,15 @@ function inferredCompilerOptions(): ts.CompilerOptions {
     };
 }
 
-function isTypeScriptSourcePath(filePath: string): boolean {
+function isCompilerSourcePath(language: CompilerSemanticLanguage, filePath: string): boolean {
     const lower = filePath.toLowerCase();
-    return TYPESCRIPT_SOURCE_EXTENSIONS.some((extension) => lower.endsWith(extension));
+    const extensions = language === 'javascript' ? JAVASCRIPT_SOURCE_EXTENSIONS : TYPESCRIPT_SOURCE_EXTENSIONS;
+    return extensions.some((extension) => lower.endsWith(extension));
 }
 
-function configuredProjectKey(configPath: string): string {
-    return `config:${normalizeAbsolute(configPath)}`;
+function configuredProjectKey(configPath: string, language: CompilerSemanticLanguage = 'typescript'): string {
+    const prefix = language === 'javascript' ? 'js:config:' : 'config:';
+    return `${prefix}${normalizeAbsolute(configPath)}`;
 }
 
 function inferredProjectKey(rootPath: string): string {
@@ -458,6 +469,7 @@ function projectControlFiles(
     load: (config: string) => TypeScriptConfiguredProject | undefined,
     stateFor: (project: TypeScriptConfiguredProject) => TypeScriptReferenceDeclarationState,
     boundary?: TypeScriptFsBoundary,
+    language: CompilerSemanticLanguage = 'typescript',
 ): { controls: string[]; referencedProjectKeys: string[] } {
     const controls = new Set([...packageControlFiles(rootPath, sourceFiles), ...project.configFiles]);
     const references = referenceConfigs(project, boundary);
@@ -477,7 +489,7 @@ function projectControlFiles(
     }
     return {
         controls: [...controls].filter(file => isWithinRoot(rootPath, file)).sort(),
-        referencedProjectKeys: references.map(configuredProjectKey).sort(),
+        referencedProjectKeys: references.map((configPath) => configuredProjectKey(configPath, language)).sort(),
     };
 }
 
@@ -495,8 +507,9 @@ function controlIdentity(
 function projectSetEnvironmentConfigId(
     plans: readonly ProjectPlan[],
     resourceBudget: TypeScriptSemanticResourceBudget,
+    language: CompilerSemanticLanguage = 'typescript',
 ): string {
-    return `typescript:${ts.version}:project-set:${stableHash({
+    return `${language}:${ts.version}:project-set:${stableHash({
         providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
         resourceBudget,
         projects: plans
@@ -846,13 +859,14 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     supportsLanguage(language: string): boolean {
-        return language.trim().toLowerCase() === 'typescript';
+        return normalizeCompilerLanguage(language) !== undefined;
     }
 
     getProviderMetadata(language: string) {
-        if (!this.supportsLanguage(language)) return undefined;
+        const canonical = normalizeCompilerLanguage(language);
+        if (!canonical) return undefined;
         return {
-            providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+            providerId: compilerProviderIdForLanguage(canonical),
             providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
         };
     }
@@ -862,9 +876,24 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         readonly language: string;
         readonly sourceFiles: readonly string[];
     }): Promise<readonly string[]> {
-        if (!this.supportsLanguage(input.language)) return [];
-        const plans = this.discoverPlans(input.rootPath, input.sourceFiles.map(normalizeRelative));
+        const language = normalizeCompilerLanguage(input.language);
+        if (!language) return [];
+        const plans = this.discoverPlans(input.rootPath, input.sourceFiles.map(normalizeRelative), language);
         return [...new Set(plans.flatMap((plan) => plan.controlFiles))].sort();
+    }
+
+    getOwnedSourceFiles(
+        input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
+    ): ReadonlySet<string> | undefined {
+        const language = normalizeCompilerLanguage(input.language);
+        if (language !== 'javascript') return undefined;
+        const jsFiles = input.registry.manifest.files
+            .filter((file) => file.language === 'javascript' && isCompilerSourcePath('javascript', file.path))
+            .map((file) => normalizeRelative(file.path))
+            .sort();
+        if (jsFiles.length === 0) return new Set();
+        const plans = this.discoverPlans(input.rootPath, jsFiles, 'javascript');
+        return new Set(plans.flatMap((plan) => plan.relativeFiles));
     }
 
     async analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
@@ -873,18 +902,20 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
 
     /** Discovery does not construct a compiler Program. Preserve legacy failure order. */
     getProjectJobs(input: ResolutionProjectInput, shardCount: number): readonly { key: string; shardIndex: number }[] {
+        const language = normalizeCompilerLanguage(input.language) ?? 'typescript';
         const files = input.registry.manifest.files
-            .filter((file) => file.language === 'typescript' && isTypeScriptSourcePath(file.path))
+            .filter((file) => file.language === language && isCompilerSourcePath(language, file.path))
             .map((file) => normalizeRelative(file.path)).sort();
-        const plans = this.discoverPlans(input.rootPath, files);
+        const plans = this.discoverPlans(input.rootPath, files, language);
         const owners = assignProjectShards(plans, shardCount);
         return plans.map((plan) => ({ key: plan.key, shardIndex: owners.get(plan.key)! }))
             .sort((left, right) => left.shardIndex - right.shardIndex);
     }
 
-    exportRootState(rootPath: string): string | undefined {
+    exportRootState(rootPath: string, language: string = 'typescript'): string | undefined {
+        const canonical = normalizeCompilerLanguage(language) ?? 'typescript';
         const root = normalizeAbsolute(rootPath);
-        const state = this.rootStates.get(root);
+        const state = this.rootStates.get(this.rootStateMapKey(root, canonical));
         return state ? serializeRootState(root, state) : undefined;
     }
 
@@ -893,7 +924,8 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     /** Seed the existing delta owner with compact snapshots, never compiler objects. */
-    importProjectStates(rootPath: string, states: readonly string[]): void {
+    importProjectStates(rootPath: string, states: readonly string[], language: string = 'typescript'): void {
+        const canonical = normalizeCompilerLanguage(language) ?? 'typescript';
         const root = normalizeAbsolute(rootPath);
         let merged: RootResolutionState | undefined;
         const snapshots = new Map<string, ProjectSnapshot>();
@@ -909,8 +941,8 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         }
         if (!merged) return;
         const state = { ...merged, snapshots };
-        this.rootStates.set(root, state);
-        this.persistRootState(root, state);
+        this.rootStates.set(this.rootStateMapKey(root, canonical), state);
+        this.persistRootState(root, state, canonical);
     }
 
     /** `analyze`, plus where a resource-limit failure was met, for merging shards. */
@@ -937,29 +969,32 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     private async analyzeProjects(input: ResolutionProjectInput): Promise<TypeScriptShardEvidence> {
-        if (!this.supportsLanguage(input.language)) {
+        const language = normalizeCompilerLanguage(input.language);
+        if (!language) {
             throw new Error(`Unsupported resolution language '${input.language}'.`);
         }
+        const providerId = compilerProviderIdForLanguage(language);
         const rootPath = normalizeAbsolute(input.rootPath);
         const typeScriptFiles = input.registry.manifest.files
-            .filter((file) => file.language === 'typescript' && isTypeScriptSourcePath(file.path))
+            .filter((file) => file.language === language && isCompilerSourcePath(language, file.path))
             .map((file) => normalizeRelative(file.path))
             .sort();
 
         if (typeScriptFiles.length === 0) {
             return { evidence: {
-                language: 'typescript',
-                providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+                language,
+                providerId,
                 providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
-                environmentConfigId: `typescript:${ts.version}:empty`,
+                environmentConfigId: `${language}:${ts.version}:empty`,
                 claimsByFile: new Map(),
                 affectedSourceFiles: new Set(),
+                ...(language === 'javascript' ? { ownedSourceFiles: new Set<string>() } : {}),
                 sourceControlFiles: [],
                 coverage: {
-                    language: 'typescript',
-                    providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+                    language,
+                    providerId,
                     providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
-                    environmentConfigId: `typescript:${ts.version}:empty`,
+                    environmentConfigId: `${language}:${ts.version}:empty`,
                     status: 'complete',
                     sourceFileCount: 0,
                     analyzedSourceFileCount: 0,
@@ -970,10 +1005,48 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         let plans: ProjectPlan[] = [];
         let discoveryFailure: string | undefined;
         try {
-            plans = this.discoverPlans(rootPath, typeScriptFiles);
+            plans = this.discoverPlans(rootPath, typeScriptFiles, language);
         } catch (error) {
             if (!(error instanceof TypeScriptReadLimitError)) throw error;
             discoveryFailure = `TypeScript semantic metadata is ${error.bytes} bytes, exceeding the ${TYPESCRIPT_METADATA_FILE_BYTES} byte per-file budget.`;
+        }
+        if (language === 'javascript' && !discoveryFailure && plans.length === 0) {
+            const previousState = input.changedFiles
+                ? this.previousRootState(rootPath, input.previousRegistry, language)
+                : undefined;
+            const manifestPaths = new Set(input.registry.manifest.files.map((file) => normalizeRelative(file.path)));
+            const formerOwnedFiles = new Set<string>();
+            if (previousState) {
+                for (const file of previousState.fileToProject.keys()) {
+                    if (manifestPaths.has(file)) formerOwnedFiles.add(file);
+                }
+            }
+            const emptyState: RootResolutionState = {
+                registryDigest: registryDigest(input.registry),
+                snapshots: new Map(),
+                fileToProject: new Map(),
+            };
+            this.rootStates.set(this.rootStateMapKey(rootPath, language), emptyState);
+            this.persistRootState(rootPath, emptyState, language);
+            return { evidence: {
+                language,
+                providerId,
+                providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
+                environmentConfigId: `${language}:${ts.version}:empty`,
+                claimsByFile: new Map(),
+                affectedSourceFiles: formerOwnedFiles,
+                ownedSourceFiles: new Set(),
+                sourceControlFiles: [],
+                coverage: {
+                    language,
+                    providerId,
+                    providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
+                    environmentConfigId: `${language}:${ts.version}:empty`,
+                    status: 'complete',
+                    sourceFileCount: 0,
+                    analyzedSourceFileCount: 0,
+                },
+            } };
         }
         const shard = this.options.shard;
         const shardOwner = shard ? assignProjectShards(plans, shard.count) : undefined;
@@ -985,28 +1058,33 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         for (const plan of plans) {
             for (const file of plan.relativeFiles) currentFileToProject.set(file, plan.key);
         }
+        const ownedByAllPlans = new Set(currentFileToProject.keys());
         const sourceControlFiles = [...new Set(plans.flatMap((plan) => plan.controlFiles))].sort();
-        const evidenceEnvironmentConfigId = projectSetEnvironmentConfigId(plans, this.resourceBudget);
+        const evidenceEnvironmentConfigId = projectSetEnvironmentConfigId(plans, this.resourceBudget, language);
         const resourceLimitEvidence = (
             failureMessage: string,
             resourceFailure: TypeScriptResourceFailureRank,
         ): TypeScriptShardEvidence => {
             this.clearSessionState();
+            const failedFiles = language === 'javascript' && ownedByAllPlans.size > 0
+                ? ownedByAllPlans
+                : new Set(typeScriptFiles);
             return { resourceFailure, evidence: {
-                language: 'typescript',
-                providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+                language,
+                providerId,
                 providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
                 environmentConfigId: evidenceEnvironmentConfigId,
                 claimsByFile: new Map(),
-                affectedSourceFiles: new Set(typeScriptFiles),
+                affectedSourceFiles: failedFiles,
+                ...(language === 'javascript' ? { ownedSourceFiles: failedFiles } : {}),
                 sourceControlFiles,
                 coverage: {
-                    language: 'typescript',
-                    providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+                    language,
+                    providerId,
                     providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
                     environmentConfigId: evidenceEnvironmentConfigId,
                     status: 'unavailable',
-                    sourceFileCount: typeScriptFiles.length,
+                    sourceFileCount: failedFiles.size,
                     analyzedSourceFileCount: 0,
                     failureReason: 'resource_limit',
                     failureMessage,
@@ -1023,7 +1101,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         const changedFiles = input.changedFiles
             ? new Set([...input.changedFiles].map(normalizeRelative))
             : undefined;
-        const previousState = changedFiles ? this.previousRootState(rootPath, input.previousRegistry) : undefined;
+        const previousState = changedFiles ? this.previousRootState(rootPath, input.previousRegistry, language) : undefined;
         const manifestPaths = new Set(input.registry.manifest.files.map((file) => normalizeRelative(file.path)));
         const previousManifestPaths = new Set(
             input.previousRegistry?.manifest.files.map((file) => normalizeRelative(file.path)) ?? [],
@@ -1271,6 +1349,13 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
 
         const manifestByPath = new Map(input.registry.manifest.files.map((file) => [file.path, file]));
         const affectedSourceFiles = new Set<string>();
+        if (previousState) {
+            for (const file of previousState.fileToProject.keys()) {
+                if (!currentFileToProject.has(file) && manifestByPath.has(file)) {
+                    affectedSourceFiles.add(file);
+                }
+            }
+        }
 
         for (const plan of plans) {
             if (!owns(plan)) continue;
@@ -1341,6 +1426,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 api: activeSession.getApi(),
                 declarationTargets,
                 sourceFiles: new Set([...affected].filter((file) => manifestByPath.has(file))),
+                language,
             });
             this.assertEvidenceSourcesCurrent(input, evidence, affected);
             const projectClaims = buildTypeScriptResolutionClaims({
@@ -1350,6 +1436,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 providerVersion: evidence.providerVersion,
                 occurrencesByFile: evidence.occurrencesByFile,
                 sourceFiles: affected,
+                language,
             });
             perfTrace('typescript.claims', performance.now() - claimsStartedAt, { project: plan.key, files: affected.size });
             for (const file of affected) {
@@ -1363,23 +1450,32 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             snapshots: currentSnapshots,
             fileToProject: currentFileToProject,
         };
-        this.rootStates.set(rootPath, state);
-        this.persistRootState(rootPath, state);
+        this.rootStates.set(this.rootStateMapKey(rootPath, language), state);
+        this.persistRootState(rootPath, state, language);
 
-        // Unsharded, every TypeScript file belongs to one of the plans.
-        const sourceFileCount = shard || this.options.projectKey !== undefined ? ownedSourceFileCount : typeScriptFiles.length;
+        // Unsharded, every TypeScript file belongs to one of the plans; for JavaScript,
+        // only files inside explicitly JS-enabled configured projects are owned here.
+        const ownedSourceFiles = language === 'javascript'
+            ? new Set(plans.filter(owns).flatMap((plan) => plan.relativeFiles))
+            : undefined;
+        const sourceFileCount = language === 'javascript'
+            ? ownedSourceFileCount
+            : shard || this.options.projectKey !== undefined
+                ? ownedSourceFileCount
+                : typeScriptFiles.length;
         return { evidence: {
-            language: 'typescript',
-            providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+            language,
+            providerId,
             providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
             environmentConfigId: evidenceEnvironmentConfigId,
             claimsByFile,
             moduleTargetsByFile,
             affectedSourceFiles,
+            ...(ownedSourceFiles ? { ownedSourceFiles } : {}),
             sourceControlFiles,
             coverage: {
-                language: 'typescript',
-                providerId: TYPESCRIPT_COMPILER_PROVIDER_ID,
+                language,
+                providerId,
                 providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
                 environmentConfigId: evidenceEnvironmentConfigId,
                 status: unavailableSourceFiles.size === 0
@@ -1437,18 +1533,23 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
      * or disk. A state from any other registry (a failed publication, an older
      * index) is not a valid delta base and yields a full analysis.
      */
+    private rootStateMapKey(rootPath: string, language: CompilerSemanticLanguage): string {
+        return language === 'typescript' ? rootPath : `${language}\0${rootPath}`;
+    }
+
     private previousRootState(
         rootPath: string,
         previousRegistry: ResolutionProjectInput['previousRegistry'],
+        language: CompilerSemanticLanguage = 'typescript',
     ): RootResolutionState | undefined {
         if (!previousRegistry) return undefined;
         const digest = registryDigest(previousRegistry);
-        const inMemory = this.rootStates.get(rootPath);
+        const inMemory = this.rootStates.get(this.rootStateMapKey(rootPath, language));
         if (inMemory?.registryDigest === digest) return inMemory;
         if (!this.options.stateDirectory) return undefined;
         let text: string;
         try {
-            text = fs.readFileSync(this.rootStatePath(rootPath), 'utf8');
+            text = fs.readFileSync(this.rootStatePath(rootPath, language), 'utf8');
         } catch {
             return undefined;
         }
@@ -1457,9 +1558,13 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     /** Best effort: a missing or unreadable state only costs a full analysis. */
-    private persistRootState(rootPath: string, state: RootResolutionState): void {
+    private persistRootState(
+        rootPath: string,
+        state: RootResolutionState,
+        language: CompilerSemanticLanguage = 'typescript',
+    ): void {
         if (!this.options.stateDirectory) return;
-        const target = this.rootStatePath(rootPath);
+        const target = this.rootStatePath(rootPath, language);
         const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
         try {
             fs.mkdirSync(this.options.stateDirectory, { recursive: true });
@@ -1471,10 +1576,11 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         }
     }
 
-    private rootStatePath(rootPath: string): string {
+    private rootStatePath(rootPath: string, language: CompilerSemanticLanguage = 'typescript'): string {
         const shard = this.options.shard;
+        const langSuffix = language === 'typescript' ? '' : `.${language}`;
         const suffix = shard ? `.shard-${shard.index}-of-${shard.count}` : '';
-        return path.join(this.options.stateDirectory!, `${createHash('sha256').update(rootPath).digest('hex')}${suffix}.json`);
+        return path.join(this.options.stateDirectory!, `${createHash('sha256').update(rootPath).digest('hex')}${langSuffix}${suffix}.json`);
     }
 
     private releaseSession(key: string): void {
@@ -1484,7 +1590,11 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         this.sessions.delete(key);
     }
 
-    private discoverPlans(rootPath: string, relativeFiles: readonly string[]): ProjectPlan[] {
+    private discoverPlans(
+        rootPath: string,
+        relativeFiles: readonly string[],
+        language: CompilerSemanticLanguage = 'typescript',
+    ): ProjectPlan[] {
         const normalizedRoot = normalizeAbsolute(rootPath);
         const boundary = new TypeScriptFsBoundary(normalizedRoot);
         // Saved reference proofs belong to one discovery root, so they are read
@@ -1524,13 +1634,21 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             let selected: TypeScriptConfiguredProject | undefined;
             for (const configPath of candidateConfigPaths(normalizedRoot, absoluteFile)) {
                 const project = load(configPath);
-                if (project?.fileNames.includes(absoluteFile)) {
+                if (
+                    project
+                    && (language === 'typescript' || project.options.allowJs === true)
+                    && project.fileNames.includes(absoluteFile)
+                ) {
                     selected = project;
                     break;
                 }
             }
             if (!selected) {
-                inferredFiles.push(relativeFile);
+                // Only TypeScript uses inferred compiler projects; JavaScript requires
+                // an explicit JS-enabled project boundary (jsconfig.json or allowJs: true).
+                if (language === 'typescript') {
+                    inferredFiles.push(relativeFile);
+                }
                 continue;
             }
             const group = configuredGroups.get(selected.configPath) ?? [];
@@ -1553,8 +1671,8 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             if (!project) continue;
             const sortedFiles = [...files].sort();
             const absoluteFiles = sortedFiles.map((file) => normalizeAbsolute(path.join(normalizedRoot, file)));
-            const control = projectControlFiles(normalizedRoot, project, absoluteFiles, load, stateFor, boundary);
-            const environmentConfigId = `typescript:${ts.version}:configured:${stableHash({
+            const control = projectControlFiles(normalizedRoot, project, absoluteFiles, load, stateFor, boundary, language);
+            const environmentConfigId = `${language}:${ts.version}:configured:${stableHash({
                 providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
                 compilerVersion: ts.version,
                 configPath: project.configPath,
@@ -1566,7 +1684,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 semanticResourceBudget: this.resourceBudget,
             })}`;
             plans.push({
-                key: configuredProjectKey(project.configPath),
+                key: configuredProjectKey(project.configPath, language),
                 mode: 'configured',
                 rootPath: normalizedRoot,
                 configPath: project.configPath,

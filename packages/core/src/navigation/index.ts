@@ -8,6 +8,25 @@ export {
     verifyNavigationDirectoryWitness,
     writeNavigationSnapshot,
 } from './snapshot';
+export {
+    IDENTIFIER_POSTINGS_FILE_NAME,
+    IDENTIFIER_POSTINGS_MAX_TOKENS_PER_FILE,
+    MAX_IDENTIFIER_POSTINGS_BYTES,
+    IdentifierPostingsIndex,
+    buildIdentifierPostingsBuffer,
+    extractExactIdentifierQueryTokens,
+    extractWholeFileIdentifierTokens,
+    parseIdentifierPostingsBuffer,
+    readIdentifierPostingsFile,
+    updateIdentifierPostingsBuffer,
+} from './identifier-postings';
+export type {
+    IdentifierCandidatesResult,
+    IdentifierPostingsDeltaInput,
+    IdentifierPostingsFileInput,
+    IdentifierPostingsFileRecord,
+    IdentifierPostingsReadResult,
+} from './identifier-postings';
 export type {
     NavigationDirectoryWitness,
     NavigationFileStatWitness,

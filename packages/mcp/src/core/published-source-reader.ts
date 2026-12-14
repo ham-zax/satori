@@ -5,6 +5,7 @@ import {
     beginSourceMeasurementObservation,
     canUseDescriptorBoundSyncReads,
     finishSourceMeasurementObservation,
+    openRegularFileInsideRootNoFollow,
     readFileHandleExactly,
     readStableRegularFileInsideRootNoFollowSync,
     verifyStableFileObservation,
@@ -192,6 +193,51 @@ export async function readAuthorizedPublishedSource(input: {
         });
     } finally {
         // The descriptor is released on success, denial, and error alike.
+        await handle.close().catch(() => undefined);
+    }
+}
+
+/**
+ * Bounded, symlink-rejecting, descriptor-bound root read for callers without
+ * an active SessionWorkspacePolicy (e.g. direct unit-level change-impact
+ * invocation). Enforces the same byte ceiling and stability invariants as
+ * `readAuthorizedPublishedSource` and returns `undefined` on any denial,
+ * symlink, size overflow, or concurrent file replacement.
+ */
+export async function readBoundedRootSourceText(input: {
+    codebaseRoot: string;
+    relativeFile: string;
+    maxBytes?: number;
+    signal?: AbortSignal;
+}): Promise<string | undefined> {
+    input.signal?.throwIfAborted();
+    const maxBytes = Math.max(1, input.maxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+    const requestedPath = path.resolve(input.codebaseRoot, input.relativeFile);
+    let handle: Awaited<ReturnType<typeof openRegularFileInsideRootNoFollow>>;
+    try {
+        handle = await openRegularFileInsideRootNoFollow(requestedPath, input.codebaseRoot);
+    } catch (error) {
+        if (input.signal?.aborted) throw error;
+        return undefined;
+    }
+    try {
+        input.signal?.throwIfAborted();
+        const observedStat = await handle.stat();
+        if (!observedStat.isFile() || observedStat.size > maxBytes) {
+            return undefined;
+        }
+        const bytes = await readFileHandleExactly(handle, observedStat.size, undefined, {
+            ...(input.signal ? { signal: input.signal } : {}),
+        });
+        input.signal?.throwIfAborted();
+        await verifyStableFileObservation(handle, requestedPath, input.codebaseRoot, observedStat, {
+            rejectFinalSymlink: true,
+        });
+        return bytes.toString("utf8");
+    } catch (error) {
+        if (input.signal?.aborted) throw error;
+        return undefined;
+    } finally {
         await handle.close().catch(() => undefined);
     }
 }

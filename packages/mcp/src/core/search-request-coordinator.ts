@@ -551,7 +551,7 @@ export interface SearchHintPayloadCollaborator {
 export interface SearchPreparedReadCollaborator {
     isPublishedSource(publication: PublicationRef, file: string, hash: string): boolean;
     getPublicationSourceHashes?(publication: PublicationRef): ReadonlyMap<string, string> | null;
-    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }> | null;
+    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, import("@satori-code/core").SnapshotFileStatSignature> | null;
     resolvePublicationCandidatePathsForTerms?(
         publication: PublicationRef,
         termGroups: readonly (readonly string[])[],

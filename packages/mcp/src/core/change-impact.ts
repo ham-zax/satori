@@ -1,6 +1,6 @@
-import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { compareContractStrings } from "@satori-code/core";
+import { readBoundedRootSourceText } from "./published-source-reader.js";
 import type {
     CallGraphEdgeResult,
     CallGraphResponseEnvelope,
@@ -42,6 +42,13 @@ export type ChangeImpactPorts = {
     outline(file: string, publishedSource?: Buffer): Promise<FileOutlineResponseEnvelope>;
     callers(root: string, symbol: CallGraphNodeResult, publishedSource: Buffer | undefined,
         seedIds: readonly string[]): Promise<CallGraphResponseEnvelope>;
+    /**
+     * Authorized, bounded reader for current-tree leading-trivia classification
+     * when `publishedSource` is absent. Returns `undefined` on denial, symlink,
+     * size overflow, or concurrent file replacement so classification degrades
+     * cleanly without leaking unauthorized bytes.
+     */
+    readCurrentSource?(file: string, signal?: AbortSignal): Promise<string | undefined>;
     callerTests?(root: string, callerIds: readonly string[]): Promise<{
         status: "ok";
         testReferencesByTarget: ReadonlyMap<string, readonly CallerTestReferenceInput[]>;
@@ -204,13 +211,17 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         // decorator, attribute or blank line before a member would otherwise
         // seed the whole enclosing class. Such leading trivia belongs to the
         // declaration it precedes when that declaration starts right after it.
-        const sourceLines = ranges.some(range => range.count > 0)
+        const sourceText = ranges.some(range => range.count > 0)
             ? (publishedSource?.toString("utf8")
-                ?? await readFile(path.join(input.codebaseRoot, file), { encoding: "utf8", signal }).catch((error) => {
-                    if (signal?.aborted) throw error;
-                    return "";
-                })).split(/\r?\n/)
-            : [];
+                ?? await (ports.readCurrentSource
+                    ? ports.readCurrentSource(file, signal).catch((error) => {
+                        if (signal?.aborted) throw error;
+                        return undefined;
+                    })
+                    : readBoundedRootSourceText({ codebaseRoot: input.codebaseRoot, relativeFile: file, signal }))
+                ?? "")
+            : "";
+        const sourceLines = sourceText ? sourceText.split(/\r?\n/) : [];
         const isLeadingTrivia = (line: number) => {
             const text = sourceLines[line - 1]?.trim();
             return text !== undefined && (text === "" || /^(\/\/|\/\*|\*|#(?![\w$])|@)/.test(text));

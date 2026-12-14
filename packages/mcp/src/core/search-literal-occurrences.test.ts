@@ -463,8 +463,11 @@ test("literal candidatePrefilter eliminates aged clean non-candidates for comple
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const phrase = "Native collection checksum mismatch";
     const files: Array<{ path: string; hash: string; language: string }> = [];
-    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number }>();
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs?: number }>();
     const agedTime = new Date(Date.now() - 60_000);
+    // utimesSync updates ctime to wall-clock now; simulate capture 60s later to
+    // match the aged query clock (`nowMs`) below.
+    const simulatedCapturedAtMs = Date.now() + 60_000;
 
     for (let i = 0; i < 12; i++) {
         const rel = `src/f${String(i).padStart(2, "0")}.ts`;
@@ -477,7 +480,7 @@ test("literal candidatePrefilter eliminates aged clean non-candidates for comple
         fs.utimesSync(abs, agedTime, agedTime);
         const st = fs.lstatSync(abs);
         files.push({ path: rel, hash: createHash("sha256").update(content).digest("hex"), language: "typescript" });
-        sourceStats.set(rel, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs });
+        sourceStats.set(rel, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, observedAtMs: simulatedCapturedAtMs });
     }
     fs.writeFileSync(path.join(root, "src/f03.ts"), `const dirty = "${phrase}";\n`, "utf8");
 
@@ -504,7 +507,7 @@ test("literal candidatePrefilter eliminates aged clean non-candidates for comple
             indexedPaths: new Set(files.map((f) => f.path)),
             candidatePaths: new Set(["src/f11.ts"]),
             sourceStats,
-            nowMs: Date.now() + 60_000,
+            nowMs: simulatedCapturedAtMs + 5_000,
         },
     });
 
@@ -519,4 +522,65 @@ test("literal candidatePrefilter eliminates aged clean non-candidates for comple
             ["src/f11.ts", "publication_hash_matched"],
         ],
     );
+});
+
+test("literal candidatePrefilter never trusts a racy-at-capture stat witness after query-time delay elapses", async (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-literal-racy-capture-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const original = 'throw new Error("Alpha collection checksum mismatch");\n';
+    const modified = 'throw new Error("Bravo collection checksum mismatch");\n';
+    assert.equal(Buffer.byteLength(original), Buffer.byteLength(modified));
+
+    const rel = "src/racy.ts";
+    const abs = path.join(root, rel);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, original, "utf8");
+    const stOriginal = fs.lstatSync(abs);
+    const originalHash = createHash("sha256").update(original).digest("hex");
+
+    // Rewrite with same size and simulate identical coarse timestamp
+    fs.writeFileSync(abs, modified, "utf8");
+    const realLstatSync = fs.lstatSync;
+    t.mock.method(fs, "lstatSync", ((targetPath: fs.PathLike, ...rest: unknown[]) => {
+        const res = (realLstatSync as (...args: unknown[]) => fs.Stats)(targetPath, ...rest);
+        if (String(targetPath) === abs) {
+            return Object.assign(Object.create(Object.getPrototypeOf(res)), res, {
+                size: stOriginal.size,
+                mtimeMs: stOriginal.mtimeMs,
+                ctimeMs: stOriginal.ctimeMs,
+            });
+        }
+        return res;
+    }) as typeof fs.lstatSync);
+
+    const workspacePolicy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, ".state"),
+    });
+    const litReq = request('"Bravo collection checksum mismatch"')!;
+    assert.ok(litReq);
+
+    const result = await findSearchLiteralOccurrences({
+        root,
+        workspacePolicy,
+        files: [{ path: rel, hash: originalHash, language: "typescript" }],
+        request: litReq,
+        publicationId: "pub-lit-racy-capture",
+        limit: 10,
+        publishedSource: new Map([[rel, originalHash]]),
+        accepts: () => true,
+        candidatePrefilter: {
+            indexedPaths: new Set([rel]),
+            candidatePaths: new Set(),
+            // Captured without aged observedAtMs proof (or racy observedAtMs)
+            sourceStats: new Map([[rel, { size: stOriginal.size, mtimeMs: stOriginal.mtimeMs, ctimeMs: stOriginal.ctimeMs }]]),
+            nowMs: Math.max(stOriginal.mtimeMs, stOriginal.ctimeMs) + 2_150,
+        },
+    });
+
+    assert.equal(result.occurrences.length, 1, "racy-at-capture file must not be skipped after 2.15s delay");
+    assert.equal(result.occurrences[0]!.file, rel);
+    assert.equal(result.occurrences[0]!.literalEvidence.sourceAuthority, "current_source_text");
 });

@@ -12,6 +12,8 @@ import {
     type SynchronizerScanContext,
 } from './sync-scan';
 import type { FileStatSignature } from './sync-scan';
+import { buildPublicationSourceCheckpoint, publicationSourceCheckpointState } from './snapshot-codec';
+import { SOURCE_STAT_WITNESS_RACY_MARGIN_MS } from './source-stat-witness';
 import { IndexPolicyProbeRejections } from '../config/index-policy';
 
 const SPARSE_ANCHOR_BYTES = 256 * 1024 * 1024;
@@ -208,11 +210,54 @@ test('scanSynchronizerState honors the ignore matcher and skips symlinks', async
     });
 });
 
-test('scanSynchronizerState reuses cached evidence and honors forceFullHash', async () => {
+test('scanSynchronizerState rehashes legacy and racy same-size observations even after time passes', async (t) => {
+    await withTempDir(async (rootDir) => {
+        const file = path.join(rootDir, 'a.ts');
+        fs.writeFileSync(file, 'bravo();');
+        const { size, mtimeMs, ctimeMs } = fs.statSync(file);
+        const capturedAt = Math.max(mtimeMs, ctimeMs);
+        t.mock.method(Date, 'now', () => capturedAt + 60_000);
+        // Simulate a same-tick edit: the old bytes had exactly the current stat tuple.
+        for (const previous of [
+            { size, mtimeMs, ctimeMs },
+            { size, mtimeMs, ctimeMs, observedAtMs: capturedAt },
+        ]) {
+            const context = makeContext(rootDir, {
+                forceFullHash: false,
+                previousHashes: new Map([['a.ts', sha256('alpha();')]]),
+                previousStats: new Map([['a.ts', previous]]),
+            });
+            const scanned = await scanSynchronizerState(context);
+            const forced = await scanSynchronizerState({ ...context, forceFullHash: true });
+            assert.equal(scanned.fileHashes.get('a.ts'), sha256('bravo();'));
+            assert.deepEqual(scanned.fileHashes, forced.fileHashes);
+            assert.deepEqual(scanned.fileStats, forced.fileStats);
+            assert.equal(scanned.hashedCount, 1);
+            const restored = publicationSourceCheckpointState(buildPublicationSourceCheckpoint(rootDir, {
+                fileHashes: scanned.fileHashes,
+                fileStats: scanned.fileStats,
+                unprocessedPaths: [],
+            }));
+            const next = await scanSynchronizerState(makeContext(rootDir, {
+                forceFullHash: false,
+                previousHashes: new Map(restored.fileHashes),
+                previousStats: new Map(restored.fileStats),
+            }));
+            assert.equal(next.hashedCount, 0);
+            assert.deepEqual(next.fileHashes, forced.fileHashes);
+            assert.deepEqual(next.fileStats, forced.fileStats);
+        }
+    });
+});
+
+test('scanSynchronizerState reuses cached evidence and honors forceFullHash', async (t) => {
     await withTempDir(async (rootDir) => {
         fs.writeFileSync(path.join(rootDir, 'a.ts'), 'export const a = 1;\n', 'utf8');
         fs.writeFileSync(path.join(rootDir, 'b.ts'), 'export const b = 2;\n', 'utf8');
 
+        // Exercise the cache hit with files already old enough when first hashed.
+        const observedAtMs = Date.now() + SOURCE_STAT_WITNESS_RACY_MARGIN_MS + 100;
+        t.mock.method(Date, 'now', () => observedAtMs);
         const first = await scanSynchronizerState(makeContext(rootDir, { forceFullHash: true }));
         assert.equal(first.hashedCount, 2);
 
@@ -223,6 +268,7 @@ test('scanSynchronizerState reuses cached evidence and honors forceFullHash', as
         }));
         assert.equal(second.hashedCount, 0);
         assert.deepEqual(second.fileHashes, first.fileHashes);
+        assert.deepEqual(second.fileStats, first.fileStats);
 
         const third = await scanSynchronizerState(makeContext(rootDir, {
             forceFullHash: true,

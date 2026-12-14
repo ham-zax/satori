@@ -95,6 +95,25 @@ export type ExactReferenceSourceRead =
         detail?: string;
     }>;
 
+export type ExactReferenceBatchPrefilter = Readonly<{
+    /**
+     * Return a synthetic empty ok read (carrying the verified Publication hash)
+     * when `relativeFilePath` is proven absent for every target in the batch
+     * AND confirmed unchanged on disk via its aged Publication stat witness.
+     */
+    trySkipAll(relativeFilePath: string): ExactReferenceSourceRead | null;
+    /**
+     * True when `relativeFilePath` is proven absent for `targetIdentifier`
+     * at the verified Publication hash (`observedPublishedHash`). Never true
+     * for dirty (`source_changed`), unindexed, or unsupported-query targets.
+     */
+    isProvablyAbsentForPublishedFile(
+        targetIdentifier: string,
+        relativeFilePath: string,
+        observedPublishedHash: string,
+    ): boolean;
+}>;
+
 function compareStrings(left: string, right: string): number {
     return left < right ? -1 : left > right ? 1 : 0;
 }
@@ -150,6 +169,312 @@ function classifyOccurrence(input: {
     return prefix.endsWith(".") ? "member" : "identifier";
 }
 
+type PublishedEligibleEntry = Readonly<{ path: string; hash?: string }>;
+
+class ExactReferenceScanner {
+    readonly target: SymbolRecord;
+    readonly identifier: string;
+    readonly limit: number;
+    readonly offset: number;
+    readonly windowEnd: number;
+    private readonly registry: SymbolRegistry;
+    private readonly matcher: RegExp | null;
+    private readonly references: ExactSourceReference[] = [];
+    private readonly reasons: ExactReferenceCoverageReason[] = [];
+    private matchedOccurrenceCount = 0;
+    private inspectedFileCount = 0;
+    private declarationSeen = false;
+
+    constructor(input: {
+        registry: SymbolRegistry;
+        target: SymbolRecord;
+        limit?: number;
+        offset?: number;
+    }) {
+        this.registry = input.registry;
+        this.target = input.target;
+        this.identifier = input.target.name.trim();
+        this.limit = Math.max(1, Math.floor(input.limit ?? 100));
+        this.offset = Math.max(0, Math.floor(input.offset ?? 0));
+        this.windowEnd = this.offset + this.limit;
+        if (this.identifier) {
+            const escaped = escapeRegExp(this.identifier);
+            const identifierPart = "\\p{ID_Continue}$\\u200C\\u200D";
+            this.matcher = new RegExp("(^|[^" + identifierPart + "])(" + escaped + ")(?=$|[^" + identifierPart + "])", "gu");
+        } else {
+            this.matcher = null;
+        }
+    }
+
+    get hasSearchableIdentifier(): boolean {
+        return this.matcher !== null;
+    }
+
+    processEntry(
+        entry: PublishedEligibleEntry,
+        source: ExactReferenceSourceRead,
+        prefilter?: ExactReferenceBatchPrefilter | null,
+    ): void {
+        if (!this.matcher) return;
+        const file = entry.path;
+        if (source.status === "skipped") {
+            this.reasons.push({
+                code: source.code,
+                file,
+                ...(source.detail ? { detail: source.detail } : {}),
+            });
+            return;
+        }
+        const expectedSourceHash = entry.hash?.trim().toLowerCase();
+        let currentSource = false;
+        let verifiedPublishedHash: string | undefined;
+        if (expectedSourceHash) {
+            if (!/^[a-f0-9]{64}$/.test(expectedSourceHash)) {
+                this.reasons.push({
+                    code: "source_unverified",
+                    file,
+                    detail: "Publication source identity is not a valid SHA-256 content hash.",
+                });
+                return;
+            }
+            const observedSha256 = source.sourceSha256?.trim().toLowerCase();
+            if (!observedSha256) {
+                this.reasons.push({
+                    code: "source_unverified",
+                    file,
+                    detail: "Current source bytes could not be bound to the Publication content hash.",
+                });
+                return;
+            }
+            if (observedSha256 !== expectedSourceHash) {
+                // Edited files are scanned, not skipped. Their occurrences are
+                // labeled current_source_text and carry no published owner,
+                // because published owner spans do not apply to edited lines.
+                this.reasons.push({
+                    code: "source_changed",
+                    file,
+                    detail: "Current source bytes differ from the Publication content hash; occurrences come from current bytes (evidenceClass=current_source_text).",
+                });
+                currentSource = true;
+            } else {
+                verifiedPublishedHash = observedSha256;
+            }
+        }
+        this.inspectedFileCount += 1;
+        if (
+            !currentSource
+            && verifiedPublishedHash
+            && prefilter?.isProvablyAbsentForPublishedFile(this.identifier, file, verifiedPublishedHash)
+        ) {
+            return;
+        }
+        // The matcher only ever matches the literal identifier, so a file
+        // whose text does not contain it cannot contribute an occurrence.
+        // Skipping here avoids the line split and the Unicode regex scan
+        // while leaving inspectedFileCount and reasons unchanged.
+        if (!source.text.includes(this.identifier)) return;
+        const lines = source.text.split(/\r?\n/);
+        for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
+            const lineText = lines[lineIndex] ?? "";
+            this.matcher.lastIndex = 0;
+            let match: RegExpExecArray | null;
+            while ((match = this.matcher.exec(lineText)) !== null) {
+                const occurrenceIndex = this.matchedOccurrenceCount;
+                this.matchedOccurrenceCount += 1;
+                // Files, lines, and matches are consumed in source order, so
+                // only this prefix can appear in the limited response. Matches
+                // before the page are still classified: declarationSeen depends on them.
+                if (occurrenceIndex >= this.windowEnd) continue;
+                const leading = match[1] ?? "";
+                const startIndex = match.index + leading.length;
+                const line = lineIndex + 1;
+                const occurrenceKind = classifyOccurrence({
+                    file,
+                    line,
+                    lineText,
+                    startIndex,
+                    target: this.target,
+                    declarationSeen: this.declarationSeen,
+                    currentSource,
+                });
+                if (occurrenceKind === "declaration") {
+                    this.declarationSeen = true;
+                }
+                if (occurrenceIndex < this.offset) continue;
+                const owner = currentSource ? undefined : findOwningSymbol(this.registry, file, line);
+                this.references.push({
+                    file,
+                    span: {
+                        startLine: line,
+                        endLine: line,
+                        startColumn: startIndex + 1,
+                        endColumn: startIndex + this.identifier.length + 1,
+                    },
+                    ...(owner ? {
+                        owningSymbol: {
+                            symbolId: owner.symbolInstanceId,
+                            symbolLabel: owner.label,
+                            file: owner.file,
+                            span: {
+                                startLine: owner.span.startLine,
+                                endLine: owner.span.endLine,
+                            },
+                        },
+                    } : {}),
+                    occurrenceKind,
+                    matchedText: this.identifier,
+                    lineText: formatReferenceLineText(lineText, startIndex, this.identifier.length),
+                    ...(occurrenceKind === "member" ? { member: this.identifier } : {}),
+                    evidenceClass: currentSource ? EXACT_REFERENCE_CURRENT_EVIDENCE_CLASS : EXACT_REFERENCE_EVIDENCE_CLASS,
+                });
+                if (match[0].length === 0) {
+                    this.matcher.lastIndex += 1;
+                }
+            }
+        }
+    }
+
+    finalize(publishedFileCount: number, eligibleFileCount: number): ExactReferenceSearchResult {
+        if (!this.matcher) {
+            return {
+                target: {
+                    symbolId: this.target.symbolInstanceId,
+                    symbolLabel: this.target.label,
+                    name: this.target.name,
+                    qualifiedName: this.target.qualifiedName,
+                    file: this.target.file,
+                    span: {
+                        startLine: this.target.span.startLine,
+                        endLine: this.target.span.endLine,
+                    },
+                },
+                references: [],
+                coverage: {
+                    status: "partial",
+                    publishedFileCount,
+                    eligibleFileCount,
+                    inspectedFileCount: 0,
+                    skippedFileCount: eligibleFileCount,
+                    matchedOccurrenceCount: 0,
+                    returnedOccurrenceCount: 0,
+                    reasons: [{
+                        code: "source_unreadable",
+                        detail: "Target symbol has no searchable identifier name.",
+                    }],
+                },
+            };
+        }
+        const sorted = this.references.sort(compareReferences);
+        const hasMore = this.matchedOccurrenceCount > this.windowEnd;
+        const reasons = [...this.reasons];
+        if (hasMore) {
+            reasons.push({
+                code: "result_limit",
+                detail: this.offset === 0
+                    ? "Matched " + this.matchedOccurrenceCount + " occurrences; returned first " + this.limit + " in deterministic source order."
+                    : "Matched " + this.matchedOccurrenceCount + " occurrences; returned " + (this.offset + 1) + "-" + this.windowEnd + " in deterministic source order.",
+            });
+        }
+        const returned = sorted.slice(0, this.limit);
+        return {
+            target: {
+                symbolId: this.target.symbolInstanceId,
+                symbolLabel: this.target.label,
+                name: this.target.name,
+                qualifiedName: this.target.qualifiedName,
+                file: this.target.file,
+                span: {
+                    startLine: this.target.span.startLine,
+                    endLine: this.target.span.endLine,
+                },
+            },
+            references: returned,
+            coverage: {
+                status: reasons.length === 0 ? "complete" : "partial",
+                publishedFileCount,
+                eligibleFileCount,
+                inspectedFileCount: this.inspectedFileCount,
+                skippedFileCount: eligibleFileCount - this.inspectedFileCount,
+                matchedOccurrenceCount: this.matchedOccurrenceCount,
+                returnedOccurrenceCount: returned.length,
+                reasons,
+            },
+            ...(hasMore ? { nextOffset: this.windowEnd } : {}),
+        };
+    }
+}
+
+async function runPipelinedAsyncScan(input: {
+    eligibleEntries: readonly PublishedEligibleEntry[];
+    signal?: AbortSignal;
+    readPublishedSource(file: string): Promise<ExactReferenceSourceRead>;
+    prefilter?: ExactReferenceBatchPrefilter | null;
+    onEntry(entry: PublishedEligibleEntry, source: ExactReferenceSourceRead): void;
+}): Promise<void> {
+    type QueuedEntry =
+        | { entry: PublishedEligibleEntry; kind: "sync"; source: ExactReferenceSourceRead }
+        | { entry: PublishedEligibleEntry; kind: "async"; promise: Promise<ExactReferenceSourceRead> };
+
+    const queued: QueuedEntry[] = [];
+    const pendingAsync = new Set<Promise<ExactReferenceSourceRead>>();
+    let nextReadIndex = 0;
+
+    const fillWindow = (batchLimit: number) => {
+        while (
+            nextReadIndex < batchLimit
+            && pendingAsync.size < EXACT_REFERENCE_READ_CONCURRENCY
+            && queued.length < EXACT_REFERENCE_SYNC_BATCH_SIZE
+        ) {
+            if (input.signal?.aborted) break;
+            const entry = input.eligibleEntries[nextReadIndex++]!;
+            const skipped = input.prefilter?.trySkipAll(entry.path) ?? null;
+            if (skipped) {
+                queued.push({ entry, kind: "sync", source: skipped });
+                continue;
+            }
+            const read = input.readPublishedSource(entry.path);
+            pendingAsync.add(read);
+            // Observed when awaited in order; the two-branch `.then` both
+            // cleans up `pendingAsync` and prevents an unhandled rejection
+            // without creating a derived rejecting promise (unlike `.finally`).
+            void read.then(
+                () => {
+                    pendingAsync.delete(read);
+                },
+                () => {
+                    pendingAsync.delete(read);
+                },
+            );
+            queued.push({ entry, kind: "async", promise: read });
+        }
+    };
+
+    try {
+        for (let entryIndex = 0; entryIndex < input.eligibleEntries.length; entryIndex += 1) {
+            input.signal?.throwIfAborted();
+            // Yield to the macrotask queue every EXACT_REFERENCE_SYNC_BATCH_SIZE
+            // files so queued transport/request cancellations are observed even
+            // when reads resolve immediately or every file is prefilter-skipped.
+            if (entryIndex > 0 && entryIndex % EXACT_REFERENCE_SYNC_BATCH_SIZE === 0) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                input.signal?.throwIfAborted();
+            }
+            const batchLimit = Math.min(
+                input.eligibleEntries.length,
+                (Math.floor(entryIndex / EXACT_REFERENCE_SYNC_BATCH_SIZE) + 1) * EXACT_REFERENCE_SYNC_BATCH_SIZE,
+            );
+            fillWindow(batchLimit);
+            const item = queued.shift()!;
+            const source = item.kind === "sync" ? item.source : await item.promise;
+            input.signal?.throwIfAborted();
+            input.onEntry(item.entry, source);
+        }
+    } finally {
+        // The caller owns a Publication lease until every started read settles.
+        await Promise.allSettled([...pendingAsync]);
+    }
+}
+
 /**
  * Deterministic textual occurrence search over the validated Publication source universe.
  *
@@ -174,171 +499,31 @@ export async function findExactPublishedSourceReferences(input: {
      */
     readPublishedSourceSync?(file: string): ExactReferenceSourceRead;
     beforeSyncBatch?(): void;
+    /**
+     * Optional whole-file exact identifier prefilter builder for single-target
+     * or multi-seed impact scans.
+     */
+    resolveBatchPrefilter?(targets: readonly SymbolRecord[]): Promise<ExactReferenceBatchPrefilter | null>;
 }): Promise<ExactReferenceSearchResult> {
     input.signal?.throwIfAborted();
-    const limit = Math.max(1, Math.floor(input.limit ?? 100));
-    const offset = Math.max(0, Math.floor(input.offset ?? 0));
-    const windowEnd = offset + limit;
     const publishedEntries = input.registry.manifest.files
         .map((entry) => ({
             path: entry.path.replace(/\\/g, "/"),
             hash: entry.hash,
         }))
         .sort((left, right) => compareStrings(left.path, right.path));
-    const publishedFiles = publishedEntries.map((entry) => entry.path);
     const eligibleEntries = publishedEntries.filter((entry) => (
         matchesPublishedPathScope(entry.path, input.scope ?? {})
     ));
-    const eligibleFiles = eligibleEntries.map((entry) => entry.path);
-    const references: ExactSourceReference[] = [];
-    let matchedOccurrenceCount = 0;
-    const reasons: ExactReferenceCoverageReason[] = [];
-    let inspectedFileCount = 0;
-    let declarationSeen = false;
-
-    const identifier = input.target.name.trim();
-    if (!identifier) {
-        return {
-            target: {
-                symbolId: input.target.symbolInstanceId,
-                symbolLabel: input.target.label,
-                name: input.target.name,
-                qualifiedName: input.target.qualifiedName,
-                file: input.target.file,
-                span: {
-                    startLine: input.target.span.startLine,
-                    endLine: input.target.span.endLine,
-                },
-            },
-            references: [],
-            coverage: {
-                status: "partial",
-                publishedFileCount: publishedFiles.length,
-                eligibleFileCount: eligibleFiles.length,
-                inspectedFileCount: 0,
-                skippedFileCount: eligibleFiles.length,
-                matchedOccurrenceCount: 0,
-                returnedOccurrenceCount: 0,
-                reasons: [{
-                    code: "source_unreadable",
-                    detail: "Target symbol has no searchable identifier name.",
-                }],
-            },
-        };
+    const scanner = new ExactReferenceScanner({
+        registry: input.registry,
+        target: input.target,
+        limit: input.limit,
+        offset: input.offset,
+    });
+    if (!scanner.hasSearchableIdentifier) {
+        return scanner.finalize(publishedEntries.length, eligibleEntries.length);
     }
-
-    const escaped = escapeRegExp(identifier);
-    const identifierPart = "\\p{ID_Continue}$\\u200C\\u200D";
-    const matcher = new RegExp("(^|[^" + identifierPart + "])(" + escaped + ")(?=$|[^" + identifierPart + "])", "gu");
-
-    const processEntry = (entry: { path: string; hash?: string }, source: ExactReferenceSourceRead) => {
-        const file = entry.path;
-        if (source.status === "skipped") {
-            reasons.push({
-                code: source.code,
-                file,
-                ...(source.detail ? { detail: source.detail } : {}),
-            });
-            return;
-        }
-        const expectedSourceHash = entry.hash?.trim().toLowerCase();
-        let currentSource = false;
-        if (expectedSourceHash) {
-            if (!/^[a-f0-9]{64}$/.test(expectedSourceHash)) {
-                reasons.push({
-                    code: "source_unverified",
-                    file,
-                    detail: "Publication source identity is not a valid SHA-256 content hash.",
-                });
-                return;
-            }
-            const observedSha256 = source.sourceSha256?.trim().toLowerCase();
-            if (!observedSha256) {
-                reasons.push({
-                    code: "source_unverified",
-                    file,
-                    detail: "Current source bytes could not be bound to the Publication content hash.",
-                });
-                return;
-            }
-            if (observedSha256 !== expectedSourceHash) {
-                // Edited files are scanned, not skipped. Their occurrences are
-                // labeled current_source_text and carry no published owner,
-                // because published owner spans do not apply to edited lines.
-                reasons.push({
-                    code: "source_changed",
-                    file,
-                    detail: "Current source bytes differ from the Publication content hash; occurrences come from current bytes (evidenceClass=current_source_text).",
-                });
-                currentSource = true;
-            }
-        }
-        inspectedFileCount += 1;
-        // The matcher only ever matches the literal identifier, so a file
-        // whose text does not contain it cannot contribute an occurrence.
-        // Skipping here avoids the line split and the Unicode regex scan
-        // while leaving inspectedFileCount and reasons unchanged.
-        if (!source.text.includes(identifier)) return;
-        const lines = source.text.split(/\r?\n/);
-        for (let lineIndex = 0; lineIndex < lines.length; lineIndex += 1) {
-            const lineText = lines[lineIndex] ?? "";
-            matcher.lastIndex = 0;
-            let match: RegExpExecArray | null;
-            while ((match = matcher.exec(lineText)) !== null) {
-                const occurrenceIndex = matchedOccurrenceCount;
-                matchedOccurrenceCount += 1;
-                // Files, lines, and matches are consumed in source order, so
-                // only this prefix can appear in the limited response. Matches
-                // before the page are still classified: declarationSeen depends on them.
-                if (occurrenceIndex >= windowEnd) continue;
-                const leading = match[1] ?? "";
-                const startIndex = match.index + leading.length;
-                const line = lineIndex + 1;
-                const occurrenceKind = classifyOccurrence({
-                    file,
-                    line,
-                    lineText,
-                    startIndex,
-                    target: input.target,
-                    declarationSeen,
-                    currentSource,
-                });
-                if (occurrenceKind === "declaration") {
-                    declarationSeen = true;
-                }
-                if (occurrenceIndex < offset) continue;
-                const owner = currentSource ? undefined : findOwningSymbol(input.registry, file, line);
-                references.push({
-                    file,
-                    span: {
-                        startLine: line,
-                        endLine: line,
-                        startColumn: startIndex + 1,
-                        endColumn: startIndex + identifier.length + 1,
-                    },
-                    ...(owner ? {
-                        owningSymbol: {
-                            symbolId: owner.symbolInstanceId,
-                            symbolLabel: owner.label,
-                            file: owner.file,
-                            span: {
-                                startLine: owner.span.startLine,
-                                endLine: owner.span.endLine,
-                            },
-                        },
-                    } : {}),
-                    occurrenceKind,
-                    matchedText: identifier,
-                    lineText: formatReferenceLineText(lineText, startIndex, identifier.length),
-                    ...(occurrenceKind === "member" ? { member: identifier } : {}),
-                    evidenceClass: currentSource ? EXACT_REFERENCE_CURRENT_EVIDENCE_CLASS : EXACT_REFERENCE_EVIDENCE_CLASS,
-                });
-                if (match[0].length === 0) {
-                    matcher.lastIndex += 1;
-                }
-            }
-        }
-    };
 
     if (input.readPublishedSourceSync) {
         const readSync = input.readPublishedSourceSync;
@@ -355,81 +540,31 @@ export async function findExactPublishedSourceReferences(input: {
                 const entry = eligibleEntries[i]!;
                 const source = readSync(entry.path);
                 input.signal?.throwIfAborted();
-                processEntry(entry, source);
+                scanner.processEntry(entry, source);
             }
         }
     } else {
-        // Authorized reads are syscall-bound, so a bounded window of them runs
-        // ahead while results are still consumed in path order.
-        const pendingReads: Promise<ExactReferenceSourceRead>[] = [];
-        let nextReadIndex = 0;
-        const fillReadWindow = () => {
-            while (nextReadIndex < eligibleEntries.length && pendingReads.length < EXACT_REFERENCE_READ_CONCURRENCY) {
-                if (input.signal?.aborted) break;
-                const read = input.readPublishedSource(eligibleEntries[nextReadIndex++]!.path);
-                // Observed when awaited in order; this only prevents an unhandled
-                // rejection for reads left in flight when an earlier one throws.
-                read.catch(() => undefined);
-                pendingReads.push(read);
-            }
-        };
-
-        try {
-            for (const entry of eligibleEntries) {
-                input.signal?.throwIfAborted();
-                fillReadWindow();
-                const source = await pendingReads.shift()!;
-                input.signal?.throwIfAborted();
-                processEntry(entry, source);
-            }
-        } finally {
-            // The caller owns a Publication lease until every started read settles.
-            await Promise.allSettled(pendingReads);
-        }
-    }
-
-    const sorted = references.sort(compareReferences);
-    const hasMore = matchedOccurrenceCount > windowEnd;
-    if (hasMore) {
-        reasons.push({
-            code: "result_limit",
-            detail: offset === 0
-                ? "Matched " + matchedOccurrenceCount + " occurrences; returned first " + limit + " in deterministic source order."
-                : "Matched " + matchedOccurrenceCount + " occurrences; returned " + (offset + 1) + "-" + windowEnd + " in deterministic source order.",
+        const prefilter = input.resolveBatchPrefilter
+            ? await input.resolveBatchPrefilter([input.target])
+            : null;
+        input.signal?.throwIfAborted();
+        await runPipelinedAsyncScan({
+            eligibleEntries,
+            signal: input.signal,
+            readPublishedSource: input.readPublishedSource,
+            prefilter,
+            onEntry: (entry, source) => scanner.processEntry(entry, source, prefilter),
         });
     }
-    const returned = sorted.slice(0, limit);
-    return {
-        target: {
-            symbolId: input.target.symbolInstanceId,
-            symbolLabel: input.target.label,
-            name: input.target.name,
-            qualifiedName: input.target.qualifiedName,
-            file: input.target.file,
-            span: {
-                startLine: input.target.span.startLine,
-                endLine: input.target.span.endLine,
-            },
-        },
-        references: returned,
-        coverage: {
-            status: reasons.length === 0 ? "complete" : "partial",
-            publishedFileCount: publishedFiles.length,
-            eligibleFileCount: eligibleFiles.length,
-            inspectedFileCount,
-            skippedFileCount: eligibleFiles.length - inspectedFileCount,
-            matchedOccurrenceCount,
-            returnedOccurrenceCount: returned.length,
-            reasons,
-        },
-        ...(hasMore ? { nextOffset: windowEnd } : {}),
-    };
+
+    return scanner.finalize(publishedEntries.length, eligibleEntries.length);
 }
 
 // detect_changes owns one batch per authorized request (at most 50 seeds).
 // When inbound coverage first needs source evidence, run the same exact
-// matchers over one shared observation. Only reads in flight are shared, never
-// source bytes across scans. Each matcher still owns its declaration and order.
+// matchers over one shared observation pass. Each eligible file is checked
+// against the batch prefilter or read at most once, never cached across scans,
+// and each seed scanner still owns its own declaration, order, and coverage.
 export function createImpactReferenceBatch(seedIds: readonly string[]): typeof findExactPublishedSourceReferences {
     let observed: SymbolRegistry | undefined;
     const results = new Map<SymbolRecord, ExactReferenceSearchResult>();
@@ -449,28 +584,45 @@ export function createImpactReferenceBatch(seedIds: readonly string[]): typeof f
             const symbol = registry.symbolsByInstanceId.get(id);
             if (symbol) targets.add(symbol);
         }
-        const pending = new Map<string, Promise<ExactReferenceSourceRead>>();
-        const readPublishedSource = (file: string) => {
-            const existing = pending.get(file);
-            if (existing) return existing;
-            const read = input.readPublishedSource(file).finally(() => pending.delete(file));
-            pending.set(file, read);
-            return read;
-        };
-        // Bound speculative materialization. A larger result is recomputed in
-        // full only if its graph actually requires the source fallback.
-        const scans = await Promise.allSettled([...targets].map(async symbol => {
-            const result = await findExactPublishedSourceReferences({
-                ...input,
-                target: symbol,
-                readPublishedSource,
-                readPublishedSourceSync: undefined,
-                beforeSyncBatch: undefined,
-                limit: symbol === target ? input.limit : 4096,
-            });
-            if (result.nextOffset === undefined) results.set(symbol, result);
+
+        const publishedEntries = registry.manifest.files
+            .map((entry) => ({
+                path: entry.path.replace(/\\/g, "/"),
+                hash: entry.hash,
+            }))
+            .sort((left, right) => compareStrings(left.path, right.path));
+
+        const scanners = [...targets].map((symbol) => new ExactReferenceScanner({
+            registry,
+            target: symbol,
+            // Bound speculative materialization. A larger result is recomputed in
+            // full only if its graph actually requires the source fallback.
+            limit: symbol === target ? input.limit : 4096,
         }));
-        for (const scan of scans) if (scan.status === "rejected") throw scan.reason;
+        const activeScanners = scanners.filter((scanner) => scanner.hasSearchableIdentifier);
+
+        if (activeScanners.length > 0) {
+            const prefilter = input.resolveBatchPrefilter
+                ? await input.resolveBatchPrefilter(activeScanners.map((scanner) => scanner.target))
+                : null;
+            input.signal?.throwIfAborted();
+            await runPipelinedAsyncScan({
+                eligibleEntries: publishedEntries,
+                signal: input.signal,
+                readPublishedSource: input.readPublishedSource,
+                prefilter,
+                onEntry: (entry, source) => {
+                    for (const scanner of activeScanners) {
+                        scanner.processEntry(entry, source, prefilter);
+                    }
+                },
+            });
+        }
+
+        for (const scanner of scanners) {
+            const result = scanner.finalize(publishedEntries.length, publishedEntries.length);
+            if (result.nextOffset === undefined) results.set(scanner.target, result);
+        }
         return results.get(target)!;
     };
 }

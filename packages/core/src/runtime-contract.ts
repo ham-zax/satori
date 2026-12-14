@@ -23,6 +23,9 @@ export const SATORI_SEARCH_CONTINUATION_CHECKPOINT_VERSION = 1 as const;
 /** Publication-bound binary navigation snapshot format version. */
 export const SATORI_NAVIGATION_SNAPSHOT_VERSION = 4 as const;
 
+/** Publication-bound whole-file exact identifier postings artifact version. */
+export const SATORI_IDENTIFIER_POSTINGS_VERSION = 1 as const;
+
 export const EMBEDDING_PROJECTION_VERSION = 'embedding_projection_v4' as const;
 export const LEXICAL_PROJECTION_VERSION = 'lexical_projection_v3' as const;
 export const SEARCH_RERANK_DOCUMENT_PROJECTION_VERSION = 'search_rerank_document_v6' as const;

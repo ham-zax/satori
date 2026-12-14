@@ -502,6 +502,9 @@ export class ToolHandlers {
             resolvePublicationCandidatePathsForTerms: (publication, termGroups, signal) => (
                 this.context.resolvePublicationCandidatePathsForTerms?.(publication, termGroups, signal) ?? Promise.resolve(null)
             ),
+            resolvePublicationIdentifierCandidates: (publication, identifiers, signal) => (
+                this.context.resolvePublicationIdentifierCandidates?.(publication, identifiers, signal) ?? Promise.resolve(null)
+            ),
             loadPreparedNavigationSymbolsByFile: this.loadPreparedNavigationSymbolsByFile.bind(this),
             loadPreparedNavigationManifest: this.loadPreparedNavigationManifest.bind(this),
             loadPreparedNavigationCompatibility: this.loadPreparedNavigationCompatibility.bind(this),
@@ -2129,6 +2132,10 @@ export class ToolHandlers {
     /** The longest indexed root that contains `absolutePath`, as navigation reads resolve it. */
     public resolveIndexedRoot(absolutePath: string): string | null {
         return this.trackedRootReadiness.resolveTrackedRoot(absolutePath, ['indexed'])?.path ?? null;
+    }
+
+    public getReadFileMaxBytes(): number {
+        return this.readFileMaxBytes;
     }
 
     public async handleFileOutline(args: FileOutlineInput, workspacePolicy: SessionWorkspacePolicy, sourceOptions?: NavigationSourceOptions) {

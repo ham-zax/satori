@@ -1,7 +1,10 @@
+import crypto from "node:crypto";
+import path from "node:path";
 import { z } from "zod";
 import { bindNavigationRevision } from "../core/navigation-revision.js";
 import { detectChangeImpact } from "../core/change-impact.js";
 import { createImpactReferenceBatch } from "../core/exact-reference-search.js";
+import { READ_FILE_MAX_BYTES_DEFAULT, readAuthorizedPublishedSource } from "../core/published-source-reader.js";
 import type { CallGraphResponseEnvelope, FileOutlineResponseEnvelope } from "../core/search-types.js";
 import { absoluteFilesystemPathSchema, formatZodError, type McpTool } from "./types.js";
 import { resolveVectorBackedToolContext } from "./provider-context.js";
@@ -66,6 +69,14 @@ export const detectChangesTool: McpTool = {
                 codebaseRoot: handlers.resolveIndexedRoot(authorized.canonicalPath) ?? authorized.canonicalPath };
             const publication = resolved.context.context?.getCurrentPublication?.(input.codebaseRoot);
             if (publication) await bindNavigationRevision(publication);
+            const checkpoint = publication
+                ? resolved.context.context?.getPublicationSourceCheckpoint?.(publication)
+                : null;
+            const publishedHashes = checkpoint ? new Map(checkpoint.fileHashes) : null;
+            const publishedRelativePaths = publishedHashes ? new Set(publishedHashes.keys()) : null;
+            const maxTriviaSourceBytes = typeof handlers.getReadFileMaxBytes === "function"
+                ? handlers.getReadFileMaxBytes()
+                : READ_FILE_MAX_BYTES_DEFAULT;
             let impactReferences: ReturnType<typeof createImpactReferenceBatch> | undefined;
             const result = await detectChangeImpact(input, {
                 outline: (file, publishedSource) => readCompleteFileOutline(async (startLine, symbolOffset) => {
@@ -78,6 +89,29 @@ export const detectChangesTool: McpTool = {
                     });
                     return JSON.parse(response.content[0].text) as FileOutlineResponseEnvelope;
                 }, ctx.requestSignal),
+                readCurrentSource: async (file, signal) => {
+                    const normalized = file.replace(/\\/g, "/");
+                    const sourceRead = await readAuthorizedPublishedSource({
+                        workspacePolicy: ctx.workspacePolicy,
+                        codebaseRoot: input.codebaseRoot,
+                        requestedPath: path.resolve(input.codebaseRoot, normalized),
+                        publishedRelativePaths: publishedRelativePaths ?? new Set([normalized]),
+                        maxBytes: maxTriviaSourceBytes,
+                        signal,
+                    }).catch((error) => {
+                        if (signal?.aborted) throw error;
+                        return undefined;
+                    });
+                    if (!sourceRead) return undefined;
+                    if (publishedHashes) {
+                        const expectedHash = publishedHashes.get(normalized)?.trim().toLowerCase();
+                        if (expectedHash) {
+                            const observedHash = crypto.createHash("sha256").update(sourceRead.bytes).digest("hex");
+                            if (observedHash !== expectedHash) return undefined;
+                        }
+                    }
+                    return sourceRead.bytes.toString("utf8");
+                },
                 callers: async (root, symbol, publishedSource, seedIds) => {
                     const callGraphArgs = {
                         path: root,

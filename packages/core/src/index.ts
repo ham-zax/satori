@@ -169,6 +169,25 @@ export {
     NAVIGATION_SNAPSHOT_FILE_NAME,
     resolveNavigationSnapshotPath,
 } from './navigation/snapshot';
+export {
+    IDENTIFIER_POSTINGS_FILE_NAME,
+    IDENTIFIER_POSTINGS_MAX_TOKENS_PER_FILE,
+    MAX_IDENTIFIER_POSTINGS_BYTES,
+    IdentifierPostingsIndex,
+    buildIdentifierPostingsBuffer,
+    extractExactIdentifierQueryTokens,
+    extractWholeFileIdentifierTokens,
+    parseIdentifierPostingsBuffer,
+    readIdentifierPostingsFile,
+    updateIdentifierPostingsBuffer,
+} from './navigation/identifier-postings';
+export type {
+    IdentifierCandidatesResult,
+    IdentifierPostingsDeltaInput,
+    IdentifierPostingsFileInput,
+    IdentifierPostingsFileRecord,
+    IdentifierPostingsReadResult,
+} from './navigation/identifier-postings';
 export { rankSymbolMetadataBm25, splitIdentifierComponents, tokenizeMetadataField } from './navigation/metadata';
 export { registryLookupView, lookupStructuralEdges } from './navigation/snapshot-index';
 export type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './navigation/relationship-adjacency';
@@ -269,6 +288,13 @@ export type {
     SymbolQualitySummary,
 } from './symbols/symbol-quality';
 export {
+    SOURCE_STAT_WITNESS_RACY_MARGIN_MS,
+    buildCapturedSourceStatSignature,
+    isSourceStatWitnessCurrent,
+    isSourceStatWitnessSafeAtCapture,
+} from './sync/source-stat-witness';
+export type { SnapshotFileStatSignature } from './sync/snapshot-codec';
+export {
     RootBoundFileWindowLimitError,
     readStableRootBoundFileWindow,
 } from './sync/root-bound-file-window';
@@ -279,6 +305,7 @@ export {
     openDirectoryInsideRootSync,
     canPublishRootBoundFileIdentity,
     openRegularFileInsideRoot,
+    openRegularFileInsideRootNoFollow,
     openRegularFileWithIdentityInsideRoot,
     readFileDescriptorExactlySync,
     readFileHandleExactly,

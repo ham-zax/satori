@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import crypto from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import {
@@ -678,18 +679,18 @@ test("find_references inverted-index prefilter skips aged clean non-candidates w
         "unindexed_file.ts": "export const callSite = rareNeedle();\n",
     };
     const fileHashes = new Map<string, string>();
-    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number }>();
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs?: number }>();
+    const simulatedNowMs = Date.now() + 60_000;
 
     for (const [name, content] of Object.entries(files)) {
         const abs = path.join(root, name);
         fs.writeFileSync(abs, content, "utf8");
         const st = fs.lstatSync(abs);
         fileHashes.set(name, sha256(content));
-        sourceStats.set(name, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs });
+        sourceStats.set(name, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, observedAtMs: simulatedNowMs });
     }
 
     // Simulate aged clock for published files (60s later), while racy_file.ts sits at simulated now
-    const simulatedNowMs = Date.now() + 60_000;
     const racyAbs = path.join(root, "racy_file.ts");
     const racyDate = new Date(simulatedNowMs - 500);
     fs.utimesSync(racyAbs, racyDate, racyDate);
@@ -795,4 +796,418 @@ test("find_references inverted-index prefilter skips aged clean non-candidates w
     );
     assert.ok(payload.references.every((r: { lineText?: string }) => typeof r.lineText === "string" && r.lineText.includes("rareNeedle")));
     assert.ok(payload.coverage.reasons.some((r: { code: string; file?: string }) => r.code === "source_changed" && r.file === "dirty_added.ts"));
+});
+
+test("find_references prefers whole-file identifier postings over legacy SATLQ001 and enforces stat/hash witness checks", async (t) => {
+    const {
+        buildIdentifierPostingsBuffer,
+        extractWholeFileIdentifierTokens,
+        parseIdentifierPostingsBuffer,
+    } = await import("@satori-code/core");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-find-refs-wholefile-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const files: Record<string, string> = {
+        "target.ts": "export function café$Sym() { return 1; }\n",
+        "clean_skip.ts": "export const other = 42;\n",
+        "dirty_added.ts": "export const placeholder = 1;\n",
+        "capped_outlier.ts": "export const ref = café$Sym();\n",
+    };
+    const fileHashes = new Map<string, string>();
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs?: number }>();
+    const simulatedNowMs = Date.now() + 60_000;
+    for (const [name, content] of Object.entries(files)) {
+        const abs = path.join(root, name);
+        fs.writeFileSync(abs, content, "utf8");
+        const st = fs.lstatSync(abs);
+        fileHashes.set(name, sha256(content));
+        sourceStats.set(name, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, observedAtMs: simulatedNowMs });
+    }
+    // Mutate dirty_added.ts on disk after Publication capture
+    fs.writeFileSync(path.join(root, "dirty_added.ts"), "export const live = café$Sym();\n", "utf8");
+
+    // Build real SATID001 whole-file postings (mark capped_outlier.ts unindexed via null tokens)
+    const wholeFileBuf = buildIdentifierPostingsBuffer([
+        { path: "target.ts", hash: fileHashes.get("target.ts"), tokens: extractWholeFileIdentifierTokens(files["target.ts"]!) },
+        { path: "clean_skip.ts", hash: fileHashes.get("clean_skip.ts"), tokens: extractWholeFileIdentifierTokens(files["clean_skip.ts"]!) },
+        { path: "dirty_added.ts", hash: fileHashes.get("dirty_added.ts"), tokens: extractWholeFileIdentifierTokens(files["dirty_added.ts"]!) },
+        { path: "capped_outlier.ts", hash: fileHashes.get("capped_outlier.ts"), tokens: null },
+    ]);
+    assert.ok(wholeFileBuf);
+    const parsed = parseIdentifierPostingsBuffer(wholeFileBuf);
+    assert.equal(parsed.status, "ok");
+
+    const target = {
+        symbolInstanceId: "sym_cafe",
+        name: "café$Sym",
+        file: "target.ts",
+        language: "typescript",
+        kind: "function",
+        label: "function café$Sym()",
+        qualifiedName: "café$Sym",
+        parentQualifiedNamePath: [],
+        span: { startLine: 1, endLine: 1 },
+        symbolKey: "target.ts:1:1:function:café$Sym",
+        fileHash: fileHashes.get("target.ts")!,
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+
+    const registry = {
+        manifest: { files: Object.keys(files).map((file) => ({ path: file, hash: fileHashes.get(file)! })) },
+        symbolsByFile: new Map([["target.ts", [target]]]),
+    } as unknown as SymbolRegistry;
+    const lease = {
+        id: "pub-wholefile-1",
+        publication: { id: "pub-wholefile-1", canonicalRoot: root },
+        release: () => {},
+    } as PublicationLease;
+    const policy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, "state"),
+    });
+
+    let legacyCalled = false;
+    const opened: string[] = [];
+    const navigationHandlers = new NavigationHandlers({
+        prepareNavigationRead: async () => ({ state: "ready", root: { path: root }, publication: lease }),
+        acquirePublicationLease: () => lease,
+        isPublicationAdmitted: () => true,
+        getPublicationNavigationStatus: async () => "valid",
+        getPublicationSourceStats: () => sourceStats,
+        nowMs: () => simulatedNowMs,
+        resolvePublicationIdentifierCandidates: async (_pub: unknown, identifiers: readonly string[]) => (
+            parsed.index.resolveCandidates(identifiers, fileHashes)
+        ),
+        resolvePublicationCandidatePathsForTerms: async () => {
+            legacyCalled = true;
+            return null;
+        },
+        loadPreparedNavigationManifest: async () => ({ status: "ok", registry }),
+        normalizeRelativeFilePath: (value: string) => value,
+        touchWatchedCodebase: async () => {},
+        stringifyToolJson: JSON.stringify,
+        readFileMaxBytes: 1024 * 1024,
+    } as unknown as ConstructorParameters<typeof NavigationHandlers>[0]);
+
+    const origDigest = (navigationHandlers as unknown as { sourceDigestFor: (...args: unknown[]) => string }).sourceDigestFor.bind(navigationHandlers);
+    (navigationHandlers as unknown as { sourceDigestFor: (...args: unknown[]) => string }).sourceDigestFor = (...args: unknown[]) => {
+        opened.push(String(args[1]));
+        return origDigest(...args);
+    };
+
+    const ctx = {
+        toolHandlers: { navigationHandlers, handleFindReferences: ToolHandlers.prototype.handleFindReferences } as unknown as ToolHandlers,
+        workspacePolicy: policy,
+    } as unknown as ToolContext;
+
+    const response = await findReferencesTool.execute({
+        path: root,
+        symbolRef: { file: "target.ts", symbolId: "sym_cafe" },
+    }, ctx);
+    assert.equal(response.isError, undefined, response.content[0]!.text);
+    const payload = JSON.parse(response.content[0]!.text);
+
+    assert.equal(legacyCalled, false, "whole-file postings should supersede legacy SATLQ001 lookup");
+    assert.equal(opened.includes("clean_skip.ts"), false, "aged clean non-candidate must skip disk read");
+    assert.ok(opened.includes("target.ts"));
+    assert.ok(opened.includes("dirty_added.ts"));
+    assert.ok(opened.includes("capped_outlier.ts"));
+    assert.deepEqual(
+        payload.references.map((r: { file: string; evidenceClass: string }) => [r.file, r.evidenceClass]),
+        [
+            ["capped_outlier.ts", "published_source_text"],
+            ["dirty_added.ts", "current_source_text"],
+            ["target.ts", "published_source_text"],
+        ],
+    );
+});
+
+test("prefilter enforces readFileMaxBytes and preserves source_too_large coverage for single-target and multi-seed scans", async (t) => {
+    const {
+        buildIdentifierPostingsBuffer,
+        extractWholeFileIdentifierTokens,
+        parseIdentifierPostingsBuffer,
+    } = await import("@satori-code/core");
+    const { createImpactReferenceBatch } = await import("../core/exact-reference-search.js");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-prefilter-maxsize-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const files: Record<string, string> = {
+        "target.ts": "export function alphaSym() { return 1; }\nexport function betaSym() { return alphaSym(); }\n",
+        "small_clean.ts": "export const other = 1;\n",
+        "oversized_clean.ts": `${"// padding line\n".repeat(260)}export const big = 1;\n`, // > 4096 bytes
+    };
+    const fileHashes = new Map<string, string>();
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs?: number }>();
+    const simulatedNowMs = Date.now() + 60_000;
+    for (const [name, content] of Object.entries(files)) {
+        const abs = path.join(root, name);
+        fs.writeFileSync(abs, content, "utf8");
+        const st = fs.lstatSync(abs);
+        fileHashes.set(name, sha256(content));
+        sourceStats.set(name, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, observedAtMs: simulatedNowMs });
+    }
+    const maxBytes = 1024;
+    assert.ok(sourceStats.get("oversized_clean.ts")!.size > maxBytes);
+
+    const postingsBuf = buildIdentifierPostingsBuffer(
+        Object.entries(files).map(([name, content]) => ({
+            path: name,
+            hash: fileHashes.get(name),
+            tokens: extractWholeFileIdentifierTokens(content),
+        })),
+    );
+    assert.ok(postingsBuf);
+    const parsed = parseIdentifierPostingsBuffer(postingsBuf);
+    assert.equal(parsed.status, "ok");
+
+    const alpha = {
+        symbolInstanceId: "sym_alpha",
+        name: "alphaSym",
+        file: "target.ts",
+        language: "typescript",
+        kind: "function",
+        label: "function alphaSym()",
+        qualifiedName: "alphaSym",
+        parentQualifiedNamePath: [],
+        span: { startLine: 1, endLine: 1 },
+        symbolKey: "target.ts:1:1:function:alphaSym",
+        fileHash: fileHashes.get("target.ts")!,
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+    const beta = {
+        ...alpha,
+        symbolInstanceId: "sym_beta",
+        name: "betaSym",
+        label: "function betaSym()",
+        qualifiedName: "betaSym",
+        span: { startLine: 2, endLine: 2 },
+        symbolKey: "target.ts:2:2:function:betaSym",
+    } as SymbolRecord;
+
+    const registry = {
+        manifest: { files: Object.keys(files).map((file) => ({ path: file, hash: fileHashes.get(file)! })) },
+        symbolsByFile: new Map([["target.ts", [alpha, beta]]]),
+        symbolsByInstanceId: new Map([
+            [alpha.symbolInstanceId, alpha],
+            [beta.symbolInstanceId, beta],
+        ]),
+    } as unknown as SymbolRegistry;
+    const lease = {
+        id: "pub-maxsize-1",
+        publication: { id: "pub-maxsize-1", canonicalRoot: root },
+        release: () => {},
+    } as PublicationLease;
+    const policy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, "state"),
+    });
+
+    const makeHandlers = (withPrefilter: boolean) => new NavigationHandlers({
+        prepareNavigationRead: async () => ({ state: "ready", root: { path: root }, publication: lease }),
+        acquirePublicationLease: () => lease,
+        isPublicationAdmitted: () => true,
+        getPublicationNavigationStatus: async () => "valid",
+        getPublicationSourceStats: () => sourceStats,
+        nowMs: () => simulatedNowMs,
+        ...(withPrefilter
+            ? {
+                resolvePublicationIdentifierCandidates: async (_pub: unknown, identifiers: readonly string[]) => (
+                    parsed.index.resolveCandidates(identifiers, fileHashes)
+                ),
+            }
+            : {}),
+        loadPreparedNavigationManifest: async () => ({ status: "ok", registry }),
+        normalizeRelativeFilePath: (value: string) => value,
+        touchWatchedCodebase: async () => {},
+        stringifyToolJson: JSON.stringify,
+        readFileMaxBytes: maxBytes,
+    } as unknown as ConstructorParameters<typeof NavigationHandlers>[0]);
+
+    // 1. Single-target find_references differential check
+    const runFindRefs = async (withPrefilter: boolean) => {
+        const navigationHandlers = makeHandlers(withPrefilter);
+        const ctx = {
+            toolHandlers: { navigationHandlers, handleFindReferences: ToolHandlers.prototype.handleFindReferences } as unknown as ToolHandlers,
+            workspacePolicy: policy,
+        } as unknown as ToolContext;
+        const resp = await findReferencesTool.execute({
+            path: root,
+            symbolRef: { file: "target.ts", symbolId: "sym_alpha" },
+        }, ctx);
+        assert.equal(resp.isError, undefined, resp.content[0]!.text);
+        return JSON.parse(resp.content[0]!.text);
+    };
+
+    const baselineSingle = await runFindRefs(false);
+    const prefilteredSingle = await runFindRefs(true);
+    assert.deepEqual(prefilteredSingle.coverage, baselineSingle.coverage);
+    assert.deepEqual(prefilteredSingle.references, baselineSingle.references);
+    assert.equal(prefilteredSingle.coverage.status, "partial");
+    assert.equal(prefilteredSingle.coverage.skippedFileCount, 1);
+    assert.ok(prefilteredSingle.coverage.reasons.some((r: { code: string; file?: string }) => (
+        r.code === "source_too_large" && r.file === "oversized_clean.ts"
+    )));
+
+    // 2. Multi-seed batch prefilter differential check
+    const runBatch = async (withPrefilter: boolean) => {
+        const handlers = makeHandlers(withPrefilter);
+        const batchPrefilter = withPrefilter
+            ? await (handlers as unknown as {
+                buildExactReferenceBatchPrefilter(args: unknown): Promise<unknown>;
+            }).buildExactReferenceBatchPrefilter({
+                lease,
+                codebaseRoot: root,
+                targets: [alpha, beta],
+                publishedHashByPath: fileHashes,
+                workspacePolicy: policy,
+            })
+            : null;
+        const batch = createImpactReferenceBatch([alpha.symbolInstanceId, beta.symbolInstanceId]);
+        const readPublishedSource = async (rel: string) => {
+            const st = fs.lstatSync(path.join(root, rel));
+            if (st.size > maxBytes) {
+                return { status: "skipped" as const, code: "source_too_large" as const, detail: `size ${st.size} > ${maxBytes}` };
+            }
+            const text = fs.readFileSync(path.join(root, rel), "utf8");
+            return { status: "ok" as const, text, sourceSha256: sha256(text) };
+        };
+        const resAlpha = await batch({
+            registry,
+            target: alpha,
+            limit: Number.MAX_SAFE_INTEGER,
+            readPublishedSource,
+            ...(batchPrefilter ? { resolveBatchPrefilter: async () => batchPrefilter as never } : {}),
+        });
+        const resBeta = await batch({
+            registry,
+            target: beta,
+            limit: Number.MAX_SAFE_INTEGER,
+            readPublishedSource,
+            ...(batchPrefilter ? { resolveBatchPrefilter: async () => batchPrefilter as never } : {}),
+        });
+        return { resAlpha, resBeta };
+    };
+
+    const baselineBatch = await runBatch(false);
+    const prefilteredBatch = await runBatch(true);
+    assert.deepEqual(prefilteredBatch, baselineBatch);
+    assert.equal(prefilteredBatch.resAlpha.coverage.skippedFileCount, 1);
+    assert.equal(prefilteredBatch.resBeta.coverage.skippedFileCount, 1);
+});
+
+test("prefilter never trusts a stat witness that was racy at capture time even after query-time aging elapses", async (t) => {
+    const {
+        buildIdentifierPostingsBuffer,
+        extractWholeFileIdentifierTokens,
+        parseIdentifierPostingsBuffer,
+    } = await import("@satori-code/core");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-prefilter-racy-capture-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    // Simulate a coarse-timestamp (1s resolution) same-size write right after capture:
+    // original indexed content is "alpha();", edited content is "bravo();" (identical byte length).
+    const original = "alpha();\n";
+    const modified = "bravo();\n";
+    assert.equal(Buffer.byteLength(original), Buffer.byteLength(modified));
+
+    const targetContent = "export function bravo() { return 1; }\n";
+    fs.writeFileSync(path.join(root, "target.ts"), targetContent, "utf8");
+    const editedAbs = path.join(root, "edited.ts");
+    // Simulate a coarse-timestamp (1s resolution) same-size write right after capture:
+    // original indexed bytes are "alpha();\n", then a same-tick write replaces them with
+    // "bravo();\n" leaving (size, mtimeMs, ctimeMs) identical to the captured witness.
+    fs.writeFileSync(editedAbs, modified, "utf8");
+
+    const stTarget = fs.lstatSync(path.join(root, "target.ts"));
+    const stEdited = fs.lstatSync(editedAbs);
+    const captureNowMs = Math.max(stTarget.mtimeMs, stTarget.ctimeMs, stEdited.mtimeMs, stEdited.ctimeMs) + 10;
+
+    // Witness captured when edited.ts was modified 10ms ago (racy at capture: mtime/ctime within 2s of captureNowMs).
+    const fileHashes = new Map([
+        ["target.ts", sha256(targetContent)],
+        ["edited.ts", sha256(original)],
+    ]);
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs?: number }>([
+        ["target.ts", { size: stTarget.size, mtimeMs: stTarget.mtimeMs, ctimeMs: stTarget.ctimeMs, observedAtMs: captureNowMs + 60_000 }],
+        // Same (size, mtimeMs, ctimeMs) as disk, but captured racy (observedAtMs omitted / within margin)
+        ["edited.ts", { size: stEdited.size, mtimeMs: stEdited.mtimeMs, ctimeMs: stEdited.ctimeMs, observedAtMs: captureNowMs }],
+    ]);
+
+    const postingsBuf = buildIdentifierPostingsBuffer([
+        { path: "target.ts", hash: fileHashes.get("target.ts"), tokens: extractWholeFileIdentifierTokens(targetContent) },
+        { path: "edited.ts", hash: fileHashes.get("edited.ts"), tokens: extractWholeFileIdentifierTokens(original) },
+    ]);
+    assert.ok(postingsBuf);
+    const parsed = parseIdentifierPostingsBuffer(postingsBuf);
+    assert.equal(parsed.status, "ok");
+
+    const bravoSym = {
+        symbolInstanceId: "sym_bravo",
+        name: "bravo",
+        file: "target.ts",
+        language: "typescript",
+        kind: "function",
+        label: "function bravo()",
+        qualifiedName: "bravo",
+        parentQualifiedNamePath: [],
+        span: { startLine: 1, endLine: 1 },
+        symbolKey: "target.ts:1:1:function:bravo",
+        fileHash: fileHashes.get("target.ts")!,
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+
+    const registry = {
+        manifest: { files: [{ path: "target.ts", hash: fileHashes.get("target.ts")! }, { path: "edited.ts", hash: fileHashes.get("edited.ts")! }] },
+        symbolsByFile: new Map([["target.ts", [bravoSym]]]),
+        symbolsByInstanceId: new Map([[bravoSym.symbolInstanceId, bravoSym]]),
+    } as unknown as SymbolRegistry;
+    const lease = {
+        id: "pub-racy-capture-1",
+        publication: { id: "pub-racy-capture-1", canonicalRoot: root },
+        release: () => {},
+    } as PublicationLease;
+    const policy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, "state"),
+    });
+
+    // Even 2.15s (and 60s) AFTER capture, the racy-at-capture witness must NEVER skip edited.ts!
+    for (const delayMs of [2_150, 60_000]) {
+        const navigationHandlers = new NavigationHandlers({
+            prepareNavigationRead: async () => ({ state: "ready", root: { path: root }, publication: lease }),
+            acquirePublicationLease: () => lease,
+            isPublicationAdmitted: () => true,
+            getPublicationNavigationStatus: async () => "valid",
+            getPublicationSourceStats: () => sourceStats,
+            nowMs: () => captureNowMs + delayMs,
+            resolvePublicationIdentifierCandidates: async (_pub: unknown, identifiers: readonly string[]) => (
+                parsed.index.resolveCandidates(identifiers, fileHashes)
+            ),
+            loadPreparedNavigationManifest: async () => ({ status: "ok", registry }),
+            normalizeRelativeFilePath: (value: string) => value,
+            touchWatchedCodebase: async () => {},
+            stringifyToolJson: JSON.stringify,
+            readFileMaxBytes: 1024 * 1024,
+        } as unknown as ConstructorParameters<typeof NavigationHandlers>[0]);
+
+        const ctx = {
+            toolHandlers: { navigationHandlers, handleFindReferences: ToolHandlers.prototype.handleFindReferences } as unknown as ToolHandlers,
+            workspacePolicy: policy,
+        } as unknown as ToolContext;
+
+        const resp = await findReferencesTool.execute({
+            path: root,
+            symbolRef: { file: "target.ts", symbolId: "sym_bravo" },
+        }, ctx);
+        assert.equal(resp.isError, undefined, resp.content[0]!.text);
+        const payload = JSON.parse(resp.content[0]!.text);
+        assert.ok(
+            payload.references.some((r: { file: string; evidenceClass: string }) => r.file === "edited.ts" && r.evidenceClass === "current_source_text"),
+            `expected bravo() in edited.ts to be found after ${delayMs}ms delay (zero false negatives)`,
+        );
+    }
 });

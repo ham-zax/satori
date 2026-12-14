@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 import type { SymbolRecord, SymbolRegistry } from "@satori-code/core";
-import { createImpactReferenceBatch, findExactPublishedSourceReferences } from "./exact-reference-search.js";
+import {
+    createImpactReferenceBatch,
+    findExactPublishedSourceReferences,
+    type ExactReferenceSourceRead,
+} from "./exact-reference-search.js";
 
 test("exact reference cancellation drains started reads before rejecting", async () => {
     const nav = registry();
@@ -620,4 +624,183 @@ test("exact references include trimmed lineText snippets and center long lines a
     assert.ok(longSnippet.includes("targetFn(99)"), `expected match in centered snippet: ${longSnippet}`);
     assert.ok(longSnippet.length <= 202, `expected bounded snippet length, got ${longSnippet.length}`);
     assert.ok(longSnippet.startsWith("…") && longSnippet.endsWith("…"));
+});
+
+test("immediately-resolved scans and multi-seed impact batches yield for queued cancellation", async () => {
+    const fileCount = 256;
+    const files: Array<{ path: string; hash: string }> = [];
+    const symbolsByFile = new Map<string, SymbolRecord[]>();
+    const symbolsByInstanceId = new Map<string, SymbolRecord>();
+    const seedA = symbol({ symbolInstanceId: "seedA", name: "alphaFn", file: "src/f000.ts", span: { startLine: 1, endLine: 1 } });
+    const seedB = symbol({ symbolInstanceId: "seedB", name: "betaFn", file: "src/f001.ts", span: { startLine: 1, endLine: 1 } });
+    symbolsByFile.set("src/f000.ts", [seedA]);
+    symbolsByFile.set("src/f001.ts", [seedB]);
+    symbolsByInstanceId.set(seedA.symbolInstanceId, seedA);
+    symbolsByInstanceId.set(seedB.symbolInstanceId, seedB);
+    for (let i = 0; i < fileCount; i++) {
+        const rel = `src/f${String(i).padStart(3, "0")}.ts`;
+        files.push({ path: rel, hash: sha256(`export const x${i} = ${i};\n`) });
+    }
+    const nav = { manifest: { files }, symbolsByFile, symbolsByInstanceId } as unknown as SymbolRegistry;
+
+    // 1. Multi-seed impact batch with immediately-resolved reads (256 files, 2 seeds)
+    {
+        const controller = new AbortController();
+        const reason = new Error("queued_impact_cancel");
+        let readsStarted = 0;
+        const batch = createImpactReferenceBatch(["seedA", "seedB"]);
+        setImmediate(() => controller.abort(reason));
+        await assert.rejects(
+            () => batch({
+                registry: nav,
+                target: seedA,
+                limit: Number.MAX_SAFE_INTEGER,
+                signal: controller.signal,
+                readPublishedSource: async (file) => {
+                    readsStarted += 1;
+                    return { status: "ok" as const, text: "", sourceSha256: files.find((f) => f.path === file)!.hash };
+                },
+            }),
+            (err: unknown) => err === reason,
+        );
+        assert.ok(readsStarted < 100, `expected bounded cancellation before scanning all 256 files, got ${readsStarted}`);
+    }
+
+    // 2. Single-target async scan with immediately-resolved skips (0 candidates)
+    {
+        const controller = new AbortController();
+        const reason = new Error("queued_single_cancel");
+        let readsStarted = 0;
+        setImmediate(() => controller.abort(reason));
+        await assert.rejects(
+            () => findExactPublishedSourceReferences({
+                registry: nav,
+                target: seedA,
+                signal: controller.signal,
+                readPublishedSource: async (file) => {
+                    readsStarted += 1;
+                    return { status: "ok" as const, text: "", sourceSha256: files.find((f) => f.path === file)!.hash };
+                },
+            }),
+            (err: unknown) => err === reason,
+        );
+        assert.ok(readsStarted < 100, `expected bounded cancellation on 0-candidate async scan, got ${readsStarted}`);
+    }
+});
+
+test("multi-seed impact batch with whole-file identifier prefilter matches unfiltered scan across skipped, dirty, capped, and unsupported seeds", async () => {
+    const fileMap = new Map<string, { published: string; current: string; indexed: boolean }>([
+        ["src/a.ts", {
+            published: "export function seedAlpha() { return 1; }\nexport function seedBeta() { return seedAlpha(); }\n",
+            current: "export function seedAlpha() { return 1; }\nexport function seedBeta() { return seedAlpha(); }\n",
+            indexed: true,
+        }],
+        ["src/clean_skip.ts", {
+            published: "export const unrelated = 123;\n",
+            current: "export const unrelated = 123;\n",
+            indexed: true,
+        }],
+        ["src/only_beta.ts", {
+            published: "export function callerBeta() { return seedBeta(); }\n",
+            current: "export function callerBeta() { return seedBeta(); }\n",
+            indexed: true,
+        }],
+        ["src/dirty_new_alpha.ts", {
+            published: "export const beforeEdit = 1;\n",
+            current: "export const afterEdit = seedAlpha();\n",
+            indexed: true,
+        }],
+        ["src/capped_unindexed.ts", {
+            published: "export const inCapped = seedAlpha();\n",
+            current: "export const inCapped = seedAlpha();\n",
+            indexed: false,
+        }],
+    ]);
+
+    const seedAlpha = symbol({ symbolInstanceId: "seedAlpha", name: "seedAlpha", file: "src/a.ts", span: { startLine: 1, endLine: 1 } });
+    const seedBeta = symbol({ symbolInstanceId: "seedBeta", name: "seedBeta", file: "src/a.ts", span: { startLine: 2, endLine: 2 } });
+    const nav = {
+        manifest: {
+            files: [...fileMap.entries()].map(([p, v]) => ({ path: p, hash: sha256(v.published) })),
+        },
+        symbolsByFile: new Map([["src/a.ts", [seedAlpha, seedBeta]]]),
+        symbolsByInstanceId: new Map([
+            [seedAlpha.symbolInstanceId, seedAlpha],
+            [seedBeta.symbolInstanceId, seedBeta],
+        ]),
+    } as unknown as SymbolRegistry;
+
+    const readDisk = (file: string, opened: string[]): ExactReferenceSourceRead => {
+        opened.push(file);
+        const entry = fileMap.get(file)!;
+        return { status: "ok", text: entry.current, sourceSha256: sha256(entry.current) };
+    };
+
+    // Ground truth without prefilter
+    const unfilteredOpened: string[] = [];
+    const expectedAlpha = await findExactPublishedSourceReferences({
+        registry: nav,
+        target: seedAlpha,
+        limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async (file) => readDisk(file, unfilteredOpened),
+    });
+    const expectedBeta = await findExactPublishedSourceReferences({
+        registry: nav,
+        target: seedBeta,
+        limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async (file) => readDisk(file, unfilteredOpened),
+    });
+
+    // Multi-seed batch with prefilter:
+    // - clean_skip.ts is absent for both seeds and unchanged -> skipped via trySkipAll
+    // - dirty_new_alpha.ts is absent at publication time, but changed on disk -> trySkipAll returns null, read from disk, and isProvablyAbsentForPublishedFile is NOT consulted because source_changed!
+    // - capped_unindexed.ts is not in indexedPaths -> read from disk
+    // - only_beta.ts is read once for seedBeta, and seedAlpha skips scanning it via per-symbol isProvablyAbsentForPublishedFile
+    const prefilteredOpened: string[] = [];
+    let perSymbolAbsentChecks = 0;
+    const batch = createImpactReferenceBatch(["seedAlpha", "seedBeta"]);
+    const resolveBatchPrefilter = async () => ({
+        trySkipAll: (file: string): ExactReferenceSourceRead | null => {
+            if (file === "src/clean_skip.ts") {
+                return { status: "ok", text: "", sourceSha256: sha256(fileMap.get(file)!.published) };
+            }
+            // dirty_new_alpha.ts fails stat witness on disk -> returns null
+            return null;
+        },
+        isProvablyAbsentForPublishedFile: (identifier: string, file: string, observedHash: string): boolean => {
+            const entry = fileMap.get(file);
+            if (!entry || !entry.indexed || observedHash !== sha256(entry.published)) return false;
+            if (identifier === "seedAlpha" && file === "src/only_beta.ts") {
+                perSymbolAbsentChecks += 1;
+                return true;
+            }
+            return false;
+        },
+    });
+
+    const actualAlpha = await batch({
+        registry: nav,
+        target: seedAlpha,
+        limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async (file) => readDisk(file, prefilteredOpened),
+        resolveBatchPrefilter,
+    });
+    const actualBeta = await batch({
+        registry: nav,
+        target: seedBeta,
+        limit: Number.MAX_SAFE_INTEGER,
+        readPublishedSource: async (file) => readDisk(file, prefilteredOpened),
+        resolveBatchPrefilter,
+    });
+
+    assert.deepEqual(actualAlpha, expectedAlpha);
+    assert.deepEqual(actualBeta, expectedBeta);
+    assert.equal(prefilteredOpened.includes("src/clean_skip.ts"), false, "clean_skip.ts must skip disk read");
+    assert.deepEqual(prefilteredOpened.sort(), [
+        "src/a.ts",
+        "src/capped_unindexed.ts",
+        "src/dirty_new_alpha.ts",
+        "src/only_beta.ts",
+    ]);
+    assert.equal(perSymbolAbsentChecks, 1, "seedAlpha should skip scanning only_beta.ts via per-symbol absence");
 });

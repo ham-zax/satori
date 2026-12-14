@@ -1557,3 +1557,53 @@ test("detect_changes opt-in includeIndirectTests explains wrapper tests, heurist
     assert.equal(crossRootQueried, false);
     assert.deepEqual(crossRootResult.indirectTestReferences, []);
 });
+
+test("detect_changes leading-trivia inspection enforces byte ceiling instead of unbounded readFile", async () => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "satori-impact-trivia-bounded-"));
+    try {
+        execFileSync("git", ["init", "-q"], { cwd: repo });
+        execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: repo });
+        execFileSync("git", ["config", "user.name", "Fixture"], { cwd: repo });
+        const padding = `${"// pad\n".repeat(1_250_000)}`; // ~8.75 MiB (> 8 MiB READ_FILE_MAX_BYTES_DEFAULT)
+        const base = `class C {\n  a = 1;\n\n  m() {\n    return 1;\n  }\n}\n${padding}`;
+        const edited = `class C {\n  a = 1;\n\n  /**\n   * Doc.\n   */\n  @trace\n  m() {\n    return 1;\n  }\n}\n${padding}`;
+        fs.writeFileSync(path.join(repo, "a.ts"), base);
+        execFileSync("git", ["add", "."], { cwd: repo });
+        execFileSync("git", ["commit", "-qm", "base"], { cwd: repo });
+        fs.writeFileSync(path.join(repo, "a.ts"), edited);
+
+        const result = await detectChangeImpact({ path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 1, limit: 20 }, {
+            outline: async (file) => ({
+                status: "ok",
+                path: repo,
+                file,
+                outline: {
+                    symbols: [
+                        { symbolId: "C", symbolLabel: "class C", kind: "class", language: "typescript", file, span: { startLine: 1, endLine: 11 } },
+                        { symbolId: "a", symbolLabel: "a", kind: "property", language: "typescript", file, span: { startLine: 2, endLine: 2 } },
+                        { symbolId: "m", symbolLabel: "m()", kind: "method", language: "typescript", file, span: { startLine: 8, endLine: 10 } },
+                    ],
+                },
+                hasMore: false,
+            } as unknown as FileOutlineResponseEnvelope),
+            callers: async (_root, symbol) => ({
+                status: "ok",
+                path: repo,
+                symbolRef: { file: symbol.file, symbolId: symbol.symbolId },
+                supported: true,
+                direction: "callers",
+                depth: 1,
+                limit: 20,
+                nodes: [{ symbolId: symbol.symbolId, symbolLabel: symbol.symbolLabel ?? symbol.symbolId, file: symbol.file, language: "typescript", span: symbol.span }],
+                edges: [],
+                notes: [],
+                exactReferences: [],
+            } as unknown as CallGraphResponseEnvelope),
+        });
+        // Unbounded readFile reads >8 MiB and promotes lines 4-7 to method m;
+        // bounded reader refuses FILE_TOO_LARGE and degrades cleanly to enclosing class C.
+        assert.deepEqual(result.seeds.map((s) => s.symbolId), ["C"]);
+    } finally {
+        fs.rmSync(repo, { recursive: true, force: true });
+    }
+});

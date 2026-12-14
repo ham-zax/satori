@@ -4,6 +4,10 @@ Started 14 December 2026. [Batch 4](batch-4-code-intelligence-2026-12-13.md) is 
 Start with [5D, CBM integration](batch-5-cbm-2026-12-14.md). A user should be able to leave
 Satori running for six months and return to a current, healthy installation with explainable disk use.
 
+Next within 5D, follow the [5D.2 implementation plan](batch-5d2-semantic-accuracy-2026-12-14.md) for call accuracy, symbol metadata and test impact.
+Before automating updates, review [5D.2.1 language ownership](batch-5d2-1-language-ownership-2026-12-14.md) to decide which Python and JavaScript rules can leave Satori.
+After 5D.2, use the [CBM maintenance and feature plan](batch-5d3-cbm-roadmap-2026-12-14.md) to select the next increment. Optional extensions do not gate release.
+
 ## Order and acceptance
 
 | Stage | Where to start | Evidence required to close |

@@ -350,12 +350,43 @@ function matchResolutionClaim(
  * analysis evidence (call sites, claims, flow facts) stays on disk and is read
  * per file on demand.
  */
+type RelationshipRecordBuckets = {
+    bySource: Map<string, RelationshipRecord[]>;
+    byTarget: Map<string, RelationshipRecord[]>;
+};
+
+function buildRelationshipRecordBuckets(records: readonly RelationshipRecord[]): RelationshipRecordBuckets {
+    const bySource = new Map<string, RelationshipRecord[]>();
+    const byTarget = new Map<string, RelationshipRecord[]>();
+    for (const record of records) {
+        if (record.sourceInstanceId) {
+            let list = bySource.get(record.sourceInstanceId);
+            if (!list) {
+                list = [];
+                bySource.set(record.sourceInstanceId, list);
+            }
+            list.push(record);
+        }
+        if (record.targetInstanceId) {
+            let list = byTarget.get(record.targetInstanceId);
+            if (!list) {
+                list = [];
+                byTarget.set(record.targetInstanceId, list);
+            }
+            list.push(record);
+        }
+    }
+    return { bySource, byTarget };
+}
+
 type LoadedRelationshipState =
     | NavigationStoreFailure
     | (NavigationStoreRelationshipsOk & {
         claimFilesByKey: Map<string, string[]>;
         /** Per-shard projection by reuse key; detached on retention expiry so in-flight reads stay intact. */
         shardsByReuseKey?: Map<string, RelationshipShardProjection>;
+        /** Lazy immutable instance-ID buckets over already-sorted `records`, evicted with this state. */
+        recordBuckets?: RelationshipRecordBuckets;
     });
 
 type RelationshipShardProjection = {
@@ -1005,9 +1036,20 @@ export class JsonNavigationStore {
         if (state.status !== 'ok') return state;
         const publicState = publicRelationshipState(state);
         if (publicState.status !== 'ok' || !hasRelationshipFilter(input)) return publicState;
+        // Narrow directional instance-ID lookups via lazy immutable buckets over
+        // `state.records` (already validated and sorted), avoiding an O(N) scan
+        // over all relationships on every call_graph request.
+        let candidateRecords: readonly RelationshipRecord[] = publicState.records;
+        if (input.direction === 'callees' && input.sourceInstanceId) {
+            state.recordBuckets ??= buildRelationshipRecordBuckets(state.records);
+            candidateRecords = state.recordBuckets.bySource.get(input.sourceInstanceId) ?? [];
+        } else if (input.direction === 'callers' && input.targetInstanceId) {
+            state.recordBuckets ??= buildRelationshipRecordBuckets(state.records);
+            candidateRecords = state.recordBuckets.byTarget.get(input.targetInstanceId) ?? [];
+        }
         return {
             ...publicState,
-            records: selectRelationshipRecords(publicState.records, input),
+            records: selectRelationshipRecords(candidateRecords, input),
         };
     }
 

@@ -578,14 +578,21 @@ export async function readFileHandleExactly(
  * same exact-length contract: it reads at most one byte beyond the observed
  * size so growth is detected without an unbounded read-to-EOF allocation.
  */
-export function readFileDescriptorExactlySync(fd: number, expectedSize: number): Buffer {
+export function readFileDescriptorExactlySync(
+    fd: number,
+    expectedSize: number,
+    scratchBuffer?: Buffer,
+): Buffer {
     if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
         throw new Error(`Observed file size is invalid: ${expectedSize}`);
     }
-    const buffer = Buffer.allocUnsafe(expectedSize + 1);
+    const limit = expectedSize + 1;
+    const buffer = scratchBuffer && scratchBuffer.length >= limit
+        ? scratchBuffer
+        : Buffer.allocUnsafe(limit);
     let totalBytes = 0;
-    while (totalBytes < buffer.length) {
-        const bytesRead = fsSync.readSync(fd, buffer, totalBytes, buffer.length - totalBytes, totalBytes);
+    while (totalBytes < limit) {
+        const bytesRead = fsSync.readSync(fd, buffer, totalBytes, limit - totalBytes, totalBytes);
         if (bytesRead === 0) break;
         totalBytes += bytesRead;
     }
@@ -601,7 +608,173 @@ export function readFileDescriptorExactlySync(fd: number, expectedSize: number):
             `File byte length ${totalBytes} does not match the observed size ${expectedSize}.`,
         );
     }
-    return buffer.subarray(0, totalBytes);
+    return totalBytes === 0 ? Buffer.alloc(0) : buffer.subarray(0, totalBytes);
+}
+
+export function canUseDescriptorBoundSyncReads(): boolean {
+    const noFollow = fsSync.constants.O_NOFOLLOW;
+    return process.platform === 'linux' && typeof noFollow === 'number' && noFollow !== 0;
+}
+
+export interface ReadStableRegularFileSyncOptions {
+    maxBytes: number;
+    preStat?: fsSync.Stats;
+    scratchBuffer?: Buffer;
+    /** Optional test hook invoked after open and size check, before content read. */
+    onBeforeRead?: (observedStat: fsSync.Stats) => void;
+}
+
+export type ReadStableRegularFileSyncResult =
+    | {
+        status: 'ok';
+        bytes: Buffer;
+        observedStat: fsSync.Stats;
+        realPath: string;
+    }
+    | {
+        status: 'too_large';
+        observedSize: number;
+    };
+
+/**
+ * Synchronous descriptor-bound regular-file read with post-read stability
+ * verification and final-symlink rejection.
+ *
+ * Security & TOCTOU invariants (Linux O_NOFOLLOW + /proc/self/fd):
+ * 1. Opens with O_RDONLY | O_NOFOLLOW | O_NONBLOCK so a raced final symlink
+ *    or FIFO cannot redirect or block the read.
+ * 2. Verifies fstat matches preStat (dev/ino + regular file) and readlink of
+ *    /proc/self/fd/<fd> equals the exact canonical path inside rootDir,
+ *    blocking any concurrent parent-directory symlink swap before reading.
+ * 3. Enforces maxBytes on postStat.size before allocating or reading bytes.
+ * 4. Reads at most expectedSize + 1 bytes (exact-length growth/truncation check).
+ * 5. While fd is still open, re-verifies fstat (dev/ino/size/mtime/ctime),
+ *    re-verifies /proc/self/fd/<fd> (catches unlink/rename-over-top -> "(deleted)"),
+ *    and lstats the pathname to confirm it still names the same regular inode.
+ *
+ * When scratchBuffer is supplied, the returned `bytes` may be a subarray view
+ * into scratchBuffer and is only valid until the next call reusing that buffer.
+ */
+export function readStableRegularFileInsideRootNoFollowSync(
+    filePath: string,
+    rootDir: string,
+    options: ReadStableRegularFileSyncOptions,
+): ReadStableRegularFileSyncResult {
+    const normalizedRoot = trimTrailingSeparators(path.normalize(rootDir));
+    const normalizedPath = path.normalize(path.resolve(filePath));
+    if (!isRealPathInsideRoot(normalizedPath, normalizedRoot)) {
+        throw new RootBoundFileError(
+            'root_binding_invalid',
+            `Path escapes indexed root or is unreadable: ${filePath}`,
+        );
+    }
+
+    const preStat = options.preStat ?? fsSync.lstatSync(normalizedPath);
+    if (preStat.isSymbolicLink() || !preStat.isFile()) {
+        throw new RootBoundFileError(
+            'root_binding_invalid',
+            `Attempted to open symbolic-link or non-file path: ${filePath}`,
+        );
+    }
+
+    const openFlags = fsSync.constants.O_RDONLY
+        | requiredOpenFlag('O_NOFOLLOW')
+        | (fsSync.constants.O_NONBLOCK ?? 0);
+    let fd: number;
+    try {
+        fd = fsSync.openSync(normalizedPath, openFlags);
+    } catch (error: unknown) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'ELOOP' || code === 'ENOENT') {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `File path was replaced before open: ${filePath}`,
+            );
+        }
+        throw error;
+    }
+
+    try {
+        const postStat = fsSync.fstatSync(fd);
+        if (!postStat.isFile() || !sameFileIdentity(preStat, postStat)) {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `Opened descriptor drifted from verified path: ${filePath}`,
+            );
+        }
+        const realPath = descriptorPathInsideRootSync(fd, normalizedRoot);
+        if (realPath !== normalizedPath) {
+            throw new RootBoundFileError(
+                'root_binding_invalid',
+                `Opened file differs from its authorized path: ${filePath}`,
+            );
+        }
+        if (postStat.size > options.maxBytes) {
+            return { status: 'too_large', observedSize: postStat.size };
+        }
+        options.onBeforeRead?.(postStat);
+
+        const bytes = readFileDescriptorExactlySync(fd, postStat.size, options.scratchBuffer);
+
+        const afterStat = fsSync.fstatSync(fd);
+        if (
+            !sameFileIdentity(postStat, afterStat)
+            || afterStat.size !== postStat.size
+            || afterStat.mtimeMs !== postStat.mtimeMs
+            || afterStat.ctimeMs !== postStat.ctimeMs
+        ) {
+            throw new RootBoundFileError(
+                'source_changed_during_inspection',
+                `File changed while being read: ${filePath}`,
+            );
+        }
+        let postRealPath: string;
+        try {
+            postRealPath = descriptorPathInsideRootSync(fd, normalizedRoot);
+        } catch {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `File path was replaced while being read: ${filePath}`,
+            );
+        }
+        if (postRealPath !== normalizedPath) {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `File path was replaced while being read: ${filePath}`,
+            );
+        }
+        let currentStat: fsSync.Stats;
+        try {
+            currentStat = fsSync.lstatSync(normalizedPath);
+        } catch {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `File path was replaced while being read: ${filePath}`,
+            );
+        }
+        if (
+            currentStat.isSymbolicLink()
+            || !currentStat.isFile()
+            || !sameFileIdentity(afterStat, currentStat)
+        ) {
+            throw new RootBoundFileError(
+                'path_identity_changed_during_inspection',
+                `File path was replaced while being read: ${filePath}`,
+            );
+        }
+        return {
+            status: 'ok',
+            bytes,
+            observedStat: postStat,
+            realPath,
+        };
+    } finally {
+        try {
+            fsSync.closeSync(fd);
+        } catch {
+            // Preserve any read/validation error over close errors.
+        }
+    }
 }
 
 /**

@@ -18,6 +18,7 @@ import { NavigationHandlers, type NavigationSourceOptions } from "./navigation-h
 import { RelationshipBackedCallGraph, type RelationshipBackedCallGraphInput } from "./relationship-backed-call-graph.js";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { detectChangeImpact } from "./change-impact.js";
+import { createImpactReferenceBatch } from "./exact-reference-search.js";
 import { detectChangesTool } from "../tools/detect_changes.js";
 import { readFileTool } from "../tools/read_file.js";
 import type { ToolContext } from "../tools/types.js";
@@ -180,6 +181,31 @@ test("stale call graph preserves published seed, edges, authority, and actual fr
     fs.unlinkSync(path.join(f.root, "seed.py"));
     assert.equal((await f.callGraph({ publishedSource: published })).reason, "stale_symbol_ref");
     assert.equal(f.releases(), 5);
+});
+
+test("multi-seed impact scans let queued cancellation run before finishing and release their lease", async t => {
+    const f = fixture(t);
+    f.relationships.length = 0; // Missing inbound edges require the source fallback.
+    const batch = createImpactReferenceBatch(["target", "other"]);
+    const controller = new AbortController();
+    const reason = new Error("cancel impact during source scan");
+    let scanStarted = false;
+    const request = f.handlers.resolveUnprojectedCallGraph({
+        path: f.root, symbolRef: { file: "seed.py", symbolId: "target" },
+        direction: "callers", depth: 1, limit: 20,
+    }, f.policy, controller.signal, {
+        impactReferences: input => {
+            scanStarted = true;
+            // A transport cancellation arrives on another event-loop turn.
+            setImmediate(() => controller.abort(reason));
+            return batch(input);
+        },
+    });
+    await assert.rejects(request, error => error === reason);
+    assert.equal(scanStarted, true);
+    assert.equal(f.releases(), 1);
+    assert.equal((await f.callGraph()).status, "ok");
+    assert.equal(f.releases(), 2);
 });
 
 test("published impact selects old-side symbols after leading insertions and keeps real caller edges", async t => {

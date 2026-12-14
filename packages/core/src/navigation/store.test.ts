@@ -581,3 +581,48 @@ test('verifyRelationships verifies multi-batch (>64) shards and rejects bloated 
     assert.equal(bloated.sourceStatus, 'corrupt');
     assert.equal(shardReads.length, 0, 'bloated shard should fail stat size check before readFile');
 });
+
+test('resident getRelationships directional instance-ID buckets match unfiltered scan order and filtering', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-rel-buckets-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const navigationRoot = path.join(root, 'publication-buckets', 'navigation');
+    const records = [
+        { sourceKey: 'a', sourceInstanceId: 'sym-a', targetKey: 'b', targetInstanceId: 'sym-b', type: 'CALLS' as const, confidence: 'high' as const, file: 'src/a.ts', span: { startLine: 10, endLine: 10 } },
+        { sourceKey: 'a', sourceInstanceId: 'sym-a', targetKey: 'c', targetInstanceId: 'sym-c', type: 'CALLS' as const, confidence: 'high' as const, file: 'src/a.ts', span: { startLine: 2, endLine: 2 } },
+        { sourceKey: 't1', sourceInstanceId: 'sym-t1', targetKey: 'b', targetInstanceId: 'sym-b', type: 'TESTS' as const, confidence: 'high' as const, file: 'src/b.test.ts', span: { startLine: 5, endLine: 5 } },
+        { sourceKey: 't2', sourceInstanceId: 'sym-t2', targetKey: 'b', targetInstanceId: 'sym-b', type: 'CALLS' as const, confidence: 'high' as const, file: 'src/b.test.ts', span: { startLine: 8, endLine: 8 } },
+    ];
+    await writeRelationshipSidecar({
+        normalizedRootPath: root,
+        navigationRoot,
+        symbolRegistryManifestHash,
+        relationshipVersion: 'fixture-version',
+        builtAt: new Date(0).toISOString(),
+        records,
+    });
+    const baseInput = {
+        normalizedRootPath: root,
+        publicationId: 'publication-buckets',
+        navigationRoot,
+        expectedSymbolRegistryManifestHash: symbolRegistryManifestHash,
+    };
+    const store = new JsonNavigationStore({ persistentSnapshots: false });
+    const all = await store.getRelationships(baseInput);
+    assert.equal(all.status, 'ok');
+
+    const calleesA = await store.getRelationships({ ...baseInput, direction: 'callees', sourceInstanceId: 'sym-a', types: ['CALLS'] });
+    assert.equal(calleesA.status, 'ok');
+    assert.deepEqual(calleesA.records, all.records.filter((r) => r.type === 'CALLS' && r.sourceInstanceId === 'sym-a'));
+
+    const testsB = await store.getRelationships({ ...baseInput, direction: 'callers', targetInstanceId: 'sym-b', types: ['TESTS'] });
+    assert.equal(testsB.status, 'ok');
+    assert.deepEqual(testsB.records, all.records.filter((r) => r.type === 'TESTS' && r.targetInstanceId === 'sym-b'));
+
+    const callersB = await store.getRelationships({ ...baseInput, direction: 'callers', targetInstanceId: 'sym-b' });
+    assert.equal(callersB.status, 'ok');
+    assert.deepEqual(callersB.records, all.records.filter((r) => r.targetInstanceId === 'sym-b'));
+
+    const missing = await store.getRelationships({ ...baseInput, direction: 'callers', targetInstanceId: 'sym-none' });
+    assert.equal(missing.status, 'ok');
+    assert.deepEqual(missing.records, []);
+});

@@ -9,6 +9,7 @@ import {
 import {
     AuthorizedSourceReadError,
     READ_FILE_MAX_BYTES_DEFAULT,
+    createAuthorizedPublishedSourceReader,
     readAuthorizedPublishedSource,
 } from './published-source-reader.js';
 import { PublishedFileAuthorizationError } from './published-file-authorization.js';
@@ -394,6 +395,85 @@ test("readAuthorizedPublishedSource stops on abort inside onAuthorized without r
             }),
             /read_aborted/,
         );
+    });
+});
+
+test('createAuthorizedPublishedSourceReader matches async reader, revalidates batches, and blocks concurrent parent symlink swaps', async () => {
+    await withTempRepo(async (repoPath) => {
+        const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-reader-outside-'));
+        try {
+            const subDir = path.join(repoPath, 'src', 'mod');
+            fs.mkdirSync(subDir, { recursive: true });
+            const file1 = path.join(subDir, 'a.ts');
+            const file2 = path.join(subDir, 'b.ts');
+            fs.writeFileSync(file1, 'export const a = 1;\n', 'utf8');
+            fs.writeFileSync(file2, 'export const b = 2;\n', 'utf8');
+            fs.writeFileSync(path.join(outsideDir, 'b.ts'), 'SECRET_OUTSIDE\n', 'utf8');
+
+            const published = new Set(['src/mod/a.ts', 'src/mod/b.ts']);
+            let rootAllowed = true;
+            let rootChecks = 0;
+            const basePolicy = buildWorkspacePolicy(repoPath);
+            const dynamicPolicy: SessionWorkspacePolicy = {
+                roots: basePolicy.roots,
+                authorizeRoot(candidate) {
+                    rootChecks += 1;
+                    if (!rootAllowed) {
+                        throw new WorkspaceAuthorizationError('ROOT_NOT_AUTHORIZED', 'revoked');
+                    }
+                    return basePolicy.authorizeRoot(candidate);
+                },
+                authorizePath(candidate) {
+                    return basePolicy.authorizePath(candidate);
+                },
+                authorizeDestructiveRoot(candidate) {
+                    return basePolicy.authorizeDestructiveRoot(candidate);
+                },
+            };
+
+            const reader = createAuthorizedPublishedSourceReader({
+                workspacePolicy: dynamicPolicy,
+                codebaseRoot: repoPath,
+                publishedRelativePaths: published,
+            });
+            // Lazy construction: must not check root until first read.
+            assert.equal(rootChecks, 0);
+
+            const text1 = await reader.withRead({ requestedPath: file1 }, (src) => src.bytes.toString('utf8'));
+            assert.equal(text1, 'export const a = 1;\n');
+            assert.equal(rootChecks, 1);
+
+            // Second read in the same batch reuses the verified root & exact parent cache.
+            const text2 = await reader.withRead({ requestedPath: file2 }, (src) => src.bytes.toString('utf8'));
+            assert.equal(text2, 'export const b = 2;\n');
+            if (reader.supportsSync) {
+                assert.equal(rootChecks, 1);
+            }
+
+            // Concurrent parent directory swap to outside symlink must fail closed even though parent was cached!
+            if (reader.supportsSync) {
+                fs.rmSync(subDir, { recursive: true, force: true });
+                fs.symlinkSync(outsideDir, subDir, 'dir');
+                assert.throws(
+                    () => reader.withReadSync(file2, (src) => src.bytes.toString('utf8')),
+                    (error: unknown) => error instanceof PublishedFileAuthorizationError && error.code === 'OUTSIDE_CODEBASE_ROOT',
+                );
+                // Restore real dir for revocation check
+                fs.unlinkSync(subDir);
+                fs.mkdirSync(subDir, { recursive: true });
+                fs.writeFileSync(file1, 'export const a = 1;\n', 'utf8');
+            }
+
+            // Policy revocation takes effect immediately after revalidateBatch()
+            rootAllowed = false;
+            reader.revalidateBatch();
+            await assert.rejects(
+                () => reader.withRead({ requestedPath: file1 }, (src) => src.bytes.toString('utf8')),
+                (error: unknown) => error instanceof WorkspaceAuthorizationError && error.code === 'ROOT_NOT_AUTHORIZED',
+            );
+        } finally {
+            fs.rmSync(outsideDir, { recursive: true, force: true });
+        }
     });
 });
 

@@ -18,7 +18,7 @@ bridge is now the default-on `behavior_alt_terms` flag in `9abe9006`; on the
 
 | Proposal | Status | Summary |
 |---|---|---|
-| [Whole-file identifier postings on MCP, 14 December 2026](identifier-postings-mcp-2026-12-14.md) | Qualification partial | Two-repository latency, memory, storage and I/O results. Measurements predate the sync hash-reuse fix. |
+| [Whole-file identifier postings on MCP, 14 December 2026](identifier-postings-mcp-2026-12-14.md) | Release-qualified (GO for release on `681825fa`) | Stage 5 + post-repair benchmarks, 26/26 normalized output parity, packed dependency graph, Native upgrade compatibility, and legacy LanceDB migration verified. |
 | [Batch 5 — Product readiness and lifecycle management, 14 December 2026](batch-5-product-readiness-2026-12-14.md) | In progress | Start with 5D, then storage, CLI, migration, reliability, platforms and release acceptance. |
 | [Batch 5D — CBM upstream integration, 14 December 2026](batch-5-cbm-2026-12-14.md) | In progress | Upstream change replay, grammar and extractor builds, evidence checks and comparison design. |
 | [Batch 5D.2 — Semantic accuracy and relationship intelligence](batch-5d2-semantic-accuracy-2026-12-14.md) | Planned | Recover Java dispatch, resolve nine held CBM changes, carry verified symbol metadata and explain indirect test impact. |

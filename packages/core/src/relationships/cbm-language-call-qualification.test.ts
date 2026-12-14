@@ -1046,6 +1046,30 @@ test('Java A1 compiler-verified interface and concrete receiver dispatch admit d
         'src/c/Repeated.java#Repeated.run -> src/a/Box.java#Box.ping',
     ]);
 
+    // A sibling type is only a fallback when the name has no single-type import.
+    const localBox = await resolveJavaCalls([
+        ...['a', 'b', 'c'].map(pkg => ({
+            path: `src/${pkg}/Box.java`,
+            source: `package ${pkg};\npublic class Box { public int ping() { return 1; } }\n`,
+        })),
+        ...Object.entries({
+            Single: 'import a.Box;',
+            Double: 'import a.Box;\nimport a.Box;',
+            ConflictAB: 'import a.Box;\nimport b.Box;',
+            ConflictBA: 'import b.Box;\nimport a.Box;',
+            Missing: 'import missing.Box;',
+            Local: '',
+        }).map(([name, imports]) => ({
+            path: `src/c/${name}.java`,
+            source: `package c;\n${imports}\npublic class ${name} { int run(Box box) { return box.ping(); } }\n`,
+        })),
+    ]);
+    assert.deepEqual(localBox.callEdges.sort(), [
+        'src/c/Double.java#Double.run -> src/a/Box.java#Box.ping',
+        'src/c/Local.java#Local.run -> src/c/Box.java#Box.ping',
+        'src/c/Single.java#Single.run -> src/a/Box.java#Box.ping',
+    ]);
+
     // Multi-field class with parameter shadowing preserves exact field and parameter types (CBM 99fda2aa).
     const fieldsResult = await resolveJavaCalls([
         { path: 'src/demo/A.java', source: 'package demo;\npublic class A { public int go() { return 1; } }\n' },

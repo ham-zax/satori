@@ -2,12 +2,13 @@ import fs from 'node:fs';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import Ajv from 'ajv';
+import { brotliDecompressSync } from 'node:zlib';
 import {
     MANIFEST_PATH,
     DESCRIPTOR_PATH,
     SCHEMA_PATH,
     JS_PATH,
-    WASM_PATH,
+    WASM_COMPRESSED_PATH,
     PINNED_UPSTREAM_COMMIT,
     PINNED_EMSCRIPTEN_VERSION,
     computeLogicalRecipeDigest,
@@ -30,8 +31,8 @@ export function verifySemanticEngine() {
     if (!fs.existsSync(JS_PATH)) {
         throw new Error(`Semantic engine JS artifact missing: ${JS_PATH}`);
     }
-    if (!fs.existsSync(WASM_PATH)) {
-        throw new Error(`Semantic engine WASM artifact missing: ${WASM_PATH}`);
+    if (!fs.existsSync(WASM_COMPRESSED_PATH)) {
+        throw new Error(`Semantic engine compressed WASM artifact missing: ${WASM_COMPRESSED_PATH}`);
     }
 
     const manifest = JSON.parse(fs.readFileSync(MANIFEST_PATH, 'utf8'));
@@ -93,9 +94,20 @@ export function verifySemanticEngine() {
         throw new Error(`JS artifact hash mismatch:\n  manifest: ${manifest.jsSha256}\n  actual:   ${jsHash}`);
     }
 
-    const wasmBytes = fs.readFileSync(WASM_PATH);
+    const wasmIntegrity = manifest.wasm;
+    if (!wasmIntegrity || typeof wasmIntegrity !== 'object') {
+        throw new Error('Semantic engine manifest has no compressed wasm integrity entry');
+    }
+    const compressedBytes = fs.readFileSync(WASM_COMPRESSED_PATH);
+    const compressedHash = crypto.createHash('sha256').update(compressedBytes).digest('hex');
+    if (wasmIntegrity.compressedSizeBytes !== compressedBytes.length
+        || wasmIntegrity.compressedSha256 !== compressedHash) {
+        throw new Error(`Compressed WASM artifact hash mismatch:\n  manifest: ${wasmIntegrity.compressedSha256} (${wasmIntegrity.compressedSizeBytes} bytes)\n  actual:   ${compressedHash} (${compressedBytes.length} bytes)`);
+    }
+    const wasmBytes = brotliDecompressSync(compressedBytes, { maxOutputLength: wasmIntegrity.uncompressedSizeBytes });
     const wasmHash = crypto.createHash('sha256').update(wasmBytes).digest('hex');
-    if (manifest.wasmSha256 !== wasmHash) {
+    if (manifest.wasmSha256 !== wasmHash || wasmIntegrity.uncompressedSha256 !== wasmHash
+        || wasmIntegrity.uncompressedSizeBytes !== wasmBytes.length) {
         throw new Error(`WASM artifact hash mismatch:\n  manifest: ${manifest.wasmSha256}\n  actual:   ${wasmHash}`);
     }
 

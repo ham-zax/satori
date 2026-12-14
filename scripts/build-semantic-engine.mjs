@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { brotliCompressSync, constants } from 'node:zlib';
 import {
     REPO_ROOT,
     CBM_SRC_DIR,
@@ -14,6 +15,7 @@ import {
     validateSemanticLanguagesConfig,
     JS_PATH,
     WASM_PATH,
+    WASM_COMPRESSED_PATH,
     PINNED_UPSTREAM_COMMIT,
     PINNED_EMSCRIPTEN_VERSION,
     COMPILE_UNITS,
@@ -111,10 +113,18 @@ async function build() {
 
         const jsSha256 = crypto.createHash('sha256').update(jsBytes).digest('hex');
         const wasmSha256 = crypto.createHash('sha256').update(wasmBytes).digest('hex');
+        const wasmCompressed = brotliCompressSync(wasmBytes, {
+            params: { [constants.BROTLI_PARAM_QUALITY]: 6 },
+        });
+        const wasmCompressedSha256 = crypto.createHash('sha256').update(wasmCompressed).digest('hex');
 
-        // Atomically replace assets into place on the same filesystem
+        // Atomically replace assets into place on the same filesystem. Only
+        // the Brotli-precompressed WASM ships; loaders verify and decompress
+        // it in memory against the manifest bounds below.
         fs.renameSync(tempJsPath, JS_PATH);
-        fs.renameSync(tempWasmPath, WASM_PATH);
+        fs.writeFileSync(WASM_COMPRESSED_PATH, wasmCompressed);
+        fs.rmSync(WASM_PATH, { force: true });
+        fs.rmSync(tempWasmPath, { force: true });
 
         const manifest = {
             abiVersion: 1,
@@ -124,6 +134,13 @@ async function build() {
             buildRecipeDigest,
             jsSha256,
             wasmSha256,
+            wasm: {
+                compressedFile: 'satori-semantic-engine.wasm.br',
+                compressedSizeBytes: wasmCompressed.length,
+                compressedSha256: wasmCompressedSha256,
+                uncompressedSizeBytes: wasmBytes.length,
+                uncompressedSha256: wasmSha256,
+            },
             languages: Object.fromEntries(descriptors.languages.map(({ language, semanticRevision, grammar }) =>
                 [language, { semanticRevision, grammar }])),
         };

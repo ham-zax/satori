@@ -35,5 +35,12 @@
       "semanticRevision": "php-v4",
       "grammar": "tree-sitter-php"
     }
+  },
+  "wasm": {
+    "compressedFile": "satori-semantic-engine.wasm.br",
+    "compressedSizeBytes": 1659771,
+    "compressedSha256": "f41393eb056528a2fd0aea3ce73050068d603f5b27d92f5c7ff1fad703ec4291",
+    "uncompressedSizeBytes": 17313112,
+    "uncompressedSha256": "72283cbd9a5418280484115c62fe0033b1129d9d35d19106ab42700d9563fd5b"
   }
 }

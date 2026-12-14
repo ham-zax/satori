@@ -21,7 +21,11 @@ const { WasmSemanticEngine } = require(path.join(ROOT, 'packages/core/dist/seman
     const enginePath = engineAt >= 0 ? path.resolve(args.splice(engineAt, 2)[1]) : path.join(ROOT, 'packages/language-runtime/assets/semantic-engine/satori-semantic-engine.js');
     const [repoArg, language = 'go', extension = '.go'] = args;
     const repo = path.resolve(repoArg);
-    const native = await require(enginePath)();
+    // The shipped asset is Brotli-precompressed; only a custom --engine build
+    // (raw .wasm beside its glue) can instantiate directly from disk.
+    const native = engineAt >= 0
+        ? await require(enginePath)()
+        : await require(path.join(ROOT, 'packages/core/dist/semantic/wasm/wasm-loader.js')).loadSemanticEngine();
     const session = await new WasmSemanticEngine(native).createSession(language);
     let files = 0;
     for (const file of execFileSync('git', ['-C', repo, 'ls-files'], { encoding: 'utf8' }).split('\n').filter((entry) => entry.endsWith(extension))) {

@@ -1,11 +1,24 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
-import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
+import {
+    readVerifiedBrotliAsset,
+    resolveSemanticEngineDir,
+    type BrotliAssetIntegrity,
+} from '../../language-analysis/language-runtime-assets';
 import { WasmSemanticEngine, type WasmSemanticSession } from './wasm-engine';
 import type { NativeSemanticEngine } from './wasm-loader';
 
-const createNative = require(path.join(resolveSemanticEngineDir(), 'satori-semantic-engine.js')) as () => Promise<NativeSemanticEngine>;
+const semanticEngineDir = resolveSemanticEngineDir();
+const semanticManifest = JSON.parse(
+    fs.readFileSync(path.join(semanticEngineDir, 'semantic-engine.manifest.json'), 'utf8'),
+) as { wasm: BrotliAssetIntegrity };
+const createEngine = require(path.join(semanticEngineDir, 'satori-semantic-engine.js')) as (
+    settings?: { wasmBinary: Uint8Array },
+) => Promise<NativeSemanticEngine>;
+const wasmBinary = readVerifiedBrotliAsset(semanticEngineDir, semanticManifest.wasm);
+const createNative = () => createEngine({ wasmBinary });
 
 type Source = Readonly<{ path: string; source: string }>;
 type Auxiliary = Readonly<{ role: string; path: string; source: string }>;

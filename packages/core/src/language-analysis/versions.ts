@@ -4,7 +4,7 @@ import { TYPESCRIPT_COMPILER_PROVIDER_VERSION } from '../semantic/typescript-pro
 import { cbmExtendedPackIdentity } from './cbm-extractor-host';
 import { installedPackageRootVersion, installedPackageVersion } from './installed-package-version';
 
-const SCALA_PARSER_IDENTITY = 'scala-0.24.0-sha256-b7ec2bb29c19827abcefd18ed5cb5a43596009f96a5d53c5b9d1f9676d7521c3';
+export const SCALA_PARSER_IDENTITY = 'scala-0.24.0-sha256-b7ec2bb29c19827abcefd18ed5cb5a43596009f96a5d53c5b9d1f9676d7521c3';
 // The extractor manifest pins its modules to the same CBM commit as the language map.
 const CBM_EXTRACTOR_IDENTITY = `cbm-extractor-${CBM_LANGUAGE_MAP_COMMIT.slice(0, 12)}-emscripten-3.1.64`;
 

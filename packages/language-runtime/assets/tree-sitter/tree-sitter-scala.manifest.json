@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "wasm": {
+    "compressedFile": "tree-sitter-scala.wasm.br",
+    "compressedSizeBytes": 332449,
+    "compressedSha256": "314ab8fb7190493a66064c5a3331551f7f16284043defc9ac7b96c23d19436fe",
+    "uncompressedSizeBytes": 3786700,
+    "uncompressedSha256": "b7ec2bb29c19827abcefd18ed5cb5a43596009f96a5d53c5b9d1f9676d7521c3"
+  }
+}

@@ -1,6 +1,12 @@
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import {
+    readVerifiedBrotliAsset,
+    resolveSemanticEngineDir,
+    type BrotliAssetIntegrity,
+} from '../../language-analysis/language-runtime-assets';
 
 const localRequire = createRequire(__filename);
 
@@ -38,17 +44,41 @@ export interface NativeSemanticEngine {
 
 let enginePromise: Promise<NativeSemanticEngine> | undefined;
 
-function resolveAssetPath(): string {
-    return path.join(resolveSemanticEngineDir(), 'satori-semantic-engine.js');
+interface SemanticEngineManifest {
+    readonly jsSha256?: unknown;
+    readonly wasm?: BrotliAssetIntegrity;
+}
+
+function readEngineManifest(directory: string): SemanticEngineManifest {
+    const manifestPath = path.join(directory, 'semantic-engine.manifest.json');
+    let manifest: SemanticEngineManifest;
+    try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as SemanticEngineManifest;
+    } catch (error) {
+        throw new Error(`Semantic engine manifest is missing or corrupt at ${manifestPath}`, { cause: error });
+    }
+    if (!manifest.wasm || typeof manifest.wasm !== 'object') {
+        throw new Error(`Semantic engine manifest at ${manifestPath} has no compressed wasm integrity entry`);
+    }
+    return manifest;
 }
 
 export async function loadSemanticEngine(): Promise<NativeSemanticEngine> {
     if (!enginePromise) {
         enginePromise = (async () => {
-            const assetPath = resolveAssetPath();
-            const createEngine = localRequire(assetPath);
-            const engine = await createEngine();
-            return engine as NativeSemanticEngine;
+            const directory = resolveSemanticEngineDir();
+            const manifest = readEngineManifest(directory);
+            const wasmBinary = readVerifiedBrotliAsset(directory, manifest.wasm as BrotliAssetIntegrity);
+            const assetPath = path.join(directory, 'satori-semantic-engine.js');
+            if (typeof manifest.jsSha256 === 'string' && /^[a-f0-9]{64}$/.test(manifest.jsSha256)) {
+                const jsDigest = crypto.createHash('sha256').update(fs.readFileSync(assetPath)).digest('hex');
+                if (jsDigest !== manifest.jsSha256) {
+                    throw new Error('Semantic engine glue failed SHA-256 verification');
+                }
+            }
+            const createEngine = localRequire(assetPath) as (settings?: { wasmBinary: Uint8Array }) => Promise<NativeSemanticEngine>;
+            const engine = await createEngine({ wasmBinary });
+            return engine;
         })();
     }
     return enginePromise;

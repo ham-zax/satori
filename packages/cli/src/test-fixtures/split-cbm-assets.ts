@@ -8,8 +8,9 @@ export function writeValidLanguageRuntimeAssets(packageRoot: string): void {
         "semantic-engine/semantic-languages.json",
         "semantic-engine/semantic-engine.manifest.json",
         "semantic-engine/satori-semantic-engine.js",
-        "semantic-engine/satori-semantic-engine.wasm",
-        "tree-sitter/tree-sitter-scala.wasm",
+        "semantic-engine/satori-semantic-engine.wasm.br",
+        "tree-sitter/tree-sitter-scala.manifest.json",
+        "tree-sitter/tree-sitter-scala.wasm.br",
     ];
     for (const relative of required) {
         const filePath = path.join(packageRoot, "assets", ...relative.split("/"));

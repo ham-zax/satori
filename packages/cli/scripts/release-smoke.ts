@@ -846,13 +846,16 @@ async function assertOfflineJourneySearch(
     await searchHttp("Where does the code parse incoming HTTP request headers?");
     // An exact owner can bypass inference. Exercise LateOn with a behavioral query.
     const search = await searchHttp("Where are names lowercased and values trimmed after splitting on a colon?");
-    const rerank = asRecord(asRecord(asRecord(search.hints)?.debugSearch)?.rerank);
+    const hints = asRecord(search.hints);
+    const rerank = asRecord(asRecord(hints?.debugSearch)?.rerank);
     const applied = rerank?.applied;
     const expectedApplied = expectedProvider === "lateon";
     if (applied !== expectedApplied) {
         throw new Error(
             `Packed offline journey reranker applied=${JSON.stringify(applied ?? null)}; `
-            + `expected ${String(expectedApplied)} for ${expectedProvider}. Rerank details: ${JSON.stringify(rerank)}`,
+            + `expected ${String(expectedApplied)} for ${expectedProvider}. Rerank details: ${JSON.stringify(rerank)}`
+            + ` freshnessMode=${JSON.stringify(asRecord(hints?.debugSummary)?.freshness ?? null)}`
+            + ` warnings=${JSON.stringify(search.warnings ?? [])}`,
         );
     }
     return publication;

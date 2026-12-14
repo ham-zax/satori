@@ -576,7 +576,7 @@ export class SyncManager {
             latestEpochByReason: new Map(),
             coverage,
             coverageEpoch: 0,
-            ...(coverage === 'ready' ? {} : { coverageGapSinceEpoch: 0 }),
+            ...(coverage === 'ready' || coverage === 'disabled' ? {} : { coverageGapSinceEpoch: 0 }),
         };
         this.watcherObservations.set(root, observation);
         return observation;
@@ -593,7 +593,7 @@ export class SyncManager {
             observation.coverageEpoch = (observation.coverageEpoch ?? 0) + 1;
         }
         observation.coverage = coverage;
-        if (coverage === 'starting' || coverage === 'failed' || coverage === 'stopped' || coverage === 'disabled') {
+        if (coverage === 'starting' || coverage === 'failed' || coverage === 'stopped') {
             observation.coverageGapSinceEpoch ??= observation.observedEventEpoch;
         }
         if (coverage !== 'ready') delete observation.differingComparison;
@@ -603,6 +603,7 @@ export class SyncManager {
             delete observation.lastWatcherError;
         }
         if (coverage === 'disabled') {
+            delete observation.coverageGapSinceEpoch;
             this.watcherLifecycleStates.delete(root);
         } else {
             this.watcherLifecycleStates.set(root, coverage);
@@ -649,7 +650,7 @@ export class SyncManager {
                     : this.watcherModeStarted
                         ? 'starting' as const
                         : 'stopped' as const,
-            coverageGapSinceEpoch: 0,
+            ...(this.watchEnabled ? { coverageGapSinceEpoch: 0 } : {}),
             ...(this.watcherErrorCodes.get(root)
                 ? { lastWatcherError: this.watcherErrorCodes.get(root) }
                 : {}),
@@ -834,6 +835,15 @@ export class SyncManager {
     ): boolean {
         const root = this.canonicalWatcherRoot(codebasePath);
         return this.sourceObservationState.rejectHandoff(root, input);
+    }
+
+    public finishUncapturedFullIndex(codebasePath: string, input: FullIndexSourceHandoffBarrierInput): void {
+        const root = this.canonicalWatcherRoot(codebasePath);
+        // Throttle periodic work only. An uncaptured publication never proves watcher
+        // continuity, and a starting watcher still has a gap requiring comparison.
+        if (this.sourceObservationState.rejectHandoff(root, input) && !this.watchEnabled) {
+            this.lastSyncTimes.set(root, this.now());
+        }
     }
 
     private supersedeFullIndexSourceHandoffAfterSync(

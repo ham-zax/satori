@@ -278,6 +278,8 @@ export class FullIndexOperation {
                     } else {
                         console.warn(`[BACKGROUND-INDEX] Completed publication for '${absolutePath}' has no readable current source checkpoint for watcher handoff.`);
                     }
+                } else {
+                    this.host.syncManager.finishUncapturedFullIndex(absolutePath, { publicationId: publication.id });
                 }
             } else {
                 rejectCandidateSourceHandoff();

@@ -3,10 +3,11 @@ import os from 'node:os';
 import process from 'node:process';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { RELEASE_ORDER, RELEASE_PACKAGES, readLocalReleaseGraph } from './release-graph.mjs';
+import { releaseClosure, RELEASE_ORDER, RELEASE_PACKAGES, readLocalReleaseGraph } from './release-graph.mjs';
 import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-process.mjs';
 import { qualifyReleaseCandidate } from './qualify-release-candidate.mjs';
 import {
+  publishedPinMismatch,
   PRODUCTION_NPM_REGISTRY,
   PRODUCTION_NPM_TAG,
   classifyRegistryError,
@@ -204,7 +205,7 @@ function validateVerifiedTarballs(report, toPublish) {
 
 export async function publishReleaseGraph(options = {}) {
   if (options.packageKey !== undefined && !RELEASE_ORDER.includes(options.packageKey)) {
-    throw new Error(`Unknown release package ${JSON.stringify(options.packageKey)}; expected core, mcp, or cli.`);
+    throw new Error(`Unknown release package ${JSON.stringify(options.packageKey)}; expected ${RELEASE_ORDER.join(', ')}.`);
   }
   const packageKeys = options.packageKey === undefined ? RELEASE_ORDER : [options.packageKey];
   const cwd = options.cwd || process.cwd();
@@ -272,7 +273,7 @@ export async function publishReleaseGraph(options = {}) {
   const viewVersionImpl = options.viewVersionImpl
     || ((packageName, version) => registryClient.viewVersion(packageName, version));
   const viewDependenciesImpl = options.viewDependenciesImpl
-    || ((packageName, version) => registryClient.viewDependencies(packageName, version));
+    || ((...args) => registryClient.viewDependencies(...args));
   const viewManagedRuntimeImpl = options.viewManagedRuntimeImpl
     || ((packageName, version) => registryClient.viewManagedRuntime(packageName, version));
   const sleepImpl = options.sleepImpl || ((milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)));
@@ -452,7 +453,7 @@ export async function publishReleaseGraph(options = {}) {
 
   function verifyPrerequisites(localVersions) {
     for (const key of packageKeys) {
-      for (const dependency of RELEASE_PACKAGES[key].dependencies) {
+      for (const dependency of releaseClosure(key).order) {
         if (packageKeys.includes(dependency)) continue;
         const name = RELEASE_PACKAGES[dependency].name;
         const version = localVersions[dependency];
@@ -460,9 +461,12 @@ export async function publishReleaseGraph(options = {}) {
           if (viewVersionImpl(name, version) !== version) {
             throw new Error('Exact version is not published.');
           }
-          if (dependency === 'mcp'
-            && viewDependenciesImpl(name, version)?.[RELEASE_PACKAGES.core.name] !== localVersions.core) {
-            throw new Error('Published MCP does not pin the selected Core version.');
+          const mismatch = publishedPinMismatch(dependency, localVersions, {
+            viewDependencies: viewDependenciesImpl, viewManagedRuntime: viewManagedRuntimeImpl,
+          });
+          if (mismatch) {
+            const label = mismatch.to;
+            throw new Error(`Published ${dependency.toUpperCase()} does not pin the selected ${label[0].toUpperCase() + label.slice(1)} version. ${mismatch.message}`);
           }
         } catch (error) {
           throw new Error(`Cannot release ${RELEASE_PACKAGES[key].name}: prerequisite ${name}@${version} must already be published and valid. ${errorMessage(error)}`);
@@ -497,57 +501,18 @@ async function verifyPublished(key, version, localVersions, impls) {
       // continue within the bounded polling window.
     }
     if (visible) {
-      if (key === 'core') {
-        return;
-      }
-      if (key === 'mcp') {
-        let dependencies;
-        try {
-          dependencies = viewDependenciesImpl(packageName, version);
-        } catch (error) {
-          const classification = classifyRegistryError(error);
-          if (classification === 'auth') {
-            throw new Error(
-              `Registry authentication failed while verifying ${packageName}@${version} dependency metadata: ${errorMessage(error)}`
-            );
-          }
-          if (classification === 'permanent') {
-            throw new Error(
-              `Registry dependency verification failed for ${packageName}@${version} after publish: ${errorMessage(error)}`
-            );
-          }
-          lastDependencyMismatch = `Published ${packageName}@${version} dependency metadata is not visible yet.`;
+      try {
+        lastDependencyMismatch = publishedPinMismatch(key, localVersions, {
+          viewDependencies: viewDependenciesImpl, viewManagedRuntime: viewManagedRuntimeImpl,
+        })?.message;
+        if (!lastDependencyMismatch) return;
+      } catch (error) {
+        const classification = classifyRegistryError(error);
+        if (classification === 'auth' || classification === 'permanent') {
+          const reason = classification === 'auth' ? 'authentication' : 'dependency verification';
+          throw new Error(`Registry ${reason} failed while verifying ${packageName}@${version} dependency metadata: ${errorMessage(error)}`);
         }
-        if (dependencies?.['@satori-code/core'] === localVersions.core) {
-          return;
-        }
-        lastDependencyMismatch = dependencies && typeof dependencies === 'object'
-          ? `Published ${packageName}@${version} dependency @satori-code/core is ${JSON.stringify(dependencies['@satori-code/core'])}, expected ${localVersions.core}`
-          : `Published ${packageName}@${version} dependency metadata is not visible yet.`;
-      } else {
-        let runtime;
-        try {
-          runtime = viewManagedRuntimeImpl(packageName, version);
-        } catch (error) {
-          const classification = classifyRegistryError(error);
-          if (classification === 'auth') {
-            throw new Error(
-              `Registry authentication failed while verifying ${packageName}@${version} satoriManagedRuntime metadata: ${errorMessage(error)}`
-            );
-          }
-          if (classification === 'permanent') {
-            throw new Error(
-              `Registry managed-runtime verification failed for ${packageName}@${version} after publish: ${errorMessage(error)}`
-            );
-          }
-          lastDependencyMismatch = `Published ${packageName}@${version} satoriManagedRuntime metadata is not visible yet.`;
-        }
-        if (runtime?.core === localVersions.core && runtime?.mcp === localVersions.mcp) {
-          return;
-        }
-        lastDependencyMismatch = runtime && typeof runtime === 'object'
-          ? `Published ${packageName}@${version} satoriManagedRuntime targets Core ${JSON.stringify(runtime.core)} and MCP ${JSON.stringify(runtime.mcp)}; expected ${localVersions.core} and ${localVersions.mcp}`
-          : `Published ${packageName}@${version} satoriManagedRuntime metadata is not visible yet.`;
+        lastDependencyMismatch = `Published ${packageName}@${version} dependency metadata is not visible yet.`;
       }
     }
     if (attempt < REGISTRY_POLL_ATTEMPTS) {
@@ -574,7 +539,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   const allowUnpushedHead = args.includes('--allow-unpushed-head');
   const positional = args.filter((arg) => arg !== '--allow-unpushed-head' && arg !== '--');
   if (positional.length > 1 || (positional.length === 1 && !RELEASE_ORDER.includes(positional[0]))) {
-    console.error('Usage: node scripts/publish-release-graph.mjs [core|mcp|cli] [--allow-unpushed-head]');
+    console.error(`Usage: node scripts/publish-release-graph.mjs [${RELEASE_ORDER.join('|')}] [--allow-unpushed-head]`);
     process.exit(2);
   }
   try {

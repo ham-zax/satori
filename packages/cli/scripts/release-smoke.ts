@@ -25,7 +25,7 @@ import {
 } from "../src/lateon-model-store.js";
 import { assertPackedDoctorReport } from "../src/release-smoke-report.js";
 import { probeNativeVectorDbRuntime } from "../src/install-preflight.js";
-import { assertReleaseWorkspaceLinks } from "../../../scripts/release-workspace.mjs";
+import { smokeTarballs } from "../../../scripts/release-workspace.mjs";
 
 const STABLE_VERSION_PATTERN = /^\d+\.\d+\.\d+$/;
 // Optional native packages remain omitted; required host-native oxc-parser,
@@ -68,19 +68,6 @@ function npmOutput(error: unknown): string {
     return `${stdout}\n${stderr}\n${error.message}`.trim();
 }
 
-function packPackage(packageRoot: string, smokePackDir: string): string {
-    const beforeFiles = new Set(fs.readdirSync(smokePackDir));
-    execFileSync("pnpm", ["pack", "--pack-destination", smokePackDir], {
-        cwd: packageRoot,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-    });
-    const tarballName = fs.readdirSync(smokePackDir).find((entry) => entry.endsWith(".tgz") && !beforeFiles.has(entry));
-    if (!tarballName) {
-        throw new Error(`pnpm pack did not produce a tarball for ${packageRoot}.`);
-    }
-    return path.join(smokePackDir, tarballName);
-}
 
 import { isolatedSmokeEnv } from "../src/smoke-env.js";
 
@@ -126,9 +113,8 @@ async function installAndVerifyPackedReleaseClosure(
         core: string;
     },
     tarballs: {
-        cli: string;
-        mcp: string;
-        core: string;
+        assets: string[];
+        files: Record<string, string>;
     },
     installRoot: string,
     env: NodeJS.ProcessEnv,
@@ -156,9 +142,10 @@ async function installAndVerifyPackedReleaseClosure(
         "--no-fund",
         "--prefer-offline",
         "--",
-        tarballs.core,
-        tarballs.mcp,
-        tarballs.cli,
+        ...tarballs.assets,
+        tarballs.files.core,
+        tarballs.files.mcp,
+        tarballs.files.cli,
         ...dependencyClosure.nativeInstallTargets,
     ], {
         cwd: installRoot,
@@ -1123,7 +1110,6 @@ async function main(): Promise<void> {
     const currentFile = fileURLToPath(import.meta.url);
     const packageRoot = path.resolve(path.dirname(currentFile), "..");
     const repoRoot = path.resolve(packageRoot, "../..");
-    assertReleaseWorkspaceLinks(repoRoot);
     const corePackageRoot = path.resolve(packageRoot, "..", "core");
     const mcpPackageRoot = path.resolve(packageRoot, "..", "mcp");
     const smokePackDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-cli-release-smoke-"));
@@ -1133,22 +1119,16 @@ async function main(): Promise<void> {
     let smokeStatePreservationReason: string | undefined;
 
     try {
-        const coreTarballPath = packPackage(corePackageRoot, smokePackDir);
-        const mcpTarballPath = packPackage(mcpPackageRoot, smokePackDir);
-        const cliTarballPath = packPackage(packageRoot, smokePackDir);
+        const tarballs = smokeTarballs(repoRoot, "cli", smokePackDir);
         const baseEnv = isolatedSmokeEnv(smokeHomeDir);
-        assertPackedBootstrapCli(cliTarballPath, bootstrapRoot, baseEnv);
+        assertPackedBootstrapCli(tarballs.files.cli, bootstrapRoot, baseEnv);
         const packed = await installAndVerifyPackedReleaseClosure(
             {
                 cli: packageRoot,
                 mcp: mcpPackageRoot,
                 core: corePackageRoot,
             },
-            {
-                cli: cliTarballPath,
-                mcp: mcpTarballPath,
-                core: coreTarballPath,
-            },
+            tarballs,
             smokeExecDir,
             baseEnv,
         );

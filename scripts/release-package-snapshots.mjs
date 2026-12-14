@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -5,7 +6,8 @@ import { createFileTreeSnapshot } from './release-graph.mjs';
 import { createNpmChildEnvironment, REGISTRY_PROBE_STDIO } from './npm-child-process.mjs';
 import {
   PRODUCTION_NPM_REGISTRY,
-  parseNpmViewVersionOutput,
+  normalizeSingleNpmViewValue,
+  parseJsonOutput,
 } from './release-registry.mjs';
 
 const REGISTRY_NOT_FOUND_PATTERN = /E404|404\s+Not\s+Found|version\s+not\s+found/i;
@@ -114,6 +116,16 @@ export function packLocalPackage(input) {
   return { manifest, snapshot, tarballPath };
 }
 
+const SNAPSHOT_SCHEMA_VERSION = 1;
+
+function tarballIntegrity(file) {
+  return `sha512-${crypto.createHash('sha512').update(fs.readFileSync(file)).digest('base64')}`;
+}
+
+function snapshotChecksum(key, snapshot) {
+  return crypto.createHash('sha256').update(JSON.stringify([key, snapshot])).digest('hex');
+}
+
 export function fetchPublishedPackage(input) {
   const { packageName, version, workDirectory, execFileSyncImpl = execFileSync } = input;
   fs.mkdirSync(workDirectory, { recursive: true });
@@ -122,7 +134,7 @@ export function fetchPublishedPackage(input) {
   try {
     viewOutput = execFileSyncImpl(
       'npm',
-      ['view', `${packageName}@${version}`, 'version', '--json', '--registry', PRODUCTION_NPM_REGISTRY],
+      ['view', `${packageName}@${version}`, 'version', 'dist.integrity', '--json', '--registry', PRODUCTION_NPM_REGISTRY],
       {
         cwd: workDirectory,
         env: createNpmChildEnvironment(process.env),
@@ -139,14 +151,32 @@ export function fetchPublishedPackage(input) {
     );
   }
 
-  const registryVersion = parseNpmViewVersionOutput(
-    viewOutput,
-    `npm view output for ${packageName}@${version}`,
-  );
+  const metadata = normalizeSingleNpmViewValue(parseJsonOutput(viewOutput, `npm view output for ${packageName}@${version}`));
+  const registryVersion = typeof metadata === 'string' ? metadata : metadata?.version;
+  const integrity = metadata?.['dist.integrity'] ?? metadata?.dist?.integrity;
   if (registryVersion !== version) {
     throw new Error(
       `Registry returned unexpected version ${JSON.stringify(registryVersion)} for ${packageName}@${version}`
     );
+  }
+
+  let cacheFile;
+  let cacheKey;
+  if (typeof integrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
+    if (input.local && tarballIntegrity(input.local.tarballPath) === integrity) {
+      return { status: 'published', version, ...input.local };
+    }
+    cacheKey = crypto.createHash('sha256')
+      .update(JSON.stringify([packageName, version, integrity, SNAPSHOT_SCHEMA_VERSION])).digest('hex');
+    cacheFile = path.join(input.cwd ?? process.cwd(), 'node_modules/.cache/satori-release', `${cacheKey}.json`);
+    try {
+      const { snapshot, checksum } = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
+      if (Array.isArray(snapshot) && checksum === snapshotChecksum(cacheKey, snapshot)) {
+        return { status: 'published', version, snapshot };
+      }
+    } catch {
+      // A missing or unreadable cache requires fresh registry evidence.
+    }
   }
 
   const packOutputDirectory = path.join(workDirectory, 'pack');
@@ -181,6 +211,9 @@ export function fetchPublishedPackage(input) {
     );
   }
   const tarballPath = path.join(packOutputDirectory, newTarballs[0]);
+  if (cacheFile && tarballIntegrity(tarballPath) !== integrity) {
+    throw new Error(`Registry integrity mismatch for ${packageName}@${version}`);
+  }
   const extractionDirectory = path.join(workDirectory, 'extract');
   const packageRoot = extractPackageTarball({
     tarballPath,
@@ -192,6 +225,10 @@ export function fetchPublishedPackage(input) {
     throw new Error(
       `Published manifest identity ${JSON.stringify(manifest.name)}@${JSON.stringify(manifest.version)} does not match requested ${packageName}@${version}`
     );
+  }
+  if (cacheFile) {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
+    fs.writeFileSync(cacheFile, JSON.stringify({ snapshot, checksum: snapshotChecksum(cacheKey, snapshot) }));
   }
   return { status: 'published', version, manifest, snapshot, tarballPath };
 }

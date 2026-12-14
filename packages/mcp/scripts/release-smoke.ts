@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
-import { assertReleaseWorkspaceLinks } from "../../../scripts/release-workspace.mjs";
+import { packPackage, smokeTarballs } from "../../../scripts/release-workspace.mjs";
 
 const PNPM_ONLY_NPM_ENV_KEYS = new Set([
     "NPM_CONFIG__JSR_REGISTRY",
@@ -36,19 +36,7 @@ function npmOutput(error: unknown): string {
     return `${stdout}\n${stderr}\n${error.message}`.trim();
 }
 
-export function packPackage(packageRoot: string, smokePackDir: string): string {
-    const beforeFiles = new Set(fs.readdirSync(smokePackDir));
-    execFileSync("pnpm", ["pack", "--pack-destination", smokePackDir], {
-        cwd: packageRoot,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-    });
-    const tarballName = fs.readdirSync(smokePackDir).find((entry) => entry.endsWith(".tgz") && !beforeFiles.has(entry));
-    if (!tarballName) {
-        throw new Error(`pnpm pack did not produce a tarball for ${packageRoot}.`);
-    }
-    return path.join(smokePackDir, tarballName);
-}
+export { packPackage };
 
 async function runPackedMcpSmoke(
     command: string,
@@ -114,6 +102,7 @@ export function installPackedRuntimeClosure(
     coreTarballPath: string,
     tarballPath: string,
     smokeExecDir: string,
+    assets: string[] = [],
 ): {
     runtimeRoot: string;
     serverEntry: string;
@@ -131,6 +120,7 @@ export function installPackedRuntimeClosure(
         "--no-audit",
         "--no-fund",
         "--prefer-offline",
+        ...assets,
         coreTarballPath,
         tarballPath,
     ], {
@@ -297,15 +287,12 @@ async function main(): Promise<void> {
     const currentFile = fileURLToPath(import.meta.url);
     const packageRoot = path.resolve(path.dirname(currentFile), "..");
     const repoRoot = path.resolve(packageRoot, "../..");
-    assertReleaseWorkspaceLinks(repoRoot);
-    const corePackageRoot = path.resolve(packageRoot, "..", "core");
     const smokePackDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-mcp-release-smoke-"));
     const smokeExecDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-mcp-release-exec-"));
 
     try {
-        const coreTarballPath = packPackage(corePackageRoot, smokePackDir);
-        const tarballPath = packPackage(packageRoot, smokePackDir);
-        const packedRuntime = installPackedRuntimeClosure(coreTarballPath, tarballPath, smokeExecDir);
+        const packed = smokeTarballs(repoRoot, "mcp", smokePackDir);
+        const packedRuntime = installPackedRuntimeClosure(packed.files.core, packed.files.mcp, smokeExecDir, packed.assets);
         if (isSupportedPackedLinuxHost()) {
             const lateOnEntry = path.join(path.dirname(packedRuntime.sharedRuntimeClientEntry), "lateon-native-assets.js");
             const { resolveNativeLateOnAssets } = await import(pathToFileURL(lateOnEntry).href);

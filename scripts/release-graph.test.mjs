@@ -1,4 +1,6 @@
 import test from 'node:test';
+import { spawnSync } from 'node:child_process';
+import { assertReleaseWorkspaceLinks } from './release-workspace.mjs';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -6,6 +8,7 @@ import path from 'node:path';
 import {
   RELEASE_PACKAGES,
   RELEASE_ORDER,
+  defineReleaseGraph,
   parseStableVersion,
   formatStableVersion,
   incrementStableVersion,
@@ -540,4 +543,75 @@ test('Core change is detectable through stale same-version MCP and CLI packed ma
   assert.equal(report.packages.cli.status, 'stale-version');
   assert.deepEqual(report.invalidPackages, ['mcp', 'cli']);
   assert.equal(report.valid, false);
+});
+
+const asset = {
+  key: 'native', name: '@satori-code/native', directory: 'artifacts/native', kind: 'asset',
+  managedRuntimeKey: 'nativeLinux', platform: { os: ['linux'], cpu: ['arm64'], libc: ['glibc'] },
+};
+const extendedDescriptors = [
+  { ...RELEASE_PACKAGES.core, optionalDependencies: ['native'] },
+  RELEASE_PACKAGES.mcp, RELEASE_PACKAGES.cli, asset,
+];
+
+test('optional and managed edges order a fourth package and enforce its exact pins', () => {
+  const graph = defineReleaseGraph(extendedDescriptors);
+  assert.deepEqual(graph.order, ['native', ...RELEASE_ORDER]);
+  assert.deepEqual(affectedReleasePackages('native', graph), graph.order);
+  assert.deepEqual(affectedReleasePackages('core', graph), RELEASE_ORDER);
+  const manifests = packedManifests({ native: { name: asset.name, version: '0.1.0' } });
+  manifests.core.optionalDependencies = { [asset.name]: '0.1.0' };
+  manifests.cli.satoriManagedRuntime.nativeLinux = '0.1.0';
+  const input = {
+    localVersions: Object.fromEntries(graph.order.map((key) => [key, manifests[key].version])),
+    packedManifests: manifests,
+  };
+  assert.equal(validatePackedDependencyGraph(input, graph).edges.length, 5);
+  manifests.core.optionalDependencies[asset.name] = '^0.1.0';
+  assert.throws(() => validatePackedDependencyGraph(input, graph), /exact version/);
+  manifests.core.optionalDependencies[asset.name] = '0.1.0';
+  delete manifests.cli.satoriManagedRuntime.nativeLinux;
+  assert.throws(() => validatePackedDependencyGraph(input, graph), /satoriManagedRuntime target/);
+  assert.throws(() => defineReleaseGraph([{ ...asset, dependencies: ['native'] }]), /cycle/);
+});
+
+test('workspace links skip only incompatible optional targets', (t) => {
+  const cwd = standardWorkspace({
+    'packages/core/package.json': { name: RELEASE_PACKAGES.core.name, ...asset.platform },
+    'packages/mcp/package.json': { optionalDependencies: { [RELEASE_PACKAGES.core.name]: 'workspace:*' } },
+  });
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  const host = { os: 'linux', cpu: 'arm64', libc: 'glibc' };
+  for (const override of [{ os: 'darwin' }, { cpu: 'x64' }, { libc: 'musl' }]) {
+    assert.deepEqual(assertReleaseWorkspaceLinks(cwd, { ...host, ...override }).checkedEdges, []);
+  }
+  assert.throws(() => assertReleaseWorkspaceLinks(cwd, host), /not linked/);
+});
+
+test('shell bump guard reads a fourth package directory and its full downstream closure', (t) => {
+  const cwd = standardWorkspace({
+    'artifacts/native/package.json': { version: '0.1.0' },
+    'scripts/release-graph.mjs': `
+      import { defineReleaseGraph, affectedReleasePackages as affected } from '${new URL('./release-graph.mjs', import.meta.url)}';
+      const graph = defineReleaseGraph(${JSON.stringify(extendedDescriptors)});
+      export const RELEASE_PACKAGES = graph.packages;
+      export const RELEASE_ORDER = graph.order;
+      export const affectedReleasePackages = (key) => affected(key, graph);
+    `,
+    git: `#!/bin/sh
+case "$1" in
+  diff) echo artifacts/native/assets/projection.node ;;
+  cat-file) exit 0 ;;
+  show) cat "\${2#*:}" ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.chmodSync(path.join(cwd, 'git'), 0o755);
+  const result = spawnSync('bash', [new URL('./check-release-version-bumps.sh', import.meta.url).pathname], {
+    cwd, encoding: 'utf8', env: { ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_EVENT_NAME: 'push', GITHUB_EVENT_BEFORE: 'base' },
+  });
+  assert.equal(result.status, 1, result.stderr);
+  for (const key of ['native', ...RELEASE_ORDER]) assert.ok(result.stdout.includes(`${key} package-relevant changes`), result.stdout);
 });

@@ -8,9 +8,13 @@ import type { InstallVectorStore } from "./args.js";
 import {
     CBM_EXTRACTORS_PACKAGE_NAME,
     LANGUAGE_RUNTIME_PACKAGE_NAME,
+    NATIVE_LINUX_ARM64_PACKAGE_NAME,
+    NATIVE_LINUX_X64_PACKAGE_NAME,
     readManagedRuntimeRelease,
     resolveManagedCbmExtractorsSpecifier,
     resolveManagedLanguageRuntimeSpecifier,
+    resolveManagedNativeLinuxArm64Specifier,
+    resolveManagedNativeLinuxX64Specifier,
 } from "./managed-package.js";
 import { validateSplitCbmExtractorAssets } from "./cbm-extractor-store.js";
 
@@ -63,9 +67,10 @@ export type ManagedRuntimeClosureIdentity = Readonly<{
     // Format 6 retires LanceDB native package entries and uses Core's built-in
     // native vector runtime. Format 7 additionally pins the split
     // @satori-code/cbm-extractors package; format 8 also pins the split
-    // @satori-code/language-runtime package. Older manifests fail closed so
-    // legacy runtimes are never reused.
-    formatVersion: 8;
+    // @satori-code/language-runtime package; format 9 pins the host's split
+    // per-architecture native package. Older manifests fail closed so legacy
+    // runtimes are never reused.
+    formatVersion: 9;
     omitOptional: true;
     vectorStore: "Native";
     oxcParserNativePackage: string;
@@ -74,6 +79,7 @@ export type ManagedRuntimeClosureIdentity = Readonly<{
     onnxruntimeNodePackage: string;
     cbmExtractorsPackage: string;
     languageRuntimePackage: string;
+    satoriNativePackage: string;
 }>;
 
 export type ManagedRuntimePackageRequirement = Readonly<{
@@ -157,6 +163,35 @@ export function resolveTypeScriptNativePackage(
 }
 
 /**
+ * The host's split Satori native package (projection addon + local query
+ * engine). These packages are Core optionalDependencies, so the managed
+ * install (which omits optional dependencies) installs exactly this one
+ * explicitly. Only Linux x64/ARM64 glibc hosts have a native target, matching
+ * the supported managed-runtime platform matrix.
+ */
+export function resolveSatoriNativePackage(
+    closure: ManagedRuntimeClosure = {},
+): string {
+    const platform = closure.platform ?? process.platform;
+    const architecture = closure.architecture ?? process.arch;
+    const libc = closure.libc ?? detectLinuxLibc();
+    // The split packages declare glibc (the projection addon links it
+    // dynamically), so a musl host must never select them.
+    if (platform === "linux" && libc === "gnu" && architecture === "x64") {
+        return resolveManagedNativeLinuxX64Specifier();
+    }
+    if (platform === "linux" && libc === "gnu" && architecture === "arm64") {
+        return resolveManagedNativeLinuxArm64Specifier();
+    }
+    const target = platform === "linux" ? `${platform}/${architecture}/${libc}` : `${platform}/${architecture}`;
+    throw new CliError(
+        "E_USAGE",
+        `The Satori managed runtime is unsupported on ${target}: no managed Satori native package exists for this host.`,
+        2,
+    );
+}
+
+/**
  * Authoritative managed dependency selection for install, upgrade, reuse, and preflight.
  */
 export function resolveManagedRuntimeDependencyClosure(
@@ -176,12 +211,14 @@ export function resolveManagedRuntimeDependencyClosure(
     const onnxruntimeNodePackage = `onnxruntime-node@${release.lateOn.onnxruntimeNode}`;
     const cbmExtractorsPackage = resolveManagedCbmExtractorsSpecifier();
     const languageRuntimePackage = resolveManagedLanguageRuntimeSpecifier();
+    const satoriNativePackage = resolveSatoriNativePackage(closure);
     const nativeInstallTargets = Object.freeze([
         oxcParserNativePackage,
         typeScriptNativePackage,
+        satoriNativePackage,
     ]);
     const identity: ManagedRuntimeClosureIdentity = Object.freeze({
-        formatVersion: 8,
+        formatVersion: 9,
         omitOptional: true,
         vectorStore: "Native",
         oxcParserNativePackage,
@@ -190,6 +227,7 @@ export function resolveManagedRuntimeDependencyClosure(
         onnxruntimeNodePackage,
         cbmExtractorsPackage,
         languageRuntimePackage,
+        satoriNativePackage,
     });
     const expectedDependencies = Object.freeze([
         parsePinnedPackageSpecifier(oxcParserNativePackage),
@@ -198,6 +236,7 @@ export function resolveManagedRuntimeDependencyClosure(
         parsePinnedPackageSpecifier(onnxruntimeNodePackage),
         parsePinnedPackageSpecifier(cbmExtractorsPackage),
         parsePinnedPackageSpecifier(languageRuntimePackage),
+        parsePinnedPackageSpecifier(satoriNativePackage),
     ]);
     return Object.freeze({
         identity,
@@ -250,7 +289,9 @@ export function managedRuntimeClosureMatches(
             && (actual as Record<string, unknown>).cbmExtractorsPackage
                 === expected.cbmExtractorsPackage
             && (actual as Record<string, unknown>).languageRuntimePackage
-                === expected.languageRuntimePackage;
+                === expected.languageRuntimePackage
+            && (actual as Record<string, unknown>).satoriNativePackage
+                === expected.satoriNativePackage;
     } catch {
         return false;
     }
@@ -402,12 +443,13 @@ function verifyEncoderImports(runtimeEntry: string, packages: Map<string, string
 function resolveSplitPackageFromCore(
     runtimeRoot: string,
     corePackageJsonPath: string,
-    coreManifest: { dependencies?: Record<string, string> },
+    coreManifest: { dependencies?: Record<string, string>; optionalDependencies?: Record<string, string> },
     packageName: string,
     expectedVersion: string,
 ): string | undefined {
-    if (!Object.hasOwn(coreManifest.dependencies ?? {}, packageName)) return undefined;
-    const declaredPin = coreManifest.dependencies?.[packageName];
+    const declaredPin = coreManifest.dependencies?.[packageName]
+        ?? coreManifest.optionalDependencies?.[packageName];
+    if (declaredPin === undefined) return undefined;
     if (declaredPin !== expectedVersion) {
         throw new Error(
             `Managed runtime candidate Core declares '${packageName}@${String(declaredPin)}'; expected '${packageName}@${expectedVersion}'.`,
@@ -455,6 +497,40 @@ function validateLanguageRuntimeAssets(assetRoot: string): void {
                 `Split language runtime asset is missing at '${filePath}'; reinstall Satori.`,
             );
         }
+    }
+}
+
+function validateNativePackageAssets(packageRoot: string): void {
+    const assets = path.join(packageRoot, "assets");
+    const queryDir = path.join(assets, "local-query");
+    const queryManifestPath = path.join(queryDir, "manifest.json");
+    const queryExecutable = path.join(queryDir, "query");
+    let querySha256: unknown;
+    try {
+        querySha256 = (JSON.parse(fs.readFileSync(queryManifestPath, "utf8")) as { sha256?: unknown }).sha256;
+    } catch {
+        querySha256 = undefined;
+    }
+    if (!fs.lstatSync(queryExecutable, { throwIfNoEntry: false })?.isFile()
+        || typeof querySha256 !== "string"
+        || createHash("sha256").update(fs.readFileSync(queryExecutable)).digest("hex") !== querySha256) {
+        throw new Error("Managed native query engine is missing or corrupt.");
+    }
+    const projectionDir = path.join(assets, "native-projections");
+    const projectionPath = path.join(projectionDir, "projection.node");
+    let projectionSha256: unknown;
+    try {
+        const manifest = JSON.parse(fs.readFileSync(path.join(projectionDir, "manifest.json"), "utf8")) as {
+            files?: Array<{ path?: unknown; sha256?: unknown }>;
+        };
+        projectionSha256 = manifest.files?.find((file) => file.path === "projection.node")?.sha256;
+    } catch {
+        projectionSha256 = undefined;
+    }
+    if (!fs.lstatSync(projectionPath, { throwIfNoEntry: false })?.isFile()
+        || typeof projectionSha256 !== "string"
+        || createHash("sha256").update(fs.readFileSync(projectionPath)).digest("hex") !== projectionSha256) {
+        throw new Error("Managed native projection addon is missing or corrupt.");
     }
 }
 
@@ -515,6 +591,7 @@ export function verifyManagedRuntimeDependencyClosure(
     // or corrupt. A legacy Core without a dependency keeps its bundled layout.
     const coreManifest = JSON.parse(fs.readFileSync(core.packageJsonPath, "utf8")) as {
         dependencies?: Record<string, string>;
+        optionalDependencies?: Record<string, string>;
     };
     const release = readManagedRuntimeRelease();
     const cbmPackageRoot = resolveSplitPackageFromCore(
@@ -529,15 +606,33 @@ export function verifyManagedRuntimeDependencyClosure(
     if (languageRuntimePackageRoot !== undefined) {
         validateLanguageRuntimeAssets(path.join(languageRuntimePackageRoot, "assets"));
     }
-    const asset = path.join(root, "assets", "local-query", (closure.platform ?? process.platform)
-        + "-" + (closure.architecture ?? process.arch));
-    const executable = path.join(asset, "query");
-    const manifest = path.join(asset, "manifest.json");
-    if (!isPathInsideRoot(root, executable) || !isPathInsideRoot(root, manifest)
-        || !fs.lstatSync(executable).isFile() || !fs.lstatSync(manifest).isFile()
-        || createHash("sha256").update(fs.readFileSync(executable)).digest("hex")
-            !== JSON.parse(fs.readFileSync(manifest, "utf8")).sha256) {
-        throw new Error("Managed native query engine is missing or corrupt.");
+    const hostPlatform = closure.platform ?? process.platform;
+    const hostArch = closure.architecture ?? process.arch;
+    const nativePackageName = hostPlatform === "linux" && hostArch === "x64"
+        ? NATIVE_LINUX_X64_PACKAGE_NAME
+        : hostPlatform === "linux" && hostArch === "arm64"
+            ? NATIVE_LINUX_ARM64_PACKAGE_NAME
+            : undefined;
+    const nativePackageRoot = nativePackageName === undefined ? undefined : resolveSplitPackageFromCore(
+        runtimeRoot,
+        core.packageJsonPath,
+        coreManifest,
+        nativePackageName,
+        nativePackageName === NATIVE_LINUX_X64_PACKAGE_NAME ? release.nativeLinuxX64 : release.nativeLinuxArm64,
+    );
+    if (nativePackageRoot !== undefined) {
+        validateNativePackageAssets(nativePackageRoot);
+    } else {
+        // Legacy Core layout: the query engine ships inside Core itself.
+        const asset = path.join(root, "assets", "local-query", `${hostPlatform}-${hostArch}`);
+        const executable = path.join(asset, "query");
+        const manifest = path.join(asset, "manifest.json");
+        if (!isPathInsideRoot(root, executable) || !isPathInsideRoot(root, manifest)
+            || !fs.lstatSync(executable).isFile() || !fs.lstatSync(manifest).isFile()
+            || createHash("sha256").update(fs.readFileSync(executable)).digest("hex")
+                !== JSON.parse(fs.readFileSync(manifest, "utf8")).sha256) {
+            throw new Error("Managed native query engine is missing or corrupt.");
+        }
     }
     verifyEncoderImports(runtimeEntry, encoderPackages);
 }

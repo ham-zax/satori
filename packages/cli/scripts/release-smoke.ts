@@ -130,6 +130,26 @@ async function installAndVerifyPackedReleaseClosure(
         vectorStore: "Native" as const,
     };
     const dependencyClosure = resolveManagedRuntimeDependencyClosure(runtimeClosure);
+    // The host native package is unpublished locally: substitute only its
+    // workspace specifier with the exact packed candidate tarball (found via
+    // the closure identity, not a second arch mapping), and drop that same
+    // tarball from the generic assets list so it installs exactly once.
+    // External oxc/TypeScript native targets keep their registry specifiers.
+    const satoriNativeSpecifier = dependencyClosure.identity.satoriNativePackage;
+    const satoriNativeName = satoriNativeSpecifier.slice(0, satoriNativeSpecifier.lastIndexOf("@"));
+    const satoriNativeTarballPrefix = `${satoriNativeName.replace("@", "").replace("/", "-")}-`;
+    const satoriNativeTarball = Object.values(tarballs.files).find(
+        (candidate) => path.basename(candidate).startsWith(satoriNativeTarballPrefix),
+    );
+    if (!satoriNativeTarball) {
+        throw new Error(`Packed release closure is missing the host native tarball for ${satoriNativeName}.`);
+    }
+    const installTargets = dependencyClosure.nativeInstallTargets.map(
+        (target) => target === satoriNativeSpecifier ? satoriNativeTarball : target,
+    );
+    if (installTargets.some((target) => target === satoriNativeSpecifier)) {
+        throw new Error("Host native specifier was not replaced with its local tarball candidate.");
+    }
     execFileSync("npm", [
         "install",
         "--prefix",
@@ -142,11 +162,11 @@ async function installAndVerifyPackedReleaseClosure(
         "--no-fund",
         "--prefer-offline",
         "--",
-        ...tarballs.assets,
+        ...tarballs.assets.filter((candidate) => candidate !== satoriNativeTarball),
         tarballs.files.core,
         tarballs.files.mcp,
         tarballs.files.cli,
-        ...dependencyClosure.nativeInstallTargets,
+        ...installTargets,
     ], {
         cwd: installRoot,
         encoding: "utf8",
@@ -224,6 +244,30 @@ async function installAndVerifyPackedReleaseClosure(
         || resolvedCore.version !== coreVersion
     ) {
         throw new Error("Packed MCP did not resolve the expected packed Core version.");
+    }
+
+    // The host native package must be the exact local candidate, resolved
+    // from packed Core itself (never a registry-resolved unpublished spec).
+    const requireFromCore = createRequire(resolvedCorePackageJson);
+    const resolvedNativePackageJson = requireFromCore.resolve(`${satoriNativeName}/package.json`);
+    if (!isPathWithin(installRoot, resolvedNativePackageJson)) {
+        throw new Error("Packed Core resolved its native package outside the installed release closure.");
+    }
+    const resolvedNative = readManifest(resolvedNativePackageJson);
+    const expectedNativeVersion = satoriNativeSpecifier.slice(satoriNativeSpecifier.lastIndexOf("@") + 1);
+    if (resolvedNative.name !== satoriNativeName || resolvedNative.version !== expectedNativeVersion) {
+        throw new Error(
+            `Packed Core resolved native package ${JSON.stringify(resolvedNative.name)}@${JSON.stringify(resolvedNative.version)}; expected ${satoriNativeSpecifier}.`,
+        );
+    }
+    const expectedNativeRoot = path.dirname(resolvedNativePackageJson);
+    for (const requiredAsset of [
+        path.join(expectedNativeRoot, "assets", "native-projections", "projection.node"),
+        path.join(expectedNativeRoot, "assets", "local-query", "query"),
+    ]) {
+        if (!fs.existsSync(requiredAsset)) {
+            throw new Error(`Packed host native package is missing ${requiredAsset}.`);
+        }
     }
 
     const requireFromMcp = createRequire(mcpEntry);
@@ -639,9 +683,10 @@ export async function assertPackedNativeProjectionRuntime(installRoot: string): 
     const addonPath = nativeModule.resolveNativeProjectionAddonPath({});
     const expectedAddonPath = path.join(
         coreRoot,
+        "..",
+        `native-linux-${process.arch}`,
         "assets",
         "native-projections",
-        `linux-${process.arch}`,
         "projection.node",
     );
     if (!addonPath || path.resolve(addonPath) !== path.resolve(expectedAddonPath)) {

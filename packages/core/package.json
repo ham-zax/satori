@@ -72,19 +72,16 @@
     "web-tree-sitter": "0.27.1",
     "typescript": "7.1.1-rc"
   },
+  "optionalDependencies": {
+    "@satori-code/native-linux-arm64": "workspace:*",
+    "@satori-code/native-linux-x64": "workspace:*"
+  },
   "devDependencies": {
     "tsx": "^4.23.15"
   },
   "files": [
     "dist/**/*.js",
     "dist/**/*.d.ts",
-    "assets/local-query/**",
-    "assets/native-projections/linux-x64/projection.node",
-    "assets/native-projections/linux-x64/manifest.json",
-    "assets/native-projections/linux-x64/THIRD_PARTY_NOTICES.md",
-    "assets/native-projections/linux-arm64/projection.node",
-    "assets/native-projections/linux-arm64/manifest.json",
-    "assets/native-projections/linux-arm64/THIRD_PARTY_NOTICES.md",
     "README.md",
     "!dist/**/*.test.*"
   ],

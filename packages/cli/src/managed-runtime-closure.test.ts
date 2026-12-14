@@ -13,6 +13,7 @@ import {
     resolveManagedRuntimeDependencyClosure,
     resolveManagedRuntimeInstallTargets,
     resolveOxcParserNativePackage,
+    resolveSatoriNativePackage,
     resolveTypeScriptNativePackage,
     verifyManagedRuntimeDependencyClosure,
     writeManagedRuntimeClosureManifest,
@@ -52,6 +53,20 @@ const languageRuntimeVersion = (JSON.parse(fs.readFileSync(path.resolve(
     "..",
     "..",
     "language-runtime",
+    "package.json",
+), "utf8")) as { version: string }).version;
+const nativeLinuxX64Version = (JSON.parse(fs.readFileSync(path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "native-linux-x64",
+    "package.json",
+), "utf8")) as { version: string }).version;
+const nativeLinuxArm64Version = (JSON.parse(fs.readFileSync(path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "native-linux-arm64",
     "package.json",
 ), "utf8")) as { version: string }).version;
 
@@ -183,7 +198,7 @@ test("rejects a host without a managed TypeScript compiler target", () => {
     );
 });
 
-test("runtime closure manifest pins formatVersion 8, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
+test("runtime closure manifest pins formatVersion 9, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-"));
     try {
         const nativeClosure = {
@@ -232,9 +247,10 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         };
         writeManagedRuntimeClosureManifest(runtimeRoot, closure);
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
-        assert.equal(manifest.formatVersion, 8);
+        assert.equal(manifest.formatVersion, 9);
         assert.equal(manifest.cbmExtractorsPackage, `@satori-code/cbm-extractors@${cbmExtractorsVersion}`);
         assert.equal(manifest.languageRuntimePackage, `@satori-code/language-runtime@${languageRuntimeVersion}`);
+        assert.equal(manifest.satoriNativePackage, `@satori-code/native-linux-x64@${nativeLinuxX64Version}`);
         assert.equal(manifest.vectorStore, "Native");
         assert.equal("lanceDbNativePackage" in manifest, false);
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-x64-gnu@${oxcParserVersion}`);
@@ -306,6 +322,7 @@ test("closure identity pins Linux arm64 GNU native packages without Sharp", () =
         assert.equal(manifest.typeScriptNativePackage, `@typescript/typescript-linux-arm64@${typeScriptVersion}`);
         assert.equal(manifest.tokenizersPackage, "@huggingface/tokenizers@0.2.0");
         assert.equal(manifest.onnxruntimeNodePackage, "onnxruntime-node@1.30.0");
+        assert.equal(manifest.satoriNativePackage, `@satori-code/native-linux-arm64@${nativeLinuxArm64Version}`);
         assert.equal("lateOnNativePackages" in manifest, false);
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, closure), true);
         assert.equal(managedRuntimeClosureMatches(runtimeRoot, {
@@ -315,6 +332,33 @@ test("closure identity pins Linux arm64 GNU native packages without Sharp", () =
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }
+});
+
+test("resolveSatoriNativePackage selects only the host Linux architecture", () => {
+    assert.equal(
+        resolveSatoriNativePackage({ platform: "linux", architecture: "x64" }),
+        `@satori-code/native-linux-x64@${nativeLinuxX64Version}`,
+    );
+    assert.equal(
+        resolveSatoriNativePackage({ platform: "linux", architecture: "arm64" }),
+        `@satori-code/native-linux-arm64@${nativeLinuxArm64Version}`,
+    );
+    assert.throws(
+        () => resolveSatoriNativePackage({ platform: "darwin", architecture: "arm64" }),
+        (error: unknown) => error instanceof CliError && /unsupported on darwin\/arm64/.test(error.message),
+    );
+    // Glibc packages must never be selected on musl hosts.
+    for (const architecture of ["x64", "arm64"]) {
+        assert.throws(
+            () => resolveSatoriNativePackage({ platform: "linux", architecture, libc: "musl" }),
+            (error: unknown) => error instanceof CliError
+                && new RegExp(`unsupported on linux/${architecture}/musl`).test(error.message),
+        );
+    }
+    assert.equal(
+        resolveSatoriNativePackage({ platform: "linux", architecture: "arm64", libc: "gnu" }),
+        `@satori-code/native-linux-arm64@${nativeLinuxArm64Version}`,
+    );
 });
 
 test("split Core closure verification fails closed when cbm-extractors assets are missing", () => {
@@ -340,6 +384,10 @@ test("split Core closure verification fails closed when cbm-extractors assets ar
             dependencies: {
                 "@satori-code/cbm-extractors": cbmExtractorsVersion,
                 "@satori-code/language-runtime": languageRuntimeVersion,
+            },
+            optionalDependencies: {
+                "@satori-code/native-linux-x64": nativeLinuxX64Version,
+                "@satori-code/native-linux-arm64": nativeLinuxArm64Version,
             },
         }));
         const resolved = resolveManagedRuntimeDependencyClosure(closure);

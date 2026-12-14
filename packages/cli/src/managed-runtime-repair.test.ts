@@ -18,6 +18,7 @@ import {
     type ManagedRuntimeClosure,
 } from "./managed-runtime-closure.js";
 import { buildLauncherScript, parseManagedLauncherDescriptor } from "./managed-launcher-script.mjs";
+import { readManagedRuntimeRelease } from "./managed-package.js";
 import { pruneManagedRuntimeStore } from "./managed-runtime-store.js";
 import { SATORI_MANAGED_RUNTIME_LEASE_VERSION, POTION_DIMENSION, POTION_MODEL_ID } from "./local-runtime-contract.js";
 import { loadAcquisitionAuthority } from "./lateon-model-store.js";
@@ -75,6 +76,10 @@ function writeCompleteClosurePackages(
             "@satori-code/cbm-extractors": expectedByName.get("@satori-code/cbm-extractors"),
             "@satori-code/language-runtime": expectedByName.get("@satori-code/language-runtime"),
         },
+        optionalDependencies: {
+            "@satori-code/native-linux-x64": readManagedRuntimeRelease().nativeLinuxX64,
+            "@satori-code/native-linux-arm64": readManagedRuntimeRelease().nativeLinuxArm64,
+        },
     }, null, 2), "utf8");
     writeLateOnAcquisitionFixture(mcpRoot);
     const destPotionRoot = path.join(mcpRoot, "assets", "potion", "linux-x64");
@@ -95,10 +100,11 @@ function writeCompleteClosurePackages(
         // and carries validated assets, exactly like the published package.
         const isCbmExtractors = dep.name === "@satori-code/cbm-extractors";
         const isLanguageRuntime = dep.name === "@satori-code/language-runtime";
+        const isNativePackage = dep.name.startsWith("@satori-code/native-linux-");
         fs.writeFileSync(depPkgPath, JSON.stringify({
             name: dep.name,
             version: dep.version,
-            exports: isCbmExtractors || isLanguageRuntime
+            exports: isCbmExtractors || isLanguageRuntime || isNativePackage
                 ? { ".": "./index.js", "./package.json": "./package.json" }
                 : { ".": "./index.js" },
         }, null, 2), "utf8");
@@ -456,7 +462,7 @@ test("repair failure preserves the previous launcher and removes the failed cand
 test("matching closure cannot reuse a missing or damaged native query engine", async () => {
     await withTempHome(async homeDir => {
         const { runtimeRoot } = writeActiveInstallation(homeDir);
-        const asset = path.join(runtimeRoot, "node_modules/@satori-code/core/assets/local-query/linux-x64/query");
+        const asset = path.join(runtimeRoot, "node_modules/@satori-code/native-linux-x64/assets/local-query/query");
         assert.ok(findReusableManagedRuntime(homeDir, MCP_SPECIFIER, CORE_VERSION, HOST_CLOSURE));
         fs.appendFileSync(asset, "corrupt");
         assert.equal(findReusableManagedRuntime(homeDir, MCP_SPECIFIER, CORE_VERSION, HOST_CLOSURE), null);

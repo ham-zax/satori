@@ -665,3 +665,134 @@ test("find_references resolves unique symbolLabel across cursor pages and fails 
         },
     ]);
 });
+
+test("find_references inverted-index prefilter skips aged clean non-candidates while catching dirty, racy, and unindexed files", async (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.resolve("satori-find-references-prefilter-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+    const files: Record<string, string> = {
+        "target.ts": "export function rareNeedle() { return 1; }\n",
+        "clean_skip.ts": "export const noise = 123;\n",
+        "dirty_added.ts": "export const initiallyClean = 456;\n",
+        "racy_file.ts": "export const recentWrite = 789;\n",
+        "unindexed_file.ts": "export const callSite = rareNeedle();\n",
+    };
+    const fileHashes = new Map<string, string>();
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number }>();
+
+    for (const [name, content] of Object.entries(files)) {
+        const abs = path.join(root, name);
+        fs.writeFileSync(abs, content, "utf8");
+        const st = fs.lstatSync(abs);
+        fileHashes.set(name, sha256(content));
+        sourceStats.set(name, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs });
+    }
+
+    // Simulate aged clock for published files (60s later), while racy_file.ts sits at simulated now
+    const simulatedNowMs = Date.now() + 60_000;
+    const racyAbs = path.join(root, "racy_file.ts");
+    const racyDate = new Date(simulatedNowMs - 500);
+    fs.utimesSync(racyAbs, racyDate, racyDate);
+    const racySt = fs.lstatSync(racyAbs);
+    sourceStats.set("racy_file.ts", { size: racySt.size, mtimeMs: racySt.mtimeMs, ctimeMs: racySt.ctimeMs });
+
+    // Mutate dirty_added.ts on disk AFTER Publication stat capture to add a live reference!
+    fs.writeFileSync(path.join(root, "dirty_added.ts"), "export const live = rareNeedle();\n", "utf8");
+
+    const target = {
+        symbolInstanceId: "sym_rareNeedle",
+        name: "rareNeedle",
+        file: "target.ts",
+        language: "typescript",
+        kind: "function",
+        label: "function rareNeedle()",
+        qualifiedName: "rareNeedle",
+        parentQualifiedNamePath: [],
+        span: { startLine: 1, endLine: 1 },
+        symbolKey: "target.ts:1:1:function:rareNeedle",
+        fileHash: fileHashes.get("target.ts")!,
+        extractorVersion: "fixture",
+    } as SymbolRecord;
+
+    const registry = {
+        manifest: {
+            files: Object.keys(files).map((file) => ({ path: file, hash: fileHashes.get(file)! })),
+        },
+        symbolsByFile: new Map([["target.ts", [target]]]),
+    } as unknown as SymbolRegistry;
+
+    const lease = {
+        id: "pub-prefilter-1",
+        publication: { id: "pub-prefilter-1", canonicalRoot: root },
+        release: () => {},
+    } as PublicationLease;
+    const policy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, "state"),
+    });
+
+    const openedViaPrefilterMiss: string[] = [];
+    const navigationHandlers = new NavigationHandlers({
+        prepareNavigationRead: async () => ({ state: "ready", root: { path: root }, publication: lease }),
+        acquirePublicationLease: () => lease,
+        isPublicationAdmitted: () => true,
+        getPublicationNavigationStatus: async () => "valid",
+        getPublicationSourceStats: () => sourceStats,
+        nowMs: () => simulatedNowMs,
+        resolvePublicationCandidatePathsForTerms: async (_pub: unknown, termGroups: readonly (readonly string[])[]) => {
+            assert.deepEqual(termGroups, [["rareneedle"]]);
+            return {
+                indexedPaths: new Set(["target.ts", "clean_skip.ts", "dirty_added.ts", "racy_file.ts"]),
+                candidatePaths: new Set(["target.ts"]),
+            };
+        },
+        loadPreparedNavigationManifest: async () => ({ status: "ok", registry }),
+        normalizeRelativeFilePath: (value: string) => value,
+        touchWatchedCodebase: async () => {},
+        stringifyToolJson: JSON.stringify,
+        readFileMaxBytes: 1024 * 1024,
+    } as unknown as ConstructorParameters<typeof NavigationHandlers>[0]);
+
+    const origDigest = (navigationHandlers as unknown as { sourceDigestFor: (...args: unknown[]) => string }).sourceDigestFor.bind(navigationHandlers);
+    (navigationHandlers as unknown as { sourceDigestFor: (...args: unknown[]) => string }).sourceDigestFor = (...args: unknown[]) => {
+        openedViaPrefilterMiss.push(String(args[1]));
+        return origDigest(...args);
+    };
+
+    const ctx = {
+        toolHandlers: {
+            navigationHandlers,
+            handleFindReferences: ToolHandlers.prototype.handleFindReferences,
+        } as unknown as ToolHandlers,
+        workspacePolicy: policy,
+    } as unknown as ToolContext;
+
+    const response = await findReferencesTool.execute({
+        path: root,
+        symbolRef: { file: "target.ts", symbolId: "sym_rareNeedle" },
+    }, ctx);
+    assert.equal(response.isError, undefined, response.content[0]!.text);
+    const payload = JSON.parse(response.content[0]!.text);
+
+    assert.equal(payload.coverage.eligibleFileCount, 5);
+    assert.equal(payload.coverage.inspectedFileCount, 5);
+    assert.equal(payload.coverage.skippedFileCount, 0);
+    // dirty_added.ts diverged from Publication hash (source_changed), so coverage truthfully reports partial
+    assert.equal(payload.coverage.status, "partial");
+    assert.ok(!openedViaPrefilterMiss.includes("clean_skip.ts"), "clean_skip.ts must skip disk read & hashing");
+    assert.ok(openedViaPrefilterMiss.includes("target.ts"));
+    assert.ok(openedViaPrefilterMiss.includes("dirty_added.ts"));
+    assert.ok(openedViaPrefilterMiss.includes("racy_file.ts"));
+    assert.ok(openedViaPrefilterMiss.includes("unindexed_file.ts"));
+    assert.deepEqual(
+        payload.references.map((r: { file: string; evidenceClass: string }) => [r.file, r.evidenceClass]),
+        [
+            ["dirty_added.ts", "current_source_text"],
+            ["target.ts", "published_source_text"],
+            ["unindexed_file.ts", "published_source_text"],
+        ],
+    );
+    assert.ok(payload.references.every((r: { lineText?: string }) => typeof r.lineText === "string" && r.lineText.includes("rareNeedle")));
+    assert.ok(payload.coverage.reasons.some((r: { code: string; file?: string }) => r.code === "source_changed" && r.file === "dirty_added.ts"));
+});

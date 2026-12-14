@@ -161,6 +161,11 @@ export interface VectorWriteAggregationPolicy {
     readonly preferredMaxRows: number;
 }
 
+export type CandidatePathsForTermsResult = Readonly<{
+    indexedPaths: ReadonlySet<string>;
+    candidatePaths: ReadonlySet<string>;
+}>;
+
 export type VectorWriteMetricsSnapshot = {
     providerRequestCount: number;
     retryCount: number;
@@ -276,6 +281,20 @@ export interface VectorDatabase {
 
     /** Return the exact number of searchable rows matching a backend-neutral filter. */
     countDocuments?(collectionName: string, filter?: VectorFilter): Promise<number>;
+
+    /**
+     * Resolve the exact set of indexed relative paths matching at least one
+     * conjunctive normalized lexical term group (AND within each group at file
+     * granularity, OR across groups), along with the full set of relative paths
+     * covered by the collection's lexical index. Returns null when the backend
+     * cannot answer directly from an immutable inverted index.
+     */
+    resolveCandidatePathsForTerms?(
+        collectionName: string,
+        termGroups: readonly (readonly string[])[],
+        signal?: AbortSignal,
+        sourceHashes?: ReadonlyMap<string, string>,
+    ): Promise<CandidatePathsForTermsResult | null>;
 
     /**
      * Check collection limit

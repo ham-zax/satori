@@ -122,7 +122,13 @@ import {
     queryExplicitSearchRelationships,
     type SearchRelationshipEvidenceAttachment,
 } from "./search-relationship-evidence.js";
-import { findSearchLiteralOccurrences, resolveLiteralRequest, unavailableLiteralCoverage } from "./search-literal-occurrences.js";
+import {
+    extractLiteralPrefilterTermGroups,
+    findSearchLiteralOccurrences,
+    resolveLiteralRequest,
+    unavailableLiteralCoverage,
+    type LiteralCandidatePrefilter,
+} from "./search-literal-occurrences.js";
 import { buildLiteralSearchResponse } from "./search-literal-response.js";
 import { buildFreshnessWarningCodes } from "./warnings.js";
 import { WorkspaceAuthorizationError, type SessionWorkspacePolicy } from "./session-workspace-policy.js";
@@ -545,6 +551,12 @@ export interface SearchHintPayloadCollaborator {
 export interface SearchPreparedReadCollaborator {
     isPublishedSource(publication: PublicationRef, file: string, hash: string): boolean;
     getPublicationSourceHashes?(publication: PublicationRef): ReadonlyMap<string, string> | null;
+    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }> | null;
+    resolvePublicationCandidatePathsForTerms?(
+        publication: PublicationRef,
+        termGroups: readonly (readonly string[])[],
+        signal?: AbortSignal,
+    ): Promise<import("@satori-code/core").CandidatePathsForTermsResult | null>;
 
     loadPreparedNavigationManifest(
         preparedRead: Extract<TrackedRootReadinessState, { state: 'ready' }>,
@@ -1649,6 +1661,34 @@ export class SearchRequestCoordinator {
                         ...literalScope, files: registry.manifest.files,
                     }).filter(file => !ignores?.(file.path));
                     const publishedHashes = files ? this.preparedRead.getPublicationSourceHashes?.(lease) : null;
+                    let literalCandidatePrefilter: LiteralCandidatePrefilter | undefined;
+                    if (workspacePolicy && files && publishedHashes !== null) {
+                        const termGroups = extractLiteralPrefilterTermGroups(literalRequest.phrases);
+                        const sourceStats = termGroups ? this.preparedRead.getPublicationSourceStats?.(lease) : null;
+                        if (termGroups && sourceStats && sourceStats.size > 0 && this.preparedRead.resolvePublicationCandidatePathsForTerms) {
+                            try {
+                                const resolved = await this.preparedRead.resolvePublicationCandidatePathsForTerms(
+                                    lease,
+                                    termGroups,
+                                    signal,
+                                );
+                                if (resolved && resolved.indexedPaths.size > 0) {
+                                    literalCandidatePrefilter = {
+                                        indexedPaths: resolved.indexedPaths,
+                                        candidatePaths: resolved.candidatePaths,
+                                        sourceStats,
+                                        ...(initialDirtyFilesNotFreshened ? {
+                                            dirtyFiles: new Set(
+                                                [...initialObservedChangedFilesState.files].map((p) => p.replace(/\\/g, "/").replace(/^\/+/, "")),
+                                            ),
+                                        } : {}),
+                                    };
+                                }
+                            } catch {
+                                signal?.throwIfAborted();
+                            }
+                        }
+                    }
                     const scan = workspacePolicy && files && publishedHashes !== null
                         ? await perfSpan("search.literal_occurrences", () => findSearchLiteralOccurrences({
                             root: effectiveRoot, workspacePolicy, files, request: literalRequest,
@@ -1663,6 +1703,7 @@ export class SearchRequestCoordinator {
                             accepts: (file, content) =>
                                 literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
                                 && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content])),
+                            ...(literalCandidatePrefilter ? { candidatePrefilter: literalCandidatePrefilter } : {}),
                             signal,
                         }))
                         : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,

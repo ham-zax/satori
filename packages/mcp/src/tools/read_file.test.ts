@@ -624,3 +624,50 @@ test("live read_file admission rejects dirty VB6 .cls while admitting dirty Apex
     assert.notEqual(apexRes.isError, true, "dirty Apex .cls must be admitted");
     assert.match(apexRes.content[0].text, /class AccountService/);
 });
+
+test("compact ordinary reads report totalLines and eof accurately across partial and final ranges", async (t) => {
+    const lines = Array.from({ length: 10 }, (_, index) => `export const row_${index + 1} = ${index + 1};`);
+    const { root, absFile, ctx } = createExactReadHarness(t, lines.join("\n"));
+
+    const partial = await readFileTool.execute({
+        path: absFile, codebaseRoot: root, start_line: 1, end_line: 4, presentation: "compact",
+    }, ctx);
+    assert.equal(partial.isError, undefined);
+    const partialBody = JSON.parse(partial.content[0]!.text);
+    assert.equal(partialBody.totalLines, 10);
+    assert.equal(partialBody.eof, false);
+
+    const finalRange = await readFileTool.execute({
+        path: absFile, codebaseRoot: root, start_line: 5, end_line: 10, presentation: "compact",
+    }, ctx);
+    assert.equal(finalRange.isError, undefined);
+    const finalBody = JSON.parse(finalRange.content[0]!.text);
+    assert.equal(finalBody.totalLines, 10);
+    assert.equal(finalBody.eof, true);
+});
+
+test("read_file symbol shorthand resolves by bare name or symbolId into call_context and rejects conflicting inputs", async (t) => {
+    const source = [
+        "export async function handleBatch(items: string[]) {",
+        "    return items.length;",
+        "}",
+    ].join("\n");
+    const { root, absFile, ctx } = createExactReadHarness(t, source);
+
+    assert.equal(readFileInputSchema.safeParse({ path: absFile, symbol: "handleBatch", start_line: 1 }).success, false);
+    assert.equal(readFileInputSchema.safeParse({
+        path: absFile,
+        symbol: "handleBatch",
+        open_symbol: { contractVersion: 2, symbolId: "sym_handle_batch" },
+    }).success, false);
+
+    for (const selector of ["handleBatch", "sym_handle_batch"]) {
+        const res = await readFileTool.execute({ path: absFile, codebaseRoot: root, symbol: selector }, ctx);
+        assert.equal(res.isError, undefined, res.content[0]!.text);
+        const body = JSON.parse(res.content[0]!.text);
+        assert.equal(body.symbol.symbolId, "sym_handle_batch");
+        assert.equal(body.effectiveRequest.preset, "call_context");
+        assert.equal(body.effectiveRequest.include.callers, true);
+        assert.equal(body.effectiveRequest.include.callees, true);
+    }
+});

@@ -5,11 +5,76 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { POTION_DIMENSION } from '../runtime-contract';
 import { compareContractStrings } from '../utils/compare-contract-strings';
-import type { IndexedVectorDocument, VectorDocument, VectorFilterField } from './types';
+import type { CandidatePathsForTermsResult, IndexedVectorDocument, VectorDocument, VectorFilterField } from './types';
 
 const VECTOR_BYTES = POTION_DIMENSION * 4;
 const DIGEST_BYTES = 32;
-type Fields = Record<VectorFilterField, string>;
+const VERIFIED_ARTIFACT_CACHE_MAX = 64;
+
+/**
+ * Bounded process-local cache of verified immutable artifact inodes. Keyed by
+ * full stat identity (dev:ino:size:mtimeNs:ctimeNs) and validated against the
+ * file's trailing 32-byte digest so any replacement, truncation, or in-place
+ * mutation still triggers full checksum verification.
+ */
+const verifiedArtifactDigests = new Map<string, string>();
+
+function rememberVerifiedArtifactDigest(identity: string, digestHex: string): void {
+    verifiedArtifactDigests.delete(identity);
+    verifiedArtifactDigests.set(identity, digestHex);
+    if (verifiedArtifactDigests.size > VERIFIED_ARTIFACT_CACHE_MAX) {
+        const oldest = verifiedArtifactDigests.keys().next().value;
+        if (oldest !== undefined) verifiedArtifactDigests.delete(oldest);
+    }
+}
+
+interface LexicalPostingIndex {
+    readonly numTerms: number;
+    readonly termBytes: Buffer;
+    readonly meta: Buffer;
+    readonly indexedPaths: Set<string>;
+}
+
+function compareBufferSlice(buf: Buffer, start: number, end: number, needle: Buffer): number {
+    const sliceLen = end - start;
+    const minLen = Math.min(sliceLen, needle.length);
+    for (let i = 0; i < minLen; i++) {
+        const diff = buf[start + i]! - needle[i]!;
+        if (diff !== 0) return diff;
+    }
+    return sliceLen - needle.length;
+}
+
+function findLexicalTermIndex(index: LexicalPostingIndex, term: string): number {
+    if (index.numTerms === 0) return -1;
+    const needle = Buffer.from(term, 'utf8');
+    let lo = 0;
+    let hi = index.numTerms;
+    while (lo < hi) {
+        const mid = (lo + hi) >>> 1;
+        const start = mid === 0 ? 0 : index.meta.readUInt32LE((mid - 1) * 4);
+        const end = index.meta.readUInt32LE(mid * 4);
+        const cmp = compareBufferSlice(index.termBytes, start, end, needle);
+        if (cmp < 0) lo = mid + 1;
+        else if (cmp > 0) hi = mid;
+        else return mid;
+    }
+    return -1;
+}
+
+function readVarint(buf: Buffer, state: { pos: number }): number {
+    let shift = 0;
+    let value = 0;
+    while (state.pos < buf.length) {
+        const byte = buf[state.pos++]!;
+        value |= (byte & 0x7f) << shift;
+        if (byte < 0x80) return value >>> 0;
+        shift += 7;
+        if (shift >= 35) throw new Error('Corrupt native lexical posting varint');
+    }
+    throw new Error('Truncated native lexical posting varint');
+}
+type Fields = Record<VectorFilterField, string> & { lexicalSourceHash?: string };
 type Position = { offset: number; length: number };
 type RecordLocation = Fields & { position: Position; vectorOffset: number; fd: number; ordinal?: number };
 
@@ -77,12 +142,26 @@ export function openArtifact(file: string, name: string) {
     const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
     try {
         const stat = fs.fstatSync(fd, { bigint: true });
+        const identity = fileIdentity(stat);
         const size = Number(stat.size) - DIGEST_BYTES;
-        if (size < 128 || !digest(fd, size).equals(read(fd, size, DIGEST_BYTES))) {
+        if (size < 128) {
             throw new Error('Native collection checksum mismatch. Reindex this repository.');
+        }
+        const trailingDigest = read(fd, size, DIGEST_BYTES);
+        const trailingHex = trailingDigest.toString('hex');
+        if (verifiedArtifactDigests.get(identity) !== trailingHex) {
+            if (!digest(fd, size).equals(trailingDigest)) {
+                throw new Error('Native collection checksum mismatch. Reindex this repository.');
+            }
+            rememberVerifiedArtifactDigest(identity, trailingHex);
         }
         const header = read(fd, 0, 128);
         const count = header.readUInt32LE(8);
+        const numTerms = header.readUInt32LE(20);
+        const termBytesLen = Number(header.readBigUInt64LE(40));
+        const lexTermsOffset = Number(header.readBigUInt64LE(80));
+        const lexMetaOffset = Number(header.readBigUInt64LE(88));
+        const postingsOffset = Number(header.readBigUInt64LE(96));
         const n = count + 1;
         const start = Number(header.readBigUInt64LE(112));
         if (header.toString('ascii', 0, 8) !== 'SATLQ001' || header.readUInt32LE(12) !== count
@@ -104,7 +183,114 @@ export function openArtifact(file: string, name: string) {
         const rows = info.fields.map((fields, i) => ({
             ...fields, fd, ordinal: i, position: position(i), vectorOffset: vectors + i * VECTOR_BYTES,
         }));
-        return { fd, dimension: info.dimension, rows, identity: fileIdentity(stat), close: () => fs.closeSync(fd) };
+
+        let lexicalIndex: LexicalPostingIndex | undefined;
+        let closed = false;
+        const loadLexicalIndex = (): LexicalPostingIndex => {
+            if (closed) throw new Error('Native collection artifact is closed');
+            if (lexicalIndex) return lexicalIndex;
+            const metaBytes = numTerms * 20;
+            if (
+                lexTermsOffset + termBytesLen > size
+                || lexMetaOffset + metaBytes > size
+                || postingsOffset > size
+            ) {
+                throw new Error('Invalid native lexical index bounds');
+            }
+            const termBytes = termBytesLen > 0 ? read(fd, lexTermsOffset, termBytesLen) : Buffer.alloc(0);
+            const lexMeta = metaBytes > 0 ? read(fd, lexMetaOffset, metaBytes) : Buffer.alloc(0);
+            const indexedPaths = new Set<string>();
+            for (const row of rows) indexedPaths.add(row.relativePath);
+            lexicalIndex = { numTerms, termBytes, meta: lexMeta, indexedPaths };
+            return lexicalIndex;
+        };
+
+        const resolveCandidatePathsForTerms = (
+            termGroups: readonly (readonly string[])[],
+            sourceHashes?: ReadonlyMap<string, string>,
+        ): CandidatePathsForTermsResult => {
+            const lex = loadLexicalIndex();
+            // A row proves membership, but only a whole-source projection can prove absence.
+            // Older artifacts and split or incomplete chunks fall back to source reads.
+            const indexedPaths = sourceHashes ? new Set<string>() : lex.indexedPaths;
+            if (sourceHashes) {
+                for (const row of rows) {
+                    if (row.lexicalSourceHash && row.lexicalSourceHash === sourceHashes.get(row.relativePath)) {
+                        indexedPaths.add(row.relativePath);
+                    }
+                }
+            }
+            const candidatePaths = new Set<string>();
+            if (rows.length === 0 || lex.numTerms === 0) {
+                return { indexedPaths, candidatePaths };
+            }
+            const dfsOffset = lex.numTerms * 4;
+            const offsetsOffset = lex.numTerms * 8;
+            const lensOffset = lex.numTerms * 16;
+
+            const readFilesForTermIndex = (termIdx: number, restrictTo?: ReadonlySet<string>): Set<string> => {
+                const df = lex.meta.readUInt32LE(dfsOffset + termIdx * 4);
+                const postingOff = Number(lex.meta.readBigUInt64LE(offsetsOffset + termIdx * 8));
+                const postingLen = lex.meta.readUInt32LE(lensOffset + termIdx * 4);
+                if (postingOff < postingsOffset || postingOff + postingLen > size) {
+                    throw new Error('Invalid native lexical posting bounds');
+                }
+                const buf = postingLen > 0 ? read(fd, postingOff, postingLen) : Buffer.alloc(0);
+                const state = { pos: 0 };
+                let docId = 0;
+                const matched = new Set<string>();
+                for (let i = 0; i < df; i++) {
+                    const delta = readVarint(buf, state);
+                    readVarint(buf, state); // tf (unused for file-set membership)
+                    docId += delta;
+                    const row = rows[docId];
+                    if (!row) throw new Error('Invalid native lexical posting doc ordinal');
+                    if (!restrictTo || restrictTo.has(row.relativePath)) {
+                        matched.add(row.relativePath);
+                    }
+                }
+                return matched;
+            };
+
+            for (const rawGroup of termGroups) {
+                const uniqueTerms = [...new Set(rawGroup.filter(Boolean))];
+                if (uniqueTerms.length === 0) continue;
+                const resolved: Array<{ termIdx: number; df: number }> = [];
+                let missing = false;
+                for (const token of uniqueTerms) {
+                    const termIdx = findLexicalTermIndex(lex, token);
+                    if (termIdx < 0) {
+                        missing = true;
+                        break;
+                    }
+                    const df = lex.meta.readUInt32LE(dfsOffset + termIdx * 4);
+                    resolved.push({ termIdx, df });
+                }
+                if (missing || resolved.length === 0) continue;
+                // Intersect rarest posting lists first to minimize I/O and set work.
+                resolved.sort((a, b) => a.df - b.df);
+                let groupFiles = readFilesForTermIndex(resolved[0]!.termIdx);
+                for (let i = 1; i < resolved.length && groupFiles.size > 0; i++) {
+                    groupFiles = readFilesForTermIndex(resolved[i]!.termIdx, groupFiles);
+                }
+                for (const filePath of groupFiles) candidatePaths.add(filePath);
+            }
+            return { indexedPaths, candidatePaths };
+        };
+
+        return {
+            fd,
+            dimension: info.dimension,
+            rows,
+            identity,
+            resolveCandidatePathsForTerms,
+            close: () => {
+                if (closed) return;
+                closed = true;
+                lexicalIndex = undefined;
+                fs.closeSync(fd);
+            },
+        };
     } catch (error) {
         fs.closeSync(fd);
         throw error;
@@ -162,7 +348,13 @@ export class NativeCandidate {
             const vectorOffset = this.offset;
             write(this.spool, Buffer.concat([vector, payload]));
             this.offset += VECTOR_BYTES + payload.length;
-            pending.set(id, { id, relativePath, fileExtension, vectorOffset, fd: this.spool,
+            // ASCII avoids context-sensitive Unicode folding and differences between
+            // lexical number runs and reference identifier boundaries.
+            const text = document.content;
+            const lexicalSourceHash = startLine === 1 && Buffer.byteLength(text) === text.length
+                && (projections.lexicalText === text || projections.lexicalText.startsWith(`content:${text.length}\n${text}\n`))
+                ? createHash('sha256').update(text).digest('hex') : undefined;
+            pending.set(id, { id, relativePath, fileExtension, vectorOffset, fd: this.spool, lexicalSourceHash,
                 position: { offset: vectorOffset + VECTOR_BYTES, length: payload.length } });
         }
         for (const [id, row] of pending) this.entries.set(id, row);
@@ -189,7 +381,8 @@ export class NativeCandidate {
                     write(records, String(fields.length).padStart(10, '0') + '\t');
                     write(records, payload);
                     write(records, '\n');
-                    fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath });
+                    fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
+                        lexicalSourceHash: row.lexicalSourceHash });
                 }
                 write(records, 'meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
             } finally {

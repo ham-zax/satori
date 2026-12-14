@@ -13,6 +13,7 @@ export {
     VectorDocumentQuery,
     VectorSearchResult,
     VectorDatabase,
+    CandidatePathsForTermsResult,
     CollectionDetails,
     VectorStoreBackendInfo,
     VectorWriteAttemptSample,
@@ -27,6 +28,7 @@ export {
 
 // Implementation class exports
 export { VectorDatabaseTestAdapter } from './test-adapter';
+export { terms as tokenizeNativeLexicalTerms } from './native-artifact';
 export {
     RemoteCollectionDeletePendingError,
     deleteCollectionWithVerification,

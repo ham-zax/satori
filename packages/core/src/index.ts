@@ -311,7 +311,11 @@ export {
     RemoteCollectionDeletePendingError,
     deleteCollectionWithVerification,
 } from './vectordb/remote-delete';
+export {
+    terms as tokenizeNativeLexicalTerms,
+} from './vectordb/native-artifact';
 export type {
+    CandidatePathsForTermsResult,
     VectorDatabase,
 } from './vectordb/types';
 

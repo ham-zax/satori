@@ -248,6 +248,20 @@ export class NativeVectorDatabase implements VectorDatabase {
     retrieveDense(name: string, request: DenseCandidateRequest) { return this.retrieve(name, request); }
     retrieveLexical(name: string, request: LexicalCandidateRequest) { return this.retrieve(name, request); }
 
+    async resolveCandidatePathsForTerms(
+        name: string,
+        termGroups: readonly (readonly string[])[],
+        signal?: AbortSignal,
+        sourceHashes?: ReadonlyMap<string, string>,
+    ) {
+        signal?.throwIfAborted();
+        if (this.candidates.has(name)) return null;
+        return this.read(name, async (reader) => {
+            signal?.throwIfAborted();
+            return reader.artifact.resolveCandidatePathsForTerms(termGroups, sourceHashes);
+        });
+    }
+
     async close() {
         this.closed = true;
         for (const name of this.readers.keys()) void this.retire(name);

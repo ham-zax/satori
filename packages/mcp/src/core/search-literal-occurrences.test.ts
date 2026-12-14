@@ -7,7 +7,13 @@ import test from "node:test";
 import { MAX_INDEXED_SOURCE_FILE_BYTES, type SymbolRegistry } from "@satori-code/core";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { parseSearchOperators } from "./search-query-planning.js";
-import { resolveLiteralRequest, findSearchLiteralOccurrences, type LiteralRequest } from "./search-literal-occurrences.js";
+import {
+    extractInteriorLiteralTerms,
+    extractLiteralPrefilterTermGroups,
+    resolveLiteralRequest,
+    findSearchLiteralOccurrences,
+    type LiteralRequest,
+} from "./search-literal-occurrences.js";
 import { buildLiteralSearchResponse } from "./search-literal-response.js";
 
 const diagnostic = "Managed Satori runtime package identity is incomplete";
@@ -437,4 +443,80 @@ test("grouped literal responses require a verified enclosing published span", as
     ]);
     assert.equal(limited.coverage.matchedOccurrences, 3);
     assert.equal(limited.coverage.omittedOccurrences, 1);
+});
+
+test("extractInteriorLiteralTerms extracts only strictly bounded tokens and falls back on bare substrings", () => {
+    assert.deepEqual(extractInteriorLiteralTerms("Native collection checksum mismatch"), ["collection", "checksum"]);
+    assert.deepEqual(extractInteriorLiteralTerms("WORKSPACE_POLICY_NOT_BOUND"), ["policy", "not"]);
+    assert.deepEqual(extractInteriorLiteralTerms("foo"), []);
+    assert.deepEqual(extractInteriorLiteralTerms("ab"), []);
+    assert.equal(extractLiteralPrefilterTermGroups(["foo"]), null);
+    assert.equal(extractLiteralPrefilterTermGroups(["Native collection checksum mismatch", "foo"]), null);
+    assert.deepEqual(
+        extractLiteralPrefilterTermGroups(["Native collection checksum mismatch", "WORKSPACE_POLICY_NOT_BOUND"]),
+        [["collection", "checksum"], ["policy", "not"]],
+    );
+});
+
+test("literal candidatePrefilter eliminates aged clean non-candidates for complete coverage beyond file caps", async (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-literal-prefilter-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const phrase = "Native collection checksum mismatch";
+    const files: Array<{ path: string; hash: string; language: string }> = [];
+    const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number }>();
+    const agedTime = new Date(Date.now() - 60_000);
+
+    for (let i = 0; i < 12; i++) {
+        const rel = `src/f${String(i).padStart(2, "0")}.ts`;
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        const content = i === 11
+            ? `throw new Error("${phrase}");\n`
+            : `export const filler_${i} = ${i};\n`;
+        fs.writeFileSync(abs, content, "utf8");
+        fs.utimesSync(abs, agedTime, agedTime);
+        const st = fs.lstatSync(abs);
+        files.push({ path: rel, hash: createHash("sha256").update(content).digest("hex"), language: "typescript" });
+        sourceStats.set(rel, { size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs });
+    }
+    fs.writeFileSync(path.join(root, "src/f03.ts"), `const dirty = "${phrase}";\n`, "utf8");
+
+    const workspacePolicy = createSessionWorkspacePolicy({
+        roots: [root],
+        homeDirectory: path.dirname(root),
+        stateRoot: path.join(root, ".state"),
+    });
+    const publishedSource = new Map(files.map((f) => [f.path, f.hash]));
+    const litReq = request(`"${phrase}"`)!;
+    assert.ok(litReq);
+
+    const result = await findSearchLiteralOccurrences({
+        root,
+        workspacePolicy,
+        files,
+        request: litReq,
+        publicationId: "pub-lit-prefilter",
+        limit: 10,
+        publishedSource,
+        accepts: () => true,
+        budget: { files: 4, bytes: 1024 * 1024 },
+        candidatePrefilter: {
+            indexedPaths: new Set(files.map((f) => f.path)),
+            candidatePaths: new Set(["src/f11.ts"]),
+            sourceStats,
+            nowMs: Date.now() + 60_000,
+        },
+    });
+
+    assert.equal(result.coverage.status, "complete");
+    assert.equal(result.coverage.cappedByFiles, false);
+    assert.equal(result.coverage.eligibleFiles, 12);
+    assert.equal(result.coverage.inspectedFiles, 12);
+    assert.deepEqual(
+        result.occurrences.map((o) => [o.file, o.literalEvidence.sourceAuthority]),
+        [
+            ["src/f03.ts", "current_source_text"],
+            ["src/f11.ts", "publication_hash_matched"],
+        ],
+    );
 });

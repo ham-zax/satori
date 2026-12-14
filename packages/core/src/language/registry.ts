@@ -134,7 +134,10 @@ export function getLanguageAdapterByFilename(filename: string): LanguageAdapter 
     if (!basename) {
         return undefined;
     }
-    return LANGUAGE_BY_FILENAME.get(basename) || LANGUAGE_BY_FILENAME.get(basename.toLowerCase());
+    const lower = basename.toLowerCase();
+    if (lower === 'config' && /(?:^|[\\/])\.ssh[\\/]config$/i.test(filename)) return LANGUAGE_BY_FILENAME.get('ssh_config');
+    return LANGUAGE_BY_FILENAME.get(basename) || LANGUAGE_BY_FILENAME.get(lower)
+        || (lower.endsWith('.blade.php') ? LANGUAGE_BY_EXTENSION.get('.blade.php') : undefined);
 }
 
 export function getLanguageIdFromExtension(extension: string, fallback: string = 'text'): string {
@@ -336,7 +339,7 @@ export function detectLanguageId(relativePath: string, content: string, fallback
     const head = content.slice(0, CONTENT_PROBE_CHARS);
     if (extension === '.m' && !getLanguageAdapterByFilename(basename)) return disambiguateDotM(head);
     if (extension === '.cls' && !getLanguageAdapterByFilename(basename)) return disambiguateDotCls(head, fallback);
-    const adapter = getLanguageAdapterByFilename(basename) || getLanguageAdapterByExtension(extension);
+    const adapter = getLanguageAdapterByFilename(relativePath) || getLanguageAdapterByExtension(extension);
     if (adapter) return adapter.id;
     return detectLanguageFromShebang(head) ?? fallback;
 }
@@ -344,7 +347,7 @@ export function detectLanguageId(relativePath: string, content: string, fallback
 /** The language the path alone decides, or undefined when content decides (`.m`, `.cls`, unrecognized files). */
 export function pathDeterminedLanguageId(relativePath: string): string | undefined {
     const basename = String(relativePath || '').trim().split(/[\\/]/).pop() || '';
-    const filenameAdapter = getLanguageAdapterByFilename(basename);
+    const filenameAdapter = getLanguageAdapterByFilename(relativePath);
     if (filenameAdapter) return filenameAdapter.id;
     const extension = basename.includes('.') ? `.${basename.split('.').pop()}`.toLowerCase() : '';
     if (extension === '.m' || extension === '.cls') return undefined;

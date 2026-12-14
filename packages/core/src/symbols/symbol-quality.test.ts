@@ -179,7 +179,7 @@ test('published coverage separates expected text-only files from recovery failur
     const files = [
         { path: 'docs/guide.md', language: 'markdown', structuralStatus: 'unsupported', structuralReason: 'unsupported_language' },
         { path: 'data/config.json', language: 'json', structuralStatus: 'unsupported' },
-        { path: 'src/main.cobol', language: 'cobol', structuralStatus: 'unsupported', structuralReason: 'unsupported_language' },
+        { path: 'src/main.blade.php', language: 'blade', structuralStatus: 'unsupported', structuralReason: 'unsupported_language' },
         { path: 'src/complete.ts', language: 'typescript', structuralStatus: 'complete' },
         { path: 'src/empty.ts', language: 'typescript', structuralStatus: 'complete' },
         { path: 'src/recovered.go', language: 'go', structuralStatus: 'recovered', structuralReason: 'parser_unavailable' },
@@ -207,8 +207,8 @@ test('published coverage separates expected text-only files from recovery failur
 
     // A code format without structural support still discloses the missing capability.
     assert.deepEqual(
-        summary.languages.find((entry) => entry.language === 'cobol'),
-        { language: 'cobol', eligibleFiles: 0, filesWithNonFileSymbols: 0, status: 'search_only' },
+        summary.languages.find((entry) => entry.language === 'blade'),
+        { language: 'blade', eligibleFiles: 0, filesWithNonFileSymbols: 0, status: 'search_only' },
     );
     // Complete analysis of a symbol-free file stays complete rather than search-only.
     assert.equal(summary.languages.find((entry) => entry.language === 'typescript')?.status, 'symbol_sparse');

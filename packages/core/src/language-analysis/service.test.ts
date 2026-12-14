@@ -1688,3 +1688,19 @@ test('Flow annotations without an @flow pragma still recover typed JavaScript de
     assert.equal(result.structuralReason, 'syntax_error');
     assert.ok(result.symbols.some((symbol) => symbol.name === 'readInto'), JSON.stringify(result.symbols.map((symbol) => symbol.name)));
 });
+
+test('C# extension members belong to the enclosing class while real constructors retain local functions', async () => {
+    const service = createLanguageAnalysisService();
+    const { symbols } = await service.analyze({
+        language: 'csharp', relativePath: 'Helpers.cs',
+        content: [
+            'public static class Helpers { extension(string text) { public int Size() => text.Length; } }',
+            'class @extension { public extension() { int Local() => 1; } }',
+        ].join('\n'),
+    });
+    assert.deepEqual(symbols.filter(item => item.kind === 'method' || item.kind === 'constructor')
+        .map(item => [item.kind, item.name, item.parentQualifiedNamePath]), [
+        ['method', 'Size', ['Helpers']],
+        ['constructor', 'extension', ['@extension']],
+    ]);
+});

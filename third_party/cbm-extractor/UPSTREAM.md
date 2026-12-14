@@ -1,13 +1,13 @@
 # CBM definition extractor sources
 
-Pinned upstream commit: `9a4da7a314833d8d965b74612e1f25fef5371861` ([codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)).
+Pinned upstream commit: `6e4a1b2635c35af2c0cf4ec674bd6ba97d0f46f7` ([codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp)).
 
 These files are copied from that commit. Grammar sources are read from the pinned checkout during the build.
 
 ## Local patches
 
 - `internal/cbm/cbm.h`: append `start_byte` and `end_byte` to `CBMDefinition`.
-- `internal/cbm/extract_defs.c`: set both byte spans at all 26 definition line-span sites, extend `end_byte` in `fold_elixir_clause`, and extend Dart `function_signature`/`method_signature` end spans across sibling `function_body` nodes.
+- `internal/cbm/extract_defs.c`: derive byte offsets alongside 28 end-line assignments, including Dart bodies, Markdown sections and folded Elixir clauses. Include CBM's cursor and source line-count helpers.
 - `satori_extractor.c` and `satori_shim.c` are Satori-owned ABI and link shims (including `cbm_test_declarations_{preset,items}` stubs so `test_conventions.c` and `yyjson` are not vendored or linked).
 
 ## Vendored files

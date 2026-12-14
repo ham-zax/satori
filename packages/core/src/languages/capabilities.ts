@@ -242,6 +242,14 @@ const CMM_DERIVED_SEARCH_ONLY_DECLARATIONS: readonly LanguageCapabilityDeclarati
 ];
 
 const CBM_SEARCH_ONLY_DECLARATIONS: readonly LanguageCapabilityDeclaration[] = [
+    parserDeclaredSearchOnlyLanguage({ languageId: 'blade', extensions: ['.blade.php'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'gitignore', extensions: [], filenames: ['.gitignore'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'jsdoc', extensions: ['.jsdoc'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'kubernetes', aliases: ['k8s'], extensions: [] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'openapi', extensions: [], filenames: ['openapi.json', 'swagger.json'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'structured-text', extensions: ['.st'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'systemverilog', extensions: ['.svh'] }),
+    parserDeclaredSearchOnlyLanguage({ languageId: 'visual-basic', aliases: ['vbnet'], extensions: ['.vb'] }),
     searchOnlyLanguage({ languageId: 'arkts', aliases: [], extensions: ['.ets'] }),
     searchOnlyLanguage({ languageId: 'chialisp', aliases: [], extensions: ['.clib', '.clinc', '.clsp'] }),
     searchOnlyLanguage({ languageId: 'mojo', aliases: [], extensions: ['.mojo'] }),
@@ -402,11 +410,14 @@ const SATORI_DECLARATIONS: readonly LanguageCapabilityDeclaration[] = [
 // only when the extractor manifest has its module and it passes the parity gate
 // in CBM_PARITY_EVIDENCE_FILES (recall and precision >= 0.95, at least one matched
 // definition, no extractor errors); capabilities.test.ts recomputes this list
-// from that evidence and the manifest. Extended-pack modules arrive with
-// `satori install`; without them those languages degrade to searchable text.
+// from that evidence and the manifest. Extended-pack modules ship in
+// `@satori-code/core`. Without them those languages degrade to searchable text.
 export const CBM_PARITY_EVIDENCE = 'docs/evidence/language-parity/2026-09-27.json';
-export const CBM_PARITY_EVIDENCE_FILES = [CBM_PARITY_EVIDENCE, 'docs/evidence/language-parity/2026-10-01.json'] as const;
+export const CBM_PARITY_EVIDENCE_FILES = [CBM_PARITY_EVIDENCE, 'docs/evidence/language-parity/2026-10-01.json',
+    'docs/evidence/language-parity/2026-12-14-survey.json'] as const;
+const BUNDLED_SYMBOL_ADDITIONS = ['cobol', 'fortran', 'llvm_ir', 'objective-c', 'plsql', 'structured-text', 'vimscript', 'visual-basic', 'zsh'];
 export const CBM_SYMBOL_LANGUAGE_IDS: readonly string[] = [
+    ...BUNDLED_SYMBOL_ADDITIONS,
     'ada', 'agda', 'apex', 'arkts', 'assembly', 'awk', 'bash', 'cairo', 'capnp', 'cfml', 'cfscript',
     'chialisp', 'clojure', 'cmake', 'commonlisp', 'crystal', 'cuda', 'dart', 'dlang', 'elixir', 'elm',
     'emacslisp', 'erlang', 'fennel', 'fish', 'fsharp', 'func', 'gdscript', 'gleam', 'glsl', 'graphql',
@@ -428,7 +439,8 @@ function cbmSymbolLanguage(searchOnly: LanguageCapabilityDeclaration): LanguageC
         ownerExtractionCapability: PRODUCTION_READY,
         publicClaim: 'symbol_only',
         fixtures: {
-            navigation: [searchOnly.languageId === 'swift' ? CBM_PARITY_EVIDENCE_FILES[1] : CBM_PARITY_EVIDENCE],
+            navigation: [BUNDLED_SYMBOL_ADDITIONS.includes(searchOnly.languageId) ? CBM_PARITY_EVIDENCE_FILES[2]
+                : searchOnly.languageId === 'swift' ? CBM_PARITY_EVIDENCE_FILES[1] : CBM_PARITY_EVIDENCE],
             symbols: ['packages/core/src/language-analysis/service.test.ts'],
             ownerMetadata: ['packages/core/src/language-analysis/cbm-definition-adapter.test.ts'],
             fileOutline: ['packages/mcp/src/core/current-source-symbols.test.ts'],

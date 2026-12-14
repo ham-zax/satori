@@ -1,0 +1,1469 @@
+{
+  "commit": "6e4a1b2635c35af2c0cf4ec674bd6ba97d0f46f7",
+  "cases": [
+    {
+      "name": "go",
+      "language": "GO",
+      "path": "a.go",
+      "src": "package m\nfunc Foo() {}\nfunc Bar() int { return 0 }\n",
+      "minimum": 2,
+      "expected": [
+        "Foo",
+        "Bar"
+      ]
+    },
+    {
+      "name": "c",
+      "language": "C",
+      "path": "a.c",
+      "src": "int foo(void){return 0;}\nint bar(void){return 1;}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "bar"
+      ]
+    },
+    {
+      "name": "cpp",
+      "language": "CPP",
+      "path": "a.cpp",
+      "src": "struct A {};\nint foo(){return 0;}\n",
+      "minimum": 2,
+      "expected": [
+        "A",
+        "foo"
+      ]
+    },
+    {
+      "name": "cuda",
+      "language": "CUDA",
+      "path": "a.cu",
+      "src": "__global__ void foo(){}\nint bar(){return 0;}\n",
+      "minimum": 1,
+      "expected": [
+        "bar"
+      ]
+    },
+    {
+      "name": "python",
+      "language": "PYTHON",
+      "path": "a.py",
+      "src": "def foo():\n    pass\nclass A:\n    pass\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "javascript",
+      "language": "JAVASCRIPT",
+      "path": "a.js",
+      "src": "function foo(){}\nclass A{}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "typescript",
+      "language": "TYPESCRIPT",
+      "path": "a.ts",
+      "src": "function foo(): number { return 1; }\nclass A {}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "tsx",
+      "language": "TSX",
+      "path": "a.tsx",
+      "src": "function foo(): number { return 1; }\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "java",
+      "language": "JAVA",
+      "path": "A.java",
+      "src": "class A {\n    void foo() {}\n}\n",
+      "minimum": 2,
+      "expected": [
+        "A",
+        "foo"
+      ]
+    },
+    {
+      "name": "kotlin",
+      "language": "KOTLIN",
+      "path": "a.kt",
+      "src": "fun foo() {}\nclass A\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "rust",
+      "language": "RUST",
+      "path": "a.rs",
+      "src": "fn foo() {}\nstruct A;\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "ruby",
+      "language": "RUBY",
+      "path": "a.rb",
+      "src": "def foo\nend\nclass A\nend\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "php",
+      "language": "PHP",
+      "path": "a.php",
+      "src": "<?php\nfunction foo() {}\nclass A {}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "c_sharp",
+      "language": "CSHARP",
+      "path": "A.cs",
+      "src": "class A {\n    void Foo() {}\n}\n",
+      "minimum": 2,
+      "expected": [
+        "A",
+        "Foo"
+      ]
+    },
+    {
+      "name": "csharp_extension_declaration",
+      "language": "CSHARP",
+      "path": "Extensions.cs",
+      "src": "using System.Collections.Generic;\nusing System.Linq;\npublic static class NumberExtensions\n{\n    extension(IEnumerable<int> numbers)\n    {\n        public int SumPositive() =>\n            numbers.Where(n => n > 0).Aggregate(0, static (total, n) => total + n);\n    }\n}\n",
+      "minimum": 2,
+      "expected": [
+        "NumberExtensions",
+        "SumPositive"
+      ]
+    },
+    {
+      "name": "visualbasic",
+      "language": "VISUALBASIC",
+      "path": "A.vb",
+      "src": "Class A\n    Public Sub Foo()\n    End Sub\nEnd Class\n",
+      "minimum": 2,
+      "expected": [
+        "A",
+        "Foo"
+      ]
+    },
+    {
+      "name": "bash",
+      "language": "BASH",
+      "path": "a.sh",
+      "src": "foo() {\n  echo hi\n}\nbar() {\n  foo\n}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "bar"
+      ]
+    },
+    {
+      "name": "zsh",
+      "language": "ZSH",
+      "path": "a.zsh",
+      "src": "foo() {\n  echo hi\n}\nbar() {\n  foo\n}\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "lua",
+      "language": "LUA",
+      "path": "a.lua",
+      "src": "function foo() end\nfunction bar() end\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "bar"
+      ]
+    },
+    {
+      "name": "luau",
+      "language": "LUAU",
+      "path": "a.luau",
+      "src": "function foo() end\nfunction bar() end\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "perl",
+      "language": "PERL",
+      "path": "a.pl",
+      "src": "sub foo {}\nsub bar {}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "bar"
+      ]
+    },
+    {
+      "name": "dart",
+      "language": "DART",
+      "path": "a.dart",
+      "src": "class A {}\nvoid foo() {}\n",
+      "minimum": 2,
+      "expected": [
+        "A",
+        "foo"
+      ]
+    },
+    {
+      "name": "swift",
+      "language": "SWIFT",
+      "path": "a.swift",
+      "src": "func foo() {}\nclass A {}\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "scala",
+      "language": "SCALA",
+      "path": "a.scala",
+      "src": "object A {\n  def foo() = 1\n}\n",
+      "minimum": 1,
+      "expected": [
+        "A"
+      ]
+    },
+    {
+      "name": "gdscript",
+      "language": "GDSCRIPT",
+      "path": "a.gd",
+      "src": "func foo():\n    pass\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "groovy",
+      "language": "GROOVY",
+      "path": "a.groovy",
+      "src": "class A {\n  def foo() {}\n}\n",
+      "minimum": 1,
+      "expected": [
+        "A"
+      ]
+    },
+    {
+      "name": "zig",
+      "language": "ZIG",
+      "path": "a.zig",
+      "src": "fn foo() void {}\nfn bar() void {}\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "solidity",
+      "language": "SOLIDITY",
+      "path": "a.sol",
+      "src": "contract A {\n  function foo() public {}\n}\n",
+      "minimum": 1,
+      "expected": [
+        "A"
+      ]
+    },
+    {
+      "name": "tcl",
+      "language": "TCL",
+      "path": "a.tcl",
+      "src": "proc foo {} {}\nproc bar {} {}\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "powershell",
+      "language": "POWERSHELL",
+      "path": "a.ps1",
+      "src": "function Get-Foo {\n}\nfunction Get-Bar {\n}\n",
+      "minimum": 1,
+      "expected": [
+        "Get-Foo"
+      ]
+    },
+    {
+      "name": "r",
+      "language": "R",
+      "path": "a.R",
+      "src": "foo <- function() {}\nbar <- function() {}\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "julia",
+      "language": "JULIA",
+      "path": "a.jl",
+      "src": "function foo() end\nstruct A end\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "matlab",
+      "language": "MATLAB",
+      "path": "a.m",
+      "src": "function foo()\nend\nfunction bar()\nend\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "ada",
+      "language": "ADA",
+      "path": "a.adb",
+      "src": "procedure Foo is\nbegin\n   null;\nend Foo;\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "agda",
+      "language": "AGDA",
+      "path": "a.agda",
+      "src": "module M where\nfoo : Set\nfoo = Set\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "apex",
+      "language": "APEX",
+      "path": "A.cls",
+      "src": "public class A {\n  void foo() {}\n}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "awk",
+      "language": "AWK",
+      "path": "a.awk",
+      "src": "function foo() { print 1 }\nfunction bar() { print 2 }\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "cairo",
+      "language": "CAIRO",
+      "path": "a.cairo",
+      "src": "fn foo() {}\nfn bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "clojure",
+      "language": "CLOJURE",
+      "path": "a.clj",
+      "src": "(defn foo [] 1)\n(defn bar [] 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "commonlisp",
+      "language": "COMMONLISP",
+      "path": "a.lisp",
+      "src": "(defun foo () 1)\n(defun bar () 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "emacslisp",
+      "language": "EMACSLISP",
+      "path": "a.el",
+      "src": "(defun foo () 1)\n(defun bar () 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "crystal",
+      "language": "CRYSTAL",
+      "path": "a.cr",
+      "src": "def foo\nend\nclass A\nend\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "d",
+      "language": "DLANG",
+      "path": "a.d",
+      "src": "void foo() {}\nvoid bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "elixir",
+      "language": "ELIXIR",
+      "path": "a.ex",
+      "src": "defmodule A do\n  def foo do\n  end\nend\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "erlang",
+      "language": "ERLANG",
+      "path": "a.erl",
+      "src": "-module(a).\nfoo() -> ok.\nbar() -> ok.\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "fennel",
+      "language": "FENNEL",
+      "path": "a.fnl",
+      "src": "(fn foo [] 1)\n(fn bar [] 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "fish",
+      "language": "FISH",
+      "path": "a.fish",
+      "src": "function foo\n  echo hi\nend\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "fortran",
+      "language": "FORTRAN",
+      "path": "a.f90",
+      "src": "subroutine foo()\nend subroutine\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "fsharp",
+      "language": "FSHARP",
+      "path": "a.fs",
+      "src": "let foo () = 1\nlet bar () = 2\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "gleam",
+      "language": "GLEAM",
+      "path": "a.gleam",
+      "src": "pub fn foo() { 1 }\npub fn bar() { 2 }\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "glsl",
+      "language": "GLSL",
+      "path": "a.glsl",
+      "src": "void foo() {}\nvoid main() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "hare",
+      "language": "HARE",
+      "path": "a.ha",
+      "src": "fn foo() void = void;\nfn bar() void = void;\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "haskell",
+      "language": "HASKELL",
+      "path": "a.hs",
+      "src": "foo :: Int\nfoo = 1\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "hlsl",
+      "language": "HLSL",
+      "path": "a.hlsl",
+      "src": "void foo() {}\nvoid bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "ispc",
+      "language": "ISPC",
+      "path": "a.ispc",
+      "src": "void foo() {}\nvoid bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "objc",
+      "language": "OBJC",
+      "path": "a.m",
+      "src": "@implementation A\n- (void)foo {}\n@end\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "ocaml",
+      "language": "OCAML",
+      "path": "a.ml",
+      "src": "let foo () = 1\nlet bar () = 2\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "odin",
+      "language": "ODIN",
+      "path": "a.odin",
+      "src": "foo :: proc() {}\nbar :: proc() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "pascal",
+      "language": "PASCAL",
+      "path": "a.pas",
+      "src": "procedure Foo;\nbegin\nend;\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "pony",
+      "language": "PONY",
+      "path": "a.pony",
+      "src": "actor Main\n  fun foo(): U32 => 1\n",
+      "minimum": 2,
+      "expected": [
+        "Main",
+        "foo"
+      ]
+    },
+    {
+      "name": "purescript",
+      "language": "PURESCRIPT",
+      "path": "a.purs",
+      "src": "foo :: Int\nfoo = 1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "racket",
+      "language": "RACKET",
+      "path": "a.rkt",
+      "src": "(define (foo) 1)\n(define (bar) 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "rescript",
+      "language": "RESCRIPT",
+      "path": "a.res",
+      "src": "let foo = () => 1\nlet bar = () => 2\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "scheme",
+      "language": "SCHEME",
+      "path": "a.scm",
+      "src": "(define (foo) 1)\n(define (bar) 2)\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "chialisp",
+      "language": "CHIALISP",
+      "path": "a.clsp",
+      "src": "(mod (ARG)\n  (include condition_codes.clib)\n  (defconstant TWO 2)\n  (defun-inline square (x) (* x x))\n  (defmacro twice (v) (qq (+ (unquote v) (unquote v))))\n  (square ARG)\n)\n",
+      "minimum": 3,
+      "expected": [
+        "square",
+        "TWO",
+        "twice"
+      ]
+    },
+    {
+      "name": "st",
+      "language": "ST",
+      "path": "a.st",
+      "src": "FUNCTION_BLOCK FB_Pump\nVAR\n  on : BOOL;\nEND_VAR\nMETHOD Start : BOOL\nStart := TRUE;\nEND_METHOD\nEND_FUNCTION_BLOCK\nFUNCTION Twice : INT\nVAR_INPUT\n  n : INT;\nEND_VAR\nTwice := n * 2;\nEND_FUNCTION\n",
+      "minimum": 3,
+      "expected": [
+        "FB_Pump",
+        "Start",
+        "Twice"
+      ]
+    },
+    {
+      "name": "slang",
+      "language": "SLANG",
+      "path": "a.slang",
+      "src": "void foo() {}\nvoid bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "squirrel",
+      "language": "SQUIRREL",
+      "path": "a.nut",
+      "src": "function foo() {}\nfunction bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "starlark",
+      "language": "STARLARK",
+      "path": "a.bzl",
+      "src": "def foo():\n    pass\ndef bar():\n    pass\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "sway",
+      "language": "SWAY",
+      "path": "a.sw",
+      "src": "fn foo() {}\nfn bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "teal",
+      "language": "TEAL",
+      "path": "a.tl",
+      "src": "local function foo() end\nlocal function bar() end\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "vimscript",
+      "language": "VIMSCRIPT",
+      "path": "a.vim",
+      "src": "function! Foo()\nendfunction\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "elm",
+      "language": "ELM",
+      "path": "a.elm",
+      "src": "module M exposing (..)\nfoo = 1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "func",
+      "language": "FUNC",
+      "path": "a.fc",
+      "src": "() foo() {\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "lean",
+      "language": "LEAN",
+      "path": "a.lean",
+      "src": "def foo : Nat := 1\ndef bar : Nat := 2\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "move",
+      "language": "MOVE",
+      "path": "a.move",
+      "src": "module 0x1::m {\n  public fun foo() {}\n}\n",
+      "minimum": 1,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "mojo",
+      "language": "MOJO",
+      "path": "a.mojo",
+      "src": "fn foo() -> Int:\n    return 1\n\nstruct A:\n    fn bar(self) -> Int:\n        return foo()\n",
+      "minimum": 2,
+      "expected": [
+        "foo",
+        "A"
+      ]
+    },
+    {
+      "name": "arkts",
+      "language": "ARKTS",
+      "path": "a.ets",
+      "src": "@Component\nstruct Card {\n  @State title: string = ''\n\n  build() {\n    Column() {\n      Text(this.title).fontSize(20)\n    }\n  }\n}\n\n@Builder\nfunction rowCard() {\n  Row() {}\n}\n",
+      "minimum": 2,
+      "expected": [
+        "Card",
+        "build",
+        "rowCard"
+      ]
+    },
+    {
+      "name": "plsql",
+      "language": "PLSQL",
+      "path": "emp_pkg.pkb",
+      "src": "CREATE OR REPLACE PACKAGE BODY emp_pkg AS\n  FUNCTION hire(p_name VARCHAR2) RETURN NUMBER IS\n  BEGIN\n    RETURN util_pkg.calc_salary(p_name);\n  END;\nEND emp_pkg;\n/\n",
+      "minimum": 2,
+      "expected": [
+        "emp_pkg",
+        "hire"
+      ]
+    },
+    {
+      "name": "smali",
+      "language": "SMALI",
+      "path": "A.smali",
+      "src": ".class public LA;\n.super Ljava/lang/Object;\n.method public foo()V\n.end method\n",
+      "minimum": 2,
+      "expected": [
+        "foo"
+      ]
+    },
+    {
+      "name": "systemverilog",
+      "language": "SYSTEMVERILOG",
+      "path": "a.sv",
+      "src": "module m;\n  function int foo(); return 0; endfunction\nendmodule\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "verilog",
+      "language": "VERILOG",
+      "path": "a.v",
+      "src": "module m;\nendmodule\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "vhdl",
+      "language": "VHDL",
+      "path": "a.vhd",
+      "src": "entity foo is\nend foo;\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "wgsl",
+      "language": "WGSL",
+      "path": "a.wgsl",
+      "src": "fn foo() {}\nfn bar() {}\n",
+      "minimum": 1,
+      "expected": []
+    },
+    {
+      "name": "tlaplus",
+      "language": "TLAPLUS",
+      "path": "a.tla",
+      "src": "---- MODULE M ----\nFoo == 1\n====\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "llvm",
+      "language": "LLVM_IR",
+      "path": "a.ll",
+      "src": "define void @foo() {\n  ret void\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "tablegen",
+      "language": "TABLEGEN",
+      "path": "a.td",
+      "src": "def Foo {}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "puppet",
+      "language": "PUPPET",
+      "path": "a.pp",
+      "src": "class foo {\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "assembly",
+      "language": "ASSEMBLY",
+      "path": "a.s",
+      "src": ".global foo\nfoo:\n  ret\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "nasm",
+      "language": "NASM",
+      "path": "a.asm",
+      "src": "global foo\nfoo:\n  ret\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "cfml",
+      "language": "CFML",
+      "path": "a.cfm",
+      "src": "<cffunction name=\"foo\"></cffunction>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "cfscript",
+      "language": "CFSCRIPT",
+      "path": "a.cfc",
+      "src": "component {\n  function foo() {}\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "cobol",
+      "language": "COBOL",
+      "path": "a.cob",
+      "src": "       IDENTIFICATION DIVISION.\n       PROGRAM-ID. FOO.\n       PROCEDURE DIVISION.\n           MAIN-PARA.\n               STOP RUN.\n",
+      "minimum": 1,
+      "expected": [
+        "FOO"
+      ]
+    },
+    {
+      "name": "janet",
+      "language": "JANET",
+      "path": "a.janet",
+      "src": "(defn foo [] 1)\n(defn bar [] 2)\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "magma",
+      "language": "MAGMA",
+      "path": "a.magma",
+      "src": "function foo()\n  return 1;\nend function;\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "qml",
+      "language": "QML",
+      "path": "a.qml",
+      "src": "import QtQuick\nItem {\n  function foo() {}\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "wolfram",
+      "language": "WOLFRAM",
+      "path": "a.wl",
+      "src": "foo[x_] := x + 1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "pine",
+      "language": "PINE",
+      "path": "a.pine",
+      "src": "foo() =>\n    1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "form",
+      "language": "FORM",
+      "path": "a.frm",
+      "src": "Symbol x;\nLocal F = x;\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "protobuf",
+      "language": "PROTOBUF",
+      "path": "a.proto",
+      "src": "syntax = \"proto3\";\n\nmessage Foo {\n  int32 id = 1;\n}\n",
+      "minimum": 1,
+      "expected": [
+        "Foo"
+      ]
+    },
+    {
+      "name": "soql",
+      "language": "SOQL",
+      "path": "a.soql",
+      "src": "SELECT Id FROM Account\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "sosl",
+      "language": "SOSL",
+      "path": "a.sosl",
+      "src": "FIND {test} IN ALL FIELDS\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "dotenv",
+      "language": "DOTENV",
+      "path": "a.env",
+      "src": "FOO=bar\nBAZ=qux\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "json",
+      "language": "JSON",
+      "path": "a.json",
+      "src": "{\"a\": 1, \"b\": [2, 3]}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "json5",
+      "language": "JSON5",
+      "path": "a.json5",
+      "src": "{a: 1, b: 2}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "jsonnet",
+      "language": "JSONNET",
+      "path": "a.jsonnet",
+      "src": "{ a: 1, b: 2 }\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "jsdoc",
+      "language": "JSDOC",
+      "path": "a.jsdoc",
+      "src": "/** @param {number} x */\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "yaml",
+      "language": "YAML",
+      "path": "a.yaml",
+      "src": "a: 1\nb:\n  - 2\n  - 3\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "k8s",
+      "language": "K8S",
+      "path": "a.yaml",
+      "src": "apiVersion: v1\nkind: Pod\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "kustomize",
+      "language": "KUSTOMIZE",
+      "path": "kustomization.yaml",
+      "src": "resources:\n  - a.yaml\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "toml",
+      "language": "TOML",
+      "path": "a.toml",
+      "src": "[section]\nkey = 1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "ini",
+      "language": "INI",
+      "path": "a.ini",
+      "src": "[section]\nkey=1\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "csv",
+      "language": "CSV",
+      "path": "a.csv",
+      "src": "a,b,c\n1,2,3\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "sql",
+      "language": "SQL",
+      "path": "a.sql",
+      "src": "CREATE TABLE t (id INT);\nSELECT * FROM t;\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "xml",
+      "language": "XML",
+      "path": "a.xml",
+      "src": "<root><child>x</child></root>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "html",
+      "language": "HTML",
+      "path": "a.html",
+      "src": "<html><body><p>hi</p></body></html>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "css",
+      "language": "CSS",
+      "path": "a.css",
+      "src": "a { color: red; }\n.x { width: 1px; }\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "scss",
+      "language": "SCSS",
+      "path": "a.scss",
+      "src": "$c: red;\na { color: $c; }\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "markdown",
+      "language": "MARKDOWN",
+      "path": "a.md",
+      "src": "# Title\n\nSome text.\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "rst",
+      "language": "RST",
+      "path": "a.rst",
+      "src": "Title\n=====\n\ntext\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "dockerfile",
+      "language": "DOCKERFILE",
+      "path": "Dockerfile",
+      "src": "FROM alpine\nRUN echo hi\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "makefile",
+      "language": "MAKEFILE",
+      "path": "Makefile",
+      "src": "all:\n\techo hi\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "cmake",
+      "language": "CMAKE",
+      "path": "CMakeLists.txt",
+      "src": "function(foo)\nendfunction()\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "meson",
+      "language": "MESON",
+      "path": "meson.build",
+      "src": "project('x', 'c')\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "gn",
+      "language": "GN",
+      "path": "a.gn",
+      "src": "executable(\"foo\") {\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "just",
+      "language": "JUST",
+      "path": "justfile",
+      "src": "foo:\n\techo hi\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "hcl",
+      "language": "HCL",
+      "path": "a.hcl",
+      "src": "resource \"x\" \"y\" {\n  a = 1\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "nix",
+      "language": "NIX",
+      "path": "a.nix",
+      "src": "{ foo = 1; bar = 2; }\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "gomod",
+      "language": "GOMOD",
+      "path": "go.mod",
+      "src": "module example.com/x\n\ngo 1.21\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "gotemplate",
+      "language": "GOTEMPLATE",
+      "path": "a.tmpl",
+      "src": "{{ if .X }}{{ .Y }}{{ end }}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "graphql",
+      "language": "GRAPHQL",
+      "path": "a.graphql",
+      "src": "type Foo {\n  id: ID\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "prisma",
+      "language": "PRISMA",
+      "path": "a.prisma",
+      "src": "model Foo {\n  id Int @id\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "thrift",
+      "language": "THRIFT",
+      "path": "a.thrift",
+      "src": "service Foo {\n  void ping()\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "capnp",
+      "language": "CAPNP",
+      "path": "a.capnp",
+      "src": "struct Foo {\n  id @0 :Int32;\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "smithy",
+      "language": "SMITHY",
+      "path": "a.smithy",
+      "src": "namespace example\n\nstructure Foo {\n  id: Integer\n}\n",
+      "minimum": 1,
+      "expected": [
+        "Foo"
+      ]
+    },
+    {
+      "name": "wit",
+      "language": "WIT",
+      "path": "a.wit",
+      "src": "interface i {\n  record r { x: u32 }\n  enum e { a, b }\n  f: func() -> u32;\n}\n",
+      "minimum": 3,
+      "expected": [
+        "r",
+        "e",
+        "f"
+      ]
+    },
+    {
+      "name": "kdl",
+      "language": "KDL",
+      "path": "a.kdl",
+      "src": "node \"x\" {\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "ron",
+      "language": "RON",
+      "path": "a.ron",
+      "src": "(a: 1, b: 2)\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "nickel",
+      "language": "NICKEL",
+      "path": "a.ncl",
+      "src": "{ foo = 1, bar = 2 }\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "pkl",
+      "language": "PKL",
+      "path": "a.pkl",
+      "src": "foo = 1\nbar = 2\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "bicep",
+      "language": "BICEP",
+      "path": "a.bicep",
+      "src": "param foo string\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "bitbake",
+      "language": "BITBAKE",
+      "path": "a.bb",
+      "src": "DESCRIPTION = \"x\"\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "beancount",
+      "language": "BEANCOUNT",
+      "path": "a.beancount",
+      "src": "2020-01-01 open Assets:Cash\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "bibtex",
+      "language": "BIBTEX",
+      "path": "a.bib",
+      "src": "@article{key,\n  title = {X}\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "po",
+      "language": "PO",
+      "path": "a.po",
+      "src": "msgid \"x\"\nmsgstr \"y\"\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "diff",
+      "language": "DIFF",
+      "path": "a.diff",
+      "src": "--- a\n+++ b\n@@ -1 +1 @@\n-x\n+y\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "regex",
+      "language": "REGEX",
+      "path": "a.re",
+      "src": "(foo|bar)+\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "requirements",
+      "language": "REQUIREMENTS",
+      "path": "requirements.txt",
+      "src": "flask==1.0\nrequests>=2\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "properties",
+      "language": "PROPERTIES",
+      "path": "a.properties",
+      "src": "foo=1\nbar=2\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "gitignore",
+      "language": "GITIGNORE",
+      "path": ".gitignore",
+      "src": "*.o\nbuild/\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "gitattributes",
+      "language": "GITATTRIBUTES",
+      "path": ".gitattributes",
+      "src": "*.c text\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "sshconfig",
+      "language": "SSHCONFIG",
+      "path": "config",
+      "src": "Host x\n  HostName y\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "hyprlang",
+      "language": "HYPRLANG",
+      "path": "a.conf",
+      "src": "general {\n  gaps_in = 5\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "kconfig",
+      "language": "KCONFIG",
+      "path": "Kconfig",
+      "src": "config FOO\n  bool \"foo\"\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "linkerscript",
+      "language": "LINKERSCRIPT",
+      "path": "a.ld",
+      "src": "SECTIONS {\n  .text : {}\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "devicetree",
+      "language": "DEVICETREE",
+      "path": "a.dts",
+      "src": "/dts-v1/;\n/ {\n};\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "jinja2",
+      "language": "JINJA2",
+      "path": "a.j2",
+      "src": "{% if x %}{{ y }}{% endif %}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "liquid",
+      "language": "LIQUID",
+      "path": "a.liquid",
+      "src": "{% if x %}{{ y }}{% endif %}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "blade",
+      "language": "BLADE",
+      "path": "a.blade.php",
+      "src": "@if($x)\n{{ $y }}\n@endif\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "vue",
+      "language": "VUE",
+      "path": "a.vue",
+      "src": "<template><div></div></template>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "svelte",
+      "language": "SVELTE",
+      "path": "a.svelte",
+      "src": "<script>let x = 1;</script>\n<p>{x}</p>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "astro",
+      "language": "ASTRO",
+      "path": "a.astro",
+      "src": "---\nconst x = 1;\n---\n<div>{x}</div>\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "templ",
+      "language": "TEMPL",
+      "path": "a.templ",
+      "src": "templ foo() {\n  <div></div>\n}\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "typst",
+      "language": "TYPST",
+      "path": "a.typ",
+      "src": "= Title\n\nsome text\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "name": "mermaid",
+      "language": "MERMAID",
+      "path": "a.mmd",
+      "src": "graph TD\n  A --> B\n",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "language": "OBJECTSCRIPT_ROUTINE",
+      "path": "demo.mac",
+      "src": "ROUTINE demo\nMain()\n quit\n",
+      "name": "OBJECTSCRIPT_ROUTINE",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "language": "OBJECTSCRIPT_UDL",
+      "path": "Demo.cls",
+      "src": "Class Demo.Example Extends %RegisteredObject\n{\nMethod Run() {}\n}\n",
+      "name": "OBJECTSCRIPT_UDL",
+      "minimum": 0,
+      "expected": []
+    },
+    {
+      "language": "OPENAPI",
+      "path": "openapi.json",
+      "src": "{\"openapi\":\"3.0.0\",\"paths\":{}}",
+      "name": "OPENAPI",
+      "minimum": 0,
+      "expected": []
+    }
+  ]
+}

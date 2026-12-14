@@ -10,6 +10,8 @@ import {
     CBM_SRC_DIR,
     ASSETS_DIR,
     MANIFEST_PATH,
+    DESCRIPTOR_PATH,
+    validateSemanticLanguagesConfig,
     JS_PATH,
     WASM_PATH,
     PINNED_UPSTREAM_COMMIT,
@@ -45,6 +47,14 @@ function findEmcc() {
 }
 
 async function build() {
+    const descriptors = validateSemanticLanguagesConfig(JSON.parse(fs.readFileSync(DESCRIPTOR_PATH, 'utf8')));
+    const resolvers = new Set(COMPILE_UNITS.filter(file => file.startsWith('languages/')).map(file => file.split('/')[1]));
+    for (const { language, grammar } of descriptors.languages) {
+        if (!resolvers.delete(language) || !COMPILE_UNITS.includes('grammars/' + grammar + '/parser.c')) {
+            throw new Error('Descriptor has no compiled resolver or parser: ' + language);
+        }
+    }
+    if (resolvers.size) throw new Error('Missing descriptors for ' + [...resolvers].join(', '));
     fs.mkdirSync(ASSETS_DIR, { recursive: true });
     const sourceDigest = computeSourceDigest();
     const buildRecipeDigest = computeLogicalRecipeDigest();
@@ -114,36 +124,8 @@ async function build() {
             buildRecipeDigest,
             jsSha256,
             wasmSha256,
-            languages: {
-                go: {
-                    semanticRevision: 'go-v5',
-                    grammar: 'tree-sitter-go',
-                },
-                java: {
-                    semanticRevision: 'java-v3',
-                    grammar: 'tree-sitter-java',
-                },
-                csharp: {
-                    semanticRevision: 'csharp-v3',
-                    grammar: 'tree-sitter-c-sharp',
-                },
-                cpp: {
-                    semanticRevision: 'cpp-v4',
-                    grammar: 'tree-sitter-cpp',
-                },
-                rust: {
-                    semanticRevision: 'rust-v5',
-                    grammar: 'tree-sitter-rust',
-                },
-                kotlin: {
-                    semanticRevision: 'kotlin-v2',
-                    grammar: 'tree-sitter-kotlin',
-                },
-                php: {
-                    semanticRevision: 'php-v3',
-                    grammar: 'tree-sitter-php',
-                },
-            },
+            languages: Object.fromEntries(descriptors.languages.map(({ language, semanticRevision, grammar }) =>
+                [language, { semanticRevision, grammar }])),
         };
 
         // Manifest written last

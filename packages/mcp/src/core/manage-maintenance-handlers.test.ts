@@ -328,7 +328,7 @@ test("status reports search-only coverage separately from claimed-language gaps"
                         { path: "src/recovered.ts", language: "typescript", structuralStatus: "recovered", structuralReason: "syntax_error" },
                         { path: "src/gap.ts", language: "typescript", definitionStatus: "structural_unavailable" },
                         { path: "docs/guide.md", language: "markdown", structuralStatus: "unsupported", structuralReason: "unsupported_language" },
-                        { path: "src/main.cobol", language: "cobol", structuralStatus: "unsupported", structuralReason: "unsupported_language" },
+                        { path: "src/main.blade.php", language: "blade", structuralStatus: "unsupported", structuralReason: "unsupported_language" },
                         { path: "src/legacy.py", language: "python" },
                     ],
                 },
@@ -353,8 +353,8 @@ test("status reports search-only coverage separately from claimed-language gaps"
     assert.doesNotMatch(payload.humanText, /unsupported/);
 
     // The absent structural capability stays disclosed through the language evidence.
-    const cobol = payload.languageCapabilities.languages.find((entry: { language: string }) => entry.language === "cobol");
-    assert.equal(cobol.declaredClaim, "search_only");
+    const blade = payload.languageCapabilities.languages.find((entry: { language: string }) => entry.language === "blade");
+    assert.equal(blade.declaredClaim, "search_only");
 
     // Only a language that claims structural support produces a coverage gap.
     assert.equal(payload.structuralCoverage.status, "degraded");

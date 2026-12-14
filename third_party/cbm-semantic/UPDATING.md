@@ -74,27 +74,14 @@ Local port: CBM `ec4f0eaa` stops a type-qualified Rust call (`Opts::write`, `Sel
 `lsp_short_name_unique`). Satori admits `lsp_short_name_unique` as a direct call, so the
 call bound to a same-named free function. Revision: `rust-v4` (unreleased, not bumped again).
 
-When updating upstream CBM code from [DeusData/codebase-memory-mcp](https://github.com/DeusData/codebase-memory-mcp):
+Use the [maintainer sync workflow](../../docs/improvements/batch-5-cbm-2026-12-14.md#maintainer-workflow)
+from the Satori checkout. The command prepares a disposable candidate and produces a reviewable
+binary patch after qualification. Read the report even when a patch exists. A blocked
+resolver stays on its existing implementation and will be retried on the next run.
 
-1. **Pull and inspect changes**:
-   - Compare upstream commits against `PINNED_UPSTREAM_COMMIT` in `scripts/semantic-engine-build-config.mjs`.
-   - Copy relevant source updates in `common/` or the existing `languages/{go,java,csharp,cpp,rust}/` closures, or add a new language directory under `languages/<lang>/`.
-2. **Update Build Configuration**:
-   - If new source files were added, update `COMPILE_UNITS` and `INCLUDE_DIRS` in `scripts/semantic-engine-build-config.mjs`.
-   - Update `PINNED_UPSTREAM_COMMIT` to the new upstream SHA.
-3. **Compile the WASM Binary**:
-   ```bash
-   pnpm semantic:build
-   ```
-   This invokes `emcc` with pinned flags, generates `packages/core/assets/semantic-engine/satori-semantic-engine.wasm` and `satori-semantic-engine.js`, and writes `semantic-engine.manifest.json`.
-4. **Verify Reproducibility & Integrity**:
-   ```bash
-   pnpm semantic:verify
-   ```
-5. **Run Test Suites**:
-   ```bash
-   pnpm --filter @satori-code/core test
-   ```
+Keep the original semantic base and [import ledger](imports.json) together. Changing the
+base alone can skip a blocked change or replay an already accepted contribution. New compilation
+units require a review of the bridge and its dependencies before joining the compiled source list.
 
 ---
 

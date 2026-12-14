@@ -406,6 +406,21 @@ function extractSymbols(root: Node, language: string, sourceMap: Utf8SourceMap):
             ))
         ))) return;
         let kind: ExtractedSymbolKind | undefined = declarations[node.type];
+        // The C# grammar parses a C# 14 extension block as a constructor
+        // containing local functions. A real constructor must name its type.
+        if (language === 'csharp' && kind === 'constructor' && nameForNode(node) === 'extension'
+            && parentNode?.parent?.type === 'class_declaration' && parents.length
+            && parents.at(-1)?.replace(/^@/, '') !== 'extension') {
+            for (const member of node.childForFieldName('body')?.namedChildren ?? []) {
+                if (member.type !== 'local_function_statement' || member.hasError) continue;
+                const name = nameForNode(member);
+                if (name) symbols.push({
+                    kind: 'method', name, label: 'method ' + name, qualifiedName: [...parents, name].join('.'),
+                    parentQualifiedNamePath: parents, span: nodeSpan(member, sourceMap),
+                });
+            }
+            return;
+        }
         if (language === 'go') kind = goSymbolKind(node, kind);
         if (language === 'go' && node.type === 'type_spec' && semanticContainer === 'callable') {
             kind = undefined;

@@ -1,3 +1,4 @@
+import { brotliDecompressSync } from 'node:zlib';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -50,7 +51,7 @@ const repoRoot = fs.existsSync(path.join(process.cwd(), 'packages/core/src/langu
 const assetRoot = path.join(repoRoot, 'packages/core/assets/cbm-extractor');
 const manifest = JSON.parse(fs.readFileSync(path.join(assetRoot, 'manifest.json'), 'utf8')) as Manifest;
 const createExtractor = localRequire(path.join(assetRoot, manifest.glue.file)) as
-    (settings: { locateFile: (name: string) => string }) => Promise<ExtractorModule>;
+    (settings: { wasmBinary: Uint8Array; locateFile: (name: string) => string }) => Promise<ExtractorModule>;
 const existingAnalyzers = new Set(['typescript', 'javascript', 'python', 'go', 'rust', 'java', 'csharp', 'cpp', 'scala']);
 const cbmRoot = process.env.CBM_CHECKOUT ?? '/home/hamza/repo/codebase-memory-mcp';
 
@@ -109,6 +110,7 @@ const samples: Readonly<Record<string, string>> = {
     JULIA: 'function greet()\n    1\nend\n',
     KOTLIN: kotlinSample,
     LUA: luaSample,
+    OBJC: '@implementation A\n- (void)foo {}\n@end\n',
     MAKEFILE: 'greet:\n\t@echo hello\n',
     NIX: '{ greet = "hello"; }\n',
     OCAML: 'let greet () = 1\n',
@@ -131,7 +133,7 @@ const samples: Readonly<Record<string, string>> = {
 
 async function extract(entry: ModuleEntry, source: string, relativePath: string): Promise<RecordRow[]> {
     const root = entry.pack === 'core' ? assetRoot : path.join(assetRoot, 'extended');
-    const module = await createExtractor({ locateFile: (name) => {
+    const module = await createExtractor({ wasmBinary: brotliDecompressSync(fs.readFileSync(path.join(root, entry.file))), locateFile: (name) => {
         assert.equal(name, 'cbm-extractor.wasm');
         return path.join(root, entry.file);
     } });
@@ -261,4 +263,21 @@ test('vendored extractor sources are current only at the pinned CBM commit', (co
         cwd: repoRoot, encoding: 'utf8',
     });
     assert.equal(result.status, 0, result.stderr);
+});
+
+test('Markdown headings cover nested UTF-8 sections through the last content line', async context => {
+    const entry = manifest.modules.find(row => row.cbmLanguage === 'MARKDOWN');
+    assert.ok(entry);
+    if (!fs.existsSync(path.join(assetRoot, 'extended', entry.file))) {
+        context.skip('Markdown requires the extended pack');
+        return;
+    }
+    const source = '# First\r\ncafé\r\n## Nested\r\nbody\r\n# Last\r\ntext\r\n';
+    const records = await extract(entry, source, 'guide.md');
+    const sections = records.filter(row => row.label !== 'Module');
+    const bytes = Buffer.from(source);
+    assert.deepEqual(sections.map(row => bytes.subarray(row.startByte, row.endByte).toString()), [
+        '# First\r\ncafé\r\n## Nested\r\nbody', '## Nested\r\nbody', '# Last\r\ntext',
+    ]);
+    checkSpans(sections, source);
 });

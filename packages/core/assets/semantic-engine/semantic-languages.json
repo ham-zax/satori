@@ -35,7 +35,7 @@
         ".java"
       ],
       "strategy": "cbm_semantic",
-      "semanticRevision": "java-v3",
+      "semanticRevision": "java-v4",
       "grammar": "tree-sitter-java",
       "auxiliaryFiles": [
         {
@@ -52,8 +52,8 @@
         }
       ],
       "providerId": "satori-cbm-semantic-java",
-      "providerVersion": "cbm-9a4da7a3+satori-java-semantic-v3",
-      "environmentConfigId": "cbm-java-semantic-v3"
+      "providerVersion": "cbm-9a4da7a3+satori-java-semantic-v4",
+      "environmentConfigId": "cbm-java-semantic-v4"
     },
     {
       "language": "csharp",
@@ -105,7 +105,7 @@
         ".rs"
       ],
       "strategy": "cbm_semantic",
-      "semanticRevision": "rust-v5",
+      "semanticRevision": "rust-v6",
       "grammar": "tree-sitter-rust",
       "auxiliaryFiles": [
         {
@@ -118,8 +118,8 @@
         }
       ],
       "providerId": "satori-cbm-semantic-rust",
-      "providerVersion": "cbm-9a4da7a3+satori-rust-semantic-v5",
-      "environmentConfigId": "cbm-rust-semantic-v5"
+      "providerVersion": "cbm-9a4da7a3+satori-rust-semantic-v6",
+      "environmentConfigId": "cbm-rust-semantic-v6"
     },
     {
       "language": "kotlin",

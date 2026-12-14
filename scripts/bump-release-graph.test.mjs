@@ -25,10 +25,15 @@ function createWorkspace(files) {
 
 function standardWorkspace() {
   return createWorkspace({
+    'packages/cbm-extractors/package.json': {
+      name: '@satori-code/cbm-extractors',
+      version: '0.1.0',
+      dependencies: {},
+    },
     'packages/core/package.json': {
       name: '@satori-code/core',
       version: '3.6.0',
-      dependencies: { '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
+      dependencies: { '@satori-code/cbm-extractors': 'workspace:*', '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
     },
     'packages/mcp/package.json': {
       name: '@satori-code/mcp',
@@ -46,6 +51,7 @@ function standardWorkspace() {
       satoriManagedRuntime: {
         mcp: '6.8.0',
         core: '3.6.0',
+        cbmExtractors: '0.1.0',
         lanceDb: '0.31.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
@@ -55,12 +61,12 @@ function standardWorkspace() {
   });
 }
 
-const LOCAL_VERSIONS = Object.freeze({ core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
+const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
 
 function publishedSet(versions) {
   const published = new Set(versions);
   return (packageName, version) => {
-    const key = { '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
+    const key = { '@satori-code/cbm-extractors': 'cbmExtractors', '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
     return published.has(key) && version === LOCAL_VERSIONS[key];
   };
 }
@@ -72,7 +78,7 @@ test('Core target closure includes all packages', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
 });
 
 test('MCP target closure includes MCP and CLI', () => {
@@ -82,7 +88,7 @@ test('MCP target closure includes MCP and CLI', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
   assert.equal(plan.entries.find((entry) => entry.key === 'core').to, '3.6.0');
   assert.equal(plan.entries.find((entry) => entry.key === 'core').reason, 'unchanged, not affected');
 });
@@ -94,7 +100,7 @@ test('CLI target closure includes only CLI', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'core', 'mcp', 'cli']);
   assert.equal(plan.changed.length, 0);
   assert.equal(plan.mcpChanged, false);
 });
@@ -120,6 +126,7 @@ test('multiple changed targets fold into one plan without double-bumping downstr
     isVersionPublishedImpl: publishedSet(['core', 'mcp', 'cli']),
   });
   assert.deepEqual(plan.entries.map(({ key, from, to }) => [key, from, to]), [
+    ['cbmExtractors', '0.1.0', '0.1.0'],
     ['core', '3.6.0', '3.7.0'],
     ['mcp', '6.8.0', '6.9.0'],
     ['cli', '1.9.0', '1.9.1'],
@@ -324,6 +331,8 @@ test('apply writes exact versions', async () => {
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').dependencies, {});
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.mcp, '6.8.1');
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.core, '3.7.0');
+  assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.cbmExtractors, '0.1.0');
+  assert.deepEqual(readJson(cwd, 'packages/cbm-extractors/package.json').version, '0.1.0');
 });
 
 test('apply refreshes prepared CLI runtime targets without bumping its version', async () => {

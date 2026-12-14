@@ -1,6 +1,10 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
+import { CBM_EXTRACTORS_PACKAGE_NAME } from "./managed-package.js";
+
+export { CBM_EXTRACTORS_PACKAGE_NAME };
 import {
     assertSafeModelArtifactPath,
     ensureModel,
@@ -18,14 +22,179 @@ const CBM_EXTENDED_ID = "cbm-extractors";
 const CBM_EXTENDED_LABEL = "CBM extended language pack";
 
 type ExtractorManifest = {
+    schemaVersion?: unknown;
     bundledExtended?: boolean;
-    modules?: Array<{ file?: unknown; sizeBytes?: unknown; sha256?: unknown; pack?: unknown }>;
+    glue?: { file?: unknown; sha256?: unknown };
+    modules?: Array<{
+        file?: unknown;
+        sizeBytes?: unknown;
+        sha256?: unknown;
+        pack?: unknown;
+        satoriLanguageId?: unknown;
+    }>;
 };
 
+const SHA256_PATTERN = /^[a-f0-9]{64}$/;
+const MODULE_FILE_PATTERN = /^[a-z0-9_]+\.wasm\.br$/;
+
+/**
+ * Fail-closed validation of a split `@satori-code/cbm-extractors` asset root.
+ * This is the shared CLI owner for split-layout integrity: the manifest must
+ * describe both packs with well-formed pinned entries, the notices and glue
+ * must be present (glue must match its pinned digest), and every listed
+ * module file must exist. Extended module contents are hash-verified by
+ * `verifyModelDirectory` on the install path; Core re-verifies each module
+ * it loads. A malformed manifest such as `{}` is rejected here instead of
+ * passing an empty artifact loop and failing later inside Core.
+ */
+export function validateSplitCbmExtractorAssets(assetRoot: string): void {
+    const manifestPath = path.join(assetRoot, "manifest.json");
+    if (!fs.lstatSync(manifestPath, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(
+            `Split CBM extractor manifest is missing at '${manifestPath}'; reinstall Satori.`,
+        );
+    }
+    const extendedPath = path.join(assetRoot, "extended");
+    if (!fs.lstatSync(extendedPath, { throwIfNoEntry: false })?.isDirectory()) {
+        throw new Error(
+            `Split CBM extractor extended pack is missing at '${extendedPath}'; reinstall Satori.`,
+        );
+    }
+    let manifest: ExtractorManifest;
+    try {
+        manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as ExtractorManifest;
+    } catch (error) {
+        throw new Error(
+            `Split CBM extractor manifest is corrupt at '${manifestPath}'; reinstall Satori.`,
+            { cause: error },
+        );
+    }
+    const corrupt = (detail: string): Error => new Error(
+        `Split CBM extractor manifest is corrupt (${detail}) at '${manifestPath}'; reinstall Satori.`,
+    );
+    if (manifest.schemaVersion !== 1) {
+        throw corrupt(`unsupported schemaVersion ${JSON.stringify(manifest.schemaVersion)}`);
+    }
+    if (manifest.bundledExtended !== true) {
+        throw corrupt("bundledExtended must be true for the split layout");
+    }
+    const glue = manifest.glue;
+    if (glue?.file !== "cbm-extractor.js" || typeof glue.sha256 !== "string" || !SHA256_PATTERN.test(glue.sha256)) {
+        throw corrupt("glue entry is missing its pinned file or SHA-256");
+    }
+    const gluePath = path.join(assetRoot, glue.file);
+    if (!fs.lstatSync(gluePath, { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(
+            `Split CBM extractor glue is missing at '${gluePath}'; reinstall Satori.`,
+        );
+    }
+    const glueDigest = createHash("sha256").update(fs.readFileSync(gluePath)).digest("hex");
+    if (glueDigest !== glue.sha256) {
+        throw new Error(
+            `Split CBM extractor glue failed SHA-256 verification at '${gluePath}'; reinstall Satori.`,
+        );
+    }
+    if (!fs.lstatSync(path.join(assetRoot, "THIRD_PARTY_NOTICES.txt"), { throwIfNoEntry: false })?.isFile()) {
+        throw new Error(
+            `Split CBM extractor notices are missing at '${assetRoot}'; reinstall Satori.`,
+        );
+    }
+    const modules = manifest.modules;
+    if (!Array.isArray(modules) || modules.length === 0) {
+        throw corrupt("modules must be a non-empty array");
+    }
+    const languageIds = new Set<string>();
+    let coreCount = 0;
+    let extendedCount = 0;
+    for (const entry of modules) {
+        if (entry.pack !== "core" && entry.pack !== "extended") {
+            throw corrupt(`module ${JSON.stringify(entry.file)} has an unknown pack`);
+        }
+        if (typeof entry.satoriLanguageId !== "string" || entry.satoriLanguageId.length === 0) {
+            throw corrupt(`module ${JSON.stringify(entry.file)} is missing its language id`);
+        }
+        if (languageIds.has(entry.satoriLanguageId)) {
+            throw corrupt(`language ${entry.satoriLanguageId} is listed twice`);
+        }
+        languageIds.add(entry.satoriLanguageId);
+        if (typeof entry.file !== "string" || !MODULE_FILE_PATTERN.test(entry.file)) {
+            throw corrupt(`module ${JSON.stringify(entry.file)} has an unsafe or unexpected filename`);
+        }
+        if (typeof entry.sha256 !== "string" || !SHA256_PATTERN.test(entry.sha256)
+            || !Number.isSafeInteger(entry.sizeBytes) || (entry.sizeBytes as number) <= 0) {
+            throw corrupt(`module ${entry.file} is missing pinned integrity metadata`);
+        }
+        const modulePath = entry.pack === "core"
+            ? path.join(assetRoot, entry.file)
+            : path.join(extendedPath, entry.file);
+        if (!fs.lstatSync(modulePath, { throwIfNoEntry: false })?.isFile()) {
+            throw new Error(
+                `Split CBM extractor ${entry.pack} module is missing at '${modulePath}'; reinstall Satori.`,
+            );
+        }
+        if (entry.pack === "core") coreCount += 1;
+        else extendedCount += 1;
+    }
+    if (coreCount === 0 || extendedCount === 0) {
+        throw corrupt("both core and extended packs must be present in the split layout");
+    }
+}
+
+type InstalledCbmLayout = Readonly<{ manifestPath: string; split: boolean }>;
+
+/**
+ * Resolves the installed CBM manifest for the runtime at `runtimePackageRoot`.
+ *
+ * Split layout (Core declares `@satori-code/cbm-extractors`): the extractor
+ * package is resolved from Core's own package.json — never from the runtime
+ * root — and a missing or corrupt split package fails closed. There is no
+ * network fallback for split layouts.
+ *
+ * Legacy layout (`0.18.x` Core without that dependency): the manifest stays
+ * bundled inside Core so older runtimes can still be inspected and upgraded.
+ */
+function resolveInstalledCbmLayout(runtimePackageRoot: string): InstalledCbmLayout {
+    const runtimeRequire = createRequire(path.join(runtimePackageRoot, "package.json"));
+    let corePackageJsonPath: string;
+    try {
+        corePackageJsonPath = runtimeRequire.resolve("@satori-code/core/package.json");
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code !== "ERR_PACKAGE_PATH_NOT_EXPORTED") throw error;
+        // A Core manifest without a ./package.json export still locates its
+        // root through the dist/index.js entry convention.
+        const coreEntry = runtimeRequire.resolve("@satori-code/core");
+        const candidate = path.join(path.dirname(path.dirname(coreEntry)), "package.json");
+        if (!fs.existsSync(candidate)) throw error;
+        corePackageJsonPath = candidate;
+    }
+    const coreRoot = path.dirname(corePackageJsonPath);
+    const coreManifest = JSON.parse(fs.readFileSync(corePackageJsonPath, "utf8")) as {
+        dependencies?: Record<string, unknown>;
+    };
+    if (!Object.hasOwn(coreManifest.dependencies ?? {}, CBM_EXTRACTORS_PACKAGE_NAME)) {
+        return Object.freeze({
+            manifestPath: path.join(coreRoot, "assets", "cbm-extractor", "manifest.json"),
+            split: false,
+        });
+    }
+    let cbmPackageJsonPath: string;
+    try {
+        cbmPackageJsonPath = createRequire(corePackageJsonPath)
+            .resolve(`${CBM_EXTRACTORS_PACKAGE_NAME}/package.json`);
+    } catch (error) {
+        throw new Error(
+            `Split CBM extractor package '${CBM_EXTRACTORS_PACKAGE_NAME}' is missing from the installed Core runtime; reinstall Satori.`,
+            { cause: error },
+        );
+    }
+    const assetRoot = path.join(path.dirname(cbmPackageJsonPath), "assets");
+    validateSplitCbmExtractorAssets(assetRoot);
+    return Object.freeze({ manifestPath: path.join(assetRoot, "manifest.json"), split: true });
+}
+
 function coreManifestPath(runtimePackageRoot: string): string {
-    const coreEntry = createRequire(path.join(runtimePackageRoot, "package.json")).resolve("@satori-code/core");
-    // dist/index.js -> package root
-    return path.join(path.dirname(path.dirname(coreEntry)), "assets", "cbm-extractor", "manifest.json");
+    return resolveInstalledCbmLayout(runtimePackageRoot).manifestPath;
 }
 
 function bundledPack(runtimePackageRoot: string): string | undefined {
@@ -112,6 +281,22 @@ export async function acquireCbmExtendedPack(input: {
     }
 }
 
+/**
+ * An explicit extended path must not bypass split-layout validation: when an
+ * installed Core declares the split package, a missing or corrupt split
+ * package fails closed even if the caller supplied an override directory.
+ * A runtime whose Core cannot be resolved at all keeps the explicit path.
+ */
+function assertInstalledCbmLayoutValid(runtimePackageRoot: string): void {
+    try {
+        resolveInstalledCbmLayout(runtimePackageRoot);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "MODULE_NOT_FOUND" || code === "ERR_PACKAGE_PATH_NOT_EXPORTED") return;
+        throw error;
+    }
+}
+
 /** Install/upgrade entry point: an explicit path wins; otherwise acquire, warning on failure. */
 export async function resolveCbmExtendedPath(input: {
     homeDir: string;
@@ -119,7 +304,10 @@ export async function resolveCbmExtendedPath(input: {
     env?: NodeJS.ProcessEnv;
     options: Pick<InstallCommandOptions, "cbmExtendedPath" | "fetchImpl" | "modelProgress" | "modelRetryDelaysMs" | "onInstallWarning">;
 }): Promise<string | undefined> {
-    if (input.options.cbmExtendedPath) return input.options.cbmExtendedPath;
+    if (input.options.cbmExtendedPath) {
+        if (input.runtimePackageRoot) assertInstalledCbmLayoutValid(input.runtimePackageRoot);
+        return input.options.cbmExtendedPath;
+    }
     if (!input.runtimePackageRoot) return undefined;
     const bundled = bundledPack(input.runtimePackageRoot);
     if (bundled) {

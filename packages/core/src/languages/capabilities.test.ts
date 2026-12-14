@@ -265,7 +265,7 @@ test('CBM symbol languages are exactly the manifest languages that pass the pari
         };
         Object.assign(languages, evidence.languages);
     }
-    const manifest = JSON.parse(fs.readFileSync(resolveRepoPath('packages/core/assets/cbm-extractor/manifest.json'), 'utf8')) as {
+    const manifest = JSON.parse(fs.readFileSync(resolveRepoPath('packages/cbm-extractors/assets/manifest.json'), 'utf8')) as {
         modules: { satoriLanguageId: string; pack: 'core' | 'extended' }[];
     };
     const withModule = new Set(manifest.modules.map((entry) => entry.satoriLanguageId));

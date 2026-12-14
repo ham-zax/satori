@@ -11,7 +11,7 @@ import { API } from 'typescript/sync';
 
 const repoRoot = process.cwd();
 const scriptPath = path.join(repoRoot, 'scripts/build-cbm-extractors.mjs');
-const manifestPath = path.join(repoRoot, 'packages/core/assets/cbm-extractor/manifest.json');
+const manifestPath = path.join(repoRoot, 'packages/cbm-extractors/assets/manifest.json');
 
 function loadProductionPredicates() {
   const source = fs.readFileSync(scriptPath, 'utf8');

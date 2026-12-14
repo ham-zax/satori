@@ -1,4 +1,5 @@
 import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
+import { writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -37,6 +38,15 @@ const typeScriptPackageJsonPath = createRequire(corePackageJsonPath).resolve("ty
 const typeScriptPackageJson = JSON.parse(fs.readFileSync(typeScriptPackageJsonPath, "utf8")) as {
     optionalDependencies?: Record<string, string>;
 };
+// Derived from the independent asset package manifest so an asset patch bump
+// does not silently stale this expectation.
+const cbmExtractorsVersion = (JSON.parse(fs.readFileSync(path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    "..",
+    "..",
+    "cbm-extractors",
+    "package.json",
+), "utf8")) as { version: string }).version;
 
 test("resolves the exact pinned oxc-parser native binding for the host platform", () => {
     assert.equal(
@@ -166,7 +176,7 @@ test("rejects a host without a managed TypeScript compiler target", () => {
     );
 });
 
-test("runtime closure manifest pins formatVersion 6, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
+test("runtime closure manifest pins formatVersion 7, rejects Milvus, LanceDB, and stale manifests, and drives install targets", () => {
     const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-"));
     try {
         const nativeClosure = {
@@ -215,7 +225,8 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         };
         writeManagedRuntimeClosureManifest(runtimeRoot, closure);
         const manifest = JSON.parse(fs.readFileSync(path.join(runtimeRoot, ".satori-runtime-closure.json"), "utf8"));
-        assert.equal(manifest.formatVersion, 6);
+        assert.equal(manifest.formatVersion, 7);
+        assert.equal(manifest.cbmExtractorsPackage, `@satori-code/cbm-extractors@${cbmExtractorsVersion}`);
         assert.equal(manifest.vectorStore, "Native");
         assert.equal("lanceDbNativePackage" in manifest, false);
         assert.equal(manifest.oxcParserNativePackage, `@oxc-parser/binding-linux-x64-gnu@${oxcParserVersion}`);
@@ -293,6 +304,124 @@ test("closure identity pins Linux arm64 GNU native packages without Sharp", () =
             ...closure,
             libc: "musl",
         }), false);
+    } finally {
+        fs.rmSync(runtimeRoot, { recursive: true, force: true });
+    }
+});
+
+test("split Core closure verification fails closed when cbm-extractors assets are missing", () => {
+    const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-split-"));
+    try {
+        const closure = {
+            vectorStore: "Native" as const,
+            platform: "linux" as const,
+            architecture: "x64",
+            libc: "gnu" as const,
+        };
+        writeManagedRuntimeClosureManifest(runtimeRoot, closure);
+        const mcpEntry = path.join(runtimeRoot, "node_modules", "@satori-code", "mcp", "dist", "index.js");
+        fs.mkdirSync(path.dirname(mcpEntry), { recursive: true });
+        fs.writeFileSync(mcpEntry, "");
+        writeQueryAssetFixture(runtimeRoot);
+        const corePackageJsonPath = path.join(
+            runtimeRoot, "node_modules", "@satori-code", "core", "package.json",
+        );
+        fs.writeFileSync(corePackageJsonPath, JSON.stringify({
+            name: "@satori-code/core",
+            version: "0.0.0-test",
+            dependencies: { "@satori-code/cbm-extractors": cbmExtractorsVersion },
+        }));
+        const resolved = resolveManagedRuntimeDependencyClosure(closure);
+        for (const dep of resolved.expectedDependencies) {
+            const pkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(pkgPath), { recursive: true });
+            fs.writeFileSync(pkgPath, JSON.stringify({ name: dep.name, version: dep.version }));
+            fs.writeFileSync(path.join(path.dirname(pkgPath), "index.js"), "");
+        }
+        const cbmRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "cbm-extractors");
+        const cbmAssets = path.join(cbmRoot, "assets");
+        // The split package is present but its assets are absent: fail closed.
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /Split CBM extractor manifest is missing/,
+        );
+        // An empty manifest must not pass as an empty artifact loop.
+        fs.mkdirSync(path.join(cbmAssets, "extended"), { recursive: true });
+        fs.writeFileSync(path.join(cbmAssets, "manifest.json"), "{}");
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /Split CBM extractor manifest is corrupt/,
+        );
+        writeValidSplitCbmAssets(cbmRoot);
+        assert.doesNotThrow(() => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure));
+    } finally {
+        fs.rmSync(runtimeRoot, { recursive: true, force: true });
+    }
+});
+
+test("split cbm-extractors resolves only from Core: nested valid beats wrong hoisted, and wrong nested or pin fails", () => {
+    const runtimeRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-runtime-closure-split-nested-"));
+    try {
+        const closure = {
+            vectorStore: "Native" as const,
+            platform: "linux" as const,
+            architecture: "x64",
+            libc: "gnu" as const,
+        };
+        writeManagedRuntimeClosureManifest(runtimeRoot, closure);
+        const mcpEntry = path.join(runtimeRoot, "node_modules", "@satori-code", "mcp", "dist", "index.js");
+        fs.mkdirSync(path.dirname(mcpEntry), { recursive: true });
+        fs.writeFileSync(mcpEntry, "");
+        writeQueryAssetFixture(runtimeRoot);
+        const coreRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "core");
+        const corePackageJsonPath = path.join(coreRoot, "package.json");
+        const writeCoreManifest = (pin: string) => fs.writeFileSync(corePackageJsonPath, JSON.stringify({
+            name: "@satori-code/core",
+            version: "0.0.0-test",
+            dependencies: { "@satori-code/cbm-extractors": pin },
+        }));
+        writeCoreManifest(cbmExtractorsVersion);
+        const resolved = resolveManagedRuntimeDependencyClosure(closure);
+        for (const dep of resolved.expectedDependencies) {
+            if (dep.name === "@satori-code/cbm-extractors") continue;
+            const pkgPath = path.join(runtimeRoot, "node_modules", ...dep.name.split("/"), "package.json");
+            fs.mkdirSync(path.dirname(pkgPath), { recursive: true });
+            fs.writeFileSync(pkgPath, JSON.stringify({ name: dep.name, version: dep.version }));
+            fs.writeFileSync(path.join(path.dirname(pkgPath), "index.js"), "");
+        }
+        const writeCbmPackage = (packageRoot: string, version: string) => {
+            fs.mkdirSync(packageRoot, { recursive: true });
+            fs.writeFileSync(path.join(packageRoot, "package.json"), JSON.stringify({
+                name: "@satori-code/cbm-extractors",
+                version,
+            }));
+            fs.writeFileSync(path.join(packageRoot, "index.js"), "");
+        };
+        // Wrong hoisted copy at the runtime root, valid copy nested under Core.
+        const hoistedRoot = path.join(runtimeRoot, "node_modules", "@satori-code", "cbm-extractors");
+        writeCbmPackage(hoistedRoot, "9.9.9");
+        const nestedRoot = path.join(coreRoot, "node_modules", "@satori-code", "cbm-extractors");
+        writeCbmPackage(nestedRoot, cbmExtractorsVersion);
+        writeValidSplitCbmAssets(nestedRoot);
+        assert.doesNotThrow(() => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure));
+
+        // Inverse: valid hoisted copy, wrong nested copy Core actually resolves.
+        writeCbmPackage(hoistedRoot, cbmExtractorsVersion);
+        writeValidSplitCbmAssets(hoistedRoot);
+        writeCbmPackage(nestedRoot, "9.9.9");
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /resolved version '9\.9\.9'/,
+        );
+
+        // Core's declared pin must match the managed pin even when the
+        // installed nested copy is correct.
+        writeCbmPackage(nestedRoot, cbmExtractorsVersion);
+        writeCoreManifest("9.9.9");
+        assert.throws(
+            () => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure),
+            /Core declares '@satori-code\/cbm-extractors@9\.9\.9'/,
+        );
     } finally {
         fs.rmSync(runtimeRoot, { recursive: true, force: true });
     }

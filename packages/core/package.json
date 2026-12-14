@@ -64,6 +64,7 @@
     "test:integration": "pnpm run build && HOME=/tmp node --test --test-concurrency=1 ../../tests/integration/*.test.mjs"
   },
   "dependencies": {
+    "@satori-code/cbm-extractors": "workspace:*",
     "@vscode/tree-sitter-wasm": "0.3.1",
     "ignore": "^7.0.14",
     "oxc-parser": "0.155.0",
@@ -78,11 +79,6 @@
     "dist/**/*.d.ts",
     "assets/tree-sitter/**",
     "assets/local-query/**",
-    "assets/cbm-extractor/*.js",
-    "assets/cbm-extractor/*.wasm.br",
-    "assets/cbm-extractor/extended/*.wasm.br",
-    "assets/cbm-extractor/THIRD_PARTY_NOTICES.txt",
-    "assets/cbm-extractor/manifest.json",
     "assets/semantic-engine/**",
     "assets/native-projections/linux-x64/projection.node",
     "assets/native-projections/linux-x64/manifest.json",

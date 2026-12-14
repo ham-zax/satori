@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const assetRoot = path.join(repoRoot, 'packages/core/assets/cbm-extractor');
+const assetRoot = path.join(repoRoot, 'packages/cbm-extractors/assets');
 const manifest = JSON.parse(readFileSync(path.join(assetRoot, 'manifest.json'), 'utf8'));
 if (manifest.schemaVersion !== 1 || manifest.bundledExtended !== true || !/^[0-9a-f]{40}$/.test(manifest.cbmCommit) ||
     manifest.emscripten !== '3.1.64' || manifest.glue?.file !== 'cbm-extractor.js' ||

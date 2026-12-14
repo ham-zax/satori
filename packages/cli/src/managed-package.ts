@@ -5,12 +5,14 @@ import { CliError } from "./errors.js";
 
 const MANAGED_PACKAGE_NAME = "@satori-code/mcp";
 const CORE_PACKAGE_NAME = "@satori-code/core";
+export const CBM_EXTRACTORS_PACKAGE_NAME = "@satori-code/cbm-extractors";
 const EXACT_VERSION = /^\d+\.\d+\.\d+$/;
 const EXACT_PRERELEASE_VERSION = /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/;
 
 export interface ManagedRuntimeRelease {
     mcp: string;
     core: string;
+    cbmExtractors: string;
     oxcParser: string;
     typescript: string;
     lateOn: {
@@ -71,6 +73,7 @@ export function readManagedRuntimeRelease(): ManagedRuntimeRelease {
     return Object.freeze({
         mcp: exactVersion(release.mcp, "mcp"),
         core: exactVersion(release.core, "core"),
+        cbmExtractors: exactVersion(release.cbmExtractors, "cbmExtractors"),
         oxcParser: exactVersion(release.oxcParser, "oxcParser"),
         typescript: exactVersionWithPrerelease(release.typescript, "typescript"),
         lateOn: Object.freeze({
@@ -86,4 +89,8 @@ export function resolveManagedPackageSpecifier(): string {
 
 export function resolveManagedCoreSpecifier(): string {
     return `${CORE_PACKAGE_NAME}@${readManagedRuntimeRelease().core}`;
+}
+
+export function resolveManagedCbmExtractorsSpecifier(): string {
+    return `${CBM_EXTRACTORS_PACKAGE_NAME}@${readManagedRuntimeRelease().cbmExtractors}`;
 }

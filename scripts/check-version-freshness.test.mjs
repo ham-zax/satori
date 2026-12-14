@@ -51,21 +51,29 @@ test('checkVersionFreshness scans generated package version references', () => {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-version-freshness-'));
   try {
     for (const dir of [
+      'packages/cbm-extractors',
       'packages/core',
       'packages/mcp/src',
       'packages/cli',
     ]) {
       fs.mkdirSync(path.join(cwd, dir), { recursive: true });
     }
+    fs.writeFileSync(path.join(cwd, 'packages/cbm-extractors/package.json'), JSON.stringify({ name: '@satori-code/cbm-extractors', version: '9.9.9' }));
     fs.writeFileSync(path.join(cwd, 'packages/core/package.json'), JSON.stringify({ name: '@satori-code/core', version: '1.5.0' }));
     fs.writeFileSync(path.join(cwd, 'packages/mcp/package.json'), JSON.stringify({ name: '@satori-code/mcp', version: '4.8.0' }));
     fs.writeFileSync(path.join(cwd, 'packages/cli/package.json'), JSON.stringify({ name: '@satori-code/cli', version: '0.2.0' }));
-    fs.writeFileSync(path.join(cwd, 'README.md'), '');
+    fs.writeFileSync(path.join(cwd, 'README.md'), '@satori-code/cbm-extractors@0.0.1');
     fs.writeFileSync(path.join(cwd, 'packages/mcp/README.md'), '');
     fs.writeFileSync(path.join(cwd, 'packages/cli/README.md'), '');
     fs.writeFileSync(path.join(cwd, 'packages/mcp/src/config.ts'), '');
     fs.writeFileSync(path.join(cwd, 'server.json'), '@satori-code/mcp@4.7.0');
     assert.deepEqual(checkVersionFreshness({ cwd }), [
+      {
+        filePath: 'README.md',
+        packageName: '@satori-code/cbm-extractors',
+        foundVersion: '0.0.1',
+        expectedVersion: '9.9.9',
+      },
       {
         filePath: 'server.json',
         packageName: '@satori-code/mcp',

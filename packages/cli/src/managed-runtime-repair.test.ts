@@ -1,4 +1,5 @@
 import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
+import { writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -63,10 +64,13 @@ function writeCompleteClosurePackages(
         bin: { satori: entryFile },
     }, null, 2), "utf8");
     fs.writeFileSync(entryPath, "#!/usr/bin/env node\n", "utf8");
+    const cbmVersion = resolveManagedRuntimeDependencyClosure(closure)
+        .expectedDependencies.find((dep) => dep.name === "@satori-code/cbm-extractors")?.version;
     fs.writeFileSync(path.join(coreRoot, "package.json"), JSON.stringify({
         name: "@satori-code/core",
         version: coreVersion,
         exports: { "./package.json": "./package.json" },
+        dependencies: { "@satori-code/cbm-extractors": cbmVersion },
     }, null, 2), "utf8");
     writeLateOnAcquisitionFixture(mcpRoot);
     const destPotionRoot = path.join(mcpRoot, "assets", "potion", "linux-x64");
@@ -83,12 +87,20 @@ function writeCompleteClosurePackages(
         const depPkgPath = path.join(baseNodeModules, ...dep.name.split("/"), "package.json");
         fs.mkdirSync(path.dirname(depPkgPath), { recursive: true });
         // Simulate packages with restricted exports that do not export ./package.json.
+        // The split extractor package is the exception: it exports ./package.json
+        // and carries validated assets, exactly like the published package.
+        const isCbmExtractors = dep.name === "@satori-code/cbm-extractors";
         fs.writeFileSync(depPkgPath, JSON.stringify({
             name: dep.name,
             version: dep.version,
-            exports: { ".": "./index.js" },
+            exports: isCbmExtractors
+                ? { ".": "./index.js", "./package.json": "./package.json" }
+                : { ".": "./index.js" },
         }, null, 2), "utf8");
         fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "export {};\n", "utf8");
+        if (isCbmExtractors) {
+            writeValidSplitCbmAssets(path.dirname(depPkgPath));
+        }
     }
     return entryPath;
 }

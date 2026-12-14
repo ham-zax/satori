@@ -1384,18 +1384,7 @@ static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *na
         return s0.qn;
     }
 
-    /* 1. Same package — registry types whose QN ends with .name. */
-    if (ctx->module_qn && ctx->module_qn[0]) {
-        char buf[JAVA_LSP_BUF];
-        int n = snprintf(buf, sizeof(buf), "%s.%s", ctx->module_qn, name);
-        if (n > 0 && (size_t)n < sizeof(buf)) {
-            if (cbm_registry_lookup_type(ctx->registry, buf)) {
-                return cbm_arena_strdup(ctx->arena, buf);
-            }
-        }
-    }
-
-    /* 2. Single-type imports: an import binds the name, so nothing below
+    /* 1. Single-type imports: an import binds the name, so nothing below
      * answers for it. The calling file's verified identity answers (the
      * declared-type step's, one type of the project registered once here).
      * Without one, the imported name answers only when it is no project
@@ -1410,13 +1399,26 @@ static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *na
             cbm_registry_lookup_type(ctx->registry, target)) {
             return target;
         }
-        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_TYPE && !imported) {
+        if (ctx->import_kinds[i] == CBM_JAVA_IMPORT_TYPE && target) {
+            if (imported && strcmp(imported, target) != 0)
+                return NULL;
             imported = target;
         }
     }
     if (imported) {
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, imported);
         return rt && java_is_project_type(rt) ? NULL : imported;
+    }
+
+    /* 2. A single-type import shadows sibling types in this package (JLS 6.4.1). */
+    if (ctx->module_qn && ctx->module_qn[0]) {
+        char buf[JAVA_LSP_BUF];
+        int n = snprintf(buf, sizeof(buf), "%s.%s", ctx->module_qn, name);
+        if (n > 0 && (size_t)n < sizeof(buf)) {
+            if (cbm_registry_lookup_type(ctx->registry, buf)) {
+                return cbm_arena_strdup(ctx->arena, buf);
+            }
+        }
     }
 
     /* 3. Java package prefix. A type of the own package shadows every

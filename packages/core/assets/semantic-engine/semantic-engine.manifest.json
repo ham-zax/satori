@@ -2,10 +2,10 @@
   "abiVersion": 1,
   "upstreamCommit": "9a4da7a314833d8d965b74612e1f25fef5371861",
   "emscriptenVersion": "3.1.64",
-  "semanticSourceDigest": "0762639d6d6176ed32ae0d5ee0a78d52798aa13f5231deee4e77a6622484314a",
+  "semanticSourceDigest": "2b4de06dc2200a965957b9d614d921a8f0159b9fa8c998f9065bc901f50d6d16",
   "buildRecipeDigest": "10486f35c80a77adf01caf051265425c058d17dfda15b2bec61dc467b4214d59",
   "jsSha256": "2def74d7edcd1545d662151ad71129fce793bd2411079f0e9d74e98aea3cbe66",
-  "wasmSha256": "8c2a3b2655aafdbd9f97ace8af6cc51b74c5d06c35e13a2f6728c6e33be908cc",
+  "wasmSha256": "72283cbd9a5418280484115c62fe0033b1129d9d35d19106ab42700d9563fd5b",
   "languages": {
     "go": {
       "semanticRevision": "go-v5",

@@ -1,8 +1,9 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { RELEASE_PACKAGES, releaseClosure, validatePackedDependencyGraph } from './release-graph.mjs';
+import { RELEASE_ORDER, RELEASE_PACKAGES, releaseClosure, validatePackedDependencyGraph } from './release-graph.mjs';
 
 function readJson(filePath, label) {
   try {
@@ -20,6 +21,29 @@ export function packPackage(packageRoot, smokePackDir) {
   const files = fs.readdirSync(smokePackDir).filter((file) => file.endsWith('.tgz') && !before.has(file));
   if (files.length !== 1) throw new Error(`Expected one packed tarball for ${packageRoot}`);
   return path.join(smokePackDir, files[0]);
+}
+
+/**
+ * The single packing owner shared by local qualification and CI: packs every
+ * graph package once into destDir and writes satori-tarballs.json binding
+ * each tarball's name/version/file/SHA-256 to the expected commit.
+ */
+export function packReleaseCandidates({ cwd = process.cwd(), destDir, expectedCommit, packImpl = packPackage } = {}) {
+  if (!destDir) throw new Error('packReleaseCandidates requires destDir');
+  fs.mkdirSync(destDir, { recursive: true });
+  const files = {};
+  const sha256ByKey = {};
+  for (const key of RELEASE_ORDER) {
+    const pkg = RELEASE_PACKAGES[key];
+    const tarballPath = packImpl(path.join(cwd, pkg.directory), destDir);
+    const manifest = readJson(path.join(cwd, pkg.directory, 'package.json'), pkg.name);
+    const sha256 = crypto.createHash('sha256').update(fs.readFileSync(tarballPath)).digest('hex');
+    files[key] = { name: pkg.name, version: manifest.version, file: path.basename(tarballPath), sha256 };
+    sha256ByKey[key] = sha256;
+  }
+  const manifest = { commit: expectedCommit, files };
+  fs.writeFileSync(path.join(destDir, 'satori-tarballs.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  return { dir: destDir, files, sha256ByKey, manifest };
 }
 
 export function smokeTarballs(cwd, target, workDirectory, args = process.argv.slice(2)) {

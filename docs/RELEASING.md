@@ -63,16 +63,33 @@ incomplete, mismatched, out-of-root, or downgrade-producing closures.
 
 From a clean `master` checkout, run `npm run release`. The command uses your
 GitHub CLI login (`gh auth status`) to start the Release workflow and wait for
-the result. The workflow runs `pnpm run release:all` and publishes verified
-tarballs with provenance. Pushing a `v*` tag on the current `master` commit
-also triggers that workflow. Pushing `master` alone does not publish.
+the result. Pushing a `v*` tag on the current `master` commit also triggers
+that workflow. Pushing `master` alone does not publish.
 
-Each of the three npm packages must trust GitHub Actions for the repository
+The workflow fans qualification out across unprivileged jobs, each bound to the
+exact requested commit with one frozen install: workspace tests (Core, MCP,
+and CLI suites in parallel matrix jobs), script/lint/version/docs/manifest
+checks, and a pack-and-smoke job that packs each candidate package **once**,
+runs both packed smokes against those same tarballs, and uploads them with a
+`satori-tarballs.json` manifest binding file SHA-256 digests to the commit.
+Those jobs may use the pnpm store cache; it never carries qualification
+state. A single privileged publish job (the only job with `id-token: write`)
+downloads that artifact, re-verifies the manifest commit and digests, the
+packed graph against the registry, source authority, and the final
+exact/`latest` closure, then publishes the same tarball bytes with provenance
+and no package-manager cache. Local `pnpm run release:all` is unchanged: it
+runs the full local qualification (which packs once and reuses those tarballs
+for smokes, graph verification, and publishing). The publisher's
+`--tarball-dir` mode is accepted only with trusted fan-out evidence (the
+Release workflow's publish job plus the pack job's manifest digest supplied
+through job outputs); local invocations fail closed and must use full local
+qualification.
+
+Each npm package must trust GitHub Actions for the repository
 `ham-zax/satori` and workflow filename `release.yml`, with direct publishing
-enabled. The GitHub-hosted runner grants `id-token: write` to the release job.
-The npm CLI exchanges the job identity for a short-lived credential when it
-publishes each package. No npm secret or interactive login is needed on the
-runner. See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/).
+enabled. The npm CLI exchanges the publish job identity for a short-lived
+credential when it publishes each package. No npm secret or interactive login
+is needed on the runner. See [npm trusted publishers](https://docs.npmjs.com/trusted-publishers/).
 
 ### Local authentication
 
@@ -308,6 +325,45 @@ All registry probes, tarball downloads, and publication commands are pinned to
 `https://registry.npmjs.org/`; publication explicitly uses `--tag latest` and
 `--access public`. Package `publishConfig` repeats those constraints as
 defense-in-depth.
+
+### Staged promotion (opt-in)
+
+Direct-to-`latest` publication above remains the default. Where every package
+has the separate dist-tag trusted-publishing permission, an explicitly opted-in
+run can instead upload independent packages to a release-scoped staging tag in
+parallel, verify the whole graph, and only then flip `latest`:
+
+```bash
+SATORI_RELEASE_PROMOTE_DIST_TAGS=1 SATORI_RELEASE_DIST_TAG_PERMISSION_CONFIRMED=1 pnpm run release:all
+# equivalent flags:
+node scripts/publish-release-graph.mjs --promote-dist-tags --dist-tag-permission-confirmed
+```
+
+Prerequisites, checked before any registry write:
+
+- npm CLI **11.21+ within 11.x, or 12.2+ within 12.x** (required for OIDC
+  dist-tag management; see the
+  [npm trusted publishers documentation](https://docs.npmjs.com/trusted-publishers/#managing-dist-tags-with-trusted-publishing)).
+- The trusted publisher for **every** package must have **Allow npm dist-tag**
+  enabled on npmjs.com. This permission is separate from direct publishing,
+  is disabled by default, and cannot be granted from this repository; the
+  confirmation opt-in above asserts it has been enabled.
+
+Behavior of an opted-in run: the staging tag is `staging-<first 12 chars of the
+verified commit>`; graph-independent packages upload concurrently (dependents
+start only after prerequisites are exact-visible with matching integrity,
+pins, and npm-resolver visibility); existing exact versions and partial tag
+state are reconciled without republishing (identical staged bytes or
+qualification-proven identical content are reused; conflicting bytes, wrong
+pins, foreign staging-tag values, and downgrades are refused). After the
+entire graph verifies, `latest` flips in topological order with the CLI last,
+each flip is confirmed by tag lookup (a lost `dist-tag add` response is
+reconciled the same way), and the run's own staging tags are removed only
+after the final verification succeeds. Failures leave staging tags in place
+so a retry resumes without republishing. The Release workflow exposes the
+same opt-in as dispatch inputs (`promote_dist_tags` and
+`dist_tag_permission_confirmed`, both default false); tag-triggered runs
+always use direct publishing.
 
 ### Package-specific publication
 

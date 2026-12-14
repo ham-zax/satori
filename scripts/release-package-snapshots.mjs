@@ -164,7 +164,7 @@ export function fetchPublishedPackage(input) {
   let cacheKey;
   if (typeof integrity === 'string' && /^sha512-[A-Za-z0-9+/]{86}==$/.test(integrity)) {
     if (input.local && tarballIntegrity(input.local.tarballPath) === integrity) {
-      return { status: 'published', version, ...input.local };
+      return { status: 'published', version, integrity, ...input.local };
     }
     cacheKey = crypto.createHash('sha256')
       .update(JSON.stringify([packageName, version, integrity, SNAPSHOT_SCHEMA_VERSION])).digest('hex');
@@ -172,7 +172,7 @@ export function fetchPublishedPackage(input) {
     try {
       const { snapshot, checksum } = JSON.parse(fs.readFileSync(cacheFile, 'utf8'));
       if (Array.isArray(snapshot) && checksum === snapshotChecksum(cacheKey, snapshot)) {
-        return { status: 'published', version, snapshot };
+        return { status: 'published', version, integrity, snapshot };
       }
     } catch {
       // A missing or unreadable cache requires fresh registry evidence.
@@ -230,5 +230,5 @@ export function fetchPublishedPackage(input) {
     fs.mkdirSync(path.dirname(cacheFile), { recursive: true });
     fs.writeFileSync(cacheFile, JSON.stringify({ snapshot, checksum: snapshotChecksum(cacheKey, snapshot) }));
   }
-  return { status: 'published', version, manifest, snapshot, tarballPath };
+  return { status: 'published', version, integrity: typeof integrity === 'string' ? integrity : null, manifest, snapshot, tarballPath };
 }

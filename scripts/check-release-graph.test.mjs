@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { checkReleaseGraph } from './check-release-graph.mjs';
 
 function createWorkspace(files) {
@@ -214,6 +215,8 @@ async function runCheck(options = {}) {
     listPublishedStableVersionsImpl: options.listPublishedStableVersionsImpl
       || defaultRegistryVersions(publishedByName),
     keepTempDirectory: options.keepTempDirectory,
+    ...(options.existingTarballs ? { existingTarballs: options.existingTarballs } : {}),
+    ...(options.expectedCommit ? { expectedCommit: options.expectedCommit } : {}),
   });
   return { result, lines, tempRoot };
 }
@@ -648,3 +651,62 @@ for (const mode of ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'E401', 'malformed n
     assert.ok(lines.length === 0);
   });
 }
+
+test('report carries the registry integrity qualification verified', async () => {
+  const cwd = standardWorkspace();
+  const { result } = await runCheck({
+    cwd,
+    fetchPublishedImpl: (input) => (input.packageName === '@satori-code/core'
+      ? {
+        status: 'published',
+        version: input.version,
+        integrity: 'sha512-registry-core',
+        snapshot: input.local.snapshot,
+        manifest: input.local.manifest,
+      }
+      : { status: 'unpublished' }),
+  });
+  assert.equal(result.packages.core.status, 'published-identical');
+  assert.equal(result.packages.core.registryIntegrity, 'sha512-registry-core');
+  assert.equal(result.packages.mcp.registryIntegrity, null);
+});
+
+function writeExistingTarballs() {
+  const tarDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-existing-tarballs-'));
+  const manifests = localManifests();
+  const sha256ByKey = {};
+  for (const [key, manifest] of Object.entries(manifests)) {
+    const root = fs.mkdtempSync(path.join(tarDir, 'pkg-'));
+    fs.mkdirSync(path.join(root, 'package'), { recursive: true });
+    fs.writeFileSync(path.join(root, 'package', 'package.json'), JSON.stringify(manifest));
+    fs.writeFileSync(path.join(root, 'package', 'index.js'), 'export {};\n');
+    const file = `${manifest.name.replace(/^@/, '').replace('/', '-')}-${manifest.version}.tgz`;
+    execFileSync('tar', ['-czf', path.join(tarDir, file), '-C', root, 'package']);
+    sha256ByKey[key] = crypto.createHash('sha256').update(fs.readFileSync(path.join(tarDir, file))).digest('hex');
+  }
+  return { tarDir, sha256ByKey, manifests };
+}
+
+test('existing candidate mode requires a valid SHA-256 digest for every package', async () => {
+  const cwd = standardWorkspace();
+  const { tarDir, sha256ByKey } = writeExistingTarballs();
+  const noPack = () => { throw new Error('must not repack'); };
+  await assert.rejects(runCheck({
+    cwd,
+    packLocalImpl: noPack,
+    fetchPublishedImpl: () => ({ status: 'unpublished' }),
+    existingTarballs: { dir: tarDir },
+  }), /no valid SHA-256 digest/);
+  await assert.rejects(runCheck({
+    cwd,
+    packLocalImpl: noPack,
+    fetchPublishedImpl: () => ({ status: 'unpublished' }),
+    existingTarballs: { dir: tarDir, sha256ByKey: { ...sha256ByKey, core: '' } },
+  }), /no valid SHA-256 digest/);
+  await assert.rejects(runCheck({
+    cwd,
+    packLocalImpl: noPack,
+    fetchPublishedImpl: () => ({ status: 'unpublished' }),
+    existingTarballs: { dir: tarDir, sha256ByKey: { ...sha256ByKey, core: 'not-a-digest' } },
+  }), /no valid SHA-256 digest/);
+});

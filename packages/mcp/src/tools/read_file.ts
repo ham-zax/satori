@@ -59,7 +59,7 @@ import {
     renderSymbolContextText,
 } from "../core/symbol-context-text-renderer.js";
 
-const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts using {contractVersion:2, symbolId}; context defaults to {preset:definition}. Explicit context and continuation are mutually exclusive. Direct spans use one-based inclusive startLine/endLine.";
+const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts ({contractVersion:2, symbolId}); context defaults to definition. Context and continuation are mutually exclusive. Direct spans use startLine/endLine.";
 
 export const readFileInputSchema = z.object({
     path: absoluteFilesystemPathSchema(
@@ -73,6 +73,7 @@ export const readFileInputSchema = z.object({
     mode: z.enum(["plain", "annotated"]).optional().describe("Output mode. Defaults to plain, including exact-symbol requests."),
     format: z.enum(["json", "text"]).optional().describe("Response format. Defaults to json; text renders compact line-numbered source and metadata in a single text block."),
     presentation: z.enum(["compact", "full"]).optional().describe("Ordinary-read presentation. Omit or use full for raw multiline source; use compact to wrap an ordinary read in a one-line JSON envelope."),
+    symbol: z.string().trim().min(1).max(512).optional().describe("Symbol name or ID shorthand (call_context)."),
     open_symbol: openSymbolRequestSchema.optional().describe(openSymbolDescription)
 }).strict().superRefine((input, ctx) => {
     if (input.start_line !== undefined && input.end_line !== undefined && input.start_line > input.end_line) {
@@ -82,19 +83,27 @@ export const readFileInputSchema = z.object({
             message: `start_line (${input.start_line}) must not exceed end_line (${input.end_line}).`,
         });
     }
-    if (!input.open_symbol) return;
+    if (input.symbol && input.open_symbol) {
+        ctx.addIssue({
+            code: "custom",
+            path: ["symbol"],
+            message: "symbol shorthand cannot be combined with open_symbol.",
+        });
+    }
+    const symbolField = input.symbol ? "symbol" : input.open_symbol ? "open_symbol" : undefined;
+    if (!symbolField) return;
     if (input.start_line !== undefined || input.end_line !== undefined) {
         ctx.addIssue({
             code: "custom",
-            path: ["open_symbol"],
-            message: "open_symbol cannot be combined with top-level line ranges.",
+            path: [symbolField],
+            message: `${symbolField} cannot be combined with top-level line ranges.`,
         });
     }
     if (input.presentation !== undefined) {
         ctx.addIssue({
             code: "custom",
             path: ["presentation"],
-            message: "presentation applies only to ordinary reads and cannot be combined with open_symbol.",
+            message: `presentation applies only to ordinary reads and cannot be combined with ${symbolField}.`,
         });
     }
 });
@@ -122,11 +131,19 @@ type ReadFileCompactEnvelope = {
     path: string;
     startLine: number;
     endLine: number;
+    totalLines: number;
+    eof: boolean;
     preview: string;
     source: string;
 };
 
-function compactSourceRange(lines: string[], startLine: number, endLine: number, absolutePath: string): ReadFileCompactEnvelope {
+function compactSourceRange(
+    lines: string[],
+    startLine: number,
+    endLine: number,
+    totalLines: number,
+    absolutePath: string,
+): ReadFileCompactEnvelope {
     const declarationAnchor = lines.find(
         (line) => line.length > 0 && !/^\s/.test(line) && TOP_LEVEL_DECLARATION.test(line),
     );
@@ -136,6 +153,8 @@ function compactSourceRange(lines: string[], startLine: number, endLine: number,
         path: absolutePath,
         startLine,
         endLine,
+        totalLines,
+        eof: endLine >= totalLines,
         preview: declarationAnchor ?? firstNonBlank ?? "",
         source: lines.join("\n"),
     };
@@ -275,15 +294,19 @@ function composeSymbolContextRequest(input: {
     root: string;
     relativeFile: string;
     request: ExactSymbolOpenRequest;
+    symbolQuery?: string;
     operation: Exclude<ResolvedSymbolContextOperation, { kind: "unsupported_continuation" }>;
     format?: "json" | "text";
 }) {
+    const target = input.symbolQuery
+        ? { symbolQuery: input.symbolQuery }
+        : input.request.symbolId
+            ? { symbolId: input.request.symbolId }
+            : { symbolLabel: input.request.symbolLabel as string };
     return {
         codebaseRoot: input.root,
         relativeFile: input.relativeFile,
-        ...(input.request.symbolId
-            ? { symbolId: input.request.symbolId }
-            : { symbolLabel: input.request.symbolLabel as string }),
+        ...target,
         include: input.operation.include,
         budgets: input.operation.budgets,
         ...(input.operation.kind === "context" && input.operation.query
@@ -664,9 +687,16 @@ export const readFileTool: McpTool = {
 
         const input = parsed.data;
         const mode = input.mode || "plain";
-        const exactRequest = isExactSymbolRequest(input.open_symbol)
-            ? input.open_symbol
-            : undefined;
+        const shorthandSymbolQuery = input.symbol;
+        const exactRequest: ExactSymbolOpenRequest | undefined = shorthandSymbolQuery
+            ? {
+                contractVersion: 2,
+                symbolLabel: shorthandSymbolQuery,
+                context: { preset: "call_context" },
+            }
+            : isExactSymbolRequest(input.open_symbol)
+                ? input.open_symbol
+                : undefined;
 
         try {
             ctx.requestSignal?.throwIfAborted();
@@ -805,6 +835,7 @@ export const readFileTool: McpTool = {
                         root: allowedRoot,
                         relativeFile,
                         request: exactRequest,
+                        ...(shorthandSymbolQuery ? { symbolQuery: shorthandSymbolQuery } : {}),
                         operation,
                         ...(input.format !== undefined ? { format: input.format } : {}),
                     }),
@@ -1057,7 +1088,7 @@ export const readFileTool: McpTool = {
                     && !input.open_symbol
                     && input.presentation === "compact";
                 const compactEnvelope = shouldCompact
-                    ? compactSourceRange(selectedLines, startLine, endLine, absolutePath)
+                    ? compactSourceRange(selectedLines, startLine, endLine, totalLines, absolutePath)
                     : undefined;
                 const selected = input.format === "text"
                     ? renderOrdinaryRangeText({

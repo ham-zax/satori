@@ -493,6 +493,13 @@ export class ToolHandlers {
             getPublicationPackageOwnership: (publication) => this.context.getPublicationPackageOwnership(publication),
             getPublicationNavigationAddress: (publication) => this.context.getPublicationNavigationAddress(publication),
             getPublicationNavigationStatus: (publication) => this.context.getPublicationNavigationStatus(publication),
+            getPublicationSourceStats: (publication) => {
+                const checkpoint = this.context.getPublicationSourceCheckpoint?.(publication);
+                return checkpoint ? new Map(checkpoint.fileStats) : null;
+            },
+            resolvePublicationCandidatePathsForTerms: (publication, termGroups, signal) => (
+                this.context.resolvePublicationCandidatePathsForTerms?.(publication, termGroups, signal) ?? Promise.resolve(null)
+            ),
             loadPreparedNavigationSymbolsByFile: this.loadPreparedNavigationSymbolsByFile.bind(this),
             loadPreparedNavigationManifest: this.loadPreparedNavigationManifest.bind(this),
             loadPreparedNavigationCompatibility: this.loadPreparedNavigationCompatibility.bind(this),
@@ -690,6 +697,13 @@ export class ToolHandlers {
                     const checkpoint = this.context.getPublicationSourceCheckpoint?.(publication);
                     return checkpoint ? new Map(checkpoint.fileHashes) : null;
                 },
+                getPublicationSourceStats: (publication) => {
+                    const checkpoint = this.context.getPublicationSourceCheckpoint?.(publication);
+                    return checkpoint ? new Map(checkpoint.fileStats) : null;
+                },
+                resolvePublicationCandidatePathsForTerms: (publication, termGroups, signal) => (
+                    this.context.resolvePublicationCandidatePathsForTerms?.(publication, termGroups, signal) ?? Promise.resolve(null)
+                ),
                 loadPreparedNavigationManifest: (preparedRead, operations) => (
                     this.loadPreparedNavigationManifest(preparedRead, operations)
                 ),
@@ -1142,6 +1156,7 @@ export class ToolHandlers {
         relativeFile: string;
         symbolId?: string;
         symbolLabel?: string;
+        symbolQuery?: string;
     }, signal?: AbortSignal): Promise<PrepareSymbolContextSnapshotResult> {
         signal?.throwIfAborted();
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
@@ -1200,6 +1215,7 @@ export class ToolHandlers {
                 symbols: registryState.registry.symbolsByFile.get(input.relativeFile) || [],
                 ...(input.symbolId ? { symbolIdExact: input.symbolId } : {}),
                 ...(input.symbolLabel ? { symbolLabelExact: input.symbolLabel } : {}),
+                ...(input.symbolQuery ? { symbolQuery: input.symbolQuery } : {}),
             });
             if (exactTargets.length === 1 && exactTargets[0].fileHash !== publishedSource[1]) {
                 return { status: 'unavailable', reason: 'prepared_source_not_published' };

@@ -1,10 +1,12 @@
 import { createHash } from "node:crypto";
+import fs from "node:fs";
 import path from "node:path";
 import {
     compareContractStrings,
     MAX_INDEXED_SOURCE_FILE_BYTES,
     sameRootBoundFileIdentity,
     sourceIoOwnerForCurrentOperation,
+    tokenizeNativeLexicalTerms,
     type RootBoundFileIdentity,
     type SymbolRecord,
     type SymbolRegistry,
@@ -23,7 +25,63 @@ const MAX_PHRASES = 4;
 const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
 const LITERAL_READ_BATCH_SIZE = 4;
+const LITERAL_PREFILTER_RACY_MARGIN_MS = 2_000;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+const INTERIOR_WORD_RUN = /[\p{L}\p{N}]+/gu;
+
+/**
+ * Extract normalized lexical terms that are PROVABLY whole word runs inside a
+ * literal substring match: every run of letters/digits strictly bounded on BOTH
+ * sides inside the phrase by non-alphanumeric characters (spaces, punctuation,
+ * underscores, colons, quotes, etc.). Because both boundaries lie inside the
+ * literal phrase itself, any text containing the phrase as an exact substring
+ * MUST contain these exact lexical tokens (zero false negatives).
+ */
+export function extractInteriorLiteralTerms(phrase: string): string[] {
+    if (phrase.length < 3) return [];
+    const tokens = new Set<string>();
+    INTERIOR_WORD_RUN.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = INTERIOR_WORD_RUN.exec(phrase)) !== null) {
+        const start = match.index;
+        const end = start + match[0].length;
+        if (start > 0 && end < phrase.length) {
+            const normalized = tokenizeNativeLexicalTerms(match[0]).trim();
+            if (normalized) {
+                for (const part of normalized.split(" ")) {
+                    if (part) tokens.add(part);
+                }
+            }
+        }
+    }
+    return [...tokens];
+}
+
+/**
+ * Build conjunctive term groups (one per phrase) for inverted-index prefiltering.
+ * Returns null if any phrase lacks a provably interior token (e.g. single-word
+ * bare substrings like "foo" that can match inside "foobar"), ensuring full-scan
+ * fallback with zero false negatives.
+ */
+export function extractLiteralPrefilterTermGroups(phrases: readonly string[]): string[][] | null {
+    if (phrases.length === 0) return null;
+    const groups: string[][] = [];
+    for (const phrase of phrases) {
+        const terms = extractInteriorLiteralTerms(phrase);
+        if (terms.length === 0) return null;
+        groups.push(terms);
+    }
+    return groups;
+}
+
+export type LiteralCandidatePrefilter = Readonly<{
+    indexedPaths: ReadonlySet<string>;
+    candidatePaths: ReadonlySet<string>;
+    sourceStats: ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }>;
+    dirtyFiles?: ReadonlySet<string>;
+    nowMs?: number;
+}>;
 
 export type LiteralRequest = {
     phrases: string[];
@@ -224,16 +282,76 @@ export async function findSearchLiteralOccurrences(input: {
     publishedSource: ReadonlyMap<string, string> | ((file: PublishedFile) => boolean);
     accepts: (file: string, content: string, contextTruncated: boolean) => boolean | undefined;
     budget?: { files: number; bytes: number; positions?: number };
+    candidatePrefilter?: LiteralCandidatePrefilter;
     signal?: AbortSignal;
 }): Promise<LiteralScan> {
     input.signal?.throwIfAborted();
     if (input.request.phrases.length === 0) return {
         occurrences: [], coverage: unavailableLiteralCoverage(input.request, input.publicationId, "literal_exceeds_phrase_budget"),
     };
-    const files = [...input.files].sort((a, b) =>
+    const allEligibleFiles = [...input.files].sort((a, b) =>
         Number(isNonProductionDistractor(a.path)) - Number(isNonProductionDistractor(b.path))
         || compareContractStrings(a.path, b.path));
-    const publishedRelativePaths = new Set(files.map(file => file.path));
+    const publishedRelativePaths = new Set(allEligibleFiles.map(file => file.path));
+
+    let preEliminatedFiles = 0;
+    let files = allEligibleFiles;
+    if (input.candidatePrefilter && input.candidatePrefilter.indexedPaths.size > 0) {
+        const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
+        const nowMs = input.candidatePrefilter.nowMs ?? Date.now();
+        const retainedForDiskScan: PublishedFile[] = [];
+        for (const file of allEligibleFiles) {
+            input.signal?.throwIfAborted();
+            const normalized = file.path.replace(/\\/g, "/");
+            if (
+                !indexedPaths.has(normalized)
+                || candidatePaths.has(normalized)
+                || dirtyFiles?.has(normalized)
+            ) {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            const publishedOk = typeof input.publishedSource === "function"
+                ? input.publishedSource(file)
+                : input.publishedSource.get(file.path) === file.hash;
+            const expectedStat = sourceStats.get(normalized);
+            if (!publishedOk || !expectedStat) {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            const requestedPath = path.resolve(input.root, normalized);
+            let authorizedPath: string;
+            try {
+                authorizedPath = input.workspacePolicy.authorizePath(requestedPath).canonicalPath;
+            } catch {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            if (authorizedPath !== requestedPath) {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            let stat: fs.Stats;
+            try {
+                stat = fs.lstatSync(authorizedPath);
+            } catch {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            if (
+                !stat.isFile()
+                || stat.size !== expectedStat.size
+                || stat.mtimeMs !== expectedStat.mtimeMs
+                || stat.ctimeMs !== expectedStat.ctimeMs
+                || nowMs - Math.max(stat.mtimeMs, stat.ctimeMs) <= LITERAL_PREFILTER_RACY_MARGIN_MS
+            ) {
+                retainedForDiskScan.push(file);
+                continue;
+            }
+            preEliminatedFiles += 1;
+        }
+        files = retainedForDiskScan;
+    }
     const phrases = input.request.phrases.map(text => ({ text, bytes: Buffer.from(text, "utf8") }));
     const maxFiles = Math.min(LITERAL_SCAN_MAX_FILES, input.budget?.files ?? LITERAL_SCAN_MAX_FILES);
     const maxBytes = Math.min(LITERAL_SCAN_MAX_BYTES, input.budget?.bytes ?? LITERAL_SCAN_MAX_BYTES);
@@ -398,14 +516,16 @@ export async function findSearchLiteralOccurrences(input: {
     }
     const invalidatedFiles = invalidated.size;
     const retained = occurrences.filter(hit => !invalidated.has(hit.file));
-    const inspectionStatus = inspectedFiles === files.length && invalidatedFiles === 0
+    const totalEligibleFiles = allEligibleFiles.length;
+    const totalInspectedFiles = inspectedFiles + preEliminatedFiles;
+    const inspectionStatus = totalInspectedFiles === totalEligibleFiles && invalidatedFiles === 0
         && unverifiedFilterOccurrences === 0 && !cappedByFiles && !cappedByBytes && !cappedByOccurrences ? "complete" : "partial";
     const coverage: SearchLiteralCoverage = {
         status: inspectionStatus, inspectionStatus,
         scope: "published_paths", semantics: "case_sensitive_utf8_substring",
         publicationId: input.publicationId, requestKind: input.request.kind,
         phrasesTruncated: input.request.phrasesTruncated,
-        eligibleFiles: files.length, inspectedFiles, skippedFiles: files.length - inspectedFiles,
+        eligibleFiles: totalEligibleFiles, inspectedFiles: totalInspectedFiles, skippedFiles: totalEligibleFiles - totalInspectedFiles,
         bytesBudgeted, cappedByFiles, cappedByBytes, cappedByOccurrences, invalidatedFiles, unverifiedFilterOccurrences,
         matchedOccurrences, returnedOccurrences: retained.length, omittedOccurrences: 0, resultsTruncated: false,
     };

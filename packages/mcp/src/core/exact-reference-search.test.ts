@@ -579,3 +579,45 @@ test("readPublishedSourceSync path matches async path across batches, pagination
     assert.equal(asyncCalls, fileCount);
     assert.equal(batched.coverage.inspectedFileCount, fileCount - 1);
 });
+
+test("exact references include trimmed lineText snippets and center long lines around the match", async () => {
+    const longPrefix = "a".repeat(140);
+    const longSuffix = "b".repeat(140);
+    const source = [
+        "export function targetFn(x: number) { return x; }",
+        "    const result = targetFn(42);",
+        `const wide = "${longPrefix}" + targetFn(99) + "${longSuffix}";`,
+    ].join("\n");
+    const target: SymbolRecord = {
+        symbolInstanceId: "sym_targetFn",
+        symbolKey: "src/a.ts:1:1:function:targetFn",
+        name: "targetFn",
+        qualifiedName: "targetFn",
+        parentQualifiedNamePath: [],
+        kind: "function",
+        file: "src/a.ts",
+        label: "function targetFn(x: number)",
+        span: { startLine: 1, endLine: 1 },
+        language: "typescript",
+        fileHash: "h1",
+        extractorVersion: "1",
+    };
+    const registry = {
+        manifest: { files: [{ path: "src/a.ts" }] },
+        symbolsByFile: new Map([["src/a.ts", [target]]]),
+    } as unknown as SymbolRegistry;
+
+    const result = await findExactPublishedSourceReferences({
+        registry,
+        target,
+        readPublishedSource: async () => ({ status: "ok", text: source }),
+    });
+
+    assert.equal(result.references.length, 3);
+    assert.equal(result.references[0]?.lineText, "export function targetFn(x: number) { return x; }");
+    assert.equal(result.references[1]?.lineText, "const result = targetFn(42);");
+    const longSnippet = result.references[2]?.lineText ?? "";
+    assert.ok(longSnippet.includes("targetFn(99)"), `expected match in centered snippet: ${longSnippet}`);
+    assert.ok(longSnippet.length <= 202, `expected bounded snippet length, got ${longSnippet.length}`);
+    assert.ok(longSnippet.startsWith("…") && longSnippet.endsWith("…"));
+});

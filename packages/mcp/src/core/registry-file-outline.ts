@@ -97,10 +97,26 @@ export function findExactRegistrySymbols(input: {
     symbols: SymbolRecord[];
     symbolIdExact?: string;
     symbolLabelExact?: string;
+    /** Flexible single-token selector (symbolInstanceId > label > qualifiedName > name). */
+    symbolQuery?: string;
     windowStart?: number;
     windowEnd?: number;
 }): SymbolRecord[] {
     const visibleState = buildVisibleRegistrySymbolState(input);
+    if (input.symbolQuery && !input.symbolIdExact && !input.symbolLabelExact) {
+        const q = input.symbolQuery;
+        const tiers: Array<(symbol: SymbolRecord) => boolean> = [
+            (symbol) => symbol.symbolInstanceId === q,
+            (symbol) => symbol.label === q,
+            (symbol) => symbol.qualifiedName === q,
+            (symbol) => symbol.name === q,
+        ];
+        for (const predicate of tiers) {
+            const matches = visibleState.visibleSymbols.filter(predicate);
+            if (matches.length > 0) return sortRegistrySymbols(matches);
+        }
+        return [];
+    }
     const exactMatches = visibleState.visibleSymbols.filter((symbol) => {
         if (input.symbolIdExact && symbol.symbolInstanceId !== input.symbolIdExact) {
             return false;

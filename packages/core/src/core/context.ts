@@ -1118,6 +1118,24 @@ export class Context {
         );
     }
 
+    public async resolvePublicationCandidatePathsForTerms(
+        publication: PublicationRef,
+        termGroups: readonly (readonly string[])[],
+        signal?: AbortSignal,
+    ): Promise<import('../vectordb').CandidatePathsForTermsResult | null> {
+        const resolver = this.vectorDatabase.resolveCandidatePathsForTerms;
+        if (typeof resolver !== 'function') return null;
+        const checkpoint = this.getPublicationSourceCheckpoint(publication);
+        if (!checkpoint) return null;
+        return resolver.call(
+            this.vectorDatabase,
+            publication.publication.vector.collectionName,
+            termGroups,
+            signal,
+            new Map(checkpoint.fileHashes),
+        );
+    }
+
     public getPublicationPackageOwnership(publication: PublicationRef): PublicationPackageOwnership | null {
         return this.publicationStore.getPackageOwnership(
             publication.publication.canonicalRoot,

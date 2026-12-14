@@ -17,6 +17,8 @@ For a standalone deployment, inspect the runtime options with `npx -y @satori-co
 
 Ask `search_codebase` where a behavior lives, then follow its `recommendedNextAction` to read the source. Use the exact published symbol when requesting relationships. Repository and source paths are absolute.
 
+For a quick look at a symbol and its callers and callees, pass `symbol` to `read_file` with a name or published ID. Compact line reads include `totalLines` and `eof`.
+
 For a direct `read_file` symbol request, pass the published `symbolId` under `open_symbol` with `contractVersion: 2`. When a result supplies `codebaseRoot`, preserve that root across exact reads and continuations to disambiguate overlapping indexes.
 
 For grouped search, `limit` controls the whole frozen ranking and `disclosureLimit` controls the initial page. Pass the continuation handle and exact `nextOffset` as `expectedOffset` to `continue_search`.

@@ -12,7 +12,9 @@ import {
     JsonNavigationStore,
     isProofBackedAuthoritativeCall,
     summarizeResolutionConstructCoverage,
+    tokenizeNativeLexicalTerms,
     traceRelationshipPath,
+    type CandidatePathsForTermsResult,
     type PublicationLease,
     type PublicationPackageOwnership,
     type PublicationRef,
@@ -383,6 +385,13 @@ type NavigationHandlersHost = {
         navigationRoot: string;
     } | null;
     getPublicationNavigationStatus(publication: PublicationRef): Promise<import("@satori-code/core").PublicationNavigationStatus>;
+    getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, { size: number; mtimeMs: number; ctimeMs: number }> | null;
+    nowMs?(): number;
+    resolvePublicationCandidatePathsForTerms?(
+        publication: PublicationRef,
+        termGroups: readonly (readonly string[])[],
+        signal?: AbortSignal,
+    ): Promise<CandidatePathsForTermsResult | null>;
     tracePath?: (input: TraceRelationshipPathInput) => ReturnType<typeof traceRelationshipPath>;
     loadPreparedNavigationSymbolsByFile(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
@@ -1491,8 +1500,21 @@ export class NavigationHandlers {
             const identifierBytes = targetIdentifier.length > 0
                 ? Buffer.from(targetIdentifier, "utf8")
                 : null;
+            const publishedHashByPath = new Map(
+                manifest.registry.manifest.files.map((file) => [file.path.replace(/\\/g, "/"), file.hash]),
+            );
+            const nonCandidateSkip = await this.buildExactReferencePrefilterSkip({
+                lease,
+                codebaseRoot: leasedRootState.root.path,
+                targetIdentifier,
+                publishedHashByPath,
+                workspacePolicy,
+                signal,
+            });
             const readPublishedSource = async (relativeFilePath: string): Promise<ExactReferenceSourceRead> => {
                 signal?.throwIfAborted();
+                const skipped = nonCandidateSkip?.(relativeFilePath);
+                if (skipped) return skipped;
                 try {
                     const sourceRead = await readAuthorizedPublishedSource({
                         workspacePolicy,
@@ -2743,7 +2765,10 @@ export class NavigationHandlers {
             };
             const searchReferences = sourceOptions?.impactReferences ?? findExactPublishedSourceReferences;
             const singleTargetScan = !sourceOptions?.impactReferences;
-            const findExactSourceReferences = (target: SymbolRecord) => {
+            const publishedHashByPath = new Map(
+                registryState.registry.manifest.files.map((file) => [file.path.replace(/\\/g, "/"), file.hash]),
+            );
+            const findExactSourceReferences = async (target: SymbolRecord) => {
                 // Only filter raw bytes by target.name when this scan serves a
                 // single target. Multi-seed impact batches share one reader
                 // across all seed symbols.
@@ -2751,8 +2776,20 @@ export class NavigationHandlers {
                 const identifierBytes = singleTargetScan && targetIdentifier.length > 0
                     ? Buffer.from(targetIdentifier, "utf8")
                     : null;
+                const nonCandidateSkip = singleTargetScan
+                    ? await this.buildExactReferencePrefilterSkip({
+                        lease,
+                        codebaseRoot: effectiveRoot,
+                        targetIdentifier,
+                        publishedHashByPath,
+                        workspacePolicy,
+                        signal,
+                    })
+                    : null;
                 const readExactPublishedSourceSync = (relativeFilePath: string): ExactReferenceSourceRead => {
                     signal?.throwIfAborted();
+                    const skipped = nonCandidateSkip?.(relativeFilePath);
+                    if (skipped) return skipped;
                     try {
                         return publishedSourceReader.withReadSync(
                             path.resolve(effectiveRoot, relativeFilePath),
@@ -2767,6 +2804,8 @@ export class NavigationHandlers {
                     relativeFilePath: string,
                 ): Promise<ExactReferenceSourceRead> => {
                     signal?.throwIfAborted();
+                    const skipped = nonCandidateSkip?.(relativeFilePath);
+                    if (skipped) return skipped;
                     try {
                         const sourceRead = await readAuthorizedPublishedSource({
                             workspacePolicy,
@@ -3080,6 +3119,77 @@ export class NavigationHandlers {
      * relative path under two roots is two different files, and a filesystem
      * with unstable inodes must never let one root's digest answer for another.
      */
+    /**
+     * Build a sound inverted-index prefilter for exact reference scans. Any
+     * published file proven absent from the target identifier's SATLQ001
+     * posting intersection AND confirmed unchanged on disk via its aged
+     * Publication stat witness is verified without opening, reading, or hashing
+     * its bytes. Unindexed, dirty, symlinked, or recently-written files always
+     * fall through to the full authorized read and SHA-256 verification.
+     */
+    private async buildExactReferencePrefilterSkip(input: {
+        lease: PublicationLease;
+        codebaseRoot: string;
+        targetIdentifier: string;
+        publishedHashByPath: ReadonlyMap<string, string | undefined>;
+        workspacePolicy: SessionWorkspacePolicy;
+        signal?: AbortSignal;
+    }): Promise<((relativeFilePath: string) => ExactReferenceSourceRead | null) | null> {
+        if (!input.targetIdentifier) return null;
+        const resolveCandidates = this.host.resolvePublicationCandidatePathsForTerms;
+        const getSourceStats = this.host.getPublicationSourceStats;
+        if (typeof resolveCandidates !== "function" || typeof getSourceStats !== "function") {
+            return null;
+        }
+        const normalizedTerms = tokenizeNativeLexicalTerms(input.targetIdentifier).split(" ").filter(Boolean);
+        if (normalizedTerms.length === 0) return null;
+        const sourceStats = getSourceStats(input.lease);
+        if (!sourceStats || sourceStats.size === 0) return null;
+        let postingResult: CandidatePathsForTermsResult | null;
+        try {
+            postingResult = await resolveCandidates(input.lease, [normalizedTerms], input.signal);
+        } catch {
+            input.signal?.throwIfAborted();
+            return null;
+        }
+        if (!postingResult || postingResult.indexedPaths.size === 0) return null;
+        const { indexedPaths, candidatePaths } = postingResult;
+        const nowMs = this.host.nowMs ? this.host.nowMs() : Date.now();
+        return (relativeFilePath: string): ExactReferenceSourceRead | null => {
+            const normalized = relativeFilePath.replace(/\\/g, "/");
+            if (!indexedPaths.has(normalized) || candidatePaths.has(normalized)) return null;
+            const expectedStat = sourceStats.get(normalized);
+            const expectedHash = input.publishedHashByPath.get(normalized);
+            if (!expectedStat || !expectedHash || !/^[a-f0-9]{64}$/i.test(expectedHash)) return null;
+            const requestedPath = path.resolve(input.codebaseRoot, normalized);
+            let authorizedPath: string;
+            try {
+                authorizedPath = input.workspacePolicy.authorizePath(requestedPath).canonicalPath;
+            } catch {
+                return null;
+            }
+            if (authorizedPath !== requestedPath) return null;
+            let stat: fs.Stats;
+            try {
+                stat = fs.lstatSync(authorizedPath);
+            } catch {
+                return null;
+            }
+            if (!stat.isFile()) return null;
+            if (
+                stat.size !== expectedStat.size
+                || stat.mtimeMs !== expectedStat.mtimeMs
+                || stat.ctimeMs !== expectedStat.ctimeMs
+            ) {
+                return null;
+            }
+            if (nowMs - Math.max(stat.mtimeMs, stat.ctimeMs) <= RACY_SOURCE_DIGEST_MARGIN_MS) {
+                return null;
+            }
+            return { status: "ok", text: "", sourceSha256: expectedHash };
+        };
+    }
+
     private sourceDigestFor(
         codebaseRoot: string,
         relativeFilePath: string,

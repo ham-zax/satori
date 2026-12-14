@@ -9,6 +9,28 @@ export const EXACT_REFERENCE_EVIDENCE_CLASS = "published_source_text" as const;
 export const EXACT_REFERENCE_CURRENT_EVIDENCE_CLASS = "current_source_text" as const;
 const EXACT_REFERENCE_READ_CONCURRENCY = 16;
 const EXACT_REFERENCE_SYNC_BATCH_SIZE = 32;
+const EXACT_REFERENCE_LINE_TEXT_MAX_CHARS = 200;
+
+/**
+ * Compact single-line snippet around the exact occurrence so agents can inspect
+ * call arguments, imports, and assignments without follow-up read_file calls.
+ */
+function formatReferenceLineText(lineText: string, startIndex: number, matchLength: number): string {
+    const trimmedStart = lineText.length - lineText.trimStart().length;
+    const trimmed = lineText.trim();
+    if (trimmed.length <= EXACT_REFERENCE_LINE_TEXT_MAX_CHARS) return trimmed;
+    const matchPos = Math.max(0, startIndex - trimmedStart);
+    const budget = EXACT_REFERENCE_LINE_TEXT_MAX_CHARS - 2;
+    const halfBefore = Math.floor((budget - Math.min(matchLength, budget)) / 2);
+    let sliceStart = Math.max(0, matchPos - halfBefore);
+    let sliceEnd = Math.min(trimmed.length, sliceStart + budget);
+    if (sliceEnd - sliceStart < budget) {
+        sliceStart = Math.max(0, sliceEnd - budget);
+    }
+    const prefix = sliceStart > 0 ? "…" : "";
+    const suffix = sliceEnd < trimmed.length ? "…" : "";
+    return prefix + trimmed.slice(sliceStart, sliceEnd).trim() + suffix;
+}
 
 export type ExactReferenceOccurrenceKind = "declaration" | "member" | "identifier";
 
@@ -34,6 +56,7 @@ export type ExactSourceReference = Readonly<{
     }>;
     occurrenceKind: ExactReferenceOccurrenceKind;
     matchedText: string;
+    lineText?: string;
     member?: string;
     evidenceClass: typeof EXACT_REFERENCE_EVIDENCE_CLASS | typeof EXACT_REFERENCE_CURRENT_EVIDENCE_CLASS;
 }>;
@@ -306,6 +329,7 @@ export async function findExactPublishedSourceReferences(input: {
                     } : {}),
                     occurrenceKind,
                     matchedText: identifier,
+                    lineText: formatReferenceLineText(lineText, startIndex, identifier.length),
                     ...(occurrenceKind === "member" ? { member: identifier } : {}),
                     evidenceClass: currentSource ? EXACT_REFERENCE_CURRENT_EVIDENCE_CLASS : EXACT_REFERENCE_EVIDENCE_CLASS,
                 });

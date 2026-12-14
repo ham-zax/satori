@@ -107,6 +107,7 @@ export interface SymbolContextComposerDependencies {
         relativeFile: string;
         symbolId?: string;
         symbolLabel?: string;
+        symbolQuery?: string;
     }): Promise<PrepareSymbolContextSnapshotResult>;
     prepareSource?: typeof prepareInspectableSource;
     resolveCurrentSpans?: typeof validateCurrentSourceSymbolSpansFromEvidence;
@@ -143,9 +144,15 @@ export type SymbolContextContinuationRequest = {
 type ExactSymbolTarget = {
     symbolId: string;
     symbolLabel?: never;
+    symbolQuery?: never;
 } | {
     symbolId?: never;
     symbolLabel: string;
+    symbolQuery?: never;
+} | {
+    symbolId?: never;
+    symbolLabel?: never;
+    symbolQuery: string;
 };
 
 export type ComposeSymbolContextInput = ExactSymbolTarget & {
@@ -1157,6 +1164,7 @@ export async function composeSymbolContext(
         relativeFile: input.relativeFile,
         ...(input.symbolId ? { symbolId: input.symbolId } : {}),
         ...(input.symbolLabel ? { symbolLabel: input.symbolLabel } : {}),
+        ...(input.symbolQuery ? { symbolQuery: input.symbolQuery } : {}),
     });
     dependencies.signal?.throwIfAborted();
     if (prepared.status !== "ready") {
@@ -1168,6 +1176,7 @@ export async function composeSymbolContext(
         symbols: fileSymbols,
         ...(input.symbolId ? { symbolIdExact: input.symbolId } : {}),
         ...(input.symbolLabel ? { symbolLabelExact: input.symbolLabel } : {}),
+        ...(input.symbolQuery ? { symbolQuery: input.symbolQuery } : {}),
     });
     if (exactMatches.length === 0) {
         return { status: "symbol_not_found", reason: "No exact symbol matched the prepared registry." };

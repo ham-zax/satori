@@ -1,5 +1,5 @@
 import { writeQueryAssetFixture } from "./test-fixtures/query-asset.js";
-import { writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
+import { writeValidLanguageRuntimeAssets, writeValidSplitCbmAssets } from "./test-fixtures/split-cbm-assets.js";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
@@ -64,13 +64,17 @@ function writeCompleteClosurePackages(
         bin: { satori: entryFile },
     }, null, 2), "utf8");
     fs.writeFileSync(entryPath, "#!/usr/bin/env node\n", "utf8");
-    const cbmVersion = resolveManagedRuntimeDependencyClosure(closure)
-        .expectedDependencies.find((dep) => dep.name === "@satori-code/cbm-extractors")?.version;
+    const expectedByName = new Map(
+        resolveManagedRuntimeDependencyClosure(closure).expectedDependencies.map((dep) => [dep.name, dep.version]),
+    );
     fs.writeFileSync(path.join(coreRoot, "package.json"), JSON.stringify({
         name: "@satori-code/core",
         version: coreVersion,
         exports: { "./package.json": "./package.json" },
-        dependencies: { "@satori-code/cbm-extractors": cbmVersion },
+        dependencies: {
+            "@satori-code/cbm-extractors": expectedByName.get("@satori-code/cbm-extractors"),
+            "@satori-code/language-runtime": expectedByName.get("@satori-code/language-runtime"),
+        },
     }, null, 2), "utf8");
     writeLateOnAcquisitionFixture(mcpRoot);
     const destPotionRoot = path.join(mcpRoot, "assets", "potion", "linux-x64");
@@ -90,16 +94,20 @@ function writeCompleteClosurePackages(
         // The split extractor package is the exception: it exports ./package.json
         // and carries validated assets, exactly like the published package.
         const isCbmExtractors = dep.name === "@satori-code/cbm-extractors";
+        const isLanguageRuntime = dep.name === "@satori-code/language-runtime";
         fs.writeFileSync(depPkgPath, JSON.stringify({
             name: dep.name,
             version: dep.version,
-            exports: isCbmExtractors
+            exports: isCbmExtractors || isLanguageRuntime
                 ? { ".": "./index.js", "./package.json": "./package.json" }
                 : { ".": "./index.js" },
         }, null, 2), "utf8");
         fs.writeFileSync(path.join(path.dirname(depPkgPath), "index.js"), "export {};\n", "utf8");
         if (isCbmExtractors) {
             writeValidSplitCbmAssets(path.dirname(depPkgPath));
+        }
+        if (isLanguageRuntime) {
+            writeValidLanguageRuntimeAssets(path.dirname(depPkgPath));
         }
     }
     return entryPath;

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { REPO_ROOT, PINNED_UPSTREAM_COMMIT, COMPILE_UNITS, INCLUDE_DIRS } from './semantic-engine-build-config.mjs';
 
 const vendor = 'third_party/cbm-semantic';
-const descriptors = 'packages/core/assets/semantic-engine/semantic-languages.json';
+const descriptors = 'packages/language-runtime/assets/semantic-engine/semantic-languages.json';
 const ledger = vendor + '/imports.json';
 const read = file => fs.readFileSync(file, 'utf8');
 const save = (file, data) => fs.writeFileSync(file, JSON.stringify(data, null, 2) + '\n');
@@ -163,7 +163,7 @@ function semantic(candidate, cbm, target, scratch, report) {
     save(path.join(candidate, descriptors), config);
 }
 
-const outputs = [vendor, 'third_party/cbm-extractor', 'packages/core/assets/semantic-engine', 'scripts/cbm-grammar-fixtures.json',
+const outputs = [vendor, 'third_party/cbm-extractor', 'packages/language-runtime', 'scripts/cbm-grammar-fixtures.json',
     'packages/cbm-extractors', 'packages/core/src/languages/cbm-language-map.ts'];
 
 export function snapshot(root, dest) {
@@ -244,21 +244,24 @@ function run() {
         const report = { base, target, commits: lines(git(cbm, 'rev-list', base + '..' + target)), changes: [] };
         const candidate = path.join(out, 'candidate');
         const copy = name => fs.cpSync(path.join(REPO_ROOT, name), path.join(candidate, name), { recursive: true });
-        for (const name of ['third_party', 'packages/core/src', 'packages/core/package.json', 'packages/core/assets/tree-sitter', 'packages/core/assets/semantic-engine',
-            'packages/cbm-extractors', 'scripts', 'package.json']) copy(name);
+        for (const name of ['third_party', 'packages/core/src', 'packages/core/package.json',
+            'packages/cbm-extractors', 'packages/language-runtime', 'scripts', 'package.json']) copy(name);
         fs.symlinkSync(path.join(REPO_ROOT, 'node_modules'), path.join(candidate, 'node_modules'), 'dir');
-        // Core resolves @satori-code/cbm-extractors from its own node_modules,
-        // so the candidate must link that one package to the candidate copy;
-        // every other Core dependency keeps the workspace link.
+        // Core resolves @satori-code/cbm-extractors and
+        // @satori-code/language-runtime from its own node_modules, so the
+        // candidate must link those packages to the candidate copies; every
+        // other Core dependency keeps the workspace link.
         const candidateCoreModules = path.join(candidate, 'packages/core/node_modules');
         const sourceCoreModules = path.join(REPO_ROOT, 'packages/core/node_modules');
         fs.mkdirSync(path.join(candidateCoreModules, '@satori-code'), { recursive: true });
-        fs.symlinkSync(path.join(candidate, 'packages/cbm-extractors'),
-            path.join(candidateCoreModules, '@satori-code/cbm-extractors'), 'dir');
+        for (const splitPackage of ['cbm-extractors', 'language-runtime']) {
+            fs.symlinkSync(path.join(candidate, 'packages', splitPackage),
+                path.join(candidateCoreModules, '@satori-code', splitPackage), 'dir');
+        }
         for (const entry of fs.readdirSync(sourceCoreModules, { withFileTypes: true })) {
             if (entry.name === '@satori-code') {
                 for (const scoped of fs.readdirSync(path.join(sourceCoreModules, '@satori-code'), { withFileTypes: true })) {
-                    if (scoped.name !== 'cbm-extractors') {
+                    if (scoped.name !== 'cbm-extractors' && scoped.name !== 'language-runtime') {
                         fs.symlinkSync(path.join(sourceCoreModules, '@satori-code', scoped.name),
                             path.join(candidateCoreModules, '@satori-code', scoped.name), 'dir');
                     }

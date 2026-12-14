@@ -15,28 +15,22 @@ import type {
     SemanticTargetKind,
     SemanticTargetProvenance,
 } from '../contracts';
+import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
 import { Utf8SourceMap } from '../../language-analysis/source-map';
 import { defaultSemanticLanguageRegistry, type SemanticLanguageRegistry } from '../descriptor';
 import { WasmSemanticEngine } from './wasm-engine';
 import { ReceiverBindingKind, SATORI_SEMANTIC_DIAG_PARTIAL_SOURCE, SATORI_SEMANTIC_DIAG_UNMODELED_SOURCE, SemanticDecision as WasmSemanticDecision, SemanticStrategy as WasmSemanticStrategy } from './wasm-types';
 
 function loadEngineManifestLanguages(): Set<string> {
-    const candidatePaths = [
-        path.resolve(__dirname, '../../../assets/semantic-engine/semantic-engine.manifest.json'),
-        path.resolve(__dirname, '../../assets/semantic-engine/semantic-engine.manifest.json'),
-        path.resolve(__dirname, '../assets/semantic-engine/semantic-engine.manifest.json'),
-        path.resolve(__dirname, './assets/semantic-engine/semantic-engine.manifest.json'),
-    ];
-    for (const p of candidatePaths) {
-        if (fs.existsSync(p)) {
-            const manifest = JSON.parse(fs.readFileSync(p, 'utf8'));
-            if (manifest && manifest.languages && typeof manifest.languages === 'object') {
-                return new Set(Object.keys(manifest.languages).map((l) => l.toLowerCase()));
-            }
-            throw new Error(`Invalid semantic engine manifest at ${p}: missing or malformed 'languages' map`);
-        }
+    const manifestPath = path.join(resolveSemanticEngineDir(), 'semantic-engine.manifest.json');
+    if (!fs.existsSync(manifestPath)) {
+        throw new Error(`Semantic engine manifest missing at ${manifestPath}`);
     }
-    throw new Error(`Semantic engine manifest missing. Searched: ${candidatePaths.join(', ')}`);
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    if (manifest && manifest.languages && typeof manifest.languages === 'object') {
+        return new Set(Object.keys(manifest.languages).map((l) => l.toLowerCase()));
+    }
+    throw new Error(`Invalid semantic engine manifest at ${manifestPath}: missing or malformed 'languages' map`);
 }
 
 /**

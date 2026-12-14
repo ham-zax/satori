@@ -52,6 +52,7 @@ test('checkVersionFreshness scans generated package version references', () => {
   try {
     for (const dir of [
       'packages/cbm-extractors',
+      'packages/language-runtime',
       'packages/core',
       'packages/mcp/src',
       'packages/cli',
@@ -59,6 +60,7 @@ test('checkVersionFreshness scans generated package version references', () => {
       fs.mkdirSync(path.join(cwd, dir), { recursive: true });
     }
     fs.writeFileSync(path.join(cwd, 'packages/cbm-extractors/package.json'), JSON.stringify({ name: '@satori-code/cbm-extractors', version: '9.9.9' }));
+    fs.writeFileSync(path.join(cwd, 'packages/language-runtime/package.json'), JSON.stringify({ name: '@satori-code/language-runtime', version: '8.8.8' }));
     fs.writeFileSync(path.join(cwd, 'packages/core/package.json'), JSON.stringify({ name: '@satori-code/core', version: '1.5.0' }));
     fs.writeFileSync(path.join(cwd, 'packages/mcp/package.json'), JSON.stringify({ name: '@satori-code/mcp', version: '4.8.0' }));
     fs.writeFileSync(path.join(cwd, 'packages/cli/package.json'), JSON.stringify({ name: '@satori-code/cli', version: '0.2.0' }));

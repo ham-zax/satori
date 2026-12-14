@@ -7,8 +7,10 @@ import { CliError } from "./errors.js";
 import type { InstallVectorStore } from "./args.js";
 import {
     CBM_EXTRACTORS_PACKAGE_NAME,
+    LANGUAGE_RUNTIME_PACKAGE_NAME,
     readManagedRuntimeRelease,
     resolveManagedCbmExtractorsSpecifier,
+    resolveManagedLanguageRuntimeSpecifier,
 } from "./managed-package.js";
 import { validateSplitCbmExtractorAssets } from "./cbm-extractor-store.js";
 
@@ -60,9 +62,10 @@ export interface ManagedRuntimeClosure {
 export type ManagedRuntimeClosureIdentity = Readonly<{
     // Format 6 retires LanceDB native package entries and uses Core's built-in
     // native vector runtime. Format 7 additionally pins the split
-    // @satori-code/cbm-extractors package. Older manifests fail closed so
+    // @satori-code/cbm-extractors package; format 8 also pins the split
+    // @satori-code/language-runtime package. Older manifests fail closed so
     // legacy runtimes are never reused.
-    formatVersion: 7;
+    formatVersion: 8;
     omitOptional: true;
     vectorStore: "Native";
     oxcParserNativePackage: string;
@@ -70,6 +73,7 @@ export type ManagedRuntimeClosureIdentity = Readonly<{
     tokenizersPackage: string;
     onnxruntimeNodePackage: string;
     cbmExtractorsPackage: string;
+    languageRuntimePackage: string;
 }>;
 
 export type ManagedRuntimePackageRequirement = Readonly<{
@@ -171,12 +175,13 @@ export function resolveManagedRuntimeDependencyClosure(
     const tokenizersPackage = `@huggingface/tokenizers@${release.lateOn.tokenizers}`;
     const onnxruntimeNodePackage = `onnxruntime-node@${release.lateOn.onnxruntimeNode}`;
     const cbmExtractorsPackage = resolveManagedCbmExtractorsSpecifier();
+    const languageRuntimePackage = resolveManagedLanguageRuntimeSpecifier();
     const nativeInstallTargets = Object.freeze([
         oxcParserNativePackage,
         typeScriptNativePackage,
     ]);
     const identity: ManagedRuntimeClosureIdentity = Object.freeze({
-        formatVersion: 7,
+        formatVersion: 8,
         omitOptional: true,
         vectorStore: "Native",
         oxcParserNativePackage,
@@ -184,6 +189,7 @@ export function resolveManagedRuntimeDependencyClosure(
         tokenizersPackage,
         onnxruntimeNodePackage,
         cbmExtractorsPackage,
+        languageRuntimePackage,
     });
     const expectedDependencies = Object.freeze([
         parsePinnedPackageSpecifier(oxcParserNativePackage),
@@ -191,6 +197,7 @@ export function resolveManagedRuntimeDependencyClosure(
         parsePinnedPackageSpecifier(tokenizersPackage),
         parsePinnedPackageSpecifier(onnxruntimeNodePackage),
         parsePinnedPackageSpecifier(cbmExtractorsPackage),
+        parsePinnedPackageSpecifier(languageRuntimePackage),
     ]);
     return Object.freeze({
         identity,
@@ -241,7 +248,9 @@ export function managedRuntimeClosureMatches(
             && (actual as Record<string, unknown>).onnxruntimeNodePackage
                 === expected.onnxruntimeNodePackage
             && (actual as Record<string, unknown>).cbmExtractorsPackage
-                === expected.cbmExtractorsPackage;
+                === expected.cbmExtractorsPackage
+            && (actual as Record<string, unknown>).languageRuntimePackage
+                === expected.languageRuntimePackage;
     } catch {
         return false;
     }
@@ -385,6 +394,70 @@ function verifyEncoderImports(runtimeEntry: string, packages: Map<string, string
 }
 
 /**
+ * Resolves a split asset package strictly from Core's own dependency root.
+ * Returns undefined for a legacy Core that does not declare the package
+ * (bundled-asset layout); otherwise the declared pin and the installed
+ * name/version must both equal the managed pin, failing closed otherwise.
+ */
+function resolveSplitPackageFromCore(
+    runtimeRoot: string,
+    corePackageJsonPath: string,
+    coreManifest: { dependencies?: Record<string, string> },
+    packageName: string,
+    expectedVersion: string,
+): string | undefined {
+    if (!Object.hasOwn(coreManifest.dependencies ?? {}, packageName)) return undefined;
+    const declaredPin = coreManifest.dependencies?.[packageName];
+    if (declaredPin !== expectedVersion) {
+        throw new Error(
+            `Managed runtime candidate Core declares '${packageName}@${String(declaredPin)}'; expected '${packageName}@${expectedVersion}'.`,
+        );
+    }
+    let packageJsonPath: string;
+    try {
+        packageJsonPath = createRequire(corePackageJsonPath).resolve(`${packageName}/package.json`);
+    } catch (error) {
+        throw new Error(
+            `Managed runtime candidate is missing required dependency '${packageName}@${expectedVersion}' resolvable from Core.`,
+            { cause: error },
+        );
+    }
+    if (!isPathInsideRoot(runtimeRoot, packageJsonPath)) {
+        throw new Error(
+            `Managed runtime candidate resolved '${packageName}' outside the runtime closure (${packageJsonPath}).`,
+        );
+    }
+    const manifest = JSON.parse(fs.readFileSync(packageJsonPath, "utf8")) as {
+        name?: unknown;
+        version?: unknown;
+    };
+    if (manifest.name !== packageName || manifest.version !== expectedVersion) {
+        throw new Error(
+            `Managed runtime candidate dependency '${packageName}' resolved version '${String(manifest.version)}'; expected '${expectedVersion}'.`,
+        );
+    }
+    return path.dirname(packageJsonPath);
+}
+
+function validateLanguageRuntimeAssets(assetRoot: string): void {
+    const required = [
+        "semantic-engine/semantic-languages.json",
+        "semantic-engine/semantic-engine.manifest.json",
+        "semantic-engine/satori-semantic-engine.js",
+        "semantic-engine/satori-semantic-engine.wasm",
+        "tree-sitter/tree-sitter-scala.wasm",
+    ];
+    for (const relative of required) {
+        const filePath = path.join(assetRoot, ...relative.split("/"));
+        if (!fs.lstatSync(filePath, { throwIfNoEntry: false })?.isFile()) {
+            throw new Error(
+                `Split language runtime asset is missing at '${filePath}'; reinstall Satori.`,
+            );
+        }
+    }
+}
+
+/**
  * Preflight dependency verification driven by the single managed runtime closure.
  * Rejects incomplete, mismatched, or retired-SDK candidates before activation.
  */
@@ -401,11 +474,12 @@ export function verifyManagedRuntimeDependencyClosure(
     }
     const encoderPackages = new Map<string, string>();
     for (const dependency of resolved.expectedDependencies) {
-        // The split extractor package is owned by Core's dependency root, not
-        // by the MCP entry: a hoisted copy at the runtime root must never
-        // shadow (or reject) the copy Core itself resolves. It is verified
-        // from Core below.
-        if (dependency.name === CBM_EXTRACTORS_PACKAGE_NAME) continue;
+        // Split asset packages are owned by Core's dependency root, not by
+        // the MCP entry: a hoisted copy at the runtime root must never shadow
+        // (or reject) the copy Core itself resolves. They are verified from
+        // Core below.
+        if (dependency.name === CBM_EXTRACTORS_PACKAGE_NAME
+            || dependency.name === LANGUAGE_RUNTIME_PACKAGE_NAME) continue;
         const installed = findInstalledPackageJson(runtimeRoot, runtimeEntry, dependency.name);
         if (!installed) {
             throw new Error(
@@ -434,47 +508,25 @@ export function verifyManagedRuntimeDependencyClosure(
     const core = findInstalledPackageJson(runtimeRoot, runtimeEntry, "@satori-code/core");
     if (!core) throw new Error("Managed runtime is missing required dependency '@satori-code/core'.");
     const root = path.dirname(core.packageJsonPath);
-    // Split Core layouts carry their CBM extractors in a sibling package that
-    // Core resolves itself. Verify that exact package from Core's own
-    // dependency root and fail closed when it is missing or corrupt. A legacy
-    // Core without the dependency keeps its bundled-asset layout.
+    // Split Core layouts carry their CBM extractors and language runtime in
+    // sibling packages that Core resolves itself. Verify those exact packages
+    // from Core's own dependency root and fail closed when they are missing
+    // or corrupt. A legacy Core without a dependency keeps its bundled layout.
     const coreManifest = JSON.parse(fs.readFileSync(core.packageJsonPath, "utf8")) as {
         dependencies?: Record<string, string>;
     };
-    if (Object.hasOwn(coreManifest.dependencies ?? {}, CBM_EXTRACTORS_PACKAGE_NAME)) {
-        const expectedCbmVersion = readManagedRuntimeRelease().cbmExtractors;
-        const declaredCbmPin = coreManifest.dependencies?.[CBM_EXTRACTORS_PACKAGE_NAME];
-        if (declaredCbmPin !== expectedCbmVersion) {
-            throw new Error(
-                `Managed runtime candidate Core declares '${CBM_EXTRACTORS_PACKAGE_NAME}@${String(declaredCbmPin)}'; expected '${CBM_EXTRACTORS_PACKAGE_NAME}@${expectedCbmVersion}'.`,
-            );
-        }
-        let cbmPackageJsonPath: string;
-        try {
-            cbmPackageJsonPath = createRequire(core.packageJsonPath)
-                .resolve(`${CBM_EXTRACTORS_PACKAGE_NAME}/package.json`);
-        } catch (error) {
-            throw new Error(
-                `Managed runtime candidate is missing required dependency '${CBM_EXTRACTORS_PACKAGE_NAME}@${expectedCbmVersion}' resolvable from Core.`,
-                { cause: error },
-            );
-        }
-        if (!isPathInsideRoot(runtimeRoot, cbmPackageJsonPath)) {
-            throw new Error(
-                `Managed runtime candidate resolved '${CBM_EXTRACTORS_PACKAGE_NAME}' outside the runtime closure (${cbmPackageJsonPath}).`,
-            );
-        }
-        const cbmManifest = JSON.parse(fs.readFileSync(cbmPackageJsonPath, "utf8")) as {
-            name?: unknown;
-            version?: unknown;
-        };
-        if (cbmManifest.name !== CBM_EXTRACTORS_PACKAGE_NAME || cbmManifest.version !== expectedCbmVersion) {
-            throw new Error(
-                `Managed runtime candidate dependency '${CBM_EXTRACTORS_PACKAGE_NAME}' resolved version '${String(cbmManifest.version)}'; expected '${expectedCbmVersion}'.`,
-            );
-        }
-        const cbmAssets = path.join(path.dirname(cbmPackageJsonPath), "assets");
-        validateSplitCbmExtractorAssets(cbmAssets);
+    const release = readManagedRuntimeRelease();
+    const cbmPackageRoot = resolveSplitPackageFromCore(
+        runtimeRoot, core.packageJsonPath, coreManifest, CBM_EXTRACTORS_PACKAGE_NAME, release.cbmExtractors,
+    );
+    if (cbmPackageRoot !== undefined) {
+        validateSplitCbmExtractorAssets(path.join(cbmPackageRoot, "assets"));
+    }
+    const languageRuntimePackageRoot = resolveSplitPackageFromCore(
+        runtimeRoot, core.packageJsonPath, coreManifest, LANGUAGE_RUNTIME_PACKAGE_NAME, release.languageRuntime,
+    );
+    if (languageRuntimePackageRoot !== undefined) {
+        validateLanguageRuntimeAssets(path.join(languageRuntimePackageRoot, "assets"));
     }
     const asset = path.join(root, "assets", "local-query", (closure.platform ?? process.platform)
         + "-" + (closure.architecture ?? process.arch));

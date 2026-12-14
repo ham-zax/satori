@@ -1,0 +1,37 @@
+{
+  "name": "@satori-code/language-runtime",
+  "version": "0.1.0",
+  "description": "Semantic engine and Scala tree-sitter WASM assets bundled for Satori's offline analysis.",
+  "keywords": [
+    "code-intelligence",
+    "code-search",
+    "tree-sitter",
+    "wasm"
+  ],
+  "exports": {
+    "./package.json": "./package.json",
+    "./assets/*": "./assets/*"
+  },
+  "files": [
+    "assets/**"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ham-zax/satori.git",
+    "directory": "packages/language-runtime"
+  },
+  "homepage": "https://github.com/ham-zax/satori",
+  "bugs": {
+    "url": "https://github.com/ham-zax/satori/issues"
+  },
+  "author": "Hamza (@ham-zax)",
+  "license": "AGPL-3.0-only",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/",
+    "tag": "latest"
+  },
+  "engines": {
+    "node": ">=22.22.0"
+  }
+}

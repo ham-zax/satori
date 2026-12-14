@@ -42,7 +42,8 @@ export function defineReleaseGraph(descriptors) {
 
 export const RELEASE_GRAPH = defineReleaseGraph([
   { key: 'cbmExtractors', name: '@satori-code/cbm-extractors', directory: 'packages/cbm-extractors', kind: 'asset', managedRuntimeKey: 'cbmExtractors' },
-  { key: 'core', name: '@satori-code/core', directory: 'packages/core', kind: 'runtime', dependencies: ['cbmExtractors'], managedRuntimeKey: 'core' },
+  { key: 'languageRuntime', name: '@satori-code/language-runtime', directory: 'packages/language-runtime', kind: 'asset', managedRuntimeKey: 'languageRuntime' },
+  { key: 'core', name: '@satori-code/core', directory: 'packages/core', kind: 'runtime', dependencies: ['cbmExtractors', 'languageRuntime'], managedRuntimeKey: 'core' },
   { key: 'mcp', name: '@satori-code/mcp', directory: 'packages/mcp', kind: 'runtime', dependencies: ['core'], managedRuntimeKey: 'mcp' },
   { key: 'cli', name: '@satori-code/cli', directory: 'packages/cli', kind: 'cli' },
 ]);

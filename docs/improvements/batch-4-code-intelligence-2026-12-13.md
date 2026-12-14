@@ -1,22 +1,22 @@
 # Batch 4 — Code intelligence and agent effectiveness
 
-Updated 14 December 2026 · **B1–B3, A1, A3 and A4 implemented.** The [implementation plan](batch-4-implementation-plan-2026-12-13.md) tracks the remaining C ordinary `call_graph` scan reduction and D integrated qualification.
+**Closed 14 December 2026.** Accepted B1–B3, A1, A3, A4 and C after integrated qualification and two final fixes. See the [implementation record](batch-4-implementation-plan-2026-12-13.md) and [replay commands](../../evals/batch-4/README.md). No release or installation change is implied.
 
 **Make the first useful answer arrive sooner.** When an agent describes unfamiliar behavior, can Satori show the code that makes the decision, the branch that explains it and the relationship that connects it to the caller in one response? Return only what the question needs. When the evidence is incomplete, say exactly what remains unknown.
 
-The trials exposed two different failures. On exact lookups Satori found the owner but cut off the relevant code. On unfamiliar questions the owner could disappear during retrieval, ranking or presentation. Fix each at its source. Measure whether agents actually stop earlier in the combined check.
+The trials exposed two different failures. On exact lookups Satori found the owner but cut off the relevant code. On unfamiliar questions the owner could disappear during retrieval, ranking or presentation. Fix each at its source. The scripted checks measure evidence delivery. Whether agents stop earlier remains unmeasured.
 
 ## Delivery decisions
 
 | Slice | Decision | Boundary |
 |---|---|---|
 | B1–B3 | Complete exact source, target-bound graph actions and verified one-hop evidence implemented locally. | Bare symbols get no automatic relationships. Incomplete results keep a follow-up. |
-| A1 | Prose acronym routing fixed locally. | Deliberate exact lookups still work. A fixture confirms routing, not final Serde quality. |
+| A1 | Prose acronym routing fixed locally. | Deliberate exact lookups still work. The installed candidate recovered `serde3` at rank 4. |
 | A2 | Select one adaptive local LateOn policy. | Keep v3’s strict competition checks. A3 records the first combined measurements. |
 | A3 | Adaptive local LateOn ranking implemented and qualified on the existing index. | Preserves other providers and explicit settings. Existing warm-up retained; progressive initialization not adopted. |
 | A4 | Retain bounded leading documentation for dense and lexical retrieval. | Strict visibility improved by two answers. Standard visibility fell by three. Rebuild before use. |
-| C | Reduce ordinary `call_graph` scan cost at the existing coverage boundary. | Preserve observational evidence and corruption detection. Changing promised coverage requires a decision. |
-| D | Qualify the accepted changes together in installed shared serving and real agent tasks. | Count correct completions and losses before comparing speed. |
+| C | `79338735` optimized authorized `call_graph` scans and resident relationship lookup with full coverage parity. | Preserves observational evidence, warnings, pagination and fail-closed corruption checks. Avoiding outbound-only truncation scans remains an unapproved contract decision. |
+| D and E | Accepted through shared serving and focused regression replays. | OpenCode excluded by request. No claim about autonomous task completion. |
 
 The [experiment sheet](batch-4-neon-experiments-2026-12-13.md) is historical. No new research run is planned.
 
@@ -79,6 +79,53 @@ A repeat of the same three query pairs after the workspace sync showed nearly un
 **Decision.** Keep A4 for the additional correct implementations and improved strict MRR at small measured storage cost. Standard visibility regressed and the rebuild is operationally significant. The comparison does not establish a general latency or agent-turn improvement. The full installed runtime, multi-client qualification and live agent tasks remain in D. C can proceed independently.
 
 **Verification.** 134 Core tests across 12 files, 11 CLI tests, 2 dirty-overlay tests and 26 unchanged scorer tests passed, as did the MCP build, local installed-layout addon probe and `pnpm run check`. The [implementation plan](batch-4-implementation-plan-2026-12-13.md) lists the focused commands. Raw results, scripts, fingerprints and replay commands are archived outside the checkout under `~/.satori/experiments/batch-4-a4/`.
+
+### C — Ordinary `call_graph` scan reduction, 14 December 2026
+
+The control is clean commit `90386b22358f42d774007225649dfd409f0f5d59` (A4 baseline), serving the same isolated publication (`71b4d2fe-bbe2-4ff2-88a5-3aa2c84c62af`, 1,557 published files, 30,992 symbols, 59,445 relationships, 57.25 MB source) through the native shared-runtime broker (`execNativeRuntimeRelay`) across three alternating matched pairs.
+
+**Root cause.** On `runExactRegistryFastPath` (`both`, limit 20) and `executeSearchAttempt` (`both`, limit 5), `shouldInspectInboundSourceReferences` triggered `findExactPublishedSourceReferences` over all 1,557 published files. `readAuthorizedPublishedSource` executed ~17 async libuv threadpool hops per file (3,114 opens, 9,342 `fstat` calls, 1,557 unused `statfs` + identity SHA-256 calls, 3,114 `realpathSync.native` calls) and `executeCallGraph` decoded UTF-8 and re-hashed all 57.25 MB on every call. Secondary costs came from sequential async node-freshness reads (`39.4 ms` for 14 files) and linear scans over all 59,445 relationships in `JsonNavigationStore.getRelationships` (`13–15 ms`).
+
+**Changes.** Added Linux descriptor-bound synchronous stability verification with reusable 256 KiB scratch buffer (`readStableRegularFileInsideRootNoFollowSync` in `packages/core/src/sync/root-bound-fs.ts`), request-scoped authorized batch reader with 32-file root revalidation and `/proc/self/fd`-backed exact-parent caching (`createAuthorizedPublishedSourceReader` in `packages/mcp/src/core/published-source-reader.ts`), 32-file `setImmediate`-yielding sync batch execution in `exact-reference-search.ts`, aged-stat digest reuse + single-target raw-bytes `indexOf` pre-filtering in `navigation-handlers.ts`, and lazy immutable directional buckets on resident `LoadedRelationshipState` in `packages/core/src/navigation/store.ts`.
+
+**Initial measurements.** This run used `exact-reference-search.js` hash prefix `e155a38ab0f6f5bc`. The rebuilt module differed. Use the recheck below for the current candidate.
+
+| Initial shared-runtime MCP (3 alternating pairs) | Control med (ms) | Candidate med (ms) | Med paired delta (ms) | Speedup |
+|---|---:|---:|---:|---:|
+| `runExactRegistryFastPath` (`both`, limit 20, first/cold) | 5,902.2 | 4,853.7 | -1,182.9 | 1.22× |
+| `executeSearchAttempt` (`both`, limit 5, novel warm) | 1,500.1 | 226.6 | -1,273.5 | 6.62× |
+| `markTruncated` (zero-inbound `callers`, limit 20, novel warm) | 1,403.4 | 155.7 | -1,241.3 | 9.01× |
+| `runExactRegistryFastPath` (scoped 243 files, novel warm) | 303.6 | 77.5 | -221.1 | 3.92× |
+| `projectCallGraphEvidence` (`both`, depth 2, limit 20, novel warm) | 1,494.3 | 173.0 | -1,321.3 | 8.64× |
+| `runExactRegistryFastPath` (`both`, limit 20, repeat warm) | 1,477.3 | 188.9 | -1,282.9 | 7.82× |
+| `executeSearchAttempt` (`both`, limit 5, repeat warm) | 1,458.1 | 204.9 | -1,292.6 | 7.11× |
+| `source_references` continuation (pages 1 / 2 / 3) | 1,582.3 / 1,555.2 / 1,482.2 | 191.7 / 188.0 / 191.5 | -1,390.6 / -1,367.2 / -1,289.9 | 7.74–8.27× |
+| Non-scanning `runExactRegistryFastPath` (`both`, limit 50) | 96.4 | 65.8 | -31.4 | 1.47× |
+| Non-scanning `projectCallGraphEvidence` (`both` / `callees`, limit 20) | 67.8 / 65.0 | 51.1 / 52.5 | -25.6 / -10.5 | 1.33× / 1.24× |
+| Non-scanning `attachHydratedExactSource` (`callers`, limit 20) | 69.9 | 51.4 | -23.6 | 1.36× |
+| Second repo: `claive` Python/Rust (229 files, `_is_verifier_byproduct`, warm) | 373.2 | 159.7 | -213.5 | 2.34× |
+
+Peak process-tree PSS stayed lower (`430.1–436.2 MiB` candidate vs `436.3–444.9 MiB` control; RSS `470.8–476.6` vs `476.9–485.1 MiB`). Direct scan attribution cut file opens from 3,114 to 1,557, `fstat` calls from 9,342 to 3,114, `realpathSync.native` calls from 3,114 to 229, `statfs` from 1,557 to 0, UTF-8 decodes from 1,557 to 10–25, and total scan CPU from `2,406 ms` to `383 ms` (cold digest) / `190 ms` (warm digest).
+
+**Equivalence & safety.** Zero non-ephemeral payload diffs across 12 ordinary cases (including `TESTS`, suppressed low-confidence, Python, depth-2, scoped, zero-inbound), 3-page cursor continuations, B2/B3 follow-up execution, 9 mutation/authorization/symlink/chmod scenarios, warm and cold shard corruption (both fail closed with `requires_reindex`), cancellation, 4-way concurrency, generation turnover with concurrent pinned reads, and two-root isolation. Witness-breakage checks confirmed that disabling `revalidateBatch()` or `/proc/self/fd` path verification fails focused tests immediately.
+
+**Cancellation repair.** Wrapping synchronous reads in resolved promises let a multi-seed `detect_changes` scan finish before queued cancellation could run. The shared impact reader now uses asynchronous authorized reads. Single-target graph scans retain the yielding Linux fast path. In the compiled 256-file probe, cancellation stopped new work after 16 reads. All 16 settled before rejection, the lease was released and the next graph request succeeded.
+
+**Recheck after repair.** Three alternating pairs on publication `fe188c6c-1284-4d74-bda7-f3b4ea966c38` compared the clean A4 control with the rebuilt candidate. SHA-256 prefixes for `exact-reference-search.js` and `navigation-handlers.js` were `4349e8d4cebc95aa` and `1b174828711cce44`. All six tracked modules matched before and after each run. The 12 ordinary responses, both sets of three cursor pages, B2/B3 follow-up, nine mutation cases and both corruption cases matched after normalization. Cancellation, concurrency, generation turnover and root isolation passed.
+
+| Rebuilt shared-runtime MCP | Control median (ms) | Candidate median (ms) | Median paired delta (ms) |
+|---|---:|---:|---:|
+| `runExactRegistryFastPath` (both, 20, repeat warm) | 2,075.5 | 664.8 | −1,410.6 |
+| `executeSearchAttempt` (both, 5, novel warm) | 2,090.0 | 705.3 | −1,384.7 |
+| `markTruncated` (callers, 20, novel warm) | 2,101.4 | 623.9 | −1,477.5 |
+| `runExactRegistryFastPath` (both, 50, no scan) | 569.7 | 551.5 | +12.7 |
+| `claive` (229 files, warm scan) | 357.3 | 159.8 | −202.9 |
+
+One-minute load ranged from 3.36 to 5.95 on Satori. Median peak process-tree PSS rose from 442.5 to 448.8 MiB and RSS from 486.8 to 492.1 MiB. Scan savings reproduced. Non-scanning results were mixed, and this run does not support a memory improvement. The recheck scripts, commands and results are under `~/.satori/experiments/batch-4-c/recheck/` (`prepare.sh`, `bench.sh`, `post-check.sh`).
+
+**Decision for this batch.** Preserve the existing coverage trigger. On both `runExactRegistryFastPath` (limit 20) and `executeSearchAttempt` (limit 5), 100% of inbound `CALLS` edges already fit on the page. Only outbound callees were truncated. The inbound scan still contributed mostly Markdown, test and script references. Narrowing the trigger would change observational evidence and requires explicit product approval.
+
+**Verification.** 101 Core tests across 8 files, 42 Batch 4C MCP tests across 4 files, 81 affected-boundary MCP tests across 10 files, 26 unchanged scorer tests, Core + MCP builds, and `pnpm run check` passed. Artifacts are archived under `~/.satori/experiments/batch-4-c/`.
 
 ## Why start here
 
@@ -224,13 +271,39 @@ Combining explicit intent with compact verified `nodes`/`edges` (plus optional `
 
 ### 4.1C — Ordinary call graph
 
-On `runExactRegistryFastPath`, both directions, limit 20, warm neighbors took 0.34 ms. Full MCP took 1,381.9 ms, including about 1,330 ms scanning 1,538 authorized source files (56.4 MB). Limit 64 avoided truncation and ran in about 55 ms. Changing the limit changes the request. No same-limit production repair has been measured.
+On `runExactRegistryFastPath`, both directions, limit 20, warm neighbors took 0.34 ms. Full MCP took 1,381.9 ms, including about 1,330 ms scanning 1,538 authorized source files (56.4 MB). Limit 64 avoided truncation and ran in about 55 ms. Changing the limit changes the request. The subsequent installed comparison below kept the original limit.
 
 The [coverage decision](../../packages/mcp/src/core/relationship-backed-call-graph.ts) triggers observational search for absent, suppressed or bounded inbound edges. A [regression test](../../packages/mcp/src/core/relationship-backed-call-graph.test.ts) requires the bounded case. Preserve that contract. Reject the experimental graph cache. It failed to detect a corrupted shard and did little on scanning cases. Independent registry and cold symbol work stays deferred unless the combined check identifies a remaining measured problem.
 
 ### 4.1D — Integrated qualification
 
-Compare the accepted slices and their combination in the managed shared runtime. Verify actual task success and stopping behavior with the [discovery protocol](../../evals/agent-discovery/HARNESS_PROTOCOL.md). Keep the [Batch 3.7 installed acceptance and rollback](batch-3-runtime-and-native-query-2026-12-13.md#37d--installed-acceptance-and-rollback) decision separate. One heavy workload at a time.
+The isolated managed installations used the native broker and fresh compatible publications. The control was `59eb6785`. The candidate was `90386b22` plus C. After draining background sync, A4 and the candidate agreed on all 177 rankings. Earlier runs that sometimes served the previous generation were excluded.
+
+| Measure | Control | Integrated |
+|---|---:|---:|
+| Strict first place | 91/177 | 104/177 |
+| Strict visible | 141/177 | 145/177 |
+| Strict MRR | 0.6212 | 0.6696 |
+| LateOn calls / documents | 170 / 3,524 | 135 / 2,370 |
+| Novel warm / repeat search | 382 / 79 ms | 255 / 68 ms |
+| 36-query session | 18.42 s | 12.92 s |
+| Median peak search PSS | 580 MiB | 542 MiB |
+
+Search timing used three alternating matched pairs. The separate A4 versus C graph comparison preserved payloads across three pairs. Repeated `runExactRegistryFastPath` at limit 20 fell from 1,539 to 197 ms. Isolation, hibernation, wake, mutations and corruption checks passed. Graph memory results were inconclusive. The Serde edit was visible on the first response in this run. This does not rule out the earlier freshness race.
+
+The 12-task B2/B3 comparison used isolated workspace builds. Explicit caller, callee and high-fanout cases reached sufficient evidence on call one. Two bare source controls received no edges or extra response bytes. The [agent protocol](../../evals/agent-discovery/HARNESS_PROTOCOL.md) was excluded by request. Scripted results cannot establish agent stopping behavior or edit correctness.
+
+### 4.1E — Final repairs and closeout
+
+Search repairs landed in `71a4eff8`. The repo relationship replay matched all 12 archived raw and trajectory verdicts and edge counts. The two graders still disagree on `unknown-freshness-reuse` at `8cf13ef1`. The trajectory scorer accepts the evidence on call two. The raw check credits 8 of 9 requirements and misses the second readiness callback. This is unchanged from Gate 2 and separate from the four Gate 4 tasks at `64e44052`.
+
+- **Ranking.** LateOn selected `buildBlockedReadinessPayload`. The query named several states, which incorrectly triggered exact pinning. [Query planning](../../packages/mcp/src/core/search-query-planning.ts) now requires one identifiable target for this writer cue. The helper moved from fourth to first and delivered 8/8 requirements instead of 1/8. Ranking weights stayed unchanged.
+- **Relationship authority.** A dirty named target could redirect the graph action to a test callback. [Evidence composition](../../packages/mcp/src/core/search-evidence-composer.ts) now requires a validated target on that route. The response can still show the peer's source. Verified clean, dirty caller, dirty callee and dirty target separately.
+- **Reindex completion.** The original 60 polls ended after 39.158 s during writing. A separate observation saw publication at 104.175 s. The [corrected check](../../evals/batch-4/verify-reindex.mjs) waits up to five minutes for the requested operation, then compares its publication to the active pointer. The repo replay observed cancellation at 161 and 164 files out of 1,557, zero open source descriptors and successful full follow-ups. The new publication became active after 103.763 s.
+
+The integrated run passed 633 focused tests. The final MCP repairs passed 233 MCP tests, 26 unchanged scorer tests and `pnpm run check`. The private runtime replay preserved scored ranks, top-three results and reranker work on all 177 diagnostics. All four evidence checks passed, including the rank-only overlay paraphrase. Timing figures above refer to D before these repairs.
+
+Local raw results were recorded under `~/.satori/experiments/batch-4-d/run-2026-12-14/results/`. The [repo suite](../../evals/batch-4/README.md) preserves reusable inputs and checks independently of that directory. Rebuild the index for A4. Keep the previous runtime and its matching state together for rollback.
 
 ## Workstreams in decision order
 

@@ -1,0 +1,449 @@
+[
+  {
+    "name": "fastcontext",
+    "queries": [
+      {
+        "id": "fc1",
+        "query": "Where does the agent construct its default LLM client and register Read, Glob, and Grep tools?",
+        "line": 10,
+        "source": "def make_fastcontext_agent(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/agent_factory\\.py$",
+            "symbolRegex": "^make_fastcontext_agent$"
+          }
+        ]
+      },
+      {
+        "id": "fc2",
+        "query": "Where does the agent run its turn-by-turn loop calling the LLM and executing tool calls until max turns?",
+        "line": 38,
+        "source": "    async def _agent_loop(self, prompt: str, max_turns: int, verbose: bool, citation: bool) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/agent\\.py$",
+            "symbolRegex": "^_agent_loop$"
+          }
+        ]
+      },
+      {
+        "id": "fc3",
+        "query": "How does conversation history strip usage and reasoning metadata when appending new messages?",
+        "line": 18,
+        "source": "    async def add(self, message: Message | list[Message]):",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/context\\.py$",
+            "symbolRegex": "^add$"
+          }
+        ]
+      },
+      {
+        "id": "fc4",
+        "query": "Where does the LLM wrapper issue an async chat completion call with tool schemas?",
+        "line": 60,
+        "source": "    async def acall(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/llm\\.py$",
+            "symbolRegex": "^acall$"
+          }
+        ]
+      },
+      {
+        "id": "fc5",
+        "query": "How are file search globs executed through ripgrep --files with a timeout?",
+        "line": 8,
+        "source": "def run(directory: str, pattern: str, cwd: str) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/tool/glob\\.py$",
+            "symbolRegex": "^run$"
+          }
+        ]
+      },
+      {
+        "id": "fc6",
+        "query": "Where are ripgrep subprocess arguments assembled for regex code search?",
+        "line": 120,
+        "source": "def run_rg(rg_path: str, pattern: str, path: str, **kwargs) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/tool/grep\\.py$",
+            "symbolRegex": "^run_rg$"
+          }
+        ]
+      },
+      {
+        "id": "fc7",
+        "query": "Where does the file reading tool apply line offsets, line count caps, and long-line truncation?",
+        "line": 34,
+        "source": "    async def call(self, parameters: str, **kwargs) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/tool/read\\.py$",
+            "symbolRegex": "^call$"
+          }
+        ]
+      },
+      {
+        "id": "fc8",
+        "query": "Where is the system prompt rendered with the operating system, shell name, and working directory listing?",
+        "line": 36,
+        "source": "def load_system_prompt(work_dir: str) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/utils\\.py$",
+            "symbolRegex": "^load_system_prompt$"
+          }
+        ]
+      },
+      {
+        "id": "fc9",
+        "query": "How is the XML final_answer block extracted from the model's response text?",
+        "line": 53,
+        "source": "def get_final_answer(text: str) -> str:",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/agent/utils\\.py$",
+            "symbolRegex": "^get_final_answer$"
+          }
+        ]
+      },
+      {
+        "id": "fc10",
+        "query": "Where does the CLI parse command-line flags like --query and start the FastContext runner?",
+        "line": 9,
+        "source": "def main():",
+        "acceptable": [
+          {
+            "pathRegex": "^src/fastcontext/cli\\.py$",
+            "symbolRegex": "^main$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "learning-os",
+    "queries": [
+      {
+        "id": "los1",
+        "query": "How does URL ingestion block private or non-public IP addresses, pin DNS, and enforce redirect and byte caps?",
+        "line": 50,
+        "source": "export async function fetchPublicText(input: string, options: PublicFetchOptions = {}): Promise<string> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/ingest/safe-fetch\\.ts$",
+            "symbolRegex": "^fetchPublicText$"
+          }
+        ]
+      },
+      {
+        "id": "los2",
+        "query": "Where are relative knowledge paths validated so they cannot escape a trusted root directory or contain null bytes?",
+        "line": 12,
+        "source": "export function resolveContainedPath(root: string, relativePath: string): string {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/knowledge/safe-path\\.ts$",
+            "symbolRegex": "^resolveContainedPath$"
+          }
+        ]
+      },
+      {
+        "id": "los3",
+        "query": "Where are concept manifest entries checked for duplicate IDs and structural validity?",
+        "line": 84,
+        "source": "export function validateManifest(manifest: Manifest): ValidationResult {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/knowledge/validator\\.ts$",
+            "symbolRegex": "^validateManifest$"
+          }
+        ]
+      },
+      {
+        "id": "los4",
+        "query": "Where does challenge calibration select a matching authored prediction case while avoiding recently frozen code surfaces?",
+        "line": 142,
+        "source": "export function findCalibratedPredictionCase(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/knowledge/challenge-calibration\\.ts$",
+            "symbolRegex": "^findCalibratedPredictionCase$"
+          }
+        ]
+      },
+      {
+        "id": "los5",
+        "query": "Where is an active challenge attempt rejected for a defect and recorded in the session kernel?",
+        "line": 162,
+        "source": "export function rejectActiveChallengeAttempt(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/kernel/challenge-rejection\\.ts$",
+            "symbolRegex": "^rejectActiveChallengeAttempt$"
+          }
+        ]
+      },
+      {
+        "id": "los6",
+        "query": "Where is the audit receipt of recorded learning evidence assembled for a single objective?",
+        "line": 263,
+        "source": "export function getObjectiveEvidenceReceipt(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/kernel/evidence-receipt\\.ts$",
+            "symbolRegex": "^getObjectiveEvidenceReceipt$"
+          }
+        ]
+      },
+      {
+        "id": "los7",
+        "query": "How does the kernel determine whether a challenge has a proven declared task family rather than an unproven placeholder?",
+        "line": 9,
+        "source": "export function hasDeclaredTaskIdentity(identity: TaskIdentity | undefined): identity is TaskIdentity {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/kernel/task-identity\\.ts$",
+            "symbolRegex": "^hasDeclaredTaskIdentity$"
+          }
+        ]
+      },
+      {
+        "id": "los8",
+        "query": "Where are scaffold hints or worked examples prepared and bound to an active study session?",
+        "line": 159,
+        "source": "export function prepareScaffoldPresentation(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/kernel/scaffolds\\.ts$",
+            "symbolRegex": "^prepareScaffoldPresentation$"
+          }
+        ]
+      },
+      {
+        "id": "los9",
+        "query": "Where are assessor calibration decisions graded against the gold calibration cases?",
+        "line": 161,
+        "source": "export function scoreAssessorSubmission(input: unknown): CalibrationScore {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/evaluation/assessment-calibration\\.ts$",
+            "symbolRegex": "^scoreAssessorSubmission$"
+          }
+        ]
+      },
+      {
+        "id": "los10",
+        "query": "Where does ingestion turn job-hunter skill gaps into proposed concepts with derived difficulty?",
+        "line": 147,
+        "source": "export function mapGapsToConcepts(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/ingest/orchestrator\\.ts$",
+            "symbolRegex": "^mapGapsToConcepts$"
+          }
+        ]
+      },
+      {
+        "id": "los11",
+        "query": "Where does an interview coding attempt get graded from submitted verification evidence?",
+        "line": 321,
+        "source": "export function assessCodingAttempt(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/interview/coding\\.ts$",
+            "symbolRegex": "^assessCodingAttempt$"
+          }
+        ]
+      },
+      {
+        "id": "los12",
+        "query": "How does curriculum retrieval find the best matching knowledge excerpt for a natural-language question?",
+        "line": 198,
+        "source": "export function findCurriculumSummary(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/knowledge/curriculum-retrieval\\.ts$",
+            "symbolRegex": "^findCurriculumSummary$"
+          }
+        ]
+      },
+      {
+        "id": "los13",
+        "query": "Where does the LLM grader evaluate a system design submission against a rubric?",
+        "line": 190,
+        "source": "export async function assessDesignAgainstRubric(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/llm/grader\\.ts$",
+            "symbolRegex": "^assessDesignAgainstRubric$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "quickdictate-phonon",
+    "queries": [
+      {
+        "id": "qd1",
+        "query": "Where are interleaved PCM audio frames resampled linearly and emitted into the mono output buffer?",
+        "line": 40,
+        "source": "    pub(super) fn feed_and_emit(&mut self, data: &[i16], out: &mut Vec<i16>) {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/audio/resample\\.rs$",
+            "symbolRegex": "^feed_and_emit$"
+          }
+        ]
+      },
+      {
+        "id": "qd2",
+        "query": "How does audio ducking compute smoothstep volume interpolation between start and target levels?",
+        "line": 22,
+        "source": "pub(super) fn fade_level(from: f32, to: f32, t: f32) -> f32 {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/duck/plan\\.rs$",
+            "symbolRegex": "^fade_level$"
+          }
+        ]
+      },
+      {
+        "id": "qd3",
+        "query": "Where does audio ducking decide whether a previously lowered or muted session should be restored?",
+        "line": 109,
+        "source": "pub(super) fn restore(original: Level, set: Level, now: Level) -> Option<Change> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/duck/plan\\.rs$",
+            "symbolRegex": "^restore$"
+          }
+        ]
+      },
+      {
+        "id": "qd4",
+        "query": "How is a human-readable hotkey combo string like Ctrl+Shift+Space parsed into Windows modifiers and virtual key code?",
+        "line": 13,
+        "source": "pub fn parse_combo(combo: &str) -> Result<(u32, u32)> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/hotkeys/combo\\.rs$",
+            "symbolRegex": "^parse_combo$"
+          }
+        ]
+      },
+      {
+        "id": "qd5",
+        "query": "Where does hotkey handling spawn a background thread polling GetAsyncKeyState to detect a long key hold?",
+        "line": 88,
+        "source": "pub(super) fn spawn_long_press_poller(vk: u32, tx: Sender<HotkeyEvent>, hold_duration: Duration) {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/hotkeys/dispatch\\.rs$",
+            "symbolRegex": "^spawn_long_press_poller$"
+          }
+        ]
+      },
+      {
+        "id": "qd6",
+        "query": "Where does dictation history acquire a file lock while snapshotting and saving entries to disk?",
+        "line": 114,
+        "source": "pub(crate) fn save_to(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/history_store\\.rs$",
+            "symbolRegex": "^save_to$"
+          }
+        ]
+      },
+      {
+        "id": "qd7",
+        "query": "How does configuration resolve settings.json across the data directory, exe folder, and ancestor directories?",
+        "line": 64,
+        "source": "    pub fn settings_path() -> PathBuf {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/config/store\\.rs$",
+            "symbolRegex": "^settings_path$"
+          }
+        ]
+      },
+      {
+        "id": "qd8",
+        "query": "Where does local speech postprocessing find the quietest silence boundary to split long audio clips?",
+        "line": 59,
+        "source": "pub(super) fn quietest_cut(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/local_stt/postprocess\\.rs$",
+            "symbolRegex": "^quietest_cut$"
+          }
+        ]
+      },
+      {
+        "id": "qd9",
+        "query": "Where are repeated hallucinated sentence runs collapsed during local transcription postprocessing?",
+        "line": 145,
+        "source": "pub(super) fn collapse_pathological_sentence_runs(text: &str) -> (String, usize) {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/local_stt/postprocess\\.rs$",
+            "symbolRegex": "^collapse_pathological_sentence_runs$"
+          }
+        ]
+      },
+      {
+        "id": "qd10",
+        "query": "Where does model installation verify a downloaded part file's SHA-256 digest before activating it at the destination?",
+        "line": 136,
+        "source": "fn activate_verified(",
+        "acceptable": [
+          {
+            "pathRegex": "^src/local_stt/download\\.rs$",
+            "symbolRegex": "^activate_verified$"
+          }
+        ]
+      },
+      {
+        "id": "qd11",
+        "query": "Where are API keys and secrets stripped from log lines before writing a local error report?",
+        "line": 66,
+        "source": "pub(crate) fn redact(line: &str) -> String {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/error_report\\.rs$",
+            "symbolRegex": "^redact$"
+          }
+        ]
+      },
+      {
+        "id": "qd12",
+        "query": "How does the app check whether the foreground Windows process is running elevated?",
+        "line": 131,
+        "source": "pub fn foreground_is_elevated() -> Option<bool> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/focus\\.rs$",
+            "symbolRegex": "^foreground_is_elevated$"
+          }
+        ]
+      },
+      {
+        "id": "qd13",
+        "query": "Where does key health check compute a one-way SHA-256 fingerprint scoped by provider and API key?",
+        "line": 52,
+        "source": "fn fingerprint(provider: &str, key: &str) -> String {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/key_checks\\.rs$",
+            "symbolRegex": "^fingerprint$"
+          }
+        ]
+      }
+    ]
+  }
+]

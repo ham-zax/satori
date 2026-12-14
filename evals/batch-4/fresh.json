@@ -1,0 +1,372 @@
+[
+  {
+    "name": "serde",
+    "queries": [
+      {
+        "id": "serde1",
+        "query": "Where does a slash separated JSON path get decoded and walked through objects and arrays for a read",
+        "line": 779,
+        "source": "    pub fn pointer(&self, pointer: &str) -> Option<&Value> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^pointer$"
+          }
+        ]
+      },
+      {
+        "id": "serde2",
+        "query": "How do I locate a nested JSON field by path so I can change it in place",
+        "line": 834,
+        "source": "    pub fn pointer_mut(&mut self, pointer: &str) -> Option<&mut Value> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^pointer_mut$"
+          }
+        ]
+      },
+      {
+        "id": "serde3",
+        "query": "Where is a JSON value moved out and replaced with null",
+        "line": 861,
+        "source": "    pub fn take(&mut self) -> Value {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^take$"
+          }
+        ]
+      },
+      {
+        "id": "serde4",
+        "query": "Where can callers borrow the underlying vector for editing an array",
+        "line": 443,
+        "source": "    pub fn as_array_mut(&mut self) -> Option<&mut Vec<Value>> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^as_array_mut$"
+          }
+        ]
+      },
+      {
+        "id": "serde5",
+        "query": "Where can a string value be borrowed without allocating a copy",
+        "line": 492,
+        "source": "    pub fn as_str(&self) -> Option<&str> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^as_str$"
+          }
+        ]
+      },
+      {
+        "id": "serde6",
+        "query": "How can a stream consumer find the byte position after the last successful decode",
+        "line": 2424,
+        "source": "    pub fn byte_offset(&self) -> usize {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/de\\.rs$",
+            "symbolRegex": "^byte_offset$"
+          }
+        ]
+      },
+      {
+        "id": "serde7",
+        "query": "Where are parser failure codes grouped into syntax data transport and incomplete input",
+        "line": 54,
+        "source": "    pub fn classify(&self) -> Category {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/error\\.rs$",
+            "symbolRegex": "^classify$"
+          }
+        ]
+      },
+      {
+        "id": "serde8",
+        "query": "How do I tell whether feeding more bytes may let a failed parse succeed",
+        "line": 110,
+        "source": "    pub fn is_eof(&self) -> bool {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/error\\.rs$",
+            "symbolRegex": "^is_eof$"
+          }
+        ]
+      },
+      {
+        "id": "serde9",
+        "query": "Which accessor reports the horizontal position of a parse error",
+        "line": 44,
+        "source": "    pub fn column(&self) -> usize {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/error\\.rs$",
+            "symbolRegex": "^column$"
+          }
+        ]
+      },
+      {
+        "id": "serde10",
+        "query": "How is a floating point number checked for finiteness before it becomes a JSON number",
+        "line": 183,
+        "source": "    pub fn from_f64(f: f64) -> Option<Number> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/number\\.rs$",
+            "symbolRegex": "^from_f64$"
+          }
+        ]
+      },
+      {
+        "id": "serde11",
+        "query": "Where does the number type reject negative integers when reading unsigned values",
+        "line": 151,
+        "source": "    pub fn as_u64(&self) -> Option<u64> {",
+        "acceptable": [
+          {
+            "pathRegex": "^src/number\\.rs$",
+            "symbolRegex": "^as_u64$"
+          }
+        ]
+      },
+      {
+        "id": "serde12",
+        "query": "How do I emit indented JSON directly into an output sink",
+        "line": 2197,
+        "source": "pub fn to_writer_pretty<W, T>(writer: W, value: &T) -> Result<()>",
+        "acceptable": [
+          {
+            "pathRegex": "^src/ser\\.rs$",
+            "symbolRegex": "^to_writer_pretty$"
+          }
+        ]
+      },
+      {
+        "id": "serde13",
+        "query": "Where is an indented serialized result returned as an owned string",
+        "line": 2264,
+        "source": "pub fn to_string_pretty<T>(value: &T) -> Result<String>",
+        "acceptable": [
+          {
+            "pathRegex": "^src/ser\\.rs$",
+            "symbolRegex": "^to_string_pretty$"
+          }
+        ]
+      },
+      {
+        "id": "serde14",
+        "query": "How is a serializable Rust structure converted into an in memory JSON tree",
+        "line": 995,
+        "source": "pub fn to_value<T>(value: T) -> Result<Value, Error>",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^to_value$"
+          }
+        ]
+      },
+      {
+        "id": "serde15",
+        "query": "Where does an owned JSON tree get deserialized into a requested Rust type",
+        "line": 1037,
+        "source": "pub fn from_value<T>(value: Value) -> Result<T, Error>",
+        "acceptable": [
+          {
+            "pathRegex": "^src/value/mod\\.rs$",
+            "symbolRegex": "^from_value$"
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "semver",
+    "queries": [
+      {
+        "id": "semver1",
+        "query": "How do we extract a usable version from arbitrary text with embedded digits",
+        "line": 7,
+        "source": "const coerce = (version, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/coerce\\.js$",
+            "symbolRegex": "^coerce$"
+          }
+        ]
+      },
+      {
+        "id": "semver2",
+        "query": "Where do we trim whitespace and remove leading equals signs before validating a version",
+        "line": 4,
+        "source": "const clean = (version, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/clean\\.js$",
+            "symbolRegex": "^clean$"
+          }
+        ]
+      },
+      {
+        "id": "semver3",
+        "query": "How do we determine which release component changed between two versions",
+        "line": 5,
+        "source": "const diff = (version1, version2) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/diff\\.js$",
+            "symbolRegex": "^diff$"
+          }
+        ]
+      },
+      {
+        "id": "semver4",
+        "query": "Where is build metadata used to break a tie in version precedence",
+        "line": 4,
+        "source": "const compareBuild = (a, b, loose) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/compare-build\\.js$",
+            "symbolRegex": "^compareBuild$"
+          }
+        ]
+      },
+      {
+        "id": "semver5",
+        "query": "Where can callers retrieve the list of identifiers after the dash in a version",
+        "line": 4,
+        "source": "const prerelease = (version, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/prerelease\\.js$",
+            "symbolRegex": "^prerelease$"
+          }
+        ]
+      },
+      {
+        "id": "semver6",
+        "query": "How is the newest compatible release selected from a list",
+        "line": 6,
+        "source": "const maxSatisfying = (versions, range, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/max-satisfying\\.js$",
+            "symbolRegex": "^maxSatisfying$"
+          }
+        ]
+      },
+      {
+        "id": "semver7",
+        "query": "How do we choose the oldest available release matching a constraint",
+        "line": 5,
+        "source": "const minSatisfying = (versions, range, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/min-satisfying\\.js$",
+            "symbolRegex": "^minSatisfying$"
+          }
+        ]
+      },
+      {
+        "id": "semver8",
+        "query": "Where do we derive the lowest possible version allowed by a range without a list of releases",
+        "line": 7,
+        "source": "const minVersion = (range, loose) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/min-version\\.js$",
+            "symbolRegex": "^minVersion$"
+          }
+        ]
+      },
+      {
+        "id": "semver9",
+        "query": "How can we decide if all versions accepted by one constraint are allowed by another",
+        "line": 45,
+        "source": "const subset = (sub, dom, options = {}) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/subset\\.js$",
+            "symbolRegex": "^subset$"
+          }
+        ]
+      },
+      {
+        "id": "semver10",
+        "query": "Which public helper checks whether two range strings allow any common release",
+        "line": 4,
+        "source": "const intersects = (r1, r2, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/intersects\\.js$",
+            "symbolRegex": "^intersects$"
+          }
+        ]
+      },
+      {
+        "id": "semver11",
+        "query": "Where is a version checked against every disjunction to determine if it lies entirely beyond a range",
+        "line": 13,
+        "source": "const outside = (version, range, hilo, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/outside\\.js$",
+            "symbolRegex": "^outside$"
+          }
+        ]
+      },
+      {
+        "id": "semver12",
+        "query": "How are range expressions converted to nested lists of comparison strings",
+        "line": 6,
+        "source": "const toComparators = (range, options) =>",
+        "acceptable": [
+          {
+            "pathRegex": "^ranges/to-comparators\\.js$",
+            "symbolRegex": "^toComparators$"
+          }
+        ]
+      },
+      {
+        "id": "semver13",
+        "query": "Where is a list of releases ordered from newest to oldest including build tags",
+        "line": 4,
+        "source": "const rsort = (list, loose) => list.sort((a, b) => compareBuild(b, a, loose))",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/rsort\\.js$",
+            "symbolRegex": "^rsort$"
+          }
+        ]
+      },
+      {
+        "id": "semver14",
+        "query": "Which public helper returns a bumped version string and handles invalid release inputs",
+        "line": 5,
+        "source": "const inc = (version, release, options, identifier, identifierBase) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/inc\\.js$",
+            "symbolRegex": "^inc$"
+          }
+        ]
+      },
+      {
+        "id": "semver15",
+        "query": "How can I discard less significant version components to a requested precision",
+        "line": 7,
+        "source": "const truncate = (version, truncation, options) => {",
+        "acceptable": [
+          {
+            "pathRegex": "^functions/truncate\\.js$",
+            "symbolRegex": "^truncate$"
+          }
+        ]
+      }
+    ]
+  }
+]

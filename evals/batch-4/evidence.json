@@ -1,0 +1,76 @@
+[
+  {
+    "id": "decoy-blocked-readiness-helper",
+    "satoriQuery": "Find the production helper that maps non-ready tracked-root readiness states (requires_reindex, indexing, index_failed, not_indexed) into blocked search response envelopes with retryAfterMs and create hints.",
+    "evidenceSpec": {
+      "taskId": "decoy-blocked-readiness-helper",
+      "ownerFile": "packages/mcp/src/core/search-frontdoor.ts",
+      "ownerSymbol": "buildBlockedReadinessPayload",
+      "ownerSpan": {
+        "startLine": 127,
+        "endLine": 183
+      },
+      "requiredStatements": [
+        {
+          "id": "owner_definition",
+          "description": "Owning symbol definition buildBlockedReadinessPayload",
+          "patterns": [
+            "buildBlockedReadinessPayload"
+          ]
+        },
+        {
+          "id": "handles_requires_reindex",
+          "description": "Maps requires_reindex",
+          "patterns": [
+            "state.state === \"requires_reindex\"",
+            "buildRequiresReindexPayload("
+          ]
+        },
+        {
+          "id": "handles_indexing_retry",
+          "description": "Maps indexing retry",
+          "patterns": [
+            "state.state === \"indexing\"",
+            "DEFAULT_MANAGE_RETRY_AFTER_MS"
+          ]
+        },
+        {
+          "id": "handles_index_failed",
+          "description": "Maps index_failed",
+          "patterns": [
+            "state.state === \"index_failed\"",
+            "buildIndexFailedSearchPayload("
+          ]
+        },
+        {
+          "id": "handles_not_indexed_create",
+          "description": "Maps not_indexed create",
+          "patterns": [
+            "state.state === \"not_indexed\"",
+            "buildCreateHint("
+          ]
+        }
+      ],
+      "requiredRelations": [
+        {
+          "relation": "caller",
+          "symbol": "runSearchFrontDoor",
+          "file": "packages/mcp/src/core/search-frontdoor.ts",
+          "targetSymbol": "buildBlockedReadinessPayload"
+        },
+        {
+          "relation": "callee",
+          "symbol": "buildIndexFailedSearchPayload",
+          "file": "packages/mcp/src/core/tracked-root-readiness.ts",
+          "targetSymbol": "buildBlockedReadinessPayload"
+        }
+      ]
+    }
+  },
+  {
+    "id": "paraphrase-dirty-overlay",
+    "satoriQuery": "How does search serve current working tree edits when files changed after the last index sync?",
+    "expectedOwner": "runSearchExecution",
+    "expectedFile": "packages/mcp/src/core/search-execution.ts"
+  }
+]

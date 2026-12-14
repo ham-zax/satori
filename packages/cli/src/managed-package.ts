@@ -7,6 +7,8 @@ const MANAGED_PACKAGE_NAME = "@satori-code/mcp";
 const CORE_PACKAGE_NAME = "@satori-code/core";
 export const CBM_EXTRACTORS_PACKAGE_NAME = "@satori-code/cbm-extractors";
 export const LANGUAGE_RUNTIME_PACKAGE_NAME = "@satori-code/language-runtime";
+export const NATIVE_LINUX_X64_PACKAGE_NAME = "@satori-code/native-linux-x64";
+export const NATIVE_LINUX_ARM64_PACKAGE_NAME = "@satori-code/native-linux-arm64";
 const EXACT_VERSION = /^\d+\.\d+\.\d+$/;
 const EXACT_PRERELEASE_VERSION = /^\d+\.\d+\.\d+-[0-9A-Za-z.-]+$/;
 
@@ -15,6 +17,8 @@ export interface ManagedRuntimeRelease {
     core: string;
     cbmExtractors: string;
     languageRuntime: string;
+    nativeLinuxX64: string;
+    nativeLinuxArm64: string;
     oxcParser: string;
     typescript: string;
     lateOn: {
@@ -77,6 +81,8 @@ export function readManagedRuntimeRelease(): ManagedRuntimeRelease {
         core: exactVersion(release.core, "core"),
         cbmExtractors: exactVersion(release.cbmExtractors, "cbmExtractors"),
         languageRuntime: exactVersion(release.languageRuntime, "languageRuntime"),
+        nativeLinuxX64: exactVersion(release.nativeLinuxX64, "nativeLinuxX64"),
+        nativeLinuxArm64: exactVersion(release.nativeLinuxArm64, "nativeLinuxArm64"),
         oxcParser: exactVersion(release.oxcParser, "oxcParser"),
         typescript: exactVersionWithPrerelease(release.typescript, "typescript"),
         lateOn: Object.freeze({
@@ -100,4 +106,12 @@ export function resolveManagedCbmExtractorsSpecifier(): string {
 
 export function resolveManagedLanguageRuntimeSpecifier(): string {
     return `${LANGUAGE_RUNTIME_PACKAGE_NAME}@${readManagedRuntimeRelease().languageRuntime}`;
+}
+
+export function resolveManagedNativeLinuxX64Specifier(): string {
+    return `${NATIVE_LINUX_X64_PACKAGE_NAME}@${readManagedRuntimeRelease().nativeLinuxX64}`;
+}
+
+export function resolveManagedNativeLinuxArm64Specifier(): string {
+    return `${NATIVE_LINUX_ARM64_PACKAGE_NAME}@${readManagedRuntimeRelease().nativeLinuxArm64}`;
 }

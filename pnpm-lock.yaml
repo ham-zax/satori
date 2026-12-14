@@ -101,6 +101,13 @@ importers:
       tsx:
         specifier: ^4.23.15
         version: 4.23.15
+    optionalDependencies:
+      '@satori-code/native-linux-arm64':
+        specifier: workspace:*
+        version: link:../native-linux-arm64
+      '@satori-code/native-linux-x64':
+        specifier: workspace:*
+        version: link:../native-linux-x64
 
   packages/language-runtime: {}
 
@@ -149,6 +156,10 @@ importers:
       typescript:
         specifier: 7.1.1-rc
         version: 7.1.1-rc
+
+  packages/native-linux-arm64: {}
+
+  packages/native-linux-x64: {}
 
 packages:
 

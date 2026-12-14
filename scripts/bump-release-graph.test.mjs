@@ -35,10 +35,27 @@ function standardWorkspace() {
       version: '0.1.0',
       dependencies: {},
     },
+    'packages/native-linux-x64/package.json': {
+      name: '@satori-code/native-linux-x64',
+      version: '0.1.0',
+      dependencies: {},
+      os: ['linux'],
+      cpu: ['x64'],
+      libc: ['glibc'],
+    },
+    'packages/native-linux-arm64/package.json': {
+      name: '@satori-code/native-linux-arm64',
+      version: '0.1.0',
+      dependencies: {},
+      os: ['linux'],
+      cpu: ['arm64'],
+      libc: ['glibc'],
+    },
     'packages/core/package.json': {
       name: '@satori-code/core',
       version: '3.6.0',
       dependencies: { '@satori-code/cbm-extractors': 'workspace:*', '@satori-code/language-runtime': 'workspace:*', '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
+      optionalDependencies: { '@satori-code/native-linux-x64': 'workspace:*', '@satori-code/native-linux-arm64': 'workspace:*' },
     },
     'packages/mcp/package.json': {
       name: '@satori-code/mcp',
@@ -58,6 +75,8 @@ function standardWorkspace() {
         core: '3.6.0',
         cbmExtractors: '0.1.0',
         languageRuntime: '0.1.0',
+        nativeLinuxX64: '0.1.0',
+        nativeLinuxArm64: '0.1.0',
         lanceDb: '0.31.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
@@ -67,12 +86,12 @@ function standardWorkspace() {
   });
 }
 
-const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
+const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0', core: '3.6.0', mcp: '6.8.0', cli: '1.9.0' });
 
 function publishedSet(versions) {
   const published = new Set(versions);
   return (packageName, version) => {
-    const key = { '@satori-code/cbm-extractors': 'cbmExtractors', '@satori-code/language-runtime': 'languageRuntime', '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
+    const key = { '@satori-code/cbm-extractors': 'cbmExtractors', '@satori-code/language-runtime': 'languageRuntime', '@satori-code/native-linux-x64': 'nativeLinuxX64', '@satori-code/native-linux-arm64': 'nativeLinuxArm64', '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
     return published.has(key) && version === LOCAL_VERSIONS[key];
   };
 }
@@ -84,7 +103,7 @@ test('Core target closure includes all packages', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core', 'mcp', 'cli']);
 });
 
 test('MCP target closure includes MCP and CLI', () => {
@@ -94,7 +113,7 @@ test('MCP target closure includes MCP and CLI', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core', 'mcp', 'cli']);
   assert.equal(plan.entries.find((entry) => entry.key === 'core').to, '3.6.0');
   assert.equal(plan.entries.find((entry) => entry.key === 'core').reason, 'unchanged, not affected');
 });
@@ -106,7 +125,7 @@ test('CLI target closure includes only CLI', () => {
     localVersions: LOCAL_VERSIONS,
     isVersionPublishedImpl: () => false,
   });
-  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'core', 'mcp', 'cli']);
+  assert.deepEqual(plan.entries.map((entry) => entry.key), ['cbmExtractors', 'languageRuntime', 'nativeLinuxX64', 'nativeLinuxArm64', 'core', 'mcp', 'cli']);
   assert.equal(plan.changed.length, 0);
   assert.equal(plan.mcpChanged, false);
 });
@@ -134,6 +153,8 @@ test('multiple changed targets fold into one plan without double-bumping downstr
   assert.deepEqual(plan.entries.map(({ key, from, to }) => [key, from, to]), [
     ['cbmExtractors', '0.1.0', '0.1.0'],
     ['languageRuntime', '0.1.0', '0.1.0'],
+    ['nativeLinuxX64', '0.1.0', '0.1.0'],
+    ['nativeLinuxArm64', '0.1.0', '0.1.0'],
     ['core', '3.6.0', '3.7.0'],
     ['mcp', '6.8.0', '6.9.0'],
     ['cli', '1.9.0', '1.9.1'],
@@ -340,6 +361,8 @@ test('apply writes exact versions', async () => {
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.core, '3.7.0');
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.cbmExtractors, '0.1.0');
   assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.languageRuntime, '0.1.0');
+  assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.nativeLinuxX64, '0.1.0');
+  assert.deepEqual(readJson(cwd, 'packages/cli/package.json').satoriManagedRuntime.nativeLinuxArm64, '0.1.0');
   assert.deepEqual(readJson(cwd, 'packages/language-runtime/package.json').version, '0.1.0');
   assert.deepEqual(readJson(cwd, 'packages/cbm-extractors/package.json').version, '0.1.0');
 });

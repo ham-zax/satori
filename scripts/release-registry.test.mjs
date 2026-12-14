@@ -9,10 +9,10 @@ import {
   verifyReleaseRegistry,
 } from './release-registry.mjs';
 
-const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.2.0', core: '3.6.1', mcp: '6.8.2', cli: '1.9.3' });
+const LOCAL_VERSIONS = Object.freeze({ cbmExtractors: '0.1.0', languageRuntime: '0.2.0', nativeLinuxX64: '0.3.0', nativeLinuxArm64: '0.4.0', core: '3.6.1', mcp: '6.8.2', cli: '1.9.3' });
 
 test('package registry verification checks only the selected latest tag and metadata', async () => {
-  const names = { cbmExtractors: '@satori-code/cbm-extractors', languageRuntime: '@satori-code/language-runtime', core: '@satori-code/core', mcp: '@satori-code/mcp', cli: '@satori-code/cli' };
+  const names = { cbmExtractors: '@satori-code/cbm-extractors', languageRuntime: '@satori-code/language-runtime', nativeLinuxX64: '@satori-code/native-linux-x64', nativeLinuxArm64: '@satori-code/native-linux-arm64', core: '@satori-code/core', mcp: '@satori-code/mcp', cli: '@satori-code/cli' };
   for (const key of ['cbmExtractors', 'core', 'mcp', 'cli']) {
     const calls = [];
     await verifyReleaseRegistry({
@@ -26,9 +26,9 @@ test('package registry verification checks only the selected latest tag and meta
           return LOCAL_VERSIONS[key];
         },
         viewDependencies: (name) => (name === names.core
-          ? { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime }
+          ? { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime, '@satori-code/native-linux-x64': LOCAL_VERSIONS.nativeLinuxX64, '@satori-code/native-linux-arm64': LOCAL_VERSIONS.nativeLinuxArm64 }
           : { '@satori-code/core': LOCAL_VERSIONS.core }),
-        viewManagedRuntime: () => ({ core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime }),
+        viewManagedRuntime: () => ({ core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime, nativeLinuxX64: LOCAL_VERSIONS.nativeLinuxX64, nativeLinuxArm64: LOCAL_VERSIONS.nativeLinuxArm64 }),
       },
     });
     assert.deepEqual(calls, [[names[key], LOCAL_VERSIONS[key]], [names[key], 'latest']]);
@@ -128,17 +128,17 @@ test('release verification checks exact versions, latest tags, and dependency cl
   const registryClient = {
     viewVersion(packageName, selector) {
       calls.push(`version:${packageName}@${selector}`);
-      const key = packageName.endsWith('/cbm-extractors') ? 'cbmExtractors' : packageName.endsWith('/language-runtime') ? 'languageRuntime' : packageName.endsWith('/core') ? 'core' : packageName.endsWith('/mcp') ? 'mcp' : 'cli';
+      const key = packageName.endsWith('/cbm-extractors') ? 'cbmExtractors' : packageName.endsWith('/language-runtime') ? 'languageRuntime' : packageName.endsWith('/native-linux-x64') ? 'nativeLinuxX64' : packageName.endsWith('/native-linux-arm64') ? 'nativeLinuxArm64' : packageName.endsWith('/core') ? 'core' : packageName.endsWith('/mcp') ? 'mcp' : 'cli';
       return LOCAL_VERSIONS[key];
     },
     viewDependencies(packageName) {
       calls.push(`dependencies:${packageName}`);
-      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime };
+      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime, '@satori-code/native-linux-x64': LOCAL_VERSIONS.nativeLinuxX64, '@satori-code/native-linux-arm64': LOCAL_VERSIONS.nativeLinuxArm64 };
       return { '@satori-code/core': LOCAL_VERSIONS.core };
     },
     viewManagedRuntime(packageName) {
       calls.push(`runtime:${packageName}`);
-      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime };
+      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime, nativeLinuxX64: LOCAL_VERSIONS.nativeLinuxX64, nativeLinuxArm64: LOCAL_VERSIONS.nativeLinuxArm64 };
     },
   };
 
@@ -147,8 +147,8 @@ test('release verification checks exact versions, latest tags, and dependency cl
   for (const version of Object.values(LOCAL_VERSIONS)) {
     assert.equal(calls.some((call) => call.endsWith(`@${version}`)), true);
   }
-  assert.equal(calls.filter((call) => call.endsWith(`@${PRODUCTION_NPM_TAG}`)).length, 5);
-  assert.equal(calls.filter((call) => call.startsWith('dependencies:')).length, 2);
+  assert.equal(calls.filter((call) => call.endsWith(`@${PRODUCTION_NPM_TAG}`)).length, 7);
+  assert.equal(calls.filter((call) => call.startsWith('dependencies:')).length, 3);
   assert.equal(calls.filter((call) => call.startsWith('runtime:')).length, 1);
 });
 
@@ -158,14 +158,14 @@ test('release verification rejects a stale latest tag', async () => {
       if (packageName.endsWith('/cli') && selector === PRODUCTION_NPM_TAG) {
         return '1.9.2';
       }
-      return packageName.endsWith('/cbm-extractors') ? LOCAL_VERSIONS.cbmExtractors : packageName.endsWith('/language-runtime') ? LOCAL_VERSIONS.languageRuntime : packageName.endsWith('/core') ? LOCAL_VERSIONS.core : packageName.endsWith('/mcp') ? LOCAL_VERSIONS.mcp : LOCAL_VERSIONS.cli;
+      return packageName.endsWith('/cbm-extractors') ? LOCAL_VERSIONS.cbmExtractors : packageName.endsWith('/language-runtime') ? LOCAL_VERSIONS.languageRuntime : packageName.endsWith('/native-linux-x64') ? LOCAL_VERSIONS.nativeLinuxX64 : packageName.endsWith('/native-linux-arm64') ? LOCAL_VERSIONS.nativeLinuxArm64 : packageName.endsWith('/core') ? LOCAL_VERSIONS.core : packageName.endsWith('/mcp') ? LOCAL_VERSIONS.mcp : LOCAL_VERSIONS.cli;
     },
     viewDependencies(packageName) {
-      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime };
+      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime, '@satori-code/native-linux-x64': LOCAL_VERSIONS.nativeLinuxX64, '@satori-code/native-linux-arm64': LOCAL_VERSIONS.nativeLinuxArm64 };
       return { '@satori-code/core': LOCAL_VERSIONS.core };
     },
     viewManagedRuntime() {
-      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime };
+      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime, nativeLinuxX64: LOCAL_VERSIONS.nativeLinuxX64, nativeLinuxArm64: LOCAL_VERSIONS.nativeLinuxArm64 };
     },
   };
 
@@ -195,18 +195,18 @@ test('final verification retries transient and propagating registry state', asyn
         firstLookup = false;
         throw { status: 1, stderr: 'npm error code ECONNRESET' };
       }
-      const key = packageName.endsWith('/cbm-extractors') ? 'cbmExtractors' : packageName.endsWith('/language-runtime') ? 'languageRuntime' : packageName.endsWith('/core') ? 'core' : packageName.endsWith('/mcp') ? 'mcp' : 'cli';
+      const key = packageName.endsWith('/cbm-extractors') ? 'cbmExtractors' : packageName.endsWith('/language-runtime') ? 'languageRuntime' : packageName.endsWith('/native-linux-x64') ? 'nativeLinuxX64' : packageName.endsWith('/native-linux-arm64') ? 'nativeLinuxArm64' : packageName.endsWith('/core') ? 'core' : packageName.endsWith('/mcp') ? 'mcp' : 'cli';
       if (packageName.endsWith('/cli') && selector === PRODUCTION_NPM_TAG && sleeps === 1) {
         return '1.9.2';
       }
       return LOCAL_VERSIONS[key];
     },
     viewDependencies(packageName) {
-      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime };
+      if (packageName.endsWith('/core')) return { '@satori-code/cbm-extractors': LOCAL_VERSIONS.cbmExtractors, '@satori-code/language-runtime': LOCAL_VERSIONS.languageRuntime, '@satori-code/native-linux-x64': LOCAL_VERSIONS.nativeLinuxX64, '@satori-code/native-linux-arm64': LOCAL_VERSIONS.nativeLinuxArm64 };
       return { '@satori-code/core': LOCAL_VERSIONS.core };
     },
     viewManagedRuntime() {
-      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime };
+      return { core: LOCAL_VERSIONS.core, mcp: LOCAL_VERSIONS.mcp, cbmExtractors: LOCAL_VERSIONS.cbmExtractors, languageRuntime: LOCAL_VERSIONS.languageRuntime, nativeLinuxX64: LOCAL_VERSIONS.nativeLinuxX64, nativeLinuxArm64: LOCAL_VERSIONS.nativeLinuxArm64 };
     },
   };
 

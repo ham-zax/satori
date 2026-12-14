@@ -2,8 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { runRelease } from './release.mjs';
 
-const report = (core, mcp = 'published-identical', cli = 'published-identical', cbmExtractors = 'published-identical', languageRuntime = 'published-identical') => ({
-  packages: { cbmExtractors: { status: cbmExtractors }, languageRuntime: { status: languageRuntime }, core: { status: core }, mcp: { status: mcp }, cli: { status: cli } },
+const report = (core, mcp = 'published-identical', cli = 'published-identical', cbmExtractors = 'published-identical', languageRuntime = 'published-identical', nativeLinuxX64 = 'published-identical', nativeLinuxArm64 = 'published-identical') => ({
+  packages: { cbmExtractors: { status: cbmExtractors }, languageRuntime: { status: languageRuntime }, nativeLinuxX64: { status: nativeLinuxX64 }, nativeLinuxArm64: { status: nativeLinuxArm64 }, core: { status: core }, mcp: { status: mcp }, cli: { status: cli } },
 });
 
 function harness({
@@ -51,7 +51,7 @@ test('release bumps only changed packages with a default minor, commits, pushes,
   });
   assert.deepEqual(calls.find(([name]) => name === 'commit'), [
     'commit', '-m', 'chore(release): bump mcp 0.9.0, cli 0.6.3', '--only', '--',
-    'packages/cbm-extractors/package.json', 'packages/language-runtime/package.json', 'packages/core/package.json', 'packages/mcp/package.json', 'packages/cli/package.json', 'server.json',
+    'packages/cbm-extractors/package.json', 'packages/language-runtime/package.json', 'packages/native-linux-x64/package.json', 'packages/native-linux-arm64/package.json', 'packages/core/package.json', 'packages/mcp/package.json', 'packages/cli/package.json', 'server.json',
   ]);
   assert.deepEqual(calls.find(([name]) => name === 'push'), [
     'push', 'https://github.com/ham-zax/satori.git', 'HEAD:refs/heads/master',

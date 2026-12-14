@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 const core = resolve(import.meta.dirname, '../packages/core');
+const nativePackages = resolve(import.meta.dirname, '../packages');
 const source = 'native/local-query.rs';
 const hash = file => createHash('sha256').update(readFileSync(file)).digest('hex');
 const [mode, selected] = process.argv.slice(2);
@@ -11,7 +12,7 @@ if (mode !== '--verify' && mode !== '--build') throw new Error('Specify --verify
 if (selected && !['x64', 'arm64'].includes(selected)) throw new Error('Unsupported architecture');
 for (const arch of selected ? [selected] : ['x64', 'arm64']) {
     const target = (arch === 'x64' ? 'x86_64' : 'aarch64') + '-unknown-linux-musl';
-    const directory = join(core, 'assets/local-query/linux-' + arch);
+    const directory = join(nativePackages, 'native-linux-' + arch, 'assets/local-query');
     const output = join(directory, 'query');
     const manifest = join(directory, 'manifest.json');
     if (mode === '--build') {

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,12 +79,37 @@ type Fields = Record<VectorFilterField, string> & { lexicalSourceHash?: string }
 type Position = { offset: number; length: number };
 type RecordLocation = Fields & { position: Position; vectorOffset: number; fd: number; ordinal?: number };
 
+const localRequire = createRequire(__filename);
+
 export function queryExecutable(): string {
-    const directory = path.join(__dirname, '../../assets/local-query', process.platform + '-' + process.arch);
+    const invalid = (cause?: unknown): Error => new Error(
+        'Invalid or missing native query executable. Reinstall Satori.',
+        cause === undefined ? undefined : { cause },
+    );
+    let directory: string;
+    try {
+        const packageJsonPath = localRequire.resolve(
+            `@satori-code/native-${process.platform}-${process.arch}/package.json`,
+        );
+        directory = path.join(path.dirname(packageJsonPath), 'assets', 'local-query');
+    } catch (error) {
+        throw invalid(error);
+    }
     const file = path.join(directory, 'query');
-    const { sha256 } = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8'));
-    if (createHash('sha256').update(fs.readFileSync(file)).digest('hex') !== sha256) {
-        throw new Error('Invalid native query executable. Reinstall Satori.');
+    let sha256: string;
+    try {
+        ({ sha256 } = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8')));
+    } catch (error) {
+        throw invalid(error);
+    }
+    let bytes: Buffer;
+    try {
+        bytes = fs.readFileSync(file);
+    } catch (error) {
+        throw invalid(error);
+    }
+    if (!sha256 || createHash('sha256').update(bytes).digest('hex') !== sha256) {
+        throw invalid();
     }
     if (!(fs.statSync(file).mode & 0o111)) fs.chmodSync(file, 0o755);
     return file;

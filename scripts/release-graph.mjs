@@ -43,7 +43,9 @@ export function defineReleaseGraph(descriptors) {
 export const RELEASE_GRAPH = defineReleaseGraph([
   { key: 'cbmExtractors', name: '@satori-code/cbm-extractors', directory: 'packages/cbm-extractors', kind: 'asset', managedRuntimeKey: 'cbmExtractors' },
   { key: 'languageRuntime', name: '@satori-code/language-runtime', directory: 'packages/language-runtime', kind: 'asset', managedRuntimeKey: 'languageRuntime' },
-  { key: 'core', name: '@satori-code/core', directory: 'packages/core', kind: 'runtime', dependencies: ['cbmExtractors', 'languageRuntime'], managedRuntimeKey: 'core' },
+  { key: 'nativeLinuxX64', name: '@satori-code/native-linux-x64', directory: 'packages/native-linux-x64', kind: 'asset', platform: { os: ['linux'], cpu: ['x64'], libc: ['glibc'] }, managedRuntimeKey: 'nativeLinuxX64' },
+  { key: 'nativeLinuxArm64', name: '@satori-code/native-linux-arm64', directory: 'packages/native-linux-arm64', kind: 'asset', platform: { os: ['linux'], cpu: ['arm64'], libc: ['glibc'] }, managedRuntimeKey: 'nativeLinuxArm64' },
+  { key: 'core', name: '@satori-code/core', directory: 'packages/core', kind: 'runtime', dependencies: ['cbmExtractors', 'languageRuntime'], optionalDependencies: ['nativeLinuxX64', 'nativeLinuxArm64'], managedRuntimeKey: 'core' },
   { key: 'mcp', name: '@satori-code/mcp', directory: 'packages/mcp', kind: 'runtime', dependencies: ['core'], managedRuntimeKey: 'mcp' },
   { key: 'cli', name: '@satori-code/cli', directory: 'packages/cli', kind: 'cli' },
 ]);

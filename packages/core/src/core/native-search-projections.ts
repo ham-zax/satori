@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { isAbsolute, extname, join, resolve } from 'node:path';
+import { isAbsolute, extname, join, dirname } from 'node:path';
 import {
     buildSearchProjections,
     EMBEDDING_PROJECTION_VERSION,
@@ -58,6 +58,20 @@ function verifiedBundledAddonPath(assetRoot: string): string | undefined {
 }
 
 /**
+ * The split native package for one Linux architecture, resolved from Core.
+ * A missing package keeps the TypeScript projection fallback, exactly like a
+ * missing or corrupt bundled addon did before the split.
+ */
+function bundledNativeProjectionRoot(arch: string): string | undefined {
+    try {
+        const packageJsonPath = requireAddon.resolve(`@satori-code/native-linux-${arch}/package.json`);
+        return join(dirname(packageJsonPath), 'assets', 'native-projections');
+    } catch {
+        return undefined;
+    }
+}
+
+/**
  * SATORI_EXPERIMENTAL_NATIVE_PROJECTIONS overrides the addon path, and an empty
  * value turns native projections off. Without it, linux-x64 and linux-arm64 use
  * the bundled addon for their own architecture. Every other case keeps the
@@ -73,7 +87,8 @@ export function resolveNativeProjectionAddonPath(
     const configured = env.SATORI_EXPERIMENTAL_NATIVE_PROJECTIONS;
     if (configured !== undefined) return configured || undefined;
     if (platform !== 'linux' || (arch !== 'x64' && arch !== 'arm64')) return undefined;
-    return verifiedBundledAddonPath(assetRoot ?? resolve(__dirname, '../../assets/native-projections', `linux-${arch}`));
+    const root = assetRoot ?? bundledNativeProjectionRoot(arch);
+    return root ? verifiedBundledAddonPath(root) : undefined;
 }
 
 /** Core loads only an absolute .node path; a failed load keeps the TypeScript projections. */

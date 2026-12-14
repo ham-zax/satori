@@ -9,7 +9,28 @@ export function writeQueryAssetFixture(runtimeRoot: string): string {
     if (!fs.existsSync(manifest)) {
         fs.writeFileSync(manifest, JSON.stringify({ name: "@satori-code/core", version: "0.0.0-test" }));
     }
-    const source = fileURLToPath(new URL("../../../core/assets/local-query", import.meta.url));
-    fs.cpSync(source, path.join(core, "assets/local-query"), { recursive: true });
+    const packagesRoot = fileURLToPath(new URL("../../../", import.meta.url));
+    const cliManifest = JSON.parse(
+        fs.readFileSync(fileURLToPath(new URL("../../package.json", import.meta.url)), "utf8"),
+    ) as { satoriManagedRuntime: Record<string, string> };
+    for (const arch of ["x64", "arm64"] as const) {
+        const sourceAssets = path.join(packagesRoot, `native-linux-${arch}`, "assets");
+        // Legacy bundled layout inside Core (pre-split fixtures).
+        const legacyDir = path.join(core, "assets/local-query", `linux-${arch}`);
+        fs.mkdirSync(path.dirname(legacyDir), { recursive: true });
+        fs.cpSync(path.join(sourceAssets, "local-query"), legacyDir, { recursive: true });
+        // Split per-architecture native package at the runtime root.
+        const nativeRoot = path.join(runtimeRoot, "node_modules", "@satori-code", `native-linux-${arch}`);
+        fs.mkdirSync(nativeRoot, { recursive: true });
+        fs.cpSync(sourceAssets, path.join(nativeRoot, "assets"), { recursive: true });
+        const pin = arch === "x64"
+            ? cliManifest.satoriManagedRuntime.nativeLinuxX64
+            : cliManifest.satoriManagedRuntime.nativeLinuxArm64;
+        fs.writeFileSync(path.join(nativeRoot, "package.json"), JSON.stringify({
+            name: `@satori-code/native-linux-${arch}`,
+            version: pin,
+            exports: { "./package.json": "./package.json", "./assets/*": "./assets/*" },
+        }));
+    }
     return path.join(core, "assets/local-query/linux-x64/query");
 }

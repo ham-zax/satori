@@ -21,6 +21,7 @@ function sourceCoreManifest(version = '3.6.0') {
     name: '@satori-code/core',
     version,
     dependencies: { '@satori-code/cbm-extractors': 'workspace:*', '@satori-code/language-runtime': 'workspace:*', '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
+    optionalDependencies: { '@satori-code/native-linux-x64': 'workspace:*', '@satori-code/native-linux-arm64': 'workspace:*' },
   };
 }
 
@@ -30,6 +31,10 @@ function sourceCbmManifest(version = '0.1.0') {
     version,
     dependencies: {},
   };
+}
+
+function sourceNativeManifest(name, version = '0.1.0') {
+  return { name, version, dependencies: {} };
 }
 
 function sourceLanguageRuntimeManifest(version = '0.1.0') {
@@ -62,6 +67,8 @@ function sourceCliManifest(version = '1.9.0', core = '3.6.0', mcp = '6.8.0') {
       core,
       cbmExtractors: '0.1.0',
       languageRuntime: '0.1.0',
+      nativeLinuxX64: '0.1.0',
+      nativeLinuxArm64: '0.1.0',
       lanceDb: '0.31.0',
       oxcParser: '0.139.0',
       lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
@@ -73,10 +80,13 @@ function standardWorkspace() {
   return createWorkspace({
     'packages/cbm-extractors/package.json': sourceCbmManifest(),
     'packages/language-runtime/package.json': sourceLanguageRuntimeManifest(),
+    'packages/native-linux-x64/package.json': sourceNativeManifest('@satori-code/native-linux-x64'),
+    'packages/native-linux-arm64/package.json': sourceNativeManifest('@satori-code/native-linux-arm64'),
     'packages/core/package.json': {
       name: '@satori-code/core',
       version: '3.6.0',
       dependencies: { '@satori-code/cbm-extractors': 'workspace:*', '@satori-code/language-runtime': 'workspace:*', '@lancedb/lancedb': '0.31.0', 'oxc-parser': '0.139.0' },
+      optionalDependencies: { '@satori-code/native-linux-x64': 'workspace:*', '@satori-code/native-linux-arm64': 'workspace:*' },
     },
     'packages/mcp/package.json': {
       name: '@satori-code/mcp',
@@ -96,6 +106,8 @@ function standardWorkspace() {
         core: '3.6.0',
         cbmExtractors: '0.1.0',
         languageRuntime: '0.1.0',
+        nativeLinuxX64: '0.1.0',
+        nativeLinuxArm64: '0.1.0',
         lanceDb: '0.31.0',
         oxcParser: '0.139.0',
         lateOn: { tokenizers: '0.2.0', onnxruntimeNode: '1.19.2' },
@@ -121,13 +133,22 @@ function localManifests() {
   return {
     cbmExtractors: { name: '@satori-code/cbm-extractors', version: '0.1.0', dependencies: {} },
     languageRuntime: { name: '@satori-code/language-runtime', version: '0.1.0', dependencies: {} },
-    core: { name: '@satori-code/core', version: '3.6.0', dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' } },
+    nativeLinuxX64: { name: '@satori-code/native-linux-x64', version: '0.1.0', dependencies: {} },
+    nativeLinuxArm64: { name: '@satori-code/native-linux-arm64', version: '0.1.0', dependencies: {} },
+    core: {
+      name: '@satori-code/core', version: '3.6.0',
+      dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' },
+      optionalDependencies: { '@satori-code/native-linux-x64': '0.1.0', '@satori-code/native-linux-arm64': '0.1.0' },
+    },
     mcp: { name: '@satori-code/mcp', version: '6.8.0', dependencies: { '@satori-code/core': '3.6.0' } },
     cli: {
       name: '@satori-code/cli',
       version: '1.9.0',
       dependencies: {},
-      satoriManagedRuntime: { core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
+      satoriManagedRuntime: {
+        core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0',
+        nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0',
+      },
     },
   };
 }
@@ -135,7 +156,7 @@ function localManifests() {
 function defaultPackLocal() {
   const manifests = localManifests();
   return ({ packageName, workDirectory }) => {
-    const key = { '@satori-code/cbm-extractors': 'cbmExtractors', '@satori-code/language-runtime': 'languageRuntime', '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
+    const key = { '@satori-code/cbm-extractors': 'cbmExtractors', '@satori-code/language-runtime': 'languageRuntime', '@satori-code/native-linux-x64': 'nativeLinuxX64', '@satori-code/native-linux-arm64': 'nativeLinuxArm64', '@satori-code/core': 'core', '@satori-code/mcp': 'mcp', '@satori-code/cli': 'cli' }[packageName];
     fs.mkdirSync(workDirectory, { recursive: true });
     const tarballPath = path.join(workDirectory, `${key}.tgz`);
     fs.writeFileSync(tarballPath, JSON.stringify(manifests[key]));
@@ -146,6 +167,8 @@ function defaultPackLocal() {
 const VERSION_BY_NAME = Object.freeze({
   '@satori-code/cbm-extractors': '0.1.0',
   '@satori-code/language-runtime': '0.1.0',
+  '@satori-code/native-linux-x64': '0.1.0',
+  '@satori-code/native-linux-arm64': '0.1.0',
   '@satori-code/core': '3.6.0',
   '@satori-code/mcp': '6.8.0',
   '@satori-code/cli': '1.9.0',
@@ -238,6 +261,8 @@ test('all packages unpublished succeeds', async () => {
   assert.equal(result.valid, true);
   assert.equal(result.packages.cbmExtractors.status, 'unpublished');
   assert.equal(result.packages.languageRuntime.status, 'unpublished');
+  assert.equal(result.packages.nativeLinuxX64.status, 'unpublished');
+  assert.equal(result.packages.nativeLinuxArm64.status, 'unpublished');
   assert.equal(result.packages.core.status, 'unpublished');
   assert.equal(result.packages.mcp.status, 'unpublished');
   assert.equal(result.packages.cli.status, 'unpublished');
@@ -334,7 +359,7 @@ test('Core identical but MCP stale through changed Core pin fails', async () => 
 test('CLI stale through changed MCP target fails', async () => {
   const cwd = standardWorkspace();
   const manifests = localManifests();
-  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' } };
+  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' } };
   const failed = await runCheck({
     cwd,
     publishedByName: {
@@ -350,6 +375,8 @@ test('server.json mismatch fails before registry lookup', async () => {
   const cwd = createWorkspace({
     'packages/cbm-extractors/package.json': sourceCbmManifest(),
     'packages/language-runtime/package.json': sourceLanguageRuntimeManifest(),
+    'packages/native-linux-x64/package.json': sourceNativeManifest('@satori-code/native-linux-x64'),
+    'packages/native-linux-arm64/package.json': sourceNativeManifest('@satori-code/native-linux-arm64'),
     'packages/core/package.json': sourceCoreManifest(),
     'packages/mcp/package.json': sourceMcpManifest(),
     'packages/cli/package.json': sourceCliManifest(),
@@ -385,12 +412,16 @@ test('deterministic package ordering in report output', async () => {
   const cliRow = lines.findIndex((line) => line.startsWith('@satori-code/cli'));
   assert.ok(cbmRow >= 0 && languageRuntimeRow > cbmRow && coreRow > languageRuntimeRow && mcpRow > coreRow && cliRow > mcpRow);
   const graphHeader = lines.findIndex((line) => line === 'Packed release graph');
-  assert.deepEqual(lines.slice(graphHeader + 1, graphHeader + 8), [
+  assert.deepEqual(lines.slice(graphHeader + 1, graphHeader + 12), [
     '@satori-code/core dependency -> @satori-code/cbm-extractors@0.1.0',
     '@satori-code/core dependency -> @satori-code/language-runtime@0.1.0',
+    '@satori-code/core dependency -> @satori-code/native-linux-x64@0.1.0',
+    '@satori-code/core dependency -> @satori-code/native-linux-arm64@0.1.0',
     '@satori-code/mcp dependency -> @satori-code/core@3.6.0',
     '@satori-code/cli managed runtime -> @satori-code/mcp@6.8.0',
     '@satori-code/cli managed runtime -> @satori-code/core@3.6.0',
+    '@satori-code/cli managed runtime -> @satori-code/native-linux-arm64@0.1.0',
+    '@satori-code/cli managed runtime -> @satori-code/native-linux-x64@0.1.0',
     '@satori-code/cli managed runtime -> @satori-code/language-runtime@0.1.0',
     '@satori-code/cli managed runtime -> @satori-code/cbm-extractors@0.1.0',
   ]);
@@ -407,7 +438,7 @@ test('temporary directories are removed on failure', async () => {
   const cwd = standardWorkspace();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-check-tmp-'));
   const manifests = localManifests();
-  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' } };
+  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' } };
   await assert.rejects(
     runCheck({
       cwd,
@@ -450,7 +481,7 @@ test('failed verification removes its temp directory even when keeping was reque
   const cwd = standardWorkspace();
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-check-tmp-'));
   const manifests = localManifests();
-  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' } };
+  const publishedCli = { ...manifests.cli, satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' } };
   await assert.rejects(
     runCheck({
       cwd,
@@ -471,6 +502,8 @@ test('Core change cannot silently reuse already-published downstream versions', 
   const cwd = createWorkspace({
     'packages/cbm-extractors/package.json': sourceCbmManifest(),
     'packages/language-runtime/package.json': sourceLanguageRuntimeManifest(),
+    'packages/native-linux-x64/package.json': sourceNativeManifest('@satori-code/native-linux-x64'),
+    'packages/native-linux-arm64/package.json': sourceNativeManifest('@satori-code/native-linux-arm64'),
     'packages/core/package.json': sourceCoreManifest('3.6.0'),
     'packages/mcp/package.json': sourceMcpManifest('6.7.0'),
     'packages/cli/package.json': sourceCliManifest('1.8.0', '3.6.0', '6.7.0'),
@@ -479,7 +512,13 @@ test('Core change cannot silently reuse already-published downstream versions', 
   const localByName = {
     '@satori-code/cbm-extractors': { name: '@satori-code/cbm-extractors', version: '0.1.0', dependencies: {} },
     '@satori-code/language-runtime': { name: '@satori-code/language-runtime', version: '0.1.0', dependencies: {} },
-    '@satori-code/core': { name: '@satori-code/core', version: '3.6.0', dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' } },
+    '@satori-code/native-linux-x64': { name: '@satori-code/native-linux-x64', version: '0.1.0', dependencies: {} },
+    '@satori-code/native-linux-arm64': { name: '@satori-code/native-linux-arm64', version: '0.1.0', dependencies: {} },
+    '@satori-code/core': {
+      name: '@satori-code/core', version: '3.6.0',
+      dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' },
+      optionalDependencies: { '@satori-code/native-linux-x64': '0.1.0', '@satori-code/native-linux-arm64': '0.1.0' },
+    },
     '@satori-code/mcp': {
       name: '@satori-code/mcp',
       version: '6.7.0',
@@ -489,13 +528,13 @@ test('Core change cannot silently reuse already-published downstream versions', 
       name: '@satori-code/cli',
       version: '1.8.0',
       dependencies: {},
-      satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
+      satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' },
     },
   };
   const publishedMcp = { ...localByName['@satori-code/mcp'], dependencies: { '@satori-code/core': '3.5.0' } };
   const publishedCli = {
     ...localByName['@satori-code/cli'],
-    satoriManagedRuntime: { core: '3.5.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
+    satoriManagedRuntime: { core: '3.5.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' },
   };
   const { error, lines, tempRoot } = await captureInvalidCheck({
     cwd,
@@ -516,6 +555,8 @@ test('MCP change cannot silently reuse an already-published CLI version', async 
   const cwd = createWorkspace({
     'packages/cbm-extractors/package.json': sourceCbmManifest(),
     'packages/language-runtime/package.json': sourceLanguageRuntimeManifest(),
+    'packages/native-linux-x64/package.json': sourceNativeManifest('@satori-code/native-linux-x64'),
+    'packages/native-linux-arm64/package.json': sourceNativeManifest('@satori-code/native-linux-arm64'),
     'packages/core/package.json': sourceCoreManifest('3.6.0'),
     'packages/mcp/package.json': sourceMcpManifest('6.8.0'),
     'packages/cli/package.json': sourceCliManifest('1.8.0', '3.6.0', '6.8.0'),
@@ -524,7 +565,13 @@ test('MCP change cannot silently reuse an already-published CLI version', async 
   const localByName = {
     '@satori-code/cbm-extractors': { name: '@satori-code/cbm-extractors', version: '0.1.0', dependencies: {} },
     '@satori-code/language-runtime': { name: '@satori-code/language-runtime', version: '0.1.0', dependencies: {} },
-    '@satori-code/core': { name: '@satori-code/core', version: '3.6.0', dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' } },
+    '@satori-code/native-linux-x64': { name: '@satori-code/native-linux-x64', version: '0.1.0', dependencies: {} },
+    '@satori-code/native-linux-arm64': { name: '@satori-code/native-linux-arm64', version: '0.1.0', dependencies: {} },
+    '@satori-code/core': {
+      name: '@satori-code/core', version: '3.6.0',
+      dependencies: { '@satori-code/cbm-extractors': '0.1.0', '@satori-code/language-runtime': '0.1.0' },
+      optionalDependencies: { '@satori-code/native-linux-x64': '0.1.0', '@satori-code/native-linux-arm64': '0.1.0' },
+    },
     '@satori-code/mcp': {
       name: '@satori-code/mcp',
       version: '6.8.0',
@@ -534,12 +581,15 @@ test('MCP change cannot silently reuse an already-published CLI version', async 
       name: '@satori-code/cli',
       version: '1.8.0',
       dependencies: {},
-      satoriManagedRuntime: { core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
+      satoriManagedRuntime: {
+        core: '3.6.0', mcp: '6.8.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0',
+        nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0',
+      },
     },
   };
   const publishedCli = {
     ...localByName['@satori-code/cli'],
-    satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0' },
+    satoriManagedRuntime: { core: '3.6.0', mcp: '6.7.0', cbmExtractors: '0.1.0', languageRuntime: '0.1.0', nativeLinuxX64: '0.1.0', nativeLinuxArm64: '0.1.0' },
   };
   const { error, lines, tempRoot } = await captureInvalidCheck({
     cwd,

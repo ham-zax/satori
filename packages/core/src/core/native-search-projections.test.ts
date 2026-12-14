@@ -233,8 +233,7 @@ test('local cancellation preserves null and cancels every native flag without ab
     assert.throws(() => builder.finish(input(), null), reason => reason === null);
 });
 
-const PROJECTION_ASSETS_ROOT = resolve(__dirname, '../../assets/native-projections');
-const bundledAddonRoot = (arch: string): string => join(PROJECTION_ASSETS_ROOT, `linux-${arch}`);
+const bundledAddonRoot = (arch: string): string => resolve(__dirname, '../../../native-linux-' + arch, 'assets/native-projections');
 const SHIPPED_TARGETS = [
     { arch: 'x64', target: 'x86_64-unknown-linux-gnu' },
     { arch: 'arm64', target: 'aarch64-unknown-linux-gnu' },

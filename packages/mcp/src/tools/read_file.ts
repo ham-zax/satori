@@ -59,7 +59,7 @@ import {
     renderSymbolContextText,
 } from "../core/symbol-context-text-renderer.js";
 
-const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts ({contractVersion:2, symbolId}); context defaults to definition. Context and continuation are mutually exclusive. Direct spans use startLine/endLine.";
+const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts ({contractVersion:2, symbolId}); context defaults to definition. Context/continuation mutually exclusive. Direct spans: startLine/endLine.";
 
 export const readFileInputSchema = z.object({
     path: absoluteFilesystemPathSchema(
@@ -69,10 +69,10 @@ export const readFileInputSchema = z.object({
         "Optional originating indexed root for open_symbol or start_line/end_line range reads. Preserve it when continuing an exact-symbol read.",
     ).optional(),
     start_line: z.number().int().positive().optional().describe("Optional start line (1-based, inclusive)."),
-    end_line: z.number().int().positive().optional().describe("Optional end line (1-based, inclusive). An end_line past the end of the file reads to the last line."),
+    end_line: z.number().int().positive().optional().describe("Optional end line (1-based, inclusive); past file end, reads to the last line."),
     mode: z.enum(["plain", "annotated"]).optional().describe("Output mode. Defaults to plain, including exact-symbol requests."),
-    format: z.enum(["json", "text"]).optional().describe("Response format. Defaults to json; text renders compact line-numbered source and metadata in a single text block."),
-    presentation: z.enum(["compact", "full"]).optional().describe("Ordinary-read presentation. Omit or use full for raw multiline source; use compact to wrap an ordinary read in a one-line JSON envelope."),
+    format: z.enum(["json", "text"]).optional().describe("Response format; defaults to json. Text: compact line-numbered source and metadata in one text block."),
+    presentation: z.enum(["compact", "full"]).optional().describe("Ordinary-read presentation. Omit/full: raw multiline source; compact wraps in a one-line JSON envelope."),
     symbol: z.string().trim().min(1).max(512).optional().describe("Symbol name or ID shorthand (call_context)."),
     open_symbol: openSymbolRequestSchema.optional().describe(openSymbolDescription)
 }).strict().superRefine((input, ctx) => {

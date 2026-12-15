@@ -73,6 +73,7 @@ const contextIncludeSchema = z.object({
     lexicalContext: z.boolean().optional(),
     callers: z.boolean().optional(),
     callees: z.boolean().optional(),
+    followDelegator: z.boolean().optional(),
 }).strict();
 
 const contextBudgetsSchema = z.object({
@@ -359,6 +360,7 @@ const PRESET_DEFAULTS: Record<SymbolContextPreset, SymbolContextInclude & {
         callers: false,
         callees: false,
         lexicalContext: false,
+        followDelegator: false,
     },
     implementation: {
         source: true,
@@ -366,6 +368,7 @@ const PRESET_DEFAULTS: Record<SymbolContextPreset, SymbolContextInclude & {
         callers: true,
         callees: true,
         lexicalContext: true,
+        followDelegator: false,
     },
     call_context: {
         source: true,
@@ -373,6 +376,7 @@ const PRESET_DEFAULTS: Record<SymbolContextPreset, SymbolContextInclude & {
         callers: true,
         callees: true,
         lexicalContext: true,
+        followDelegator: false,
     },
 };
 
@@ -457,11 +461,14 @@ function effectiveContextRequest(
     request: NonNullable<ExactSymbolOpenRequest["context"]>,
 ): EffectiveSymbolContextRequest {
     const defaults = PRESET_DEFAULTS[request.preset];
+    const followDelegator = request.include?.followDelegator ?? defaults.followDelegator;
     const include = {
         source: request.include?.source ?? defaults.source,
         siblings: defaults.siblings,
         callers: request.include?.callers ?? defaults.callers,
         callees: request.include?.callees ?? defaults.callees,
+        // Emitted only when opted in: the default false shape stays byte-identical.
+        ...(followDelegator ? { followDelegator: true as const } : {}),
         lexicalContext: request.include?.lexicalContext ?? defaults.lexicalContext,
     };
     return {
@@ -505,6 +512,7 @@ export function resolveSymbolContextOperation(input: {
                 siblings: effectiveRequest.include.siblings,
                 callers: effectiveRequest.include.callers,
                 callees: effectiveRequest.include.callees,
+                ...(effectiveRequest.include.followDelegator ? { followDelegator: true as const } : {}),
             },
             budgets: composerBudgets(effectiveRequest, innerLimit),
             ...(effectiveRequest.include.lexicalContext && input.request.context.query
@@ -573,6 +581,9 @@ export function composePublicSymbolContextEnvelope(input: {
         symbol: input.context.symbol,
         outline: input.context.outline,
         source: input.context.source,
+        ...(input.context.delegatedImplementation
+            ? { delegatedImplementation: input.context.delegatedImplementation }
+            : {}),
         relationships: input.context.relationships,
         authority: input.context.authority,
         continuations: input.context.continuations,

@@ -12,6 +12,7 @@ import type {
 import {
     composeSymbolContext,
     type ComposeSymbolContextInput,
+    type ComposeSymbolContextResult,
     type PreparedRelationshipSnapshot,
     type PreparedSymbolContextSnapshot,
     type SymbolContextComposerDependencies,
@@ -967,4 +968,274 @@ test("mandatory source survives response pressure before optional graph evidence
         + countEdges(pressured.context.relationships.callees)
         < 4,
     );
+});
+
+const DELEGATOR_TARGET_SOURCE = [
+    "export function handleSearchCode() {",
+    "  return searchRequestCoordinator.attempt(request);",
+    "}",
+].join("\n");
+const DELEGATOR_CALLEE_SOURCE = [
+    "export function attempt(request: Attempt) {",
+    "  const prepared = prepareAttempt(request);",
+    "  return runAttempt(prepared);",
+    "}",
+].join("\n");
+
+function delegatorEdge(dstSymbolId: string, kind: CallGraphEdge["kind"] = "call", siteLine = 2): CallGraphEdge {
+    return {
+        srcSymbolId: "target",
+        dstSymbolId,
+        kind,
+        site: { file: "src/example.ts", startLine: siteLine },
+        confidence: 0.9,
+    };
+}
+
+function delegatorSymbols(input: {
+    targetSource?: string;
+    calleeSource?: string;
+    calleeFileHash?: string;
+    extraCallee?: boolean;
+} = {}): SymbolRecord[] {
+    const targetSource = input.targetSource ?? DELEGATOR_TARGET_SOURCE;
+    const calleeSource = input.calleeSource ?? DELEGATOR_CALLEE_SOURCE;
+    const symbols = [
+        symbol({
+            symbolInstanceId: "target",
+            name: "handleSearchCode",
+            label: "function handleSearchCode()",
+            span: { startLine: 1, endLine: targetSource.split("\n").length },
+            fileHash: sha256(Buffer.from(targetSource, "utf8")),
+        }),
+        symbol({
+            symbolInstanceId: "callee-0",
+            name: "attempt",
+            label: "function attempt(request)",
+            file: "src/helper.ts",
+            span: { startLine: 1, endLine: calleeSource.split("\n").length },
+            fileHash: input.calleeFileHash ?? sha256(Buffer.from(calleeSource, "utf8")),
+        }),
+    ];
+    if (input.extraCallee) {
+        symbols.push(symbol({
+            symbolInstanceId: "callee-1",
+            name: "otherAttempt",
+            label: "function otherAttempt(request)",
+            file: "src/helper.ts",
+            span: { startLine: 6, endLine: 8 },
+            fileHash: sha256(Buffer.from(calleeSource, "utf8")),
+        }));
+    }
+    return symbols;
+}
+
+function delegatorDependencies(input: {
+    symbols: SymbolRecord[];
+    edges: CallGraphEdge[];
+    targetSource?: string;
+    calleeSource?: string;
+    calleePrepare?: () => Promise<PrepareInspectableSourceResult>;
+}): SymbolContextComposerDependencies {
+    return {
+        prepareSnapshot: async () => ({
+            status: "ready",
+            snapshot: {
+                canonicalRoot: "/repo",
+                registryManifestIdentity: "registry-manifest",
+                registry: registry(input.symbols),
+                navigationAuthority: "remote_generation_proven",
+                relationships: {
+                    status: "available",
+                    authority: "remote_generation_proven",
+                    manifestIdentity: "relationship-manifest",
+                    callers: preparedDirection([]),
+                    callees: preparedDirection(input.edges),
+                },
+                validateAuthority: async () => true,
+            },
+        }),
+        prepareSource: async (sourceInput) => sourceInput.relativeFile === "src/helper.ts"
+            ? (input.calleePrepare
+                ? input.calleePrepare()
+                : sourceResult(input.calleeSource ?? DELEGATOR_CALLEE_SOURCE))
+            : sourceResult(input.targetSource ?? DELEGATOR_TARGET_SOURCE),
+    };
+}
+
+function delegatorRequest(overrides: Partial<ComposeSymbolContextInput> = {}): ComposeSymbolContextInput {
+    return request({
+        include: { source: true, siblings: false, callers: false, callees: true, followDelegator: true },
+        ...overrides,
+    });
+}
+
+async function composeDelegator(input: {
+    symbols?: SymbolRecord[];
+    edges?: CallGraphEdge[];
+    targetSource?: string;
+    calleeSource?: string;
+    calleePrepare?: () => Promise<PrepareInspectableSourceResult>;
+    requestOverrides?: Partial<ComposeSymbolContextInput>;
+}): Promise<ComposeSymbolContextResult> {
+    return composeSymbolContext(
+        delegatorRequest(input.requestOverrides),
+        delegatorDependencies({
+            symbols: input.symbols ?? delegatorSymbols({
+                targetSource: input.targetSource,
+                calleeSource: input.calleeSource,
+            }),
+            edges: input.edges ?? [delegatorEdge("callee-0")],
+            targetSource: input.targetSource,
+            calleeSource: input.calleeSource,
+            ...(input.calleePrepare ? { calleePrepare: input.calleePrepare } : {}),
+        }),
+    );
+}
+
+test("followDelegator inlines the single static callee of a thin delegator without changing fingerprints", async () => {
+    const edges = [delegatorEdge("callee-0", "call", 2), delegatorEdge("callee-0", "call", 3), delegatorEdge("callee-0", "call", 4)];
+    const followed = await composeDelegator({ edges });
+    assert.equal(followed.status, "ok");
+    if (followed.status !== "ok") return;
+    assert.equal(followed.context.delegatedImplementation?.relation, "single_static_callee");
+    assert.equal(followed.context.delegatedImplementation?.symbol.symbolId, "callee-0");
+    assert.equal(followed.context.delegatedImplementation?.symbol.file, "src/helper.ts");
+    assert.equal(followed.context.delegatedImplementation?.source.completeSymbolReturned, true);
+    assert.equal(followed.context.delegatedImplementation?.source.truncated, false);
+    assert.match(
+        followed.context.delegatedImplementation?.source.excerpts.map((e) => e.content).join("\n") ?? "",
+        /runAttempt\(prepared\)/,
+    );
+    assert.ok(followed.context.continuations.some((entry) => entry.kind === "callee_page"));
+
+    const baseline = await composeDelegator({
+        edges,
+        requestOverrides: {
+            include: { source: true, siblings: false, callers: false, callees: true },
+        },
+    });
+    assert.equal(baseline.status, "ok");
+    if (baseline.status !== "ok") return;
+    assert.equal(baseline.context.delegatedImplementation, undefined);
+    assert.deepEqual(followed.context.continuations, baseline.context.continuations);
+});
+
+test("followDelegator omitted or false leaves the composed response byte-identical", async () => {
+    const omitted = await composeDelegator({
+        requestOverrides: {
+            include: { source: true, siblings: false, callers: false, callees: true },
+        },
+    });
+    const disabled = await composeDelegator({
+        requestOverrides: {
+            include: { source: true, siblings: false, callers: false, callees: true, followDelegator: false },
+        },
+    });
+    assert.equal(omitted.status, "ok");
+    assert.equal(disabled.status, "ok");
+    if (omitted.status !== "ok" || disabled.status !== "ok") return;
+    assert.equal(omitted.context.delegatedImplementation, undefined);
+    assert.equal(disabled.context.delegatedImplementation, undefined);
+    assert.equal(JSON.stringify(disabled.context), JSON.stringify(omitted.context));
+});
+
+test("followDelegator omits a fat target over 20 non-blank lines", async () => {
+    const targetSource = [
+        "export function handleSearchCode() {",
+        ...Array.from({ length: 23 }, (_, index) => `  const step${index} = ${index};`),
+        "}",
+    ].join("\n");
+    const result = await composeDelegator({ targetSource });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    assert.equal("completeSymbolReturned" in result.context.source ? result.context.source.completeSymbolReturned : false, true);
+    assert.equal(result.context.delegatedImplementation, undefined);
+});
+
+test("followDelegator omits when the target has multiple distinct static callees", async () => {
+    const result = await composeDelegator({
+        symbols: delegatorSymbols({ extraCallee: true }),
+        edges: [delegatorEdge("callee-0"), delegatorEdge("callee-1")],
+    });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    assert.equal(result.context.delegatedImplementation, undefined);
+});
+
+test("followDelegator omits dynamic-only and purely self-recursive callees but excludes self edges", async () => {
+    const dynamicOnly = await composeDelegator({ edges: [delegatorEdge("callee-0", "dynamic")] });
+    assert.equal(dynamicOnly.status, "ok");
+    if (dynamicOnly.status === "ok") assert.equal(dynamicOnly.context.delegatedImplementation, undefined);
+
+    const selfOnly = await composeDelegator({ edges: [delegatorEdge("target")] });
+    assert.equal(selfOnly.status, "ok");
+    if (selfOnly.status === "ok") assert.equal(selfOnly.context.delegatedImplementation, undefined);
+
+    const selfPlusReal = await composeDelegator({
+        edges: [delegatorEdge("target"), delegatorEdge("callee-0")],
+    });
+    assert.equal(selfPlusReal.status, "ok");
+    if (selfPlusReal.status === "ok") {
+        assert.equal(selfPlusReal.context.delegatedImplementation?.symbol.symbolId, "callee-0");
+    }
+});
+
+test("followDelegator omits a hash-mismatched or stale callee without erroring the main response", async () => {
+    const mismatched = await composeDelegator({
+        symbols: delegatorSymbols({ calleeFileHash: "0".repeat(64) }),
+    });
+    assert.equal(mismatched.status, "ok");
+    if (mismatched.status === "ok") assert.equal(mismatched.context.delegatedImplementation, undefined);
+
+    const stale = await composeDelegator({
+        calleePrepare: async () => ({
+            status: "stale",
+            reason: "source_changed_during_inspection",
+        }) as PrepareInspectableSourceResult,
+    });
+    assert.equal(stale.status, "ok");
+    if (stale.status === "ok") assert.equal(stale.context.delegatedImplementation, undefined);
+});
+
+test("followDelegator drops the callee cleanly under a tight response budget", async () => {
+    const baseline = await composeDelegator({
+        requestOverrides: {
+            include: { source: true, siblings: false, callers: false, callees: true },
+        },
+    });
+    assert.equal(baseline.status, "ok");
+    if (baseline.status !== "ok") return;
+    const baselineBytes = Buffer.byteLength(JSON.stringify(baseline.context), "utf8");
+    const tightBudget = baselineBytes + 10;
+    const result = await composeDelegator({
+        requestOverrides: {
+            budgets: { ...defaultBudgets(), maxSerializedResponseBytes: tightBudget },
+        },
+    });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    assert.equal(result.context.delegatedImplementation, undefined);
+    assert.ok(Buffer.byteLength(JSON.stringify(result.context), "utf8") <= tightBudget);
+});
+
+test("followDelegator omits an oversized callee that cannot be returned complete", async () => {
+    const calleeSource = [
+        "export function attempt(request: Attempt) {",
+        ...Array.from({ length: 28 }, (_, index) => `  const step${index} = ${index};`),
+        "}",
+    ].join("\n");
+    const result = await composeDelegator({
+        symbols: delegatorSymbols({ calleeSource }),
+        calleeSource,
+        requestOverrides: {
+            budgets: {
+                ...defaultBudgets(),
+                source: { ...defaultBudgets().source, maxSourceLines: 20, maxExcerptLines: 20 },
+            },
+        },
+    });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    assert.equal(result.context.delegatedImplementation, undefined);
 });

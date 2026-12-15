@@ -161,10 +161,14 @@ test("a bare container name opens implementation context without focusing on its
         const action = buildSearchGroupRecommendedAction("/repo", result, 0, { ...intent, ...overrides });
         return exactSymbolOpenRequestSchema.parse(action?.args.open_symbol).context;
     };
-    assert.deepEqual(context(), { preset: "implementation" });
+    assert.deepEqual(context(), { preset: "implementation", include: { followDelegator: true } });
     assert.deepEqual(context({ declarationSeeking: true }), { preset: "definition" });
     assert.deepEqual(context({ semanticQuery: "JsonNavigationStore declaration" }), { preset: "definition" });
-    assert.equal(context({ referenceSeeking: true })?.preset, "call_context");
+    assert.deepEqual(context({ referenceSeeking: true }), {
+        preset: "call_context",
+        query: "JsonNavigationStore",
+        include: { followDelegator: true },
+    });
 });
 
 test("a matched evidence target keeps its bounded first read and exact symbol identity", () => {

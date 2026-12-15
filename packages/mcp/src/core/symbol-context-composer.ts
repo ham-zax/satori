@@ -51,6 +51,7 @@ import {
     type SourceContinuationIdentity,
 } from "./source-continuation-fingerprint.js";
 import type { CanonicalSymbolIdentity } from "./search-types.js";
+import { SYMBOL_CONTEXT_LIMITS } from "./symbol-context-public-contract.js";
 
 export type NavigationEvidenceAuthority =
     | "remote_generation_proven"
@@ -120,6 +121,8 @@ export interface SymbolContextInclude {
     siblings: boolean;
     callers: boolean;
     callees: boolean;
+    /** Opt-in: inline the single static callee of a thin delegator (depth 1 only). */
+    followDelegator?: boolean;
 }
 
 export interface SymbolContextBudgets {
@@ -215,6 +218,12 @@ export type SymbolContextContinuation = {
     terminal: false;
 };
 
+export type DelegatedImplementation = {
+    symbol: CanonicalSymbolIdentity;
+    source: SelectedSourceProjection;
+    relation: "single_static_callee";
+};
+
 export interface ComposedSymbolContext {
     status: "ok";
     symbol: CanonicalSymbolIdentity;
@@ -227,6 +236,7 @@ export interface ComposedSymbolContext {
         };
     };
     source: SymbolContextSourceProjection;
+    delegatedImplementation?: DelegatedImplementation;
     relationships: {
         callers: SymbolContextRelationshipProjection;
         callees: SymbolContextRelationshipProjection;
@@ -780,6 +790,15 @@ function withRelationshipSiteCurrentness(
     };
 }
 
+function withoutDelegatedImplementation(
+    context: ComposedSymbolContext,
+): ComposedSymbolContext {
+    if (!context.delegatedImplementation) return context;
+    const next = { ...context };
+    delete next.delegatedImplementation;
+    return next;
+}
+
 function withInvalidatedSource(input: {
     context: ComposedSymbolContext;
     indexedSymbol: CanonicalSymbolIdentity;
@@ -788,7 +807,7 @@ function withInvalidatedSource(input: {
     selectionCapabilities?: SourceSelectionCapabilities;
 }): ComposedSymbolContext {
     return {
-        ...withRelationshipSiteCurrentness(input.context),
+        ...withoutDelegatedImplementation(withRelationshipSiteCurrentness(input.context)),
         symbol: input.indexedSymbol,
         source: unavailableSource(input.status, input.reason, input.selectionCapabilities),
         authority: {
@@ -1153,6 +1172,115 @@ async function composeSource(input: {
     }
 }
 
+const MAX_DELEGATOR_TARGET_NON_BLANK_LINES = 20;
+
+function countNonBlankSourceLines(source: SelectedSourceProjection): number {
+    let count = 0;
+    for (const excerpt of source.excerpts) {
+        for (const line of excerpt.content.split(/\r\n|\n|\r/)) {
+            if (line.trim()) count += 1;
+        }
+    }
+    return count;
+}
+
+/**
+ * Depth-1 delegator inline. Every failure path omits the callee cleanly; only
+ * an aborted caller signal propagates. Phase 1 admits only an
+ * index-snapshot-matched callee (its registry hash equals the observed hash),
+ * so a dirty or hash-mismatched callee file never inlines.
+ */
+async function attemptDelegatedImplementation(input: {
+    request: ComposeSymbolContextInput;
+    snapshot: PreparedSymbolContextSnapshot;
+    registryView: CanonicalSymbolRegistryView;
+    persistedTarget: SymbolRecord;
+    targetSource: SymbolContextSourceProjection;
+    prepareSource: typeof prepareInspectableSource;
+    resolveCurrentSpans: typeof validateCurrentSourceSymbolSpansFromEvidence;
+    signal?: AbortSignal;
+    remainingResponseBytes: number;
+}): Promise<{
+    delegatedImplementation?: DelegatedImplementation;
+    finalizer?: InspectableSourceFinalizer;
+}> {
+    if (!input.request.include.followDelegator) return {};
+    if (input.request.continuation) return {};
+    const targetSource = input.targetSource;
+    if (!("selectionPolicyVersion" in targetSource)) return {};
+    if (!targetSource.completeSymbolReturned || targetSource.truncated) return {};
+    if (countNonBlankSourceLines(targetSource) > MAX_DELEGATOR_TARGET_NON_BLANK_LINES) return {};
+    if (input.snapshot.relationships.status !== "available") return {};
+    const targetInstanceId = input.persistedTarget.symbolInstanceId;
+    const distinctCalleeIds = new Set<string>();
+    for (const edge of input.snapshot.relationships.callees.edges) {
+        if (edge.srcSymbolId !== targetInstanceId) continue;
+        if (edge.kind === "dynamic") continue;
+        if (edge.dstSymbolId === targetInstanceId) continue;
+        distinctCalleeIds.add(edge.dstSymbolId);
+    }
+    if (distinctCalleeIds.size !== 1) return {};
+    const calleeId = [...distinctCalleeIds][0]!;
+    const calleeRecord = input.snapshot.registry.symbolsByInstanceId.get(calleeId);
+    if (!calleeRecord) return {};
+    const subBudgetBytes = Math.min(
+        input.remainingResponseBytes,
+        SYMBOL_CONTEXT_LIMITS.maxExcerptBytes,
+        input.request.budgets.source.maxSourceBytes,
+    );
+    if (subBudgetBytes < 1) return {};
+
+    let finalizer: InspectableSourceFinalizer | undefined;
+    try {
+        const prepared = await input.prepareSource({
+            codebaseRoot: input.snapshot.canonicalRoot,
+            relativeFile: calleeRecord.file,
+            maxInspectableBytes: input.request.budgets.maxInspectableBytes,
+            ...(input.signal ? { signal: input.signal } : {}),
+        });
+        if (prepared.status !== "available") return {};
+        finalizer = prepared.finalizer;
+        input.signal?.throwIfAborted();
+        const resolution = await resolveSourceSpan({
+            snapshot: input.snapshot,
+            persistedSymbol: calleeRecord,
+            evidence: prepared.evidence,
+            resolveCurrentSpans: input.resolveCurrentSpans,
+        });
+        input.signal?.throwIfAborted();
+        if (!resolution.symbol || !resolution.snapshotMatched) return {};
+        const selection = selectBoundedSource({
+            sourceBytes: prepared.evidence.sourceBytes,
+            symbolSpan: resolution.symbol.span,
+            budgets: {
+                ...input.request.budgets.source,
+                maxSourceBytes: subBudgetBytes,
+                maxExcerptBytes: subBudgetBytes,
+                maxSerializedSourceBytes: subBudgetBytes,
+            },
+            capabilities: prepared.evidence.selectionCapabilities,
+        });
+        if (selection.status !== "selected") return {};
+        if (!selection.source.completeSymbolReturned || selection.source.truncated) return {};
+        const delegatedImplementation: DelegatedImplementation = {
+            symbol: projectCanonicalSymbolIdentity({
+                symbol: resolution.symbol,
+                registry: input.registryView,
+            }),
+            source: selection.source,
+            relation: "single_static_callee",
+        };
+        const transferredFinalizer = finalizer;
+        finalizer = undefined;
+        return { delegatedImplementation, finalizer: transferredFinalizer };
+    } catch (error) {
+        if (input.signal?.aborted) throw error;
+        return {};
+    } finally {
+        if (finalizer) await finalizer.release();
+    }
+}
+
 export async function composeSymbolContext(
     input: ComposeSymbolContextInput,
     dependencies: SymbolContextComposerDependencies,
@@ -1476,17 +1604,57 @@ export async function composeSymbolContext(
         }
     }
 
-    if (!source.finalizer) {
-        if (!await snapshot.validateAuthority()) {
-            return { status: "stale", reason: "prepared_authority_changed" };
-        }
-        return {
-            status: "ok",
-            context: deepFreeze({
-                ...context,
-                continuations: [...context.continuations],
-            }),
+    // Lowest priority: dropped first on overflow, never displacing target evidence.
+    let delegatedFinalizer: InspectableSourceFinalizer | undefined;
+    const delegatedAttempt = await attemptDelegatedImplementation({
+        request: input,
+        snapshot,
+        registryView,
+        persistedTarget: persistedSymbol,
+        targetSource: source.source,
+        prepareSource: dependencies.prepareSource || prepareInspectableSource,
+        resolveCurrentSpans: dependencies.resolveCurrentSpans
+            || validateCurrentSourceSymbolSpansFromEvidence,
+        ...(dependencies.signal ? { signal: dependencies.signal } : {}),
+        remainingResponseBytes: input.budgets.maxSerializedResponseBytes - measureContextBytes(context),
+    });
+    if (delegatedAttempt.delegatedImplementation && delegatedAttempt.finalizer) {
+        const candidate: ComposedSymbolContext = {
+            ...context,
+            delegatedImplementation: delegatedAttempt.delegatedImplementation,
         };
+        if (measureContextBytes(candidate) <= input.budgets.maxSerializedResponseBytes) {
+            context = candidate;
+            delegatedFinalizer = delegatedAttempt.finalizer;
+        } else {
+            await delegatedAttempt.finalizer.release();
+        }
+    } else if (delegatedAttempt.finalizer) {
+        await delegatedAttempt.finalizer.release();
+    }
+
+    if (!source.finalizer) {
+        try {
+            if (!await snapshot.validateAuthority()) {
+                return { status: "stale", reason: "prepared_authority_changed" };
+            }
+            let finalDelegatedContext = context;
+            if (delegatedFinalizer && context.delegatedImplementation) {
+                const calleeObservation = await delegatedFinalizer.finalize();
+                if (calleeObservation.status !== "available") {
+                    finalDelegatedContext = withoutDelegatedImplementation(context);
+                }
+            }
+            return {
+                status: "ok",
+                context: deepFreeze({
+                    ...finalDelegatedContext,
+                    continuations: [...finalDelegatedContext.continuations],
+                }),
+            };
+        } finally {
+            if (delegatedFinalizer) await delegatedFinalizer.release();
+        }
     }
 
     try {
@@ -1508,7 +1676,7 @@ export async function composeSymbolContext(
         if (finalObservation.status === "safety_error") {
             return finalObservation;
         }
-        const finalContext = finalObservation.status === "available"
+        let finalContext = finalObservation.status === "available"
             ? withRelationshipSiteCurrentness(
                 context,
                 source.snapshotMatched ? source.validatedRelativeFile : undefined,
@@ -1520,6 +1688,22 @@ export async function composeSymbolContext(
                 reason: finalObservation.reason,
                 selectionCapabilities: source.selectionCapabilities,
             });
+        if (delegatedFinalizer && finalObservation.status === "available" && finalContext.delegatedImplementation) {
+            try {
+                const calleeObservation = await delegatedFinalizer.finalize();
+                if (calleeObservation.status !== "available") {
+                    finalContext = withoutDelegatedImplementation(finalContext);
+                }
+            } catch (error) {
+                if (error instanceof PreparedAuthorityChangedError) {
+                    return { status: "stale", reason: "prepared_authority_changed" };
+                }
+                throw error;
+            } finally {
+                await delegatedFinalizer.release();
+                delegatedFinalizer = undefined;
+            }
+        }
         return {
             status: "ok",
             context: deepFreeze({
@@ -1529,5 +1713,6 @@ export async function composeSymbolContext(
         };
     } finally {
         await source.finalizer.release();
+        if (delegatedFinalizer) await delegatedFinalizer.release();
     }
 }

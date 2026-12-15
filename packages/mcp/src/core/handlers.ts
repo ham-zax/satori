@@ -456,6 +456,7 @@ export class ToolHandlers {
             getFailedIndexOperation: (codebasePath: string) => this.getFailedIndexOperationForReadiness(codebasePath),
             hasSearchableGeneration: (codebasePath: string) => this.hasSearchableGenerationForReadiness(codebasePath),
             validateCompletionProof: (codebasePath: string) => this.validateCompletionProof(codebasePath),
+            validateCompletionProofLight: (codebasePath: string) => this.validateCompletionProofLight(codebasePath),
             probeLocalSearchCollectionState: (codebasePath, selectedCollection) => (
                 this.probeLocalSearchCollectionState(codebasePath, selectedCollection)
             ),
@@ -1000,9 +1001,11 @@ export class ToolHandlers {
             absolutePath,
             () => undefined,
             'semantic',
-            { allowAutomaticCreate: false },
+            { allowAutomaticCreate: false, lightNavigation: true },
         );
-        if (state.state === 'ready') {
+        // A manifest-light proof must not seed the shared prepared-read cache:
+        // later semantic/navigation reads keep their full validation.
+        if (state.state === 'ready' && state.navigationProof !== 'manifest_light') {
             this.seedPreparedRead(state, false, true);
         }
         return state;
@@ -1012,7 +1015,7 @@ export class ToolHandlers {
         absolutePath: string,
         onPhase: (phase: ReadinessPhase, durationMs: number) => void,
         accessMode: 'semantic' | 'navigation' = 'semantic',
-        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal; lightNavigation?: boolean },
     ): Promise<TrackedRootReadinessState> {
         const state = await this.trackedRootReadiness.prepareTrackedRootForRead(
             absolutePath,
@@ -1586,6 +1589,19 @@ export class ToolHandlers {
             getCurrentPublication: getPublicationProofReader(this.context),
             onProbeError: (error) => {
                 console.warn(`[INDEX-PROOF] Publication proof probe failed for '${codebasePath}': ${formatUnknownError(error)}`);
+            }
+        });
+    }
+
+    /** Manifest-only proof for status reads; full proof stays canonical elsewhere. */
+    private async validateCompletionProofLight(codebasePath: string): Promise<CompletionProofValidationResult> {
+        return validateIndexCompletionProof({
+            codebasePath,
+            getCurrentPublication: (path: string) => (
+                this.context.getCurrentPublicationForValidation(path, { navigation: 'light' })
+            ),
+            onProbeError: (error) => {
+                console.warn(`[INDEX-PROOF] Light Publication proof probe failed for '${codebasePath}': ${formatUnknownError(error)}`);
             }
         });
     }

@@ -364,3 +364,103 @@ test("status reports search-only coverage separately from claimed-language gaps"
         { path: "src/gap.ts", language: "typescript", reason: "structural_evidence_unavailable" },
     ]);
 });
+
+test("status derives quality and capabilities from the manifest-only light read without touching full registry reads", async () => {
+    const root = os.tmpdir();
+    const navigationRoot = `${root}/pub-1`;
+    const enrichedFiles = [
+        { path: "src/a.ts", hash: "ha", language: "typescript", symbolCount: 3, nonFileSymbolCount: 2, definitionStatus: "definitions_present", structuralStatus: "complete" },
+        { path: "src/b.ts", hash: "hb", language: "typescript", symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: "definitions_present", structuralStatus: "complete" },
+        { path: "src/gap.ts", hash: "hg", language: "typescript", symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: "structural_unavailable", structuralStatus: "recovered", structuralReason: "syntax_error" },
+        { path: "docs/guide.md", hash: "hd", language: "markdown", symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: "definition_free", structuralStatus: "unsupported", structuralReason: "unsupported_language" },
+    ];
+    const legacyFiles = enrichedFiles.map(({ nonFileSymbolCount: _dropped, ...file }) => file);
+    const legacySymbols = [
+        { file: "src/a.ts", kind: "file", language: "typescript" },
+        { file: "src/a.ts", kind: "function", language: "typescript" },
+        { file: "src/a.ts", kind: "function", language: "typescript" },
+        { file: "src/b.ts", kind: "file", language: "typescript" },
+        { file: "src/gap.ts", kind: "file", language: "typescript" },
+        { file: "docs/guide.md", kind: "file", language: "markdown" },
+    ];
+    const lightManifest = {
+        status: "ok",
+        publicationId: "pub-1",
+        rootPath: navigationRoot,
+        manifestHash: "symbol-hash",
+        manifest: { files: enrichedFiles },
+        hasNonFileSymbolCounts: true,
+        relationshipManifestHash: "relationship-hash",
+        relationshipManifest: { providerCoverage: [] },
+    };
+
+    const runStatus = async (mode: "light" | "legacy") => {
+        const calls = { fullRegistry: 0, relationshipManifest: 0, lightManifest: 0 };
+        const builders = new ToolResponseBuilders({} as never);
+        const handler = new ManageMaintenanceHandlers({
+            mutationRuntime: { getActiveMutation: () => undefined, getOperation: () => undefined },
+            prepareStatusTrackedRootRead: async () => ({
+                state: "ready", root: { path: root }, navigationStatus: "valid",
+                publication: {
+                    id: "pub-1",
+                    publication: {
+                        status: "complete",
+                        createdAt: new Date(0).toISOString(),
+                        vector: { indexedFiles: 4, totalChunks: 4, collectionName: "collection" },
+                        policy: { policyHash: "policy" },
+                    },
+                },
+            }),
+            context: {
+                inspectSourceFreshnessCheckpoint: async () => ({ status: "valid" }),
+                readPublicationSymbolRegistryManifest: async () => {
+                    calls.lightManifest += 1;
+                    return mode === "light"
+                        ? lightManifest
+                        : { ...lightManifest, manifest: { files: legacyFiles }, hasNonFileSymbolCounts: false };
+                },
+            },
+            syncManager: {
+                assessReadFreshness: async () => ({ sourceFreshness: { state: "verified", reason: "watcher_continuity" } }),
+            },
+            acquirePublicationLease: () => ({ id: "pub-1", release: () => {} }),
+            isPublicationAdmitted: async () => true,
+            getPublicationNavigationAddress: () => ({ publicationId: "pub-1", navigationRoot }),
+            readPublicationSymbolRegistry: async () => {
+                calls.fullRegistry += 1;
+                return {
+                    status: "ok",
+                    publicationId: "pub-1",
+                    rootPath: navigationRoot,
+                    manifestHash: "symbol-hash",
+                    registry: { manifest: { files: legacyFiles }, symbols: legacySymbols },
+                    warnings: [],
+                };
+            },
+            readPublicationRelationshipManifest: async () => {
+                calls.relationshipManifest += 1;
+                return { status: "ok", manifest: { providerCoverage: [] } };
+            },
+            buildSyncHint: () => ({ tool: "manage_index", args: { action: "sync", path: root } }),
+            buildCompatibilityStatusLines: () => "",
+            manageResponse: (...args: Parameters<ToolResponseBuilders["buildManageResponseEnvelope"]>) => ({
+                content: [{ type: "text", text: JSON.stringify(builders.buildManageResponseEnvelope(...args)) }],
+            }),
+        } as never);
+        const result = await handler.handleGetIndexingStatus({ path: root, detail: "full" });
+        return { payload: JSON.parse(result.content[0]?.text ?? "{}"), calls };
+    };
+
+    const lightRun = await runStatus("light");
+    assert.equal(lightRun.calls.lightManifest, 1);
+    assert.equal(lightRun.calls.fullRegistry, 0, "light status must not read the full symbol registry");
+    assert.equal(lightRun.calls.relationshipManifest, 0, "light status must not re-read the relationship manifest");
+    assert.equal(lightRun.payload.symbolQuality.status, "mixed");
+    assert.equal(lightRun.payload.symbolQuality.nonFileSymbolCount, 2);
+    assert.equal(lightRun.payload.symbolQuality.evidenceAvailability, "ready");
+    assert.equal(lightRun.payload.structuralCoverage.gapFileCount, 1);
+
+    const legacyRun = await runStatus("legacy");
+    assert.equal(legacyRun.calls.fullRegistry, 1, "legacy publications fall back to the full registry read");
+    assert.deepEqual(legacyRun.payload, lightRun.payload);
+});

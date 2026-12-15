@@ -430,3 +430,84 @@ test('read-only and automatic-reindex readiness flights keep distinct mutation a
     assert.equal(normal.state, 'indexing');
     assert.equal(reindexes, 1);
 });
+
+test('light navigation readiness uses the manifest-only proof only when requested and never for navigation reads', async () => {
+    const root = '/repo';
+    let fullCalls = 0;
+    let lightCalls = 0;
+    const host = {
+        isPathWithinCodebase: (targetPath: string, rootPath: string) => targetPath === rootPath,
+        listTrackedRoots: () => [{ path: root, info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            fullCalls += 1;
+            return {
+                outcome: 'valid' as const,
+                publication: publication(root),
+                navigationStatus: 'valid' as const,
+            };
+        },
+        validateCompletionProofLight: async () => {
+            lightCalls += 1;
+            return {
+                outcome: 'valid' as const,
+                publication: publication(root),
+                navigationStatus: 'corrupt' as const,
+            };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+
+    const light = await readiness.prepareTrackedRootForRead(root, 'semantic', undefined, {
+        allowAutomaticCreate: false,
+        lightNavigation: true,
+    });
+    assert.equal(light.state, 'ready');
+    assert.equal(light.state === 'ready' && light.navigationStatus, 'corrupt');
+    assert.equal(light.state === 'ready' && light.navigationProof, 'manifest_light');
+    assert.equal(lightCalls, 1);
+    assert.equal(fullCalls, 0);
+
+    const navigation = await readiness.prepareTrackedRootForRead(root, 'navigation', undefined, {
+        allowAutomaticCreate: false,
+        lightNavigation: true,
+    });
+    assert.equal(navigation.state, 'ready');
+    assert.equal(navigation.state === 'ready' && navigation.navigationStatus, 'valid');
+    assert.equal(navigation.state === 'ready' && navigation.navigationProof, undefined);
+    assert.equal(lightCalls, 1);
+    assert.equal(fullCalls, 1);
+
+    const full = await readiness.prepareTrackedRootForRead(root, 'semantic', undefined, {
+        allowAutomaticCreate: false,
+    });
+    assert.equal(full.state, 'ready');
+    assert.equal(full.state === 'ready' && full.navigationStatus, 'valid');
+    assert.equal(lightCalls, 1);
+    assert.equal(fullCalls, 2);
+});
+
+test('light navigation readiness falls back to the full proof when no light validator is supplied', async () => {
+    const root = '/repo';
+    let fullCalls = 0;
+    const host = {
+        isPathWithinCodebase: (targetPath: string, rootPath: string) => targetPath === rootPath,
+        listTrackedRoots: () => [{ path: root, info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            fullCalls += 1;
+            return {
+                outcome: 'valid' as const,
+                publication: publication(root),
+                navigationStatus: 'valid' as const,
+            };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+    const result = await readiness.prepareTrackedRootForRead(root, 'semantic', undefined, {
+        allowAutomaticCreate: false,
+        lightNavigation: true,
+    });
+    assert.equal(result.state, 'ready');
+    assert.equal(fullCalls, 1);
+});

@@ -237,6 +237,7 @@ export class PreparedReadCacheOwner {
         if (
             !current
             || current.id !== cached.publication.id
+            || cached.navigationProof === "manifest_light"
             || (requireNavigation && cached.navigationStatus !== "valid")
         ) {
             this.evictPreparedRead(lookup.root);
@@ -251,6 +252,8 @@ export class PreparedReadCacheOwner {
         preserveProofAge: boolean,
         _statusPrepared = false,
     ): void {
+        // A manifest-only light proof must never be served from the prepared cache.
+        if (state.navigationProof === "manifest_light") return;
         const root = state.root.path;
         const current = this.dependencies.getCurrentPublication(root);
         if (!current || current.id !== state.publication.id) {

@@ -6,6 +6,7 @@ import {
     EmbeddingVector,
     type EmbeddingIdentity,
     JsonNavigationStore,
+    perfSpan,
     type Reranker,
     VectorDatabase,
     type VoyageAIReranker,
@@ -577,11 +578,11 @@ export class ProviderRuntime {
         requireEmbedding: boolean,
         withTools = true,
     ): Promise<ToolContext | ProviderSyncContext> {
-        const bootstrap = await this.resolveRuntimeBootstrap(requireEmbedding);
+        const bootstrap = await perfSpan("provider.resolve_bootstrap", () => this.resolveRuntimeBootstrap(requireEmbedding));
         if (this.shutdownStarted) {
             throw new Error("ProviderRuntime shut down during bootstrap.");
         }
-        const embedding = await this.createEmbeddingProvider(bootstrap);
+        const embedding = await perfSpan("provider.embedding_init", () => this.createEmbeddingProvider(bootstrap));
         let vectorDatabase: VectorDatabase | null = null;
         let vectorBackendTrackedInFlight = false;
         let context: Context | null = null;
@@ -592,7 +593,7 @@ export class ProviderRuntime {
             if (this.shutdownStarted) {
                 throw new Error("ProviderRuntime shut down during bootstrap.");
             }
-            vectorDatabase = await this.acquireSharedVectorBackend(bootstrap);
+            vectorDatabase = await perfSpan("provider.vector_init", () => this.acquireSharedVectorBackend(bootstrap));
             this.inFlightVectorBackendConsumers.set(
                 vectorDatabase,
                 (this.inFlightVectorBackendConsumers.get(vectorDatabase) ?? 0) + 1,
@@ -631,7 +632,7 @@ export class ProviderRuntime {
                     : {}),
             });
             if (withTools) {
-                reranker = await this.createReranker(bootstrap);
+                reranker = await perfSpan("provider.reranker_init", () => this.createReranker(bootstrap));
                 if (reranker) {
                     console.log(
                         `[RERANKER] ${bootstrap.reranker?.kind ?? "unknown"} reranker initialized.`,
@@ -664,11 +665,11 @@ export class ProviderRuntime {
                 );
             }
 
-            await startProviderSyncLifecycle(syncManager, {
+            await perfSpan("provider.sync_lifecycle", () => startProviderSyncLifecycle(syncManager!, {
                 enabled: this.startSyncLifecycle,
                 embeddingCapable: bootstrap.embeddingCapable,
                 watcherEnabled: this.watchSyncEnabled,
-            });
+            }));
             const observationRole = withTools ? (requireEmbedding ? "embedding_vector" : "vector_only") : "sync";
             const restoredObservations = this.restoredSourceObservations[observationRole];
             if (restoredObservations) {

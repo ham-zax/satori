@@ -14,7 +14,10 @@ import {
     type VectorWriteMetricsSnapshot,
     type VectorStoreProviderIdentity,
 } from '../vectordb';
-import { NAVIGATION_SHARD_ENCODING } from '../symbols/sidecar-reads';
+import {
+    NAVIGATION_SHARD_ENCODING,
+    type ReadPublicationManifestsLightResult,
+} from '../symbols/sidecar-reads';
 import {
     SemanticSearchRequest,
     SemanticSearchResult,
@@ -1261,14 +1264,14 @@ export class Context {
             if (publication.publication.status === 'complete') {
                 const navigation = this.getPublicationNavigationAddress(publication);
                 if (!navigation) return false;
-                const registry = await this.navigationStore.getManifest({
+                const manifest = await this.navigationStore.getSymbolRegistryManifest({
                     normalizedRootPath: publication.publication.canonicalRoot,
                     publicationId: navigation.publicationId,
                     navigationRoot: navigation.navigationRoot,
                 });
                 if (
-                    registry.status !== 'ok'
-                    || !manifestFilesMatchOwnedPaths(registry.registry.manifest.files, ownershipPaths)
+                    !manifest
+                    || !manifestFilesMatchOwnedPaths(manifest.files, ownershipPaths)
                 ) {
                     return false;
                 }
@@ -1323,6 +1326,48 @@ export class Context {
     }
 
     /**
+     * Manifest-only symbol+relationship evidence for status reads. Reads no
+     * shards and never materializes registry symbols; publications whose
+     * manifest lacks nonFileSymbolCounts are reported via
+     * `hasNonFileSymbolCounts: false` so callers can fall back to the full
+     * registry read.
+     */
+    public async readPublicationSymbolRegistryManifest(
+        publication: PublicationRef,
+    ): Promise<ReadPublicationManifestsLightResult | undefined> {
+        const navigation = this.getPublicationNavigationAddress(publication);
+        if (!navigation) return undefined;
+        return this.navigationStore.getPublicationManifestsLight({
+            normalizedRootPath: publication.publication.canonicalRoot,
+            publicationId: navigation.publicationId,
+            navigationRoot: navigation.navigationRoot,
+            expectedRelationshipManifestHash: publication.publication.navigation?.relationshipManifestHash,
+        });
+    }
+
+    /**
+     * Light navigation status for `manage_index status`: verifies the two
+     * manifests and their hash linkage only. Shard bodies are not read, so
+     * this proves descriptor linkage, not shard integrity; semantic and
+     * navigation reads keep using `getPublicationNavigationStatus`.
+     */
+    public async getPublicationNavigationStatusLight(
+        publication: PublicationRef,
+    ): Promise<PublicationNavigationStatus> {
+        if (!publication.publication.navigation) return 'not_bound';
+        const navigation = this.getPublicationNavigationAddress(publication);
+        if (!navigation) return 'missing';
+        const expectedRelationshipManifestHash = publication.publication.navigation.relationshipManifestHash;
+        const light = await perfSpan('status.navigation_light_manifest', () => this.navigationStore.getPublicationManifestsLight({
+            normalizedRootPath: publication.publication.canonicalRoot,
+            publicationId: navigation.publicationId,
+            navigationRoot: navigation.navigationRoot,
+            expectedRelationshipManifestHash,
+        }));
+        return light.status === 'ok' ? 'valid' : light.status;
+    }
+
+    /**
      * Read the relationship sidecar for a Publication already validated against
      * `expectedSymbolRegistryManifestHash`, so callers that hold a registry read
      * do not re-parse the relationship manifest from disk.
@@ -1374,7 +1419,10 @@ export class Context {
     }
 
     /** Lightweight current-selection validation. Ordinary reads acquire their own lease separately. */
-    async getCurrentPublicationForValidation(codebasePath: string): Promise<PublicationValidationEvidence> {
+    async getCurrentPublicationForValidation(
+        codebasePath: string,
+        options?: { navigation?: 'full' | 'light' },
+    ): Promise<PublicationValidationEvidence> {
         const canonicalRoot = this.canonicalizeCodebasePath(codebasePath);
         const currentState = this.publicationStore.getCurrentState(canonicalRoot);
         if (currentState.kind === 'incompatible') return { status: 'requires_reindex' };
@@ -1409,7 +1457,9 @@ export class Context {
         return {
             status: 'valid',
             publication,
-            navigationStatus: await this.getPublicationNavigationStatus(publication),
+            navigationStatus: options?.navigation === 'light'
+                ? await this.getPublicationNavigationStatusLight(publication)
+                : await this.getPublicationNavigationStatus(publication),
         };
     }
 

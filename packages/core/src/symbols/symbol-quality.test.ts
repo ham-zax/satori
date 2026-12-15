@@ -3,11 +3,16 @@ import assert from 'node:assert/strict';
 import {
     computeSymbolQualitySummary,
     computeSymbolQualitySummaryFromRegistry,
+    computeSymbolQualitySummaryFromSidecarRead,
     formatSymbolQualityMarker,
     isLanguageSymbolEligible,
     unknownSymbolQualitySummary,
 } from './symbol-quality';
 import type { SymbolRegistry } from './registry';
+import type {
+    ReadSymbolRegistryManifestSidecarResult,
+    ReadSymbolRegistrySidecarResult,
+} from './sidecar-reads';
 
 test('typescript is symbol-eligible; markdown/json-style search_only are not', () => {
     assert.equal(isLanguageSymbolEligible('typescript'), true);
@@ -224,6 +229,112 @@ test('missing and unverified publication evidence keeps unknown coverage', () =>
             completeFiles: 0, recoveredFiles: 0, searchOnlyFiles: 0, unknownFiles: 0, reasons: [],
         });
     }
+});
+
+const QUALITY_MANIFEST_FILES = [
+    { path: 'a.ts', hash: 'ha', language: 'typescript', symbolCount: 3, nonFileSymbolCount: 2, definitionStatus: 'definitions_present', structuralStatus: 'complete' },
+    { path: 'b.ts', hash: 'hb', language: 'typescript', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definitions_present', structuralStatus: 'complete' },
+    { path: 'c.py', hash: 'hc', language: 'python', symbolCount: 2, nonFileSymbolCount: 1, definitionStatus: 'definitions_present', structuralStatus: 'recovered', structuralReason: 'syntax_error' },
+    { path: 'd.md', hash: 'hd', language: 'markdown', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definition_free', structuralStatus: 'unsupported', structuralReason: 'unsupported_language' },
+    { path: 'e.zzz', hash: 'he', language: 'unknownlang', symbolCount: 2, nonFileSymbolCount: 1, definitionStatus: 'definitions_present' },
+    { path: 'f.go', hash: 'hf', language: 'go', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definition_free' },
+] as const;
+
+const QUALITY_SYMBOLS = [
+    { file: 'a.ts', kind: 'file' }, { file: 'a.ts', kind: 'function' }, { file: 'a.ts', kind: 'class' },
+    { file: 'b.ts', kind: 'file' },
+    { file: 'c.py', kind: 'file' }, { file: 'c.py', kind: 'function' },
+    { file: 'd.md', kind: 'file' },
+    { file: 'e.zzz', kind: 'file' }, { file: 'e.zzz', kind: 'class' },
+    { file: 'f.go', kind: 'file' },
+];
+
+function qualityManifest(enriched: boolean) {
+    return {
+        schemaVersion: 'symbol_registry_v3' as const,
+        normalizedRootPath: '/repo',
+        rootFingerprint: 'root',
+        indexPolicyHash: 'policy',
+        languageRouterVersion: 'router',
+        extractorVersion: 'extractor',
+        relationshipVersion: 'relationship',
+        builtAt: new Date(0).toISOString(),
+        files: QUALITY_MANIFEST_FILES.map((file) => enriched
+            ? { ...file }
+            : { path: file.path, hash: file.hash, language: file.language, symbolCount: file.symbolCount, definitionStatus: file.definitionStatus, ...('structuralStatus' in file ? { structuralStatus: file.structuralStatus } : {}), ...('structuralReason' in file ? { structuralReason: file.structuralReason } : {}) }),
+    };
+}
+
+test('manifest-derived symbol quality is deep-equal to the symbols-derived summary', () => {
+    const legacy = computeSymbolQualitySummary({
+        files: qualityManifest(false).files,
+        symbols: QUALITY_SYMBOLS,
+    });
+    const manifestOnlyRead = {
+        status: 'ok',
+        publicationId: 'pub-1',
+        rootPath: '/repo/pub-1/navigation',
+        manifestHash: 'hash',
+        manifest: qualityManifest(true),
+        hasNonFileSymbolCounts: true,
+    } as unknown as ReadSymbolRegistryManifestSidecarResult;
+    assert.deepEqual(computeSymbolQualitySummaryFromSidecarRead(manifestOnlyRead), legacy);
+
+    const fullRead = {
+        status: 'ok',
+        publicationId: 'pub-1',
+        rootPath: '/repo/pub-1/navigation',
+        manifestHash: 'hash',
+        registry: {
+            manifest: qualityManifest(true),
+            get symbols() { throw new Error('registry.symbols must not be accessed'); },
+        },
+        warnings: [],
+    } as unknown as ReadSymbolRegistrySidecarResult;
+    assert.deepEqual(computeSymbolQualitySummaryFromSidecarRead(fullRead), legacy);
+});
+
+test('manifest fast path never accesses registry.symbols; legacy manifests still use symbols', () => {
+    let accesses = 0;
+    const enrichedRegistry = {
+        manifest: qualityManifest(true),
+    } as unknown as SymbolRegistry;
+    Object.defineProperty(enrichedRegistry, 'symbols', {
+        enumerable: true,
+        get() { accesses += 1; throw new Error('bulk materialization'); },
+    });
+    const fast = computeSymbolQualitySummaryFromRegistry(enrichedRegistry);
+    assert.equal(accesses, 0);
+    assert.equal(fast.nonFileSymbolCount, 4);
+    assert.equal(fast.filesWithNonFileSymbols, 3);
+
+    const legacyRegistry = {
+        manifest: qualityManifest(false),
+        symbols: QUALITY_SYMBOLS,
+    } as unknown as SymbolRegistry;
+    let legacyAccesses = 0;
+    const legacySymbols = legacyRegistry.symbols;
+    Object.defineProperty(legacyRegistry, 'symbols', {
+        enumerable: true,
+        get() { legacyAccesses += 1; return legacySymbols; },
+    });
+    const legacy = computeSymbolQualitySummaryFromRegistry(legacyRegistry);
+    assert.ok(legacyAccesses > 0);
+    assert.deepEqual(legacy, fast);
+});
+
+test('manifest-only read without non-file counts reports unverified instead of guessing', () => {
+    const legacyManifestRead = {
+        status: 'ok',
+        publicationId: 'pub-1',
+        rootPath: '/repo/pub-1/navigation',
+        manifestHash: 'hash',
+        manifest: qualityManifest(false),
+        hasNonFileSymbolCounts: false,
+    } as unknown as ReadSymbolRegistryManifestSidecarResult;
+    const summary = computeSymbolQualitySummaryFromSidecarRead(legacyManifestRead);
+    assert.equal(summary.status, 'unknown');
+    assert.equal(summary.evidenceAvailability, 'unverified');
 });
 
 test('computeSymbolQualitySummaryFromRegistry observes registry edits and isolates returned summaries', () => {

@@ -4,6 +4,7 @@ import { JsonNavigationStore } from '@satori-code/core';
 import type { PublicationRef } from '@satori-code/core';
 import type { TrackedRootReadinessState } from './tracked-root-readiness.js';
 import { PreparedReadCacheOwner } from './prepared-read-cache-owner.js';
+import type { PreparedReadCache } from './prepared-read-cache.js';
 
 function prepared(id: string, root = '/repo'): Extract<TrackedRootReadinessState, { state: 'ready' }> {
     const publication: PublicationRef = {
@@ -149,4 +150,44 @@ test('traversal gate prefers indexed adjacency and falls back to full relationsh
     assert.equal(await makeCache(fallbackStore).loadTraversalRelationships(state, 'registry-hash'), recordsState);
     assert.deepEqual(full.mock.calls.map(({ arguments: [input] }) => input), [address]);
     assert.equal(full.mock.callCount(), 1);
+});
+
+test('seedPreparedRead never stores a manifest_light prepared read', async () => {
+    const light = { ...prepared('manifest-light'), navigationProof: 'manifest_light' as const };
+    const cache = new PreparedReadCacheOwner({
+        navigationStore: new JsonNavigationStore(), clock: { now: () => 0 },
+        getCurrentPublication: () => light.publication,
+        getPublicationNavigationAddress: () => null,
+    });
+    const operations = { preparedCacheLookups: 0, preparedCacheHits: 0, coldReadinessChecks: 0,
+        postFreshnessColdChecks: 0, warmReceiptRevalidations: 0, registryLoads: 0, navigationValidationRuns: 0 };
+    cache.seedPreparedRead(light, false);
+    assert.deepEqual(await cache.getCachedPreparedRead(light.root.path, operations),
+        { status: 'miss', reason: 'cache_miss' });
+    assert.equal(operations.preparedCacheHits, 0);
+
+    // Control: the same publication without the light proof still seeds and hits.
+    cache.seedPreparedRead(prepared('manifest-light'), false);
+    assert.equal((await cache.getCachedPreparedRead(light.root.path, operations)).status, 'hit');
+});
+
+test('getCachedPreparedRead evicts a pre-existing manifest_light entry on read', async () => {
+    const poisoned = { ...prepared('poisoned'), navigationProof: 'manifest_light' as const };
+    const cache = new PreparedReadCacheOwner({
+        navigationStore: new JsonNavigationStore(), clock: { now: () => 0 },
+        getCurrentPublication: () => poisoned.publication,
+        getPublicationNavigationAddress: () => null,
+    });
+    const operations = { preparedCacheLookups: 0, preparedCacheHits: 0, coldReadinessChecks: 0,
+        postFreshnessColdChecks: 0, warmReceiptRevalidations: 0, registryLoads: 0, navigationValidationRuns: 0 };
+    // Simulate an entry stored before the seed guard existed by seeding the
+    // underlying cache directly, bypassing PreparedReadCacheOwner.seedPreparedRead.
+    const inner = (cache as unknown as { preparedReadCache: PreparedReadCache<typeof poisoned> }).preparedReadCache;
+    inner.seed(poisoned.root.path, poisoned, poisoned.publication.id, 0);
+    assert.deepEqual(await cache.getCachedPreparedRead(poisoned.root.path, operations),
+        { status: 'miss', reason: 'observation_changed' });
+    assert.equal(operations.preparedCacheHits, 0);
+    // Evicted, not merely rejected: the next lookup is a plain cache miss.
+    assert.deepEqual(await cache.getCachedPreparedRead(poisoned.root.path, operations),
+        { status: 'miss', reason: 'cache_miss' });
 });

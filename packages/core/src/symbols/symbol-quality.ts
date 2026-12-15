@@ -4,9 +4,10 @@
  */
 import type { StructuralReason } from '../language-analysis/types';
 import { getLanguageCapabilityDeclaration } from '../languages/capabilities';
-import type { SymbolRegistryManifestFile } from './contracts';
+import { manifestFilesHaveNonFileSymbolCounts } from './contracts';
+import type { SymbolRegistryManifest, SymbolRegistryManifestFile } from './contracts';
 import type { SymbolRegistry } from './registry';
-import type { ReadSymbolRegistrySidecarResult } from './sidecar';
+import type { ReadSymbolRegistryManifestSidecarResult, ReadSymbolRegistrySidecarResult } from './sidecar-reads';
 
 export type SymbolQualityStatus =
     | 'symbol_rich'
@@ -158,21 +159,44 @@ export function computeSymbolQualitySummary(input: {
     files: readonly SymbolQualityFileInput[];
     symbols: readonly SymbolQualitySymbolInput[];
 }): SymbolQualitySummary {
-    const files = input.files.map((file) => ({
+    const nonFileCountByFile = new Map<string, number>();
+    let nonFileSymbolCount = 0;
+    for (const symbol of input.symbols) {
+        if (!isNonFileKind(symbol.kind)) continue;
+        nonFileSymbolCount += 1;
+        const file = normalizeRelativePath(symbol.file);
+        nonFileCountByFile.set(file, (nonFileCountByFile.get(file) ?? 0) + 1);
+    }
+    return summarizeFromNonFileCounts(input.files, nonFileCountByFile, nonFileSymbolCount);
+}
+
+/**
+ * Same summary derived only from manifest files carrying valid
+ * nonFileSymbolCounts. Never touches a symbol list, so packed-snapshot
+ * registries are not bulk-materialized for status reads.
+ */
+function computeSymbolQualitySummaryFromManifest(
+    manifest: SymbolRegistryManifest,
+): SymbolQualitySummary {
+    const nonFileCountByFile = new Map<string, number>();
+    let nonFileSymbolCount = 0;
+    for (const file of manifest.files) {
+        const count = file.nonFileSymbolCount ?? 0;
+        nonFileCountByFile.set(normalizeRelativePath(file.path), count);
+        nonFileSymbolCount += count;
+    }
+    return summarizeFromNonFileCounts(manifest.files, nonFileCountByFile, nonFileSymbolCount);
+}
+
+function summarizeFromNonFileCounts(
+    inputFiles: readonly SymbolQualityFileInput[],
+    nonFileCountByFile: ReadonlyMap<string, number>,
+    nonFileSymbolCount: number,
+): SymbolQualitySummary {
+    const files = inputFiles.map((file) => ({
         path: normalizeRelativePath(file.path),
         language: String(file.language || '').trim().toLowerCase() || 'unknown',
     }));
-    const symbolsByFile = new Map<string, SymbolQualitySymbolInput[]>();
-    let nonFileSymbolCount = 0;
-    for (const symbol of input.symbols) {
-        const file = normalizeRelativePath(symbol.file);
-        const list = symbolsByFile.get(file) || [];
-        list.push(symbol);
-        symbolsByFile.set(file, list);
-        if (isNonFileKind(symbol.kind)) {
-            nonFileSymbolCount += 1;
-        }
-    }
 
     type FileClass = 'eligible' | 'search_only' | 'unclassified';
     const byLanguage = new Map<string, {
@@ -190,8 +214,7 @@ export function computeSymbolQualitySummary(input: {
 
     for (const file of files) {
         const eligibility = isLanguageSymbolEligible(file.language);
-        const fileSymbols = symbolsByFile.get(file.path) || [];
-        const hasNonFile = fileSymbols.some((symbol) => isNonFileKind(symbol.kind));
+        const hasNonFile = (nonFileCountByFile.get(file.path) ?? 0) > 0;
         let fileClass: FileClass;
         if (eligibility === true) {
             fileClass = 'eligible';
@@ -265,7 +288,7 @@ export function computeSymbolQualitySummary(input: {
     return {
         status,
         basis: 'symbol_registry',
-        structuralAnalysis: summarizePublishedStructuralAnalysis(input.files),
+        structuralAnalysis: summarizePublishedStructuralAnalysis(inputFiles),
         eligibleFiles,
         filesWithNonFileSymbols,
         fileOwnerOnlyFiles,
@@ -277,6 +300,12 @@ export function computeSymbolQualitySummary(input: {
 }
 
 export function computeSymbolQualitySummaryFromRegistry(registry: SymbolRegistry): SymbolQualitySummary {
+    // Fast path: every manifest file carries its non-file count, so the
+    // summary is exact without touching registry.symbols (which, on a
+    // packed snapshot registry, bulk-materializes every symbol).
+    if (manifestFilesHaveNonFileSymbolCounts(registry.manifest.files)) {
+        return computeSymbolQualitySummaryFromManifest(registry.manifest);
+    }
     return computeSymbolQualitySummary({ files: registry.manifest.files, symbols: registry.symbols });
 }
 
@@ -298,10 +327,14 @@ export function unknownSymbolQualitySummary(
     };
 }
 
+export type SymbolQualitySidecarReadInput =
+    | ReadSymbolRegistrySidecarResult
+    | ReadSymbolRegistryManifestSidecarResult;
+
 export function computeSymbolQualitySummaryFromSidecarRead(
-    read: ReadSymbolRegistrySidecarResult,
+    read: SymbolQualitySidecarReadInput,
 ): SymbolQualitySummary {
-    if (read.status !== 'ok' || !read.registry) {
+    if (read.status !== 'ok') {
         return unknownSymbolQualitySummary(
             read.status === 'missing'
                 ? 'Observed symbol quality unavailable (symbol registry missing).'
@@ -309,8 +342,19 @@ export function computeSymbolQualitySummaryFromSidecarRead(
             read.status === 'missing' ? 'missing' : 'unverified',
         );
     }
-    if (read.registry.manifest.files.length === 0) {
+    const manifest = 'manifest' in read ? read.manifest : read.registry.manifest;
+    if (manifest.files.length === 0) {
         return unknownSymbolQualitySummary('Observed symbol quality unavailable (empty registry).', 'ready');
+    }
+    if ('manifest' in read) {
+        // Manifest-only read: exact only when counts are present on disk.
+        if (!manifestFilesHaveNonFileSymbolCounts(manifest.files)) {
+            return unknownSymbolQualitySummary(
+                'Observed symbol quality unavailable (registry symbols not materialized and manifest lacks non-file counts).',
+                'unverified',
+            );
+        }
+        return computeSymbolQualitySummaryFromManifest(manifest);
     }
     return computeSymbolQualitySummaryFromRegistry(read.registry);
 }

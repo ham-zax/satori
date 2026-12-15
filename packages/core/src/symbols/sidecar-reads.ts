@@ -6,6 +6,7 @@ import {
     RELATIONSHIP_FILE_CONTRIBUTION_SCHEMA_VERSION,
     isRelationshipManifest,
     isSymbolRegistryManifest,
+    manifestFilesHaveNonFileSymbolCounts,
 } from './contracts';
 import { buildSymbolRegistry, computeSymbolRegistryManifestHash } from './registry';
 import type {
@@ -487,6 +488,7 @@ export async function readSymbolRegistrySidecar(input: ReadSymbolRegistrySidecar
             };
         }
         const symbols: SymbolRecord[] = [];
+        const manifestFilesByPath = new Map(manifest.files.map((file) => [file.path, file]));
         const shardResult = await visitShardsInByteBudget(
             readableRoot,
             indexFile.files,
@@ -525,6 +527,19 @@ export async function readSymbolRegistrySidecar(input: ReadSymbolRegistrySidecar
                 )) {
                     return { status: 'incompatible', reason: `symbol registry shard record is invalid for ${file.path}` };
                 }
+                const expectedNonFileSymbolCount = manifestFilesByPath.get(file.path)?.nonFileSymbolCount;
+                if (expectedNonFileSymbolCount !== undefined) {
+                    let actualNonFileSymbolCount = 0;
+                    for (const symbol of shardSymbols as SymbolRecord[]) {
+                        if (symbol.kind !== 'file') actualNonFileSymbolCount += 1;
+                    }
+                    if (actualNonFileSymbolCount !== expectedNonFileSymbolCount) {
+                        return {
+                            status: 'incompatible',
+                            reason: `symbol registry shard non-file symbol count does not match manifest for ${file.path}`,
+                        };
+                    }
+                }
                 for (const symbol of shardSymbols as SymbolRecord[]) symbols.push(symbol);
                 return { status: 'ok' };
             },
@@ -548,6 +563,205 @@ export async function readSymbolRegistrySidecar(input: ReadSymbolRegistrySidecar
             reason: error instanceof Error ? error.message : String(error),
         };
     }
+}
+
+// Manifest-only reads: status/light validation without shard materialization.
+// These read only manifest.json files and verify the hash linkage chain
+// (symbol manifest hash -> relationship manifest -> Publication descriptor
+// relationship hash). They never read per-file shards, so shard-body
+// corruption is out of scope for this light check; full reads stay canonical
+// for semantic/navigation queries.
+
+export interface ReadSymbolRegistryManifestSidecarInput {
+    normalizedRootPath: string;
+    publicationId: string;
+    navigationRoot: string;
+}
+
+export type ReadSymbolRegistryManifestSidecarResult =
+    | {
+        status: 'ok';
+        publicationId: string;
+        rootPath: string;
+        manifestHash: string;
+        manifest: SymbolRegistryManifest;
+        hasNonFileSymbolCounts: boolean;
+    }
+    | {
+        status: 'missing' | 'incompatible' | 'corrupt';
+        rootPath: string;
+        reason: string;
+    };
+
+export async function readSymbolRegistryManifestSidecar(
+    input: ReadSymbolRegistryManifestSidecarInput,
+): Promise<ReadSymbolRegistryManifestSidecarResult> {
+    const rootPath = path.resolve(input.navigationRoot);
+    if (!publicationNavigationPathMatchesIdentity(rootPath, input.publicationId)) {
+        return {
+            status: 'incompatible',
+            rootPath,
+            reason: 'Publication navigation path does not match the requested Publication ID',
+        };
+    }
+    const manifestPath = path.join(rootPath, 'manifest.json');
+    try {
+        await fs.promises.access(manifestPath, fs.constants.R_OK);
+    } catch {
+        return { status: 'missing', rootPath, reason: 'symbol registry manifest is missing' };
+    }
+    let manifest: SymbolRegistryManifest;
+    try {
+        const rawManifest = await readJson(manifestPath);
+        if (!isSymbolRegistryManifest(rawManifest)) {
+            return {
+                status: isRecord(rawManifest) && typeof rawManifest.schemaVersion === 'string'
+                    ? 'incompatible'
+                    : 'corrupt',
+                rootPath,
+                reason: 'symbol registry manifest is invalid or incompatible',
+            };
+        }
+        manifest = rawManifest;
+    } catch (error) {
+        return {
+            status: error instanceof SyntaxError ? 'corrupt' : 'incompatible',
+            rootPath,
+            reason: error instanceof Error ? error.message : String(error),
+        };
+    }
+    if (normalizeRootPath(manifest.normalizedRootPath) !== normalizeRootPath(input.normalizedRootPath)) {
+        return {
+            status: 'incompatible',
+            rootPath,
+            reason: 'symbol registry manifest root does not match requested codebase root',
+        };
+    }
+    return {
+        status: 'ok',
+        publicationId: input.publicationId,
+        rootPath,
+        manifestHash: computeSymbolRegistryManifestHash(manifest),
+        manifest,
+        hasNonFileSymbolCounts: manifestFilesHaveNonFileSymbolCounts(manifest.files),
+    };
+}
+
+export interface ReadPublicationManifestsLightInput {
+    normalizedRootPath: string;
+    publicationId: string;
+    navigationRoot: string;
+    /** Publication.navigation.relationshipManifestHash when the descriptor carries one. */
+    expectedRelationshipManifestHash?: string;
+}
+
+export type ReadPublicationManifestsLightResult =
+    | (Extract<ReadSymbolRegistryManifestSidecarResult, { status: 'ok' }> & {
+        relationshipManifestHash: string;
+        relationshipManifest: RelationshipManifest;
+    })
+    | {
+        status: 'missing' | 'incompatible' | 'corrupt';
+        rootPath: string;
+        reason: string;
+        manifest?: SymbolRegistryManifest;
+        manifestHash?: string;
+        hasNonFileSymbolCounts?: boolean;
+    };
+
+export async function readPublicationManifestsLight(
+    input: ReadPublicationManifestsLightInput,
+): Promise<ReadPublicationManifestsLightResult> {
+    const symbolRead = await readSymbolRegistryManifestSidecar(input);
+    if (symbolRead.status !== 'ok') return symbolRead;
+    const { rootPath, manifest, manifestHash } = symbolRead;
+    const relationshipManifestPath = path.join(rootPath, RELATIONSHIPS_DIR_NAME, 'manifest.json');
+    try {
+        await fs.promises.access(relationshipManifestPath, fs.constants.R_OK);
+    } catch {
+        return {
+            status: 'missing',
+            rootPath,
+            reason: 'relationship manifest is missing',
+            manifest,
+            manifestHash,
+            hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+        };
+    }
+    let relationshipManifest: RelationshipManifest;
+    let relationshipManifestHash: string;
+    try {
+        const serializedManifest = await fs.promises.readFile(relationshipManifestPath, 'utf8');
+        relationshipManifestHash = crypto.createHash('sha256').update(serializedManifest, 'utf8').digest('hex');
+        const rawManifest = JSON.parse(serializedManifest) as unknown;
+        if (!isRelationshipManifest(rawManifest)) {
+            return {
+                status: isRecord(rawManifest) && typeof rawManifest.schemaVersion === 'string'
+                    ? 'incompatible'
+                    : 'corrupt',
+                rootPath,
+                reason: 'relationship manifest is invalid or incompatible',
+                manifest,
+                manifestHash,
+                hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+            };
+        }
+        relationshipManifest = rawManifest;
+    } catch (error) {
+        return {
+            status: error instanceof SyntaxError ? 'corrupt' : 'incompatible',
+            rootPath,
+            reason: error instanceof Error ? error.message : String(error),
+            manifest,
+            manifestHash,
+            hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+        };
+    }
+    if (relationshipManifest.symbolRegistryManifestHash !== manifestHash) {
+        return {
+            status: 'incompatible',
+            rootPath,
+            reason: 'relationship manifest hash does not match symbol registry manifest hash',
+            manifest,
+            manifestHash,
+            hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+        };
+    }
+    if (
+        input.expectedRelationshipManifestHash !== undefined
+        && relationshipManifestHash !== input.expectedRelationshipManifestHash
+    ) {
+        return {
+            status: 'corrupt',
+            rootPath,
+            reason: 'relationship manifest hash does not match Publication navigation descriptor',
+            manifest,
+            manifestHash,
+            hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+        };
+    }
+    for (const file of relationshipManifest.files) {
+        const expectedShardPath = path.posix.join(
+            RELATIONSHIPS_DIR_NAME,
+            'by-file',
+            fileShardName(file.path, file.hash),
+        );
+        if (file.shardPath !== expectedShardPath) {
+            return {
+                status: 'incompatible',
+                rootPath,
+                reason: `relationship manifest has a non-deterministic shard path for ${file.path}`,
+                manifest,
+                manifestHash,
+                hasNonFileSymbolCounts: symbolRead.hasNonFileSymbolCounts,
+            };
+        }
+    }
+    return {
+        ...symbolRead,
+        relationshipManifestHash,
+        relationshipManifest,
+    };
 }
 
 // Relationship reads

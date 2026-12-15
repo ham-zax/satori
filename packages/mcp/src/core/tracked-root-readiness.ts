@@ -94,6 +94,8 @@ export type TrackedRootReadinessState =
         proofDebugHint?: CompletionProbeDebugHint;
         publication: PublicationRef;
         navigationStatus: PublicationNavigationStatus;
+        /** Set only when readiness was proven by the manifest-only light validator. */
+        navigationProof?: "manifest_light";
         freshnessDecision?: FreshnessDecision;
     }
     | { state: "requires_reindex"; codebasePath: string; message?: string }
@@ -117,6 +119,12 @@ export type TrackedRootReadinessHost = {
     getFailedIndexOperation?(codebasePath: string): TrackedRootFailedIndexOperation | undefined;
     hasSearchableGeneration?(codebasePath: string): boolean;
     validateCompletionProof(codebasePath: string): Promise<CompletionProofValidationResult>;
+    /**
+     * Optional manifest-only completion proof for status reads. When a
+     * caller requests light navigation and this is present, readiness uses
+     * it instead of the full proof; navigation reads never use it.
+     */
+    validateCompletionProofLight?(codebasePath: string): Promise<CompletionProofValidationResult>;
     probeLocalSearchCollectionState(codebasePath: string, selectedCollection?: string): Promise<{
         state: "ready" | "missing" | "unknown";
         collectionName?: string;
@@ -409,7 +417,7 @@ export class TrackedRootReadiness {
         absolutePath: string,
         accessMode: "semantic" | "navigation" = "semantic",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
-        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal; lightNavigation?: boolean },
     ): Promise<TrackedRootReadinessState> {
         options?.signal?.throwIfAborted();
         const root = this.measurePhase(
@@ -426,7 +434,7 @@ export class TrackedRootReadiness {
             let searchableRead: Extract<TrackedRootReadinessState, { state: "ready" }> | undefined;
             if (searchableGenerationAvailable && (operation?.action === "sync" || operation?.action === "reindex")) {
                 const evaluated = await this.awaitUnlessAborted(
-                    this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase, options?.allowAutomaticReindex),
+                    this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase, options?.allowAutomaticReindex, options?.lightNavigation ?? false),
                     options?.signal,
                 );
                 if (evaluated.state === "ready") {
@@ -474,7 +482,7 @@ export class TrackedRootReadiness {
         }
 
         return this.awaitUnlessAborted(
-            this.evaluateRootReadinessCoalesced(root, accessMode, onPhase, options?.allowAutomaticReindex),
+            this.evaluateRootReadinessCoalesced(root, accessMode, onPhase, options?.allowAutomaticReindex, options?.lightNavigation ?? false),
             options?.signal,
         );
     }
@@ -496,12 +504,13 @@ export class TrackedRootReadiness {
         accessMode: "semantic" | "navigation",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
         allowAutomaticReindex = true,
+        lightNavigation = false,
     ): Promise<TrackedRootReadinessState> {
-        const key = `${targetRoot.path}\0${targetRoot.info.status}\0${accessMode}\0${allowAutomaticReindex}`;
+        const key = `${targetRoot.path}\0${targetRoot.info.status}\0${accessMode}\0${allowAutomaticReindex}\0${lightNavigation ? 'light' : 'full'}`;
         const existing = this.evaluationFlights.get(key);
         if (existing) return existing;
 
-        const flight = this.evaluateRootReadiness(targetRoot, accessMode, onPhase, allowAutomaticReindex);
+        const flight = this.evaluateRootReadiness(targetRoot, accessMode, onPhase, allowAutomaticReindex, lightNavigation);
         this.evaluationFlights.set(key, flight);
         void flight.then(
             () => {
@@ -545,12 +554,19 @@ export class TrackedRootReadiness {
         accessMode: "semantic" | "navigation",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
         allowAutomaticReindex = true,
+        lightNavigation = false,
     ): Promise<TrackedRootReadinessState> {
         const effectiveRoot = targetRoot.path;
+        const lightValidator = this.host.validateCompletionProofLight;
+        const useLightValidator = lightNavigation
+            && accessMode !== "navigation"
+            && lightValidator !== undefined;
 
         const completionProof = await this.measureAsyncPhase(
             "completion_proof",
-            () => this.host.validateCompletionProof(effectiveRoot),
+            () => (useLightValidator && lightValidator
+                ? lightValidator(effectiveRoot)
+                : this.host.validateCompletionProof(effectiveRoot)),
             onPhase,
         );
         if (completionProof.outcome === "policy_incompatible") {
@@ -636,6 +652,7 @@ export class TrackedRootReadiness {
             root: targetRoot,
             publication: completionProof.publication,
             navigationStatus: completionProof.navigationStatus,
+            ...(useLightValidator ? { navigationProof: "manifest_light" as const } : {}),
         };
     }
 }

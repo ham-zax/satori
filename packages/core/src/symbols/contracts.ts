@@ -104,6 +104,27 @@ export function isStructuralDefinitionStatus(value: unknown): value is Structura
     return typeof value === 'string' && STRUCTURAL_DEFINITION_STATUS_SET.has(value);
 }
 
+/** True only when the file carries a well-formed nonFileSymbolCount. */
+export function hasValidNonFileSymbolCount(
+    file: Pick<SymbolRegistryManifestFile, 'symbolCount' | 'nonFileSymbolCount'>,
+): boolean {
+    return file.nonFileSymbolCount !== undefined
+        && Number.isSafeInteger(file.nonFileSymbolCount)
+        && file.nonFileSymbolCount >= 0
+        && file.nonFileSymbolCount <= file.symbolCount;
+}
+
+/**
+ * True when every manifest file carries a valid nonFileSymbolCount, so
+ * symbol-quality and language-capability evidence can be derived from the
+ * manifest alone. Vacuously true for an empty file list.
+ */
+export function manifestFilesHaveNonFileSymbolCounts(
+    files: readonly Pick<SymbolRegistryManifestFile, 'symbolCount' | 'nonFileSymbolCount'>[],
+): boolean {
+    return files.every(hasValidNonFileSymbolCount);
+}
+
 /** Validates optional published parser evidence without inventing legacy outcomes. */
 export function isPublishedStructuralOutcome(file: Record<string, unknown>): boolean {
     if (file.structuralStatus === undefined) return file.structuralReason === undefined;
@@ -118,6 +139,12 @@ export interface SymbolRegistryManifestFile {
     hash: string;
     language: string;
     symbolCount: number;
+    /**
+     * Symbols in this file whose kind is not 'file'. Present on publications
+     * written after this field was introduced; absent (undefined) on legacy
+     * publications, which must fall back to counting registry symbols.
+     */
+    readonly nonFileSymbolCount?: number;
     definitionStatus: StructuralDefinitionStatus;
     /** Absent in older Publications; absence does not establish parser quality. */
     structuralStatus?: StructuralStatus;
@@ -253,6 +280,9 @@ export function isSymbolRegistryManifest(value: unknown): value is SymbolRegistr
         && isNonEmptyString(file.hash)
         && isNonEmptyString(file.language)
         && isNonNegativeInteger(file.symbolCount)
+        && (file.nonFileSymbolCount === undefined
+            || (isNonNegativeInteger(file.nonFileSymbolCount)
+                && file.nonFileSymbolCount <= Number(file.symbolCount)))
         && isStructuralDefinitionStatus(file.definitionStatus)
         && isPublishedStructuralOutcome(file)
         && !seenPaths.has(file.path)

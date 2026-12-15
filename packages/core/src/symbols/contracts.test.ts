@@ -147,6 +147,41 @@ test('symbol kinds have one canonical runtime contract', () => {
     assert.equal(isSymbolKind('procedure'), false);
 });
 
+test('symbol registry manifest validates nonFileSymbolCount when present and permits legacy absence', () => {
+    const base: SymbolRegistryManifest = {
+        schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+        normalizedRootPath: '/repo',
+        rootFingerprint: 'root-fp',
+        indexPolicyHash: 'policy-hash',
+        languageRouterVersion: 'router-v1',
+        extractorVersion: 'extractor-v1',
+        relationshipVersion: 'relationship-v1',
+        builtAt: '2026-06-17T00:00:00.000Z',
+        files: [{
+            path: 'src/app.ts',
+            hash: 'file-hash',
+            language: 'typescript',
+            symbolCount: 3,
+            definitionStatus: 'definitions_present',
+        }],
+    };
+    const withCount = (value: unknown) => ({
+        ...base,
+        files: [{ ...base.files[0], nonFileSymbolCount: value }],
+    });
+    // Absent stays valid for legacy publications.
+    assert.equal(isSymbolRegistryManifest(base), true);
+    assert.equal(isSymbolRegistryManifest(withCount(undefined)), true);
+    assert.equal(isSymbolRegistryManifest(withCount(0)), true);
+    assert.equal(isSymbolRegistryManifest(withCount(3)), true);
+    // Malformed or impossible counts fail closed.
+    assert.equal(isSymbolRegistryManifest(withCount(4)), false);
+    assert.equal(isSymbolRegistryManifest(withCount(-1)), false);
+    assert.equal(isSymbolRegistryManifest(withCount(1.5)), false);
+    assert.equal(isSymbolRegistryManifest(withCount('1')), false);
+    assert.equal(isSymbolRegistryManifest(withCount(null)), false);
+});
+
 test('published structural outcomes validate reasons and permit absent legacy evidence', async () => {
     const { isPublishedStructuralOutcome } = await import('./contracts.js');
     for (const outcome of [{}, { structuralStatus: 'complete' },

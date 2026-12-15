@@ -626,3 +626,58 @@ test('resident getRelationships directional instance-ID buckets match unfiltered
     assert.equal(missing.status, 'ok');
     assert.deepEqual(missing.records, []);
 });
+
+test('getPublicationManifestsLight caches ok reads and distinguishes omitted vs empty expectedRelationshipManifestHash', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-light-manifest-cache-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const navigationRoot = path.join(root, 'publication-light', 'navigation');
+    const regWrite = await writeSymbolRegistrySidecar({
+        navigationRoot,
+        registry: buildSymbolRegistry({
+            manifest: {
+                schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+                normalizedRootPath: root,
+                rootFingerprint: 'root-fingerprint',
+                indexPolicyHash: 'policy-hash',
+                languageRouterVersion: 'router-v1',
+                extractorVersion: 'extractor-v1',
+                relationshipVersion: 'fixture-version',
+                builtAt: new Date(0).toISOString(),
+                files: [],
+            },
+            symbols: [],
+        }),
+    });
+    const relWrite = await writeRelationshipSidecar({
+        normalizedRootPath: root,
+        navigationRoot,
+        symbolRegistryManifestHash: regWrite.manifestHash,
+        relationshipVersion: 'fixture-version',
+        builtAt: new Date(0).toISOString(),
+        records: [],
+    });
+    const baseInput = {
+        normalizedRootPath: root,
+        publicationId: 'publication-light',
+        navigationRoot,
+    };
+    const store = new JsonNavigationStore({ persistentSnapshots: false });
+
+    const first = await store.getPublicationManifestsLight(baseInput);
+    assert.equal(first.status, 'ok');
+    assert.equal(first.relationshipManifestHash, relWrite.manifestHash);
+
+    const readSpy = t.mock.method(fs.promises, 'readFile');
+    const second = await store.getPublicationManifestsLight(baseInput);
+    const cachedReads = readSpy.mock.calls.length;
+    readSpy.mock.restore();
+    assert.equal(second.status, 'ok');
+    assert.equal(cachedReads, 0, 'second light manifest call should be served from cache');
+
+    // Empty string must not collide with omitted expectedRelationshipManifestHash.
+    const emptyExpected = await store.getPublicationManifestsLight({
+        ...baseInput,
+        expectedRelationshipManifestHash: '',
+    });
+    assert.equal(emptyExpected.status, 'corrupt');
+});

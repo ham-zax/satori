@@ -696,4 +696,52 @@ test("chaos: accepts() mutation and policy revocation inside a multi-hit native 
     assert.equal(revokedNative.coverage.inspectedFiles, 1,
         "revoked files after accepts() inside a native chunk must not be counted as inspected");
     assert.equal(revokedNative.coverage.skippedFiles, 2);
+
+    // Case 3: aged files (mtime/ctime older than 2s relative to Date.now())
+    // exercise the post-accepts() realpathSync.native + 5-field bigint lstatSync
+    // revalidation branch without skipping via the young-timestamp cutoff.
+    const agedFx = buildFixture(t, "satori-literal-native-chunk-aged-", {
+        "src/01-first-hit.ts": "export const trigger = 'NeedleAged';\n",
+        "src/02-aged-rewrite.ts": "export const filler = 'xxxxxxxxxx';\n",
+        "src/03-aged-hit.ts": "export const tail = 'NeedleAged';\n",
+    });
+    const agedBaseMs = Date.now();
+    const dateNowMock = t.mock.method(Date, "now", () => agedBaseMs + 10_000);
+    const realpathSpy = t.mock.method(fs.realpathSync, "native");
+    let agedMutated = false;
+    const agedRewriteAccepts = (file: string) => {
+        if (file === "src/01-first-hit.ts" && !agedMutated) {
+            agedMutated = true;
+            const target = path.join(agedFx.root, "src/02-aged-rewrite.ts");
+            fs.writeFileSync(target, "export const filler = 'NeedleAged';\n", "utf8");
+            const nextSec = (agedBaseMs + 2_000) / 1000;
+            fs.utimesSync(target, nextSec, nextSec);
+        }
+        return true;
+    };
+    let agedRes: Awaited<ReturnType<typeof findSearchLiteralOccurrences>>;
+    try {
+        agedRes = await findSearchLiteralOccurrences({
+            root: agedFx.root, workspacePolicy: agedFx.workspacePolicy, files: agedFx.files,
+            request: quoted("NeedleAged"), publicationId: "pub-chunk-aged", limit: 100,
+            publishedSource: agedFx.publishedHashes, accepts: agedRewriteAccepts,
+            budget: { files: 1000, bytes: 64 * 1024 * 1024 },
+            nativeLiteral,
+        });
+    } finally {
+        dateNowMock.mock.restore();
+    }
+    const realpathArgs = realpathSpy.mock.calls.map(c => String(c.arguments[0]));
+    realpathSpy.mock.restore();
+    assert.equal(agedMutated, true);
+    assert.ok(
+        realpathArgs.some(arg => arg.endsWith(path.join("src", "02-aged-rewrite.ts")))
+        && realpathArgs.some(arg => arg.endsWith(path.join("src", "03-aged-hit.ts"))),
+        "aged files must enter the realpathSync.native + 5-field lstatSync revalidation branch",
+    );
+    assert.deepEqual(
+        agedRes.occurrences.map(o => o.file),
+        ["src/01-first-hit.ts", "src/02-aged-rewrite.ts", "src/03-aged-hit.ts"],
+        "aged file rewritten mid-chunk must be re-read and matched while untouched aged hit stays valid",
+    );
 });

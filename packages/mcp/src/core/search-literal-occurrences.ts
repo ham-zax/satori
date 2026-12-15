@@ -35,10 +35,10 @@ const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
 const LITERAL_READ_BATCH_SIZE = 4;
 // Batched native elimination/scan chunk widths. Bounded so one epoch flip
-// (or one discarded chunk) costs a bounded re-run, and the scan frame
-// stays well under the client's 128 MiB frame cap.
+// (or one discarded chunk) costs a bounded re-run, and even 15 max-size
+// (8 MiB) hits stay well under the 128 MiB native protocol frame cap.
 const NATIVE_VERIFY_CHUNK_SIZE = 128;
-const NATIVE_SCAN_CHUNK_SIZE = 16;
+const NATIVE_SCAN_CHUNK_SIZE = 15;
 const SYNC_ELIMINATION_YIELD_BUDGET_MS = 8;
 const SYNC_ELIMINATION_YIELD_CHECK_STRIDE = 32;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });

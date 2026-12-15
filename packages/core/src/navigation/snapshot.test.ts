@@ -1361,9 +1361,14 @@ test('prefetch then shard loss or corruption: gate rejects prefetched handoff li
 
         const reader = new JsonNavigationStore({ persistentSnapshots: true });
         reader.prefetchSnapshot(fx.baseInput);
-        for (let attempt = 0; attempt < 200 && !retainedHandoffAdjacency(reader); attempt++) {
-            await new Promise<void>((resolve) => setImmediate(resolve));
-        }
+        // Prefetch registers its read flight synchronously; await that flight
+        // rather than polling event-loop turns, whose budget bears no relation
+        // to file-read completion under load. drainPendingSnapshotWrites is
+        // not usable here: it clears the retained handoff this test needs.
+        const { snapshotReadFlights } = reader as unknown as {
+            snapshotReadFlights: Map<string, Promise<unknown>>;
+        };
+        await Promise.allSettled([...snapshotReadFlights.values()]);
         assert.equal(retainedHandoffAdjacency(reader), true, damage);
         assert.equal(reader.hasResidentRelationshipAdjacency(input), false, damage);
         if (damage === 'delete') {

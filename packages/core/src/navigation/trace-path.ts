@@ -143,10 +143,12 @@ export async function traceRelationshipPath(input: TraceRelationshipPathInput): 
             && (!record.targetPath || inScope(record.targetPath, input.scopeSubtree));
     };
 
+    // Traversal loads are not compatibility-equivalent reads: never pay the
+    // gate's one-time witness validation here (see JsonNavigationStore).
     const indexedAdjacency = await store.getIndexedAdjacency?.({
         ...address,
         expectedSymbolRegistryManifestHash: registryState.manifestHash,
-    });
+    }, { validateSnapshotWitness: false });
     input.signal?.throwIfAborted();
 
     let relationshipWarnings: readonly string[];

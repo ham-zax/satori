@@ -8,7 +8,15 @@ import {
     verifyRelationshipSidecarChecksums,
 } from '../symbols';
 import { lookupRegistryBucket, lookupRegistrySymbol, NavigationDirectory, selectSnapshotEdges, snapshotEdges } from './snapshot-index';
-import { encodeShard, type EdgeShards } from './snapshot-writer';
+import {
+    encodeShard,
+    shardClaimKeys,
+    sourceClaimKey,
+    symbolIdClaimKey,
+    symbolNameClaimKey,
+    type EdgeShards,
+} from './snapshot-writer';
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { PublicationStateCache } from './publication-state-cache';
 import {
     buildRelationshipAdjacency,
@@ -19,6 +27,8 @@ import type { RelationshipAdjacency, RelationshipAdjacencyRecord } from './relat
 import {
     captureNavigationDirectoryWitness,
     readNavigationSnapshot,
+    sameNavigationDirectoryWitness,
+    warnSnapshotPersistenceOnce,
     writeNavigationSnapshot,
     type NavigationDirectoryWitness,
     type VerifiedNavigationSnapshot,
@@ -292,37 +302,6 @@ function selectRelationshipRecords(
     });
 }
 
-// Resolution-claim locator keys. A claim is indexed under every value that
-// getResolutionEvidence can match it by, so the locator selects a superset of
-// the shards that contain matches and the exact match logic still decides.
-function sourceClaimKey(sourceInstanceId: string): string {
-    return `s\0${sourceInstanceId}`;
-}
-
-function symbolIdClaimKey(symbolInstanceId: string): string {
-    return `i\0${symbolInstanceId}`;
-}
-
-function symbolNameClaimKey(qualifiedName: string): string {
-    return `n\0${qualifiedName}`;
-}
-
-function resolutionClaimKeys(claim: ResolutionClaim): string[] {
-    const keys: string[] = [];
-    if (claim.sourceInstanceId) keys.push(sourceClaimKey(claim.sourceInstanceId));
-    if (claim.targetInstanceId) keys.push(symbolIdClaimKey(claim.targetInstanceId));
-    if (claim.targetSymbol) keys.push(symbolNameClaimKey(claim.targetSymbol));
-    for (const candidate of claim.observation.candidates) {
-        if (candidate.symbolInstanceId) keys.push(symbolIdClaimKey(candidate.symbolInstanceId));
-        if (candidate.qualifiedName) keys.push(symbolNameClaimKey(candidate.qualifiedName));
-    }
-    return keys;
-}
-
-function shardClaimKeys(claims: readonly ResolutionClaim[] = []): string[] {
-    return [...new Set(claims.flatMap(resolutionClaimKeys))];
-}
-
 function matchResolutionClaim(
     claim: ResolutionClaim,
     input: NavigationResolutionEvidenceQueryInput,
@@ -565,6 +544,8 @@ export interface JsonNavigationStoreOptions {
     persistentSnapshots?: boolean;
     /** Notified when in-flight snapshot persistence starts or settles. */
     onSnapshotActivityChanged?: () => void;
+    /** Deferral before a relationships-triggered cold completion starts building. Injectable for deterministic tests. */
+    coldCompletionDelayMs?: number;
 }
 
 const DEFAULT_MAX_REGISTRY_ROOTS = 4;
@@ -583,7 +564,24 @@ type SnapshotHandoffEntry = {
     registry?: NavigationStoreRegistryOk;
     verification?: Extract<NavigationRelationshipVerificationState, { status: 'ok' }>;
     adjacency?: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>;
+    indexedAdjacencyValidation?: IndexedAdjacencyValidation;
     timer?: ReturnType<typeof setTimeout>;
+};
+
+/**
+ * One-time witness binding for one indexed adjacency instance. The state
+ * object lives on the snapshot handoff entry and, via a WeakMap keyed by
+ * the adjacency state object itself, on the resident cache instance, so
+ * eviction or replacement retires validation with the data it describes.
+ * `validated` means a compatibility-equivalent load verified the directory
+ * witness for this instance; `failed` means validation abstained, so both
+ * gate and traversal readers must fall back to the full relationship load.
+ * Adjacency loaded cold from the sidecar shards has no witness: uncertain.
+ */
+type IndexedAdjacencyValidation = {
+    witness?: NavigationDirectoryWitness;
+    state: 'unvalidated' | 'validated' | 'failed';
+    flight?: Promise<boolean>;
 };
 
 type ColdSnapshotBuildState = {
@@ -595,9 +593,55 @@ type ColdSnapshotBuildState = {
     verification?: Extract<NavigationRelationshipVerificationState, { status: 'ok' }>;
     adjacency?: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>;
     edgeShards?: EdgeShards;
+    /** Aborted when this build is cleared, stopping any in-flight payload worker for the key. */
+    abortController?: AbortController;
+    /** Shutdown-drain completions pack resident data directly instead of spawning the sidecar-re-reading worker. */
+    skipWorker?: boolean;
+    /** Lazy fallback trio, built only if the payload worker fails on the interactive path. */
+    lazyTrioBuilder?: (isCurrent: () => boolean) => Promise<{
+        verification: Extract<NavigationRelationshipVerificationState, { status: 'ok' }>;
+        adjacency: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>;
+        edgeShards?: EdgeShards;
+    } | undefined>;
+    /** Identity-only handle to the relationships state a completion captured; never pins it. */
+    relationshipsStateRef?: WeakRef<Extract<LoadedRelationshipState, { status: 'ok' }>>;
     persisted: boolean;
     timer?: ReturnType<typeof setTimeout>;
 };
+
+/**
+ * One deferred cold-snapshot completion, registered synchronously in the
+ * per-key dedup map before any await. Captures only the fields the build
+ * needs (never the full relationships state, whose shard-reuse maps and
+ * record buckets must stay releasable); identity currency is checked via
+ * `stateRef` against the retained relationships instance. A reload for the
+ * same key while the completion still sleeps replaces the captured fields,
+ * so exactly one completion builds from the newest load.
+ */
+type ColdSnapshotCompletion = {
+    promise: Promise<void>;
+    wake: () => void;
+    cancelled: boolean;
+    started: boolean;
+    /** Set by `drainPendingSnapshotWrites`: shutdown packs resident data directly instead of spawning the sidecar-re-reading worker. */
+    wokenByDrain: boolean;
+    /** Aborted on cancellation/supersedence so an in-flight payload worker stops promptly instead of churning to completion. */
+    abortController: AbortController;
+    root: string;
+    identity: string;
+    records: RelationshipRecord[];
+    manifest: RelationshipManifest;
+    claimFilesByKey: Map<string, string[]>;
+    rootPath: string;
+    manifestHash: string;
+    warnings: string[];
+    stateRef: WeakRef<Extract<LoadedRelationshipState, { status: 'ok' }>>;
+};
+
+/** Elapsed-time budget between event-loop yields in completion grouping loops. */
+const COLD_COMPLETION_YIELD_BUDGET_MS = 6;
+/** Deferral before a relationships-triggered completion starts building. */
+const COLD_COMPLETION_DELAY_MS = 1000;
 
 /**
  * Sole owner of parsed navigation state in a process. Publication navigation
@@ -617,14 +661,30 @@ export class JsonNavigationStore {
     private readonly onSnapshotActivityChanged?: () => void;
     private readonly snapshotReadFlights = new Map<string, Promise<SnapshotHandoffEntry | null>>();
     private readonly loadedSnapshots = new Map<string, SnapshotHandoffEntry>();
+    private readonly indexedAdjacencyValidations = new WeakMap<object, IndexedAdjacencyValidation>();
     private readonly coldSnapshotBuilds = new Map<string, ColdSnapshotBuildState>();
+    private readonly coldSnapshotCompletions = new Map<string, ColdSnapshotCompletion>();
     private readonly pendingSnapshotWrites = new Set<Promise<void>>();
+    /**
+     * Abort controllers for in-flight snapshot writes, keyed by
+     * normalizedRootPath. Evicting/replacing the root's relationships
+     * entry (or loading a different key for the same root) aborts these
+     * directly; removed by each write task in its `finally`.
+     */
+    private readonly activeWriteControllersByRoot = new Map<string, Map<string, AbortController>>();
+    /**
+     * Abort controllers bound to a retained relationships state object;
+     * aborted on its release and removed by each write task on settlement.
+     */
+    private readonly relationshipsStateWriteControllers = new WeakMap<object, Set<AbortController>>();
+    private readonly coldCompletionDelayMs: number;
 
     public constructor(options: JsonNavigationStoreOptions = {}) {
         const idleMs = options.idleMs ?? DEFAULT_NAVIGATION_IDLE_MS;
         const lowMemoryThresholdBytes = options.lowMemoryThresholdBytes ?? DEFAULT_NAVIGATION_LOW_MEMORY_BYTES;
         this.shardReuseRetentionMs = Math.max(0, options.shardReuseRetentionMs ?? DEFAULT_SHARD_REUSE_RETENTION_MS);
         this.persistentSnapshots = options.persistentSnapshots === true;
+        this.coldCompletionDelayMs = Math.max(0, options.coldCompletionDelayMs ?? COLD_COMPLETION_DELAY_MS);
         this.onSnapshotActivityChanged = options.onSnapshotActivityChanged;
         this.registries = new PublicationStateCache({
             maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
@@ -694,6 +754,12 @@ export class JsonNavigationStore {
     }
 
     public async drainPendingSnapshotWrites(): Promise<void> {
+        // Wake deferred completions immediately so shutdown never sleeps
+        // out the remaining deferral before their tracked work can run.
+        for (const completion of this.coldSnapshotCompletions.values()) {
+            completion.wokenByDrain = true;
+            completion.wake();
+        }
         while (this.snapshotReadFlights.size > 0 || this.pendingSnapshotWrites.size > 0) {
             await Promise.allSettled([
                 ...this.snapshotReadFlights.values(),
@@ -1027,14 +1093,158 @@ export class JsonNavigationStore {
     }
 
     /** Never parse the compact sidecar just to discover that there is no indexed reader. */
-    public async getIndexedAdjacency(input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string }) {
+    /**
+     * Compatibility-equivalent indexed gate. Legacy semantics: the first
+     * compatibility-equivalent read per Publication re-verifies the shards
+     * on disk (the full load would), and later reads serve the resident
+     * state even if shards are damaged afterwards. Validation state is
+     * bound to the adjacency instance itself (handoff entry, then the
+     * resident cache value), never to a separate per-root record: a
+     * snapshot load performed by this gate was just witnessed, while
+     * adjacency retained earlier (registry/verification consumption,
+     * prefetch, or traversal priming with `validateSnapshotWitness: false`)
+     * is re-verified against its load-time witness on first gate use.
+     * Failure or uncertainty abstains (undefined) so callers fall back to
+     * the full relationship load, and the failure is remembered on that
+     * instance so traversal readers abstain too. A traversal that arrives
+     * while a gate validation is in flight joins that single flight. No
+     * directory sweep happens on warm reads.
+     */
+    public async getIndexedAdjacency(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+        options?: { validateSnapshotWitness?: boolean },
+    ) {
         if (!this.persistentSnapshots || !NavigationDirectory || this.hasResidentRelationships(input)) return undefined;
-        if (!this.hasResidentRelationshipAdjacency(input)) {
-            const pending = await this.loadSnapshotForPublication(input);
-            if (!pending?.adjacency || pending.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash) return undefined;
+        const validateWitness = options?.validateSnapshotWitness !== false;
+        const root = input.normalizedRootPath;
+        const identity = relationshipIdentity(input);
+        const resident = this.relationshipAdjacencies.getRetained(root, identity);
+        if (resident?.status === 'ok') {
+            const validation = this.indexedValidationForAdjacency(resident);
+            if (validateWitness) {
+                if (!await this.validateIndexedAdjacency(input, validation, false)) return undefined;
+                // Replacement during validation retires this instance: never
+                // serve (or reinsert) it over the superseding publication.
+                if (this.relationshipAdjacencies.getRetained(root, identity) !== resident) return undefined;
+            } else {
+                if (validation.state === 'failed') return undefined;
+                if (validation.flight && !await validation.flight) return undefined;
+            }
+        } else {
+            const handoff = this.retainedHandoffAdjacency(input);
+            const validation = handoff ? this.indexedValidationForHandoff(handoff) : undefined;
+            if (validateWitness && validation && handoff) {
+                // Retained handoff witnessed at an earlier load: re-verify
+                // now, synchronously starting the single flight before any
+                // await, so a concurrent traversal joins it below.
+                if (!await this.validateIndexedAdjacency(input, validation, false)) return undefined;
+                if (!this.handoffAdjacencyIsCurrent(input, handoff)) return undefined;
+            } else if (validateWitness) {
+                const pending = await this.loadSnapshotForPublication(input);
+                if (!pending?.adjacency || pending.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash) return undefined;
+                // This gate caused or joined the load, whose read verified
+                // the directory witness before returning the snapshot.
+                if (!await this.validateIndexedAdjacency(input, this.indexedValidationForHandoff(pending), true)) return undefined;
+                if (!this.handoffAdjacencyIsCurrent(input, pending)) return undefined;
+            } else {
+                if (validation?.state === 'failed') return undefined;
+                if (validation?.flight) {
+                    if (!await validation.flight) return undefined;
+                } else {
+                    const pending = await this.loadSnapshotForPublication(input);
+                    if (!pending?.adjacency || pending.symbolRegistryManifestHash !== input.expectedSymbolRegistryManifestHash) return undefined;
+                }
+            }
         }
         const state = await this.getRelationshipAdjacency(input);
         return state.status === 'ok' && snapshotEdges.has(state.adjacency) ? state : undefined;
+    }
+
+    private indexedValidationForAdjacency(
+        adjacency: Extract<NavigationRelationshipAdjacencyState, { status: 'ok' }>,
+    ): IndexedAdjacencyValidation {
+        let validation = this.indexedAdjacencyValidations.get(adjacency);
+        if (!validation) {
+            validation = { state: 'unvalidated' };
+            this.indexedAdjacencyValidations.set(adjacency, validation);
+        }
+        return validation;
+    }
+
+    private indexedValidationForHandoff(entry: SnapshotHandoffEntry): IndexedAdjacencyValidation {
+        entry.indexedAdjacencyValidation ??= { state: 'unvalidated' };
+        if (entry.adjacency) {
+            this.indexedAdjacencyValidations.set(entry.adjacency, entry.indexedAdjacencyValidation);
+        }
+        return entry.indexedAdjacencyValidation;
+    }
+
+    private retainedHandoffAdjacency(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+    ): SnapshotHandoffEntry | undefined {
+        const entry = this.loadedSnapshots.get(registryIdentity(input));
+        return entry?.adjacency && entry.symbolRegistryManifestHash === input.expectedSymbolRegistryManifestHash
+            ? entry
+            : undefined;
+    }
+
+    private handoffAdjacencyIsCurrent(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+        entry: SnapshotHandoffEntry,
+    ): boolean {
+        const root = input.normalizedRootPath;
+        const identity = relationshipIdentity(input);
+        const retainedIdentity = this.relationshipAdjacencies.getRetainedIdentity(root);
+        if (retainedIdentity !== undefined && retainedIdentity !== identity) return false;
+        return this.loadedSnapshots.get(registryIdentity(input)) === entry
+            || this.relationshipAdjacencies.getRetained(root, identity) === entry.adjacency;
+    }
+
+    private validateIndexedAdjacency(
+        input: NavigationStoreInput,
+        validation: IndexedAdjacencyValidation,
+        freshSnapshotLoad: boolean,
+    ): Promise<boolean> {
+        if (validation.state === 'validated') return Promise.resolve(true);
+        if (validation.state === 'failed') return Promise.resolve(false);
+        if (freshSnapshotLoad && validation.witness) {
+            validation.state = 'validated';
+            validation.flight = undefined;
+            return Promise.resolve(true);
+        }
+        if (validation.flight) return validation.flight;
+        const witness = validation.witness;
+        if (!witness) {
+            // No load-time witness for this instance (cold sidecar load or
+            // uncertainty): fail closed and remember it on the instance.
+            validation.state = 'failed';
+            return Promise.resolve(false);
+        }
+        validation.flight = (async (): Promise<boolean> => {
+            let actual: NavigationDirectoryWitness | null;
+            try {
+                actual = await captureNavigationDirectoryWitness(input.navigationRoot);
+            } catch {
+                // Transient capture failure (e.g. EMFILE): fail closed for
+                // this call, but leave the instance 'unvalidated' so a
+                // future call can retry instead of being poisoned forever.
+                return false;
+            }
+            if (actual === null) {
+                // Unavailable right now: same transient treatment. Only a
+                // captured, definitively mismatching witness memoizes
+                // 'failed' below.
+                return false;
+            }
+            const ok = sameNavigationDirectoryWitness(witness, actual);
+            if (validation.state === 'unvalidated') {
+                validation.state = ok ? 'validated' : 'failed';
+            }
+            return ok;
+        })().finally(() => {
+            validation.flight = undefined;
+        });
+        return validation.flight;
     }
 
     public async getRelationships(input: NavigationRelationshipsQueryInput): Promise<NavigationRelationshipsState> {
@@ -1270,6 +1480,14 @@ export class JsonNavigationStore {
         this.clearLoadedSnapshot(key);
         const symHash = snapshot.header.symbolRegistryManifestHash;
         const relHash = snapshot.header.relationshipManifestHash;
+        // Bind the load-time witness to this handoff's adjacency instance
+        // (unvalidated): a later gate read may serve it only after a fresh
+        // load by that gate or a one-time re-verification against the
+        // witness. Reloads create a new instance with its own binding.
+        const indexedAdjacencyValidation: IndexedAdjacencyValidation = {
+            witness: { files: snapshot.header.files, witnesses: snapshot.header.witnesses },
+            state: 'unvalidated',
+        };
         const registryResident = this.registries.hasRetained(input.normalizedRootPath, key);
         const verificationResident = this.relationshipVerifications.hasRetained(
             input.normalizedRootPath,
@@ -1291,8 +1509,14 @@ export class JsonNavigationStore {
             relationshipManifestHash: relHash,
             ...(registryResident ? {} : { registry: snapshot.registry }),
             ...(verificationResident ? {} : { verification: snapshot.verification }),
-            ...(adjacencyResident ? {} : { adjacency: snapshot.adjacency }),
+            ...(adjacencyResident ? {} : {
+                adjacency: snapshot.adjacency,
+                indexedAdjacencyValidation,
+            }),
         };
+        if (!adjacencyResident) {
+            this.indexedAdjacencyValidations.set(snapshot.adjacency, indexedAdjacencyValidation);
+        }
         if (!entry.registry && !entry.verification && !entry.adjacency) {
             return entry;
         }
@@ -1374,17 +1598,54 @@ export class JsonNavigationStore {
         ) {
             return null;
         }
+        // Validation state travels with the adjacency instance into the
+        // resident cache; the handoff entry itself may be pruned next.
+        this.indexedValidationForHandoff(entry);
         const result = entry.adjacency;
         entry.adjacency = undefined;
+        entry.indexedAdjacencyValidation = undefined;
         this.pruneLoadedSnapshot(key);
         return result;
     }
 
+    /**
+     * The single cancellation owner for cold builds: clearing a build also
+     * cancels and wakes any deferred completion for the key so it can never
+     * resurrect the entry, write a superseded snapshot, or sleep on. The
+     * completion removes itself from the dedup map in its own `finally`.
+     */
     private clearColdSnapshotBuild(key: string): void {
         const entry = this.coldSnapshotBuilds.get(key);
-        if (!entry) return;
-        if (entry.timer) clearTimeout(entry.timer);
+        entry?.abortController?.abort();
+        if (entry?.timer) clearTimeout(entry.timer);
         this.coldSnapshotBuilds.delete(key);
+        this.cancelColdSnapshotCompletion(key);
+    }
+
+    private cancelColdSnapshotCompletion(key: string): void {
+        const completion = this.coldSnapshotCompletions.get(key);
+        if (!completion) return;
+        if (this.coldSnapshotCompletions.get(key) === completion) {
+            this.coldSnapshotCompletions.delete(key);
+        }
+        completion.cancelled = true;
+        // The completion's own controller only governs the pre-write
+        // build; aborting it cannot touch a scheduled write, whose
+        // controller lives in activeWriteControllersByRoot.
+        completion.abortController.abort();
+        completion.wake();
+    }
+
+    /**
+     * A completion may proceed only while it is not cancelled and the
+     * retained relationships instance is still the exact state object it
+     * captured (checked by identity through a WeakRef, so the check itself
+     * pins nothing). Eviction, reload or supersedence all abort the build.
+     */
+    private coldCompletionIsCurrent(completion: ColdSnapshotCompletion): boolean {
+        if (completion.cancelled) return false;
+        const retained = this.relationships.getRetained(completion.root, completion.identity);
+        return retained !== undefined && retained === completion.stateRef.deref();
     }
 
     private async ensureColdSnapshotBuild(input: NavigationStoreInput): Promise<ColdSnapshotBuildState> {
@@ -1402,7 +1663,7 @@ export class JsonNavigationStore {
             // all three states, so this map cannot pin registries past cache eviction.
             created.timer = setTimeout(() => {
                 if (this.coldSnapshotBuilds.get(key) === created) {
-                    this.coldSnapshotBuilds.delete(key);
+                    this.clearColdSnapshotBuild(key);
                 }
             }, DEFAULT_SNAPSHOT_HANDOFF_TTL_MS);
             created.timer.unref?.();
@@ -1419,42 +1680,402 @@ export class JsonNavigationStore {
         return state;
     }
 
+    /**
+     * A successful full relationship load has already validated every shard
+     * and materialized every record, which is stronger evidence than the
+     * checksum-only verification state. Complete the cold snapshot build
+     * from that state (adjacency and encoded edge shards derived from the
+     * validated records, verification synthesized from the same manifest)
+     * so the existing write schedule can persist a snapshot for later
+     * processes. Without this, navigation-only processes never call the
+     * adjacency loader, the trio never completes, and every fresh process
+     * falls back to re-reading all relationship shards. The completion
+     * runs as a tracked background task (drained with pending snapshot
+     * writes on shutdown) and yields periodically; failures are silent
+     * because the full load itself already succeeded.
+     */
+    private maybeCompleteColdSnapshotBuildFromRelationships(
+        input: NavigationStoreInput & { expectedSymbolRegistryManifestHash: string },
+        state: Extract<LoadedRelationshipState, { status: 'ok' }>,
+    ): void {
+        if (!this.persistentSnapshots || !NavigationDirectory) return;
+        const key = registryIdentity(input);
+        const existingCold = this.coldSnapshotBuilds.get(key);
+        if (existingCold?.persisted || existingCold?.adjacency) return;
+        // Capture only the fields the build needs, never the full state:
+        // its shard-reuse maps and record buckets must stay releasable
+        // while this completion sleeps.
+        const captured = {
+            records: state.records,
+            manifest: state.manifest,
+            claimFilesByKey: state.claimFilesByKey,
+            rootPath: state.rootPath,
+            manifestHash: state.manifestHash,
+            warnings: state.warnings,
+            stateRef: new WeakRef(state),
+        };
+        const existing = this.coldSnapshotCompletions.get(key);
+        if (existing) {
+            // Dedup: one completion per key. A reload that arrives while
+            // it still sleeps retargets it at the newest load instead of
+            // racing a second build/write for the same publication.
+            if (!existing.started && !existing.cancelled) {
+                Object.assign(existing, captured);
+            }
+            return;
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        let wakeSleep: () => void = () => undefined;
+        const sleeping = new Promise<void>((resolve) => {
+            wakeSleep = resolve;
+            timer = setTimeout(resolve, this.coldCompletionDelayMs);
+            timer.unref?.();
+        });
+        const completion: ColdSnapshotCompletion = {
+            promise: Promise.resolve(),
+            wake: () => {
+                if (timer) clearTimeout(timer);
+                wakeSleep();
+            },
+            cancelled: false,
+            started: false,
+            wokenByDrain: false,
+            abortController: new AbortController(),
+            root: input.normalizedRootPath,
+            identity: relationshipIdentity(input),
+            ...captured,
+        };
+        let task!: Promise<void>;
+        task = (async () => {
+            try {
+                // Opportunistic persistence must not inflate the call that
+                // triggered it or its immediate warm repeats: sleep until
+                // response-critical work has drained, then build in yielded
+                // chunks. The timer is unref'd and drain wakes it at once,
+                // so shutdown completes the write instead of losing it or
+                // sleeping out the deferral.
+                await sleeping;
+                if (!this.coldCompletionIsCurrent(completion)) return;
+                completion.started = true;
+                const cold = await this.ensureColdSnapshotBuild(input);
+                if (cold.persisted || cold.adjacency) return;
+                if (!cold.registry) {
+                    // The registry arrives via the registry loader, which
+                    // was not awaited here: pull it in so the cold entry
+                    // carries the trio identity neither path can invent.
+                    await this.readRegistry(input);
+                }
+                if (!this.coldCompletionIsCurrent(completion) || cold.persisted || cold.adjacency || !cold.registry) return;
+                const { records, manifest, claimFilesByKey, rootPath, manifestHash, warnings } = completion;
+                let budgetStart = performance.now();
+                const checkpoint = async (
+                    isCurrent: () => boolean = () => this.coldCompletionIsCurrent(completion),
+                ): Promise<boolean> => {
+                    if (performance.now() - budgetStart < COLD_COMPLETION_YIELD_BUDGET_MS) return true;
+                    await yieldToEventLoop();
+                    budgetStart = performance.now();
+                    return isCurrent();
+                };
+                const buildTrio = async (
+                    isCurrent: () => boolean = () => this.coldCompletionIsCurrent(completion),
+                ): Promise<{
+                    verification: ColdSnapshotBuildState['verification'];
+                    adjacency: ColdSnapshotBuildState['adjacency'];
+                    edgeShards: EdgeShards;
+                } | undefined> => {
+                    // Invert the claim-key -> files index into per-file claim
+                    // keys, preserving the deduped set each shard contributed.
+                    const claimKeysByFile = new Map<string, string[]>();
+                    for (const [claimKey, files] of claimFilesByKey) {
+                        for (const file of files) {
+                            const keys = claimKeysByFile.get(file);
+                            if (keys) keys.push(claimKey);
+                            else claimKeysByFile.set(file, [claimKey]);
+                        }
+                        if (!await checkpoint(isCurrent)) return undefined;
+                    }
+                    const recordsByFile = new Map<string, RelationshipRecord[]>();
+                    for (const record of records) {
+                        const fileRecords = recordsByFile.get(record.file);
+                        if (fileRecords) fileRecords.push(record);
+                        else recordsByFile.set(record.file, [record]);
+                        if (!await checkpoint(isCurrent)) return undefined;
+                    }
+                    const projectedByFile = new Map<string, readonly RelationshipAdjacencyRecord[]>();
+                    const edgeShards: EdgeShards = new Map();
+                    const files = new Set([
+                        ...manifest.files.map((file) => file.path),
+                        ...recordsByFile.keys(),
+                    ]);
+                    for (const file of files) {
+                        const fileRecords = recordsByFile.get(file) ?? [];
+                        edgeShards.set(file, encodeShard(fileRecords, claimKeysByFile.get(file) ?? []));
+                        projectedByFile.set(file, projectRelationshipAdjacencyShard(fileRecords));
+                        if (!await checkpoint(isCurrent)) return undefined;
+                    }
+                    // The adjacency loader may have completed the trio while
+                    // this task was building; never overwrite its instance.
+                    // Currency is rechecked here, immediately before the
+                    // atomic publish below.
+                    if (!isCurrent()) return undefined;
+                    // Grouping maps are dead once shards are encoded: release
+                    // them before building the adjacency so both are not held.
+                    recordsByFile.clear();
+                    claimKeysByFile.clear();
+                    const adjacencyValue = buildRelationshipAdjacency(projectedByFile, records.length);
+                    if (!isCurrent()) return undefined;
+                    return {
+                        verification: { status: 'ok', rootPath, manifestHash, manifest },
+                        adjacency: {
+                            status: 'ok',
+                            rootPath,
+                            manifestHash,
+                            manifest,
+                            adjacency: adjacencyValue,
+                            warnings,
+                        },
+                        edgeShards,
+                    };
+                };
+                if (!completion.wokenByDrain) {
+                    // Interactive path: the payload worker re-reads the
+                    // sidecars by path/hash, so building the trio up front
+                    // on the main thread would be dead work whenever it
+                    // succeeds. Schedule the write now with a lazy trio
+                    // that is only built if the worker actually fails.
+                    // Verification is O(1) and already resident, so it is
+                    // always constructed here; only adjacency/edgeShards
+                    // are deferred behind the lazy builder.
+                    cold.verification = { status: 'ok', rootPath, manifestHash, manifest };
+                    cold.relationshipsStateRef = completion.stateRef;
+                    cold.lazyTrioBuilder = async (isCurrent) => {
+                        const trio = await buildTrio(isCurrent);
+                        if (!trio || !trio.verification || !trio.adjacency) return undefined;
+                        return { verification: trio.verification, adjacency: trio.adjacency, edgeShards: trio.edgeShards };
+                    };
+                    this.maybeScheduleSnapshotWrite(key, cold);
+                    return;
+                }
+                // Shutdown drain: no interactive queries can arrive, so
+                // skip the slow sidecar-re-reading worker and pack the
+                // already-resident records directly.
+                const trio = await buildTrio();
+                if (!trio || !trio.verification || !trio.adjacency) return;
+                if (!this.coldCompletionIsCurrent(completion) || cold.persisted || cold.adjacency) return;
+                // Publish the trio atomically in one synchronous block: a
+                // throw above can never leave a partial trio behind.
+                cold.verification = trio.verification;
+                cold.adjacency = trio.adjacency;
+                cold.edgeShards = trio.edgeShards;
+                cold.relationshipsStateRef = completion.stateRef;
+                cold.skipWorker = true;
+                this.maybeScheduleSnapshotWrite(key, cold);
+            } catch (error) {
+                // Snapshot persistence is opportunistic; the full load that
+                // triggered this task already succeeded on its own merits.
+                // The trio is only assigned atomically above, so a failure
+                // leaves no partial cold state to publish later. Warn once
+                // per publication so unexpected failures are not invisible;
+                // a cancelled completion is intentional supersedence.
+                if (!completion.cancelled) {
+                    warnSnapshotPersistenceOnce(input.publicationId, 'cold-completion', error);
+                }
+            } finally {
+                if (timer) clearTimeout(timer);
+                if (this.coldSnapshotCompletions.get(key) === completion) {
+                    this.coldSnapshotCompletions.delete(key);
+                }
+                this.pendingSnapshotWrites.delete(task);
+                this.onSnapshotActivityChanged?.();
+            }
+        })();
+        completion.promise = task;
+        // Registered synchronously before this method returns (and before
+        // any awaited continuation can run), so a concurrent reload for
+        // the same key always dedups against this completion.
+        this.coldSnapshotCompletions.set(key, completion);
+        while (this.coldSnapshotCompletions.size > MAX_SNAPSHOT_HANDOFF_ENTRIES) {
+            const oldestKey = this.coldSnapshotCompletions.keys().next().value as string | undefined;
+            if (!oldestKey) break;
+            this.cancelColdSnapshotCompletion(oldestKey);
+        }
+        this.pendingSnapshotWrites.add(task);
+        this.onSnapshotActivityChanged?.();
+    }
+
     private maybeScheduleSnapshotWrite(key: string, state: ColdSnapshotBuildState): void {
-        if (state.persisted || !state.registry || !state.verification || !state.adjacency) return;
+        const hasLazyTrio = state.lazyTrioBuilder !== undefined && state.registry !== undefined;
+        if (state.persisted || !state.registry || (!state.verification || !state.adjacency) && !hasLazyTrio) return;
         const { registry, verification, adjacency } = state;
-        if (
+        if (verification && adjacency && (
             verification.manifestHash !== adjacency.manifestHash
             || verification.manifest.symbolRegistryManifestHash !== registry.manifestHash
             || adjacency.manifest.symbolRegistryManifestHash !== registry.manifestHash
-        ) {
+        )) {
             return;
         }
+        if (verification && verification.manifest.symbolRegistryManifestHash !== registry.manifestHash) {
+            return;
+        }
+        const lazyTrioBuilder = state.lazyTrioBuilder;
+        state.lazyTrioBuilder = undefined;
+        // Scheduling hands ownership to the write task: the cold entry is
+        // released without cancelling the completion record's wake, and
+        // the (already-run) completion is retired from the dedup map.
+        this.coldSnapshotCompletions.delete(key);
+        const skipWorker = state.skipWorker === true;
         state.persisted = true;
-        this.clearColdSnapshotBuild(key);
+        // The write gets its OWN controller, registered per-root below so
+        // eviction/supersedence can abort it directly. The completion's
+        // controller (pre-write only) is left alone: clearColdSnapshotBuild
+        // cancels the completion record, never the scheduled write.
+        const abortController = new AbortController();
+        // Release the cold entry WITHOUT clearColdSnapshotBuild's
+        // completion cancel/wake: the completion already ran and handed
+        // its lazy builder to this write, whose currency is sourceIsCurrent.
+        const coldEntry = this.coldSnapshotBuilds.get(key);
+        if (coldEntry?.timer) clearTimeout(coldEntry.timer);
+        this.coldSnapshotBuilds.delete(key);
+        this.coldSnapshotCompletions.delete(key);
+        // Capture only the fields the write needs; the cold build entry
+        // itself stays deleted and unpinned while the write runs. When
+        // the trio came from a relationships completion, its WeakRef
+        // currency check below stops a superseded publication from being
+        // written (or rebuilt) after eviction/reload replaced the source.
+        const normalizedRootPath = state.normalizedRootPath;
+        const publicationId = state.publicationId;
+        const navigationRoot = state.navigationRoot;
+        const edgeShards = state.edgeShards;
+        const relationshipsStateRef = state.relationshipsStateRef;
+        const relationshipsIdentity = relationshipIdentity({
+            normalizedRootPath,
+            publicationId,
+            navigationRoot,
+            expectedSymbolRegistryManifestHash: registry.manifestHash,
+        });
+        const sourceIsCurrent = (): boolean => {
+            if (!relationshipsStateRef) return true;
+            const retained = this.relationships.getRetained(normalizedRootPath, relationshipsIdentity);
+            return retained !== undefined && retained === relationshipsStateRef.deref();
+        };
+        // A fresh write for the same publication supersedes any in-flight
+        // write for that publication. A different publication for the same
+        // root is independent (its own sourceIsCurrent gate decides).
+        this.abortActiveSnapshotWritesForRoot(normalizedRootPath, key);
+        this.registerActiveSnapshotWriteController(normalizedRootPath, key, abortController);
+        // Scoped so the strong state reference never escapes into the
+        // async write closure below: registration derefs the WeakRef,
+        // and settlement re-derefs it to remove this controller again.
+        {
+            const relationshipsState = relationshipsStateRef?.deref();
+            if (relationshipsState) {
+                let controllers = this.relationshipsStateWriteControllers.get(relationshipsState);
+                if (!controllers) {
+                    controllers = new Set();
+                    this.relationshipsStateWriteControllers.set(relationshipsState, controllers);
+                }
+                controllers.add(abortController);
+            }
+        }
+        // The lazy fallback runs inside the write task, after the
+        // completion record was cancelled by clearColdSnapshotBuild above,
+        // so its currency is the write's own: retained source identity and
+        // a live abort signal.
+        const lazyIsCurrent = (): boolean => sourceIsCurrent() && !abortController.signal.aborted;
 
         let task: Promise<void>;
         task = state.initialWitnessPromise
             .then(async (initialWitness) => {
-                if (!initialWitness) return;
+                if (!initialWitness || !sourceIsCurrent()) return;
                 const saved = await writeNavigationSnapshot({
-                    normalizedRootPath: state.normalizedRootPath,
-                    publicationId: state.publicationId,
-                    navigationRoot: state.navigationRoot,
+                    normalizedRootPath,
+                    publicationId,
+                    navigationRoot,
                     initialWitness,
-                    edgeShards: state.edgeShards,
+                    edgeShards: lazyTrioBuilder ? undefined : edgeShards,
                     registry,
-                    verification,
-                    adjacency,
+                    verification: verification!,
+                    adjacency: lazyTrioBuilder ? undefined : adjacency!,
+                    packed: lazyTrioBuilder ? true : undefined,
+                    signal: abortController.signal,
+                    isCurrent: sourceIsCurrent,
+                    skipWorker,
+                    lazyTrio: lazyTrioBuilder
+                        ? async () => {
+                            const trio = await lazyTrioBuilder(lazyIsCurrent);
+                            if (!trio) throw new Error('lazy snapshot trio unavailable');
+                            if (!lazyIsCurrent()) throw new Error('lazy snapshot trio superseded');
+                            return { registry, verification: trio.verification, adjacency: trio.adjacency, edgeShards: trio.edgeShards };
+                        }
+                        : undefined,
                 });
-                if (!saved) await rebuildAfterLinkChange(state, initialWitness, registry.manifestHash, verification.manifestHash);
+                if (!saved && sourceIsCurrent() && !abortController.signal.aborted && verification) {
+                    await rebuildAfterLinkChange(
+                        { normalizedRootPath, publicationId, navigationRoot },
+                        initialWitness,
+                        registry.manifestHash,
+                        verification.manifestHash,
+                    );
+                }
             })
-            .catch(() => undefined)
+            .catch((error: unknown) => {
+                if (!abortController.signal.aborted) {
+                    warnSnapshotPersistenceOnce(publicationId, 'snapshot-write', error);
+                }
+            })
             .finally(() => {
+                this.unregisterActiveSnapshotWriteController(normalizedRootPath, key, abortController);
+                const relationshipsState = relationshipsStateRef?.deref();
+                if (relationshipsState) {
+                    const controllers = this.relationshipsStateWriteControllers.get(relationshipsState);
+                    if (controllers) {
+                        controllers.delete(abortController);
+                        if (controllers.size === 0) {
+                            this.relationshipsStateWriteControllers.delete(relationshipsState);
+                        }
+                    }
+                }
                 this.pendingSnapshotWrites.delete(task);
                 this.onSnapshotActivityChanged?.();
             });
         this.pendingSnapshotWrites.add(task);
         this.onSnapshotActivityChanged?.();
+    }
+
+    private registerActiveSnapshotWriteController(
+        root: string, key: string, controller: AbortController,
+    ): void {
+        let byKey = this.activeWriteControllersByRoot.get(root);
+        if (!byKey) {
+            byKey = new Map();
+            this.activeWriteControllersByRoot.set(root, byKey);
+        }
+        byKey.set(key, controller);
+    }
+
+    private unregisterActiveSnapshotWriteController(
+        root: string, key: string, controller: AbortController,
+    ): void {
+        const byKey = this.activeWriteControllersByRoot.get(root);
+        if (!byKey) return;
+        if (byKey.get(key) === controller) byKey.delete(key);
+        if (byKey.size === 0) this.activeWriteControllersByRoot.delete(root);
+    }
+
+    /**
+     * Aborts in-flight snapshot writes for a root. With `onlyKey`, aborts
+     * only that publication's write (same-publication supersedence);
+     * without, aborts every write for the root. Eviction of the root's
+     * relationships entry passes its own identity as `onlyKey` so a newer
+     * publication's still-current write for the same root survives; drain
+     * never aborts.
+     */
+    private abortActiveSnapshotWritesForRoot(root: string, onlyKey?: string): void {
+        const byKey = this.activeWriteControllersByRoot.get(root);
+        if (!byKey) return;
+        for (const [controllerKey, controller] of byKey) {
+            if (onlyKey === undefined || controllerKey === onlyKey) controller.abort();
+        }
     }
 
     private async readRelationships(
@@ -1475,21 +2096,40 @@ export class JsonNavigationStore {
         return this.relationships.get(
             input.normalizedRootPath,
             relationshipIdentity(relationshipInput),
-            (previous) => readRelationshipState(
-                relationshipInput,
-                previous?.status === 'ok' ? previous.shardsByReuseKey : undefined,
-            ),
+            async (previous) => {
+                const state = await readRelationshipState(
+                    relationshipInput,
+                    previous?.status === 'ok' ? previous.shardsByReuseKey : undefined,
+                );
+                if (state.status === 'ok') {
+                    this.maybeCompleteColdSnapshotBuildFromRelationships(relationshipInput, state);
+                }
+                return state;
+            },
             (state) => state.status === 'ok',
             (state) => {
-                if (state.status !== 'ok' || this.shardReuseRetentionMs === 0 || !state.shardsByReuseKey?.size) {
-                    return undefined;
+                // Any snapshot write sourced from this state must stop when
+                // the state is released (evicted/replaced/superseded).
+                let releaseShards: (() => void) | undefined;
+                let timer: ReturnType<typeof setTimeout> | undefined;
+                if (state.status === 'ok' && this.shardReuseRetentionMs !== 0 && state.shardsByReuseKey?.size) {
+                    releaseShards = () => { state.shardsByReuseKey = undefined; };
+                    timer = setTimeout(releaseShards, this.shardReuseRetentionMs);
+                    timer.unref?.();
                 }
-                const releaseShards = () => { state.shardsByReuseKey = undefined; };
-                const timer = setTimeout(releaseShards, this.shardReuseRetentionMs);
-                timer.unref?.();
+                const root = input.normalizedRootPath;
                 return () => {
-                    clearTimeout(timer);
-                    releaseShards();
+                    if (timer) clearTimeout(timer);
+                    releaseShards?.();
+                    const controllers = this.relationshipsStateWriteControllers.get(state);
+                    this.relationshipsStateWriteControllers.delete(state);
+                    if (controllers) {
+                        for (const controller of controllers) controller.abort();
+                    }
+                    // Abort only this state's own publication writes: a
+                    // newer publication's adjacency-sourced write for
+                    // the same root must not be killed by this release.
+                    this.abortActiveSnapshotWritesForRoot(root, registryIdentity(relationshipInput));
                 };
             },
         );

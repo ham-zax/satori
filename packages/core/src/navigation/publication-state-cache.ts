@@ -95,6 +95,18 @@ export class PublicationStateCache<T> {
         return entry?.identity === identity && entry.retained !== undefined;
     }
 
+    /** Retained value for an exact identity, without starting a load. */
+    public getRetained(root: string, identity: string): T | undefined {
+        const entry = this.entries.get(root);
+        return entry?.identity === identity ? entry.retained?.value : undefined;
+    }
+
+    /** Retained identity for a root, without starting a load. */
+    public getRetainedIdentity(root: string): string | undefined {
+        const entry = this.entries.get(root);
+        return entry?.retained !== undefined ? entry.identity : undefined;
+    }
+
     public get size(): number {
         return this.entries.size;
     }

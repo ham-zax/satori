@@ -1,3 +1,4 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { SymbolRecord, SymbolRegistry } from '../symbols';
 import { snapshotSymbols } from './snapshot-index';
 
@@ -145,20 +146,42 @@ type SymbolMetadataCorpus = {
     idf: Map<string, number>;
 };
 
-export function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash: string): SymbolMetadataCorpus {
+/** Elapsed-time budget between event-loop yields while chunk-building a corpus. */
+const CORPUS_YIELD_BUDGET_MS = 6;
+/** Docs appended per slice before the elapsed-time yield check. */
+const CORPUS_SLICE_DOCS = 256;
+
+type SymbolMetadataCorpusBuilder = {
+    docs: SymbolRecord[];
+    docLengths: number[];
+    postings: Map<string, MetadataPosting[]>;
+    fileTermsCache: Map<string, string[]>;
+    scratchTerms: string[];
+    counts: Map<string, number>;
+    totalLength: number;
+};
+
+function createSymbolMetadataCorpusBuilder(registry: SymbolRegistry): SymbolMetadataCorpusBuilder {
     // Corpus is every non-file named published symbol; production paths,
     // test paths and generated paths all enter on equal terms.
     const docs = registry.symbols
         .filter((symbol) => symbol.kind !== "file"
             && typeof symbol.name === "string"
             && symbol.name.length > 0);
-    const docLengths = new Array<number>(docs.length);
-    const postings = new Map<string, MetadataPosting[]>();
-    const fileTermsCache = new Map<string, string[]>();
-    const scratchTerms: string[] = [];
-    const counts = new Map<string, number>();
-    let totalLength = 0;
-    for (let doc = 0; doc < docs.length; doc += 1) {
+    return {
+        docs,
+        docLengths: new Array<number>(docs.length),
+        postings: new Map<string, MetadataPosting[]>(),
+        fileTermsCache: new Map<string, string[]>(),
+        scratchTerms: [],
+        counts: new Map<string, number>(),
+        totalLength: 0,
+    };
+}
+
+function appendSymbolMetadataCorpusRange(builder: SymbolMetadataCorpusBuilder, startDoc: number, endDoc: number): void {
+    const { docs, docLengths, postings, fileTermsCache, scratchTerms, counts } = builder;
+    for (let doc = startDoc; doc < endDoc; doc += 1) {
         const symbol = docs[doc]!;
         counts.clear();
         scratchTerms.length = 0;
@@ -181,7 +204,7 @@ export function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash
         }
         const length = scratchTerms.length + fileTerms.length;
         docLengths[doc] = length;
-        totalLength += length;
+        builder.totalLength += length;
         for (let k = 0; k < scratchTerms.length; k += 1) {
             const term = scratchTerms[k]!;
             counts.set(term, (counts.get(term) ?? 0) + 1);
@@ -199,6 +222,10 @@ export function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash
             }
         }
     }
+}
+
+function finishSymbolMetadataCorpus(builder: SymbolMetadataCorpusBuilder, manifestHash: string): SymbolMetadataCorpus {
+    const { docs, docLengths, postings } = builder;
     const idf = new Map<string, number>();
     for (const [term, posting] of postings) {
         const df = posting.length;
@@ -210,10 +237,52 @@ export function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash
         manifestHash,
         docs,
         docLengths,
-        averageLength: docs.length > 0 && totalLength > 0 ? totalLength / docs.length : 1,
+        averageLength: docs.length > 0 && builder.totalLength > 0 ? builder.totalLength / docs.length : 1,
         postings,
         idf,
     };
+}
+
+export function buildSymbolMetadataCorpus(registry: SymbolRegistry, manifestHash: string): SymbolMetadataCorpus {
+    const builder = createSymbolMetadataCorpusBuilder(registry);
+    appendSymbolMetadataCorpusRange(builder, 0, builder.docs.length);
+    return finishSymbolMetadataCorpus(builder, manifestHash);
+}
+
+/** Cached corpus for this registry identity + hash, without building one. */
+export function getCachedSymbolMetadataCorpus(
+    registry: SymbolRegistry,
+    manifestHash: string,
+): SymbolMetadataCorpus | undefined {
+    const cached = corpusByRegistry.get(registry);
+    return cached && cached.manifestHash === manifestHash ? cached : undefined;
+}
+
+/**
+ * Chunked corpus build for background snapshot packing: reuses the cached
+ * corpus when present, otherwise appends docs in slices and yields to the
+ * event loop whenever the elapsed-time budget is exceeded, so a large
+ * registry never stalls interactive work on the main thread. The result is
+ * identical to `buildSymbolMetadataCorpus` and is cached for later ranking.
+ */
+export async function buildSymbolMetadataCorpusChunked(
+    registry: SymbolRegistry,
+    manifestHash: string,
+): Promise<SymbolMetadataCorpus> {
+    const cached = getCachedSymbolMetadataCorpus(registry, manifestHash);
+    if (cached) return cached;
+    const builder = createSymbolMetadataCorpusBuilder(registry);
+    let budgetStart = performance.now();
+    for (let start = 0; start < builder.docs.length; start += CORPUS_SLICE_DOCS) {
+        appendSymbolMetadataCorpusRange(builder, start, Math.min(builder.docs.length, start + CORPUS_SLICE_DOCS));
+        if (performance.now() - budgetStart >= CORPUS_YIELD_BUDGET_MS) {
+            await yieldToEventLoop();
+            budgetStart = performance.now();
+        }
+    }
+    const corpus = finishSymbolMetadataCorpus(builder, manifestHash);
+    corpusByRegistry.set(registry, corpus);
+    return corpus;
 }
 
 /**

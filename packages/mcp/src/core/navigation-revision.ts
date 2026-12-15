@@ -18,6 +18,31 @@ type Observation = {
 // the serving publication, which may differ from the current pointer.
 const requests = new AsyncLocalStorage<Observation>();
 
+// Unpinned nested calls within one run_script share a single git status probe per
+// canonical root. Pinned and direct MCP requests keep strict per-call observation.
+const scriptCheckouts = new AsyncLocalStorage<Map<string, Promise<GitCheckout | null>>>();
+
+export function withScriptRevisionScope<T>(fn: () => Promise<T>): Promise<T> {
+    return scriptCheckouts.run(new Map(), fn);
+}
+
+async function observeScriptCheckout(root: string, signal?: AbortSignal): Promise<GitCheckout | null> {
+    const cache = scriptCheckouts.getStore();
+    if (!cache) return observeGitCheckout(root, signal);
+    let probe = cache.get(root);
+    if (!probe) {
+        probe = observeGitCheckout(root, signal);
+        cache.set(root, probe);
+    }
+    try {
+        return await probe;
+    } finally {
+        // An aborted probe may reject or label a half-cancelled checkout; never
+        // let it poison later calls in the same script.
+        if (signal?.aborted && cache.get(root) === probe) cache.delete(root);
+    }
+}
+
 export function recordOutlineWindow(continuationArgs: Record<string, unknown>, requestedStartLine?: number): void {
     const state = requests.getStore();
     if (state) state.outlineWindow = { continuationArgs, requestedStartLine };
@@ -92,7 +117,13 @@ export async function withNavigationRevision(
             return revisionError(state);
         }
         const { id, publication } = state.publication;
-        state.current = await observeGitCheckout(publication.canonicalRoot, signal);
+        const inScriptScope = scriptCheckouts.getStore() !== undefined;
+        // Nested read_file revision metadata is discarded by CodeMode, so an
+        // unpinned read_file needs no checkout observation at all.
+        if (inScriptScope && !state.pin && tool === "read_file") return response;
+        state.current = inScriptScope && !state.pin
+            ? await observeScriptCheckout(publication.canonicalRoot, signal)
+            : await observeGitCheckout(publication.canonicalRoot, signal);
         if (state.pin) {
             validatePin(state);
             if (state.failure) return revisionError(state);

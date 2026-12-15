@@ -38,6 +38,8 @@ export const runScriptTool: McpTool = {
             callSessionTool: ctx.callSessionTool,
             configPath: ctx.codeMode?.configPath,
             signal: ctx.requestSignal,
+            store: ctx.codeModeStore,
+            downstreamPool: ctx.codeModeDownstreamPool,
         });
     },
 };

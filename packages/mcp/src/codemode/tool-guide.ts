@@ -6,4 +6,14 @@ export const SCRIPT_TOOL_GUIDE: ReadonlyMap<string, string> = new Map([
     ["trace_path", "({path, sourceSymbolId, targetSymbolId}) for a path between exact symbols"],
 ]);
 
+export const SCRIPT_ALL_TOOL_GUIDES: ReadonlyMap<string, string> = new Map([
+    ...SCRIPT_TOOL_GUIDE,
+    ["search_codebase", "({path, query, scope?, resultMode?, groupBy?, limit?}) for semantic, exact, and quoted literal search"],
+    ["continue_search", "({handle, cursor?}) to fetch the next page of a search continuation"],
+    ["read_file", "({path, start_line?, end_line?, symbol?, open_symbol?, format?}) to read source ranges or symbol context"],
+    ["call_graph", "({path, symbolRef: {file, symbolId}, direction?, depth?, limit?}) for callers/callees"],
+    ["file_outline", "({path, file, start_line?, limitSymbols?}) for file symbols and spans"],
+    ["manage_index", "({action: 'status', path, detail?}) for index readiness and diagnostics (status only here)"],
+]);
+
 export const CODEMODE_AGENT_GUIDANCE = "If run_script is available, use it to chain related tool calls. Its description gives the tools.<name>(args) signatures for compact mode.";

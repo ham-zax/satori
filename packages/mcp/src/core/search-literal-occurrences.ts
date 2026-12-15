@@ -424,6 +424,9 @@ export async function findSearchLiteralOccurrences(input: {
      * bytes/scan already performed; no extra reads are introduced.
      */
     utf8WitnessSink?: LiteralUtf8WitnessSink;
+    /** Indexed paths without a persisted or session UTF-8 witness. Native
+     * misses cannot establish a byte hash, so learn these via the JS scan. */
+    utf8WitnessLearningPaths?: ReadonlySet<string>;
     /**
      * Native `serve-literal` worker (Lever 3). When present and the policy
      * exposes epochs, `validateBudgetSafeElimination`'s per-file
@@ -893,6 +896,7 @@ export async function findSearchLiteralOccurrences(input: {
                             && validateBudgetSafeElimination(candidate) !== undefined) continue;
                         if (publishedSource.get(candidate.path) !== candidate.hash) continue;
                         const normalized = candidate.path.replace(/\\/g, "/");
+                        if (input.utf8WitnessLearningPaths?.has(normalized)) continue;
                         if (!isWithinCapturedRoot(authorization, normalized)) continue;
                         eligibleIndexes.push(index);
                     }

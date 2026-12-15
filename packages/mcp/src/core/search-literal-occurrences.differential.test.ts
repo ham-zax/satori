@@ -143,6 +143,7 @@ function scanOptimized(fx: Fixture, phrase: string, overrides: {
         publishedSource: fx.publishedHashes, accepts: overrides.accepts ?? (() => true),
         budget: overrides.budget ?? { files: 1000, bytes: 64 * 1024 * 1024 },
         ...(overrides.nativeLiteral ? { nativeLiteral: overrides.nativeLiteral } : {}),
+        ...(overrides.witnesses ? { utf8WitnessSink: overrides.witnesses } : {}),
     };
     if (!extractIdentifierRunLiteralPhrases([phrase])) return findSearchLiteralOccurrences(bases);
     const parsed = parseIdentifierPostingsBuffer(overrides.buffer ?? fx.buffer);
@@ -158,9 +159,11 @@ function scanOptimized(fx: Fixture, phrase: string, overrides: {
         resolved.indexedPaths, fx.publishedHashes,
         overrides.witnesses ?? new LiteralUtf8WitnessStore(), resolved.validUtf8Paths,
     );
-    if (witnessed.size === 0) return findSearchLiteralOccurrences(bases);
+    const utf8WitnessLearningPaths = new Set([...resolved.indexedPaths].filter(file => !witnessed.has(file)));
+    if (witnessed.size === 0) return findSearchLiteralOccurrences({ ...bases, utf8WitnessLearningPaths });
     return findSearchLiteralOccurrences({
         ...bases,
+        utf8WitnessLearningPaths,
         candidatePrefilter: {
             indexedPaths: witnessed, candidatePaths: resolved.candidatePaths,
             sourceStats: fx.sourceStats, nowMs: fx.nowMs, budgetSafeElimination: true,
@@ -615,9 +618,12 @@ test("chaos: corrupted, truncated, and v1-downgraded postings fall back without 
     // v1 warm-only: harvest session witnesses with one exhaustive scan, then
     // the same v1 artifact eliminates soundly without false negatives.
     const witnesses = new LiteralUtf8WitnessStore();
-    await scanExhaustive(fx, phrase, { utf8WitnessSink: witnesses });
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+    const learnedV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral });
+    assertSameScan("native v1 learns hash-verified witnesses", learnedV1, exhaustive);
     assert.ok(witnesses.size > 0);
-    const warmV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses });
+    const warmV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral });
     assertSameScan("v1 warm elimination", warmV1, exhaustive);
     assert.ok(warmV1.coverage.bytesBudgeted < exhaustive.coverage.bytesBudgeted,
         "warm v1 elimination must actually skip proven non-candidate reads");

@@ -13,6 +13,7 @@ import {
     WorkspaceAuthorizationError,
     type WorkspaceAuthorizationCode,
 } from "./session-workspace-policy.js";
+import { createUserWorkspacePolicyStateReader } from "./user-workspace-policy-file.js";
 
 function createDirectorySymlinkOrSkip(t: TestContext, target: string, linkPath: string): boolean {
     try {
@@ -654,4 +655,173 @@ test("allowBroadRoots=true on an ordinary launch repo preserves $HOME Git-repo d
         allowBroadRoots: true,
     });
     expectCode(() => explicit.authorizeRoot(siblingRepo), "ROOT_NOT_AUTHORIZED");
+});
+
+test("policyEpoch is interned by the workspace-policy.json stat witness (implicit) and a frozen constant (explicit)", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-policy-epoch-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "webharness");
+    fs.mkdirSync(path.join(workspace, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+
+    const local = createSessionWorkspacePolicy({
+        roots: [workspace], homeDirectory: home, stateRoot, allowImplicitBroadContainerRoot: true,
+    });
+    const explicit = createSessionWorkspacePolicy({ roots: [workspace], homeDirectory: home, stateRoot });
+
+    // Explicit sessions: one frozen constant epoch, currency by identity.
+    const explicitEpoch = explicit.policyEpoch!();
+    assert.equal(explicit.policyEpoch!(), explicitEpoch);
+    assert.equal(Object.isFrozen(explicitEpoch), true);
+    assert.equal(explicit.policyEpochIsCurrent!(explicitEpoch), true);
+    assert.equal(explicit.policyEpochIsCurrent!({ _brand: "WorkspacePolicyEpoch" }), false);
+
+    // Implicit, absent file: interned and current until the witness changes.
+    const absentEpoch = local.policyEpoch!();
+    assert.equal(local.policyEpoch!(), absentEpoch);
+    assert.equal(local.policyEpochIsCurrent!(absentEpoch), true);
+    assert.equal(explicit.policyEpochIsCurrent!(absentEpoch), false, "foreign session epoch never validates");
+
+    const automatic = JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode: "automatic", approvedRoots: [] });
+    fs.writeFileSync(policyPath, automatic);
+    const createdEpoch = local.policyEpoch!();
+    assert.notEqual(createdEpoch, absentEpoch);
+    assert.equal(local.policyEpochIsCurrent!(absentEpoch), false);
+    assert.equal(local.policyEpochIsCurrent!(createdEpoch), true);
+
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [workspace],
+    }));
+    const editedEpoch = local.policyEpoch!();
+    assert.notEqual(editedEpoch, createdEpoch);
+    assert.equal(local.policyEpochIsCurrent!(createdEpoch), false);
+    assert.equal(local.policyEpochIsCurrent!(editedEpoch), true);
+
+    // Atomic rename replacement changes inode identity even with identical bytes.
+    const stagingPath = path.join(stateRoot, "workspace-policy.json.tmp");
+    fs.writeFileSync(stagingPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [workspace],
+    }));
+    fs.renameSync(stagingPath, policyPath);
+    const renamedEpoch = local.policyEpoch!();
+    assert.notEqual(renamedEpoch, editedEpoch);
+    assert.equal(local.policyEpochIsCurrent!(editedEpoch), false);
+    assert.equal(local.policyEpochIsCurrent!(renamedEpoch), true);
+
+    fs.unlinkSync(policyPath);
+    const deletedEpoch = local.policyEpoch!();
+    assert.notEqual(deletedEpoch, renamedEpoch);
+    assert.equal(local.policyEpochIsCurrent!(renamedEpoch), false);
+    assert.equal(local.policyEpochIsCurrent!(deletedEpoch), true);
+
+    // Symlink replacement: stale immediately, and policyEpoch fails closed.
+    const targetPath = path.join(base, "elsewhere-policy.json");
+    fs.writeFileSync(targetPath, automatic);
+    if (createFileSymlinkOrSkip(t, targetPath, policyPath)) {
+        assert.equal(local.policyEpochIsCurrent!(deletedEpoch), false);
+        expectCode(() => local.policyEpoch!(), "INVALID_WORKSPACE_ROOT");
+        assert.equal(
+            local.authorizeCanonicalChild!(workspace, path.join(workspace, "src", "main.ts"), deletedEpoch),
+            false,
+        );
+    }
+});
+
+test("readIfEpochCurrent returns the cached value only while the witness is unchanged", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-policy-read-if-current-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const stateRoot = path.join(base, ".satori");
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    const reader = createUserWorkspacePolicyStateReader(stateRoot, (loaded) =>
+        loaded.kind === "absent" ? "absent" : loaded.policy.mode);
+
+    // Absent file: cached value served under its epoch; foreign epochs fail closed.
+    assert.equal(reader.read(), "absent");
+    const absentEpoch = reader.epoch();
+    assert.deepEqual(reader.readIfEpochCurrent(absentEpoch), { current: true, value: "absent" });
+    assert.deepEqual(reader.readIfEpochCurrent({ _brand: "WorkspacePolicyEpoch" }), { current: false });
+
+    // Creation stale-checks the absent epoch immediately.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "automatic", approvedRoots: [],
+    }));
+    assert.deepEqual(reader.readIfEpochCurrent(absentEpoch), { current: false });
+    assert.equal(reader.read(), "automatic");
+    const automaticEpoch = reader.epoch();
+    assert.deepEqual(reader.readIfEpochCurrent(automaticEpoch), { current: true, value: "automatic" });
+
+    // In-place edit stale-checks immediately.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [],
+    }));
+    assert.deepEqual(reader.readIfEpochCurrent(automaticEpoch), { current: false });
+    assert.equal(reader.read(), "approved_only");
+    const approvedEpoch = reader.epoch();
+    assert.deepEqual(reader.readIfEpochCurrent(approvedEpoch), { current: true, value: "approved_only" });
+
+    // Atomic rename replacement (identical bytes, new inode) stale-checks immediately.
+    const stagingPath = path.join(stateRoot, "workspace-policy.json.tmp");
+    fs.writeFileSync(stagingPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [],
+    }));
+    fs.renameSync(stagingPath, policyPath);
+    assert.deepEqual(reader.readIfEpochCurrent(approvedEpoch), { current: false });
+    assert.equal(reader.read(), "approved_only");
+    const renamedEpoch = reader.epoch();
+    assert.deepEqual(reader.readIfEpochCurrent(renamedEpoch), { current: true, value: "approved_only" });
+
+    // Deletion stale-checks immediately.
+    fs.unlinkSync(policyPath);
+    assert.deepEqual(reader.readIfEpochCurrent(renamedEpoch), { current: false });
+
+    // A cached failure for the current witness fails closed (never current).
+    fs.writeFileSync(policyPath, "{not json");
+    expectCode(() => reader.read(), "INVALID_WORKSPACE_ROOT");
+    assert.deepEqual(reader.readIfEpochCurrent(reader.epoch()), { current: false });
+});
+
+test("authorizeCanonicalChild enforces epoch currency, containment, and the stateRoot exclusion", (t) => {
+    const base = fs.realpathSync(makeTempDir("satori-policy-epoch-child-"));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const workspace = path.join(home, "repo", "webharness");
+    fs.mkdirSync(path.join(workspace, ".git", "src"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+
+    const local = createSessionWorkspacePolicy({
+        roots: [workspace], homeDirectory: home, stateRoot, allowImplicitBroadContainerRoot: true,
+    });
+    const authorizedRoot = local.authorizeRoot(workspace).canonicalPath;
+    const epoch = local.policyEpoch!();
+    const child = path.join(workspace, "src", "main.ts");
+    assert.equal(local.authorizeCanonicalChild!(authorizedRoot, child, epoch), true);
+    assert.equal(local.authorizeCanonicalChild!(authorizedRoot, path.join(home, "repo", "other", "main.ts"), epoch), false);
+    assert.equal(local.authorizeCanonicalChild!(authorizedRoot, "src/main.ts", epoch), false);
+    assert.equal(local.authorizeCanonicalChild!(authorizedRoot, child, { _brand: "WorkspacePolicyEpoch" }), false);
+
+    // Revoking the policy file stale-checks the captured epoch immediately.
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: "approved_only", approvedRoots: [],
+    }));
+    assert.equal(local.policyEpochIsCurrent!(epoch), false);
+    assert.equal(local.authorizeCanonicalChild!(authorizedRoot, child, epoch), false);
+
+    // The stateRoot exclusion applies exactly as in authorize(): a child
+    // under <root>/.state is inside the authorized root yet never eligible.
+    const explicitStateRoot = path.join(workspace, ".state");
+    const explicit = createSessionWorkspacePolicy({
+        roots: [workspace], homeDirectory: home, stateRoot: explicitStateRoot,
+    });
+    const explicitEpoch = explicit.policyEpoch!();
+    assert.equal(explicit.authorizeCanonicalChild!(workspace, child, explicitEpoch), true);
+    assert.equal(
+        explicit.authorizeCanonicalChild!(workspace, path.join(explicitStateRoot, "publications", "pub", "x.ts"), explicitEpoch),
+        false,
+    );
 });

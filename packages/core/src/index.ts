@@ -298,6 +298,14 @@ export {
     isSourceStatWitnessCurrent,
     isSourceStatWitnessSafeAtCapture,
 } from './sync/source-stat-witness';
+export {
+    captureFileWitness,
+    fileWitnessEqual,
+    isRegularFileStat,
+    readFileWitnessSync,
+    readStableFileWithWitnessSync,
+} from './sync/file-witness';
+export type { FileWitness } from './sync/file-witness';
 export type { SnapshotFileStatSignature } from './sync/snapshot-codec';
 export {
     RootBoundFileWindowLimitError,

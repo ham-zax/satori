@@ -18,7 +18,7 @@ import {
     openAuthorizedPublishedFile,
     PublishedFileAuthorizationError,
 } from "./published-file-authorization.js";
-import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
+import type { SessionWorkspacePolicy, WorkspacePolicyEpoch } from "./session-workspace-policy.js";
 
 /**
  * Whole-file byte ceiling for navigation source reads. Mirrors the read_file
@@ -302,6 +302,12 @@ function normalizeRelativePath(value: string): string {
  * - `workspacePolicy.authorizeRoot(codebaseRoot)` is validated on first use and
  *   after every `revalidateBatch()` call (each 32-file scan batch), instead of
  *   repeating on every file.
+ * - When the policy exposes policy epochs, the verified root is additionally
+ *   bound to the epoch captured with it and re-checked on EVERY read (one
+ *   stat-witness `lstatSync`): any `workspace-policy.json` change clears the
+ *   cached exact parents and re-runs `authorizeRoot` before another byte is
+ *   read, so revocation has zero staleness. Policies without epochs (test
+ *   doubles) keep the bounded 32-file revalidation interval above.
  * - `authorizedExactParents` memoizes ONLY non-symlinked parent directories
  *   whose canonical path equals their lexical path (`authParent === parentDir`).
  *   Symlinked parent directories are never cached, and if a cached directory is
@@ -328,31 +334,73 @@ export function createAuthorizedPublishedSourceReader(input: {
     let rootVerifiedForBatch = false;
     let readsSinceRootCheck = 0;
     let verifiedCanonicalRoot: string | undefined;
+    let verifiedPolicyEpoch: WorkspacePolicyEpoch | undefined;
+    const supportsPolicyEpoch = typeof workspacePolicy.policyEpoch === "function"
+        && typeof workspacePolicy.policyEpochIsCurrent === "function";
 
     const ensureAuthorizedRoot = (): string => {
-        if (
-            rootVerifiedForBatch
-            && verifiedCanonicalRoot !== undefined
-            && readsSinceRootCheck < ROOT_REVALIDATE_FILE_INTERVAL
-        ) {
-            readsSinceRootCheck += 1;
-            return verifiedCanonicalRoot;
+        if (rootVerifiedForBatch && verifiedCanonicalRoot !== undefined) {
+            if (supportsPolicyEpoch) {
+                // Zero-staleness path: the cached root is valid only while the
+                // policy epoch captured with it is still current (one stat
+                // witness check). Any policy-file change clears the cached
+                // exact parents and re-authorizes BEFORE more bytes are read,
+                // closing the old 32-file revocation gap entirely.
+                if (
+                    verifiedPolicyEpoch !== undefined
+                    && workspacePolicy.policyEpochIsCurrent!(verifiedPolicyEpoch)
+                ) {
+                    readsSinceRootCheck += 1;
+                    return verifiedCanonicalRoot;
+                }
+                authorizedExactParents.clear();
+            } else if (readsSinceRootCheck < ROOT_REVALIDATE_FILE_INTERVAL) {
+                // Fallback for policies without epochs (test doubles): bounded
+                // 32-file revalidation interval, exactly as before.
+                readsSinceRootCheck += 1;
+                return verifiedCanonicalRoot;
+            }
         }
-        const canonicalRoot = workspacePolicy.authorizeRoot(codebaseRoot).canonicalPath;
-        if (canonicalRoot !== resolvedRoot) {
-            rootVerifiedForBatch = false;
-            readsSinceRootCheck = 0;
-            verifiedCanonicalRoot = undefined;
-            authorizedExactParents.clear();
-            throw new PublishedFileAuthorizationError(
-                "OUTSIDE_CODEBASE_ROOT",
-                "The published codebase root changed.",
-            );
+        // Capture-then-authorize, verified against a second currency check so
+        // a policy flip racing authorization can never pair a stale root
+        // decision with a fresh epoch (or vice versa). One retry covers the
+        // race; a still-unstable policy fails closed.
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            const capturedEpoch = supportsPolicyEpoch ? workspacePolicy.policyEpoch!() : undefined;
+            const canonicalRoot = workspacePolicy.authorizeRoot(codebaseRoot).canonicalPath;
+            if (
+                supportsPolicyEpoch
+                && (capturedEpoch === undefined || !workspacePolicy.policyEpochIsCurrent!(capturedEpoch))
+            ) {
+                authorizedExactParents.clear();
+                continue;
+            }
+            if (canonicalRoot !== resolvedRoot) {
+                rootVerifiedForBatch = false;
+                readsSinceRootCheck = 0;
+                verifiedCanonicalRoot = undefined;
+                verifiedPolicyEpoch = undefined;
+                authorizedExactParents.clear();
+                throw new PublishedFileAuthorizationError(
+                    "OUTSIDE_CODEBASE_ROOT",
+                    "The published codebase root changed.",
+                );
+            }
+            verifiedCanonicalRoot = canonicalRoot;
+            verifiedPolicyEpoch = capturedEpoch;
+            rootVerifiedForBatch = true;
+            readsSinceRootCheck = 1;
+            return canonicalRoot;
         }
-        verifiedCanonicalRoot = canonicalRoot;
-        rootVerifiedForBatch = true;
-        readsSinceRootCheck = 1;
-        return canonicalRoot;
+        rootVerifiedForBatch = false;
+        readsSinceRootCheck = 0;
+        verifiedCanonicalRoot = undefined;
+        verifiedPolicyEpoch = undefined;
+        authorizedExactParents.clear();
+        throw new PublishedFileAuthorizationError(
+            "OUTSIDE_CODEBASE_ROOT",
+            "Workspace policy changed during root authorization.",
+        );
     };
 
     const withReadSync = <T>(

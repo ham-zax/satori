@@ -11,6 +11,10 @@ import {
     parseIdentifierPostingsBuffer,
     type SymbolRegistry,
 } from "@satori-code/core";
+import {
+    SATORI_WORKSPACE_POLICY_FILENAME,
+    SATORI_WORKSPACE_POLICY_VERSION,
+} from "@satori-code/core/runtime-contract";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { parseSearchOperators } from "./search-query-planning.js";
 import {
@@ -1748,4 +1752,127 @@ test("budget-safe virtual byte accounting: 60+60 over a 100-byte budget still re
     assert.equal(exhaustive.coverage.inspectedFiles, 2, "a inspected, b too-large, c inspected");
     assert.equal(exhaustive.coverage.bytesBudgeted, 90);
     assert.equal(gated.coverage.bytesBudgeted, 30, "only the retained hit is actually read");
+});
+
+// --- Real implicit-policy epoch fast-path parity tests ---
+// These use a DIRECT real implicit SessionWorkspacePolicy (no spread mock),
+// so the epoch fast path in isAuthorizedAtCanonicalPath is exercised. The
+// expected coverage numbers mirror the mock-policy revocation/dir-swap tests
+// above exactly: the fast path must be observationally identical to the
+// per-file authorizePath fallback.
+
+function implicitEpochFixture(
+    t: { after(fn: () => void): void },
+    prefix: string,
+    contents: Record<string, string>,
+) {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix)));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, "home");
+    const stateRoot = path.join(home, ".satori");
+    const root = path.join(home, "repo", "app");
+    fs.mkdirSync(path.join(root, ".git"), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    const writePolicy = (mode: "automatic" | "approved_only", approvedRoots: string[]) => {
+        fs.writeFileSync(policyPath, JSON.stringify({ version: SATORI_WORKSPACE_POLICY_VERSION, mode, approvedRoots }));
+    };
+    writePolicy("automatic", []);
+    const agedTime = new Date(Date.now() - 60_000);
+    const capturedAtMs = Date.now() + 60_000;
+    const files: Array<{ path: string; hash: string; language: string }> = [];
+    const sourceStats = new Map<string, ReturnType<typeof agedSignature>>();
+    for (const [rel, content] of Object.entries(contents)) {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, content, "utf8");
+        fs.utimesSync(abs, agedTime, agedTime);
+        files.push({ path: rel, hash: hash(content), language: "typescript" });
+        sourceStats.set(rel, agedSignature(fs.lstatSync(abs), capturedAtMs));
+    }
+    const workspacePolicy = createSessionWorkspacePolicy({
+        roots: [root], homeDirectory: home, stateRoot, allowImplicitBroadContainerRoot: true,
+    });
+    return {
+        root, files, sourceStats, workspacePolicy, writePolicy,
+        publishedHashes: new Map(files.map(f => [f.path, f.hash])),
+        nowMs: capturedAtMs + 5_000,
+    };
+}
+
+test("epoch fast path honors real mid-scan workspace-policy revocation: later misses skip, never count inspected", async t => {
+    const fx = implicitEpochFixture(t, "satori-literal-epoch-revoke-", {
+        "src/f00.ts": "const xRegistryFast = 0;\n",
+        "src/f01.ts": "export const filler1 = 1;\n",
+        "src/f02.ts": "export const filler2 = 2;\n",
+        "src/f03.ts": "export const filler3 = 3;\n",
+        "src/f04.ts": "export const filler4 = 4;\n",
+        "src/f05.ts": "export const filler5 = 5;\n",
+    });
+    const gated = await findSearchLiteralOccurrences({
+        root: fx.root, workspacePolicy: fx.workspacePolicy, files: fx.files,
+        request: quoted("RegistryFast"), publicationId: "pub-epoch-revoke",
+        limit: 20, publishedSource: fx.publishedHashes,
+        accepts: (file) => {
+            if (file === "src/f00.ts") fx.writePolicy("approved_only", []);
+            return true;
+        },
+        candidatePrefilter: gatedPrefilter(fx.files, ["src/f00.ts"], fx.sourceStats, fx.nowMs),
+    });
+    // Identical to the mock-policy revocation oracle above: the hit is
+    // invalidated by the post-scan stamp recheck, and every proven miss
+    // after the flip is skipped via the authorized read path rather than
+    // eliminated on a stale epoch.
+    assert.deepEqual(gated.occurrences, []);
+    assert.equal(gated.coverage.inspectedFiles, 1);
+    assert.equal(gated.coverage.skippedFiles, 5);
+    assert.equal(gated.coverage.invalidatedFiles, 1);
+});
+
+test("epoch fast path honors mid-scan parent-directory symlink swap: swapped children are not eliminated", async t => {
+    const fx = implicitEpochFixture(t, "satori-literal-epoch-dirswap-", {
+        "src/a-hit.ts": "const xRegistryFast = 1;\n",
+        "src/sub/b-miss.ts": "export const fillerB = 2;\n",
+        "src/sub/c-miss.ts": "export const fillerC = 3;\n",
+    });
+    const gated = await findSearchLiteralOccurrences({
+        root: fx.root, workspacePolicy: fx.workspacePolicy, files: fx.files,
+        request: quoted("RegistryFast"), publicationId: "pub-epoch-dirswap",
+        limit: 20, publishedSource: fx.publishedHashes,
+        accepts: (file) => {
+            if (file === "src/a-hit.ts") {
+                fs.renameSync(path.join(fx.root, "src/sub"), path.join(fx.root, "src/sub-moved"));
+                fs.symlinkSync(path.join(fx.root, "src/sub-moved"), path.join(fx.root, "src/sub"), "dir");
+            }
+            return true;
+        },
+        candidatePrefilter: gatedPrefilter(fx.files, ["src/a-hit.ts"], fx.sourceStats, fx.nowMs),
+    });
+    assert.deepEqual(gated.occurrences.map(o => o.file), ["src/a-hit.ts"]);
+    assert.equal(gated.coverage.inspectedFiles, 1);
+    assert.equal(gated.coverage.skippedFiles, 2);
+});
+
+test("epoch fast path honors mid-scan grandparent-directory symlink swap: swapped descendants are not eliminated", async t => {
+    const fx = implicitEpochFixture(t, "satori-literal-epoch-grandswap-", {
+        "src/a-hit.ts": "const xRegistryFast = 1;\n",
+        "src/grp/sub/b-miss.ts": "export const fillerB = 2;\n",
+        "src/grp/sub/c-miss.ts": "export const fillerC = 3;\n",
+    });
+    const gated = await findSearchLiteralOccurrences({
+        root: fx.root, workspacePolicy: fx.workspacePolicy, files: fx.files,
+        request: quoted("RegistryFast"), publicationId: "pub-epoch-grandswap",
+        limit: 20, publishedSource: fx.publishedHashes,
+        accepts: (file) => {
+            if (file === "src/a-hit.ts") {
+                fs.renameSync(path.join(fx.root, "src/grp"), path.join(fx.root, "src/grp-moved"));
+                fs.symlinkSync(path.join(fx.root, "src/grp-moved"), path.join(fx.root, "src/grp"), "dir");
+            }
+            return true;
+        },
+        candidatePrefilter: gatedPrefilter(fx.files, ["src/a-hit.ts"], fx.sourceStats, fx.nowMs),
+    });
+    assert.deepEqual(gated.occurrences.map(o => o.file), ["src/a-hit.ts"]);
+    assert.equal(gated.coverage.inspectedFiles, 1);
+    assert.equal(gated.coverage.skippedFiles, 2);
 });

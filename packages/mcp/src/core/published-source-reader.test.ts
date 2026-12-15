@@ -14,6 +14,10 @@ import {
 } from './published-source-reader.js';
 import { PublishedFileAuthorizationError } from './published-file-authorization.js';
 import {
+    SATORI_WORKSPACE_POLICY_FILENAME,
+    SATORI_WORKSPACE_POLICY_VERSION,
+} from '@satori-code/core/runtime-contract';
+import {
     createSessionWorkspacePolicy,
     WorkspaceAuthorizationError,
     type SessionWorkspacePolicy,
@@ -475,5 +479,59 @@ test('createAuthorizedPublishedSourceReader matches async reader, revalidates ba
             fs.rmSync(outsideDir, { recursive: true, force: true });
         }
     });
+});
+
+test('createAuthorizedPublishedSourceReader honors mid-batch workspace-policy revocation on the very next file', async (t) => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-reader-policy-revoke-')));
+    t.after(() => fs.rmSync(base, { recursive: true, force: true }));
+    const home = path.join(base, 'home');
+    const stateRoot = path.join(home, '.satori');
+    const repoPath = path.join(home, 'repo', 'app');
+    fs.mkdirSync(path.join(repoPath, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(repoPath, 'src'), { recursive: true });
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const file1 = path.join(repoPath, 'src', 'a.ts');
+    const file2 = path.join(repoPath, 'src', 'b.ts');
+    fs.writeFileSync(file1, 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(file2, 'export const b = 2;\n', 'utf8');
+    const policyPath = path.join(stateRoot, SATORI_WORKSPACE_POLICY_FILENAME);
+    fs.writeFileSync(policyPath, JSON.stringify({
+        version: SATORI_WORKSPACE_POLICY_VERSION, mode: 'automatic', approvedRoots: [],
+    }));
+
+    const workspacePolicy = createSessionWorkspacePolicy({
+        roots: [repoPath],
+        homeDirectory: home,
+        stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    const reader = createAuthorizedPublishedSourceReader({
+        workspacePolicy,
+        codebaseRoot: repoPath,
+        publishedRelativePaths: new Set(['src/a.ts', 'src/b.ts']),
+    });
+    if (!reader.supportsSync) {
+        t.skip('descriptor-bound sync reads unavailable on this platform');
+        return;
+    }
+
+    // Revoke the root mid-batch, between file #1 authorization and file #2.
+    // Before the epoch check, file #2 still succeeded inside the 32-file
+    // revalidation interval; now it must fail before any byte is read.
+    const text1 = reader.withReadSync(file1, (src) => src.bytes.toString('utf8'), {
+        onBeforeRead: () => {
+            fs.writeFileSync(policyPath, JSON.stringify({
+                version: SATORI_WORKSPACE_POLICY_VERSION, mode: 'approved_only', approvedRoots: [],
+            }));
+        },
+    });
+    assert.equal(text1, 'export const a = 1;\n');
+
+    let consumed = false;
+    assert.throws(
+        () => reader.withReadSync(file2, () => { consumed = true; return 'read'; }),
+        (error: unknown) => error instanceof WorkspaceAuthorizationError && error.code === 'ROOT_NOT_AUTHORIZED',
+    );
+    assert.equal(consumed, false, 'no bytes may be read after revocation');
 });
 

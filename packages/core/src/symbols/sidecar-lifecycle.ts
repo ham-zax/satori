@@ -69,6 +69,8 @@ export interface StagePublicationNavigationInput {
     records: RelationshipRecord[];
     analysisByFile: Map<string, RelationshipAnalysisEvidence> | Record<string, RelationshipAnalysisEvidence>;
     identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>;
+    /** Per-file strict UTF-8 witness over the hashed source bytes (persisted postings flag). */
+    identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>;
     providerCoverage?: readonly SemanticProviderCoverage[];
     deltaReuse?: {
         basePublicationId: string;
@@ -365,6 +367,7 @@ export async function stagePublicationNavigation(
                         path: file.path,
                         hash: file.hash,
                         tokens: input.identifierTokensByFile?.get(file.path) ?? null,
+                        validUtf8: input.identifierValidUtf8ByFile?.get(file.path) === true,
                     }));
                 identifierPostingsBuffer = updateIdentifierPostingsBuffer(baseRead.index, {
                     replaced,
@@ -378,6 +381,7 @@ export async function stagePublicationNavigation(
                     path: file.path,
                     hash: file.hash,
                     tokens: input.identifierTokensByFile!.get(file.path) ?? null,
+                    validUtf8: input.identifierValidUtf8ByFile?.get(file.path) === true,
                 })),
             );
             identifierPostingsBudgetExceeded = identifierPostingsBuffer === null;

@@ -15,12 +15,17 @@ export {
     IdentifierPostingsIndex,
     buildIdentifierPostingsBuffer,
     extractExactIdentifierQueryTokens,
+    extractSingleIdentifierLiteralPhrase,
+    extractLiteralPhraseIdentifierRuns,
     extractWholeFileIdentifierTokens,
+    isValidUtf8Bytes,
     parseIdentifierPostingsBuffer,
     readIdentifierPostingsFile,
     updateIdentifierPostingsBuffer,
 } from './identifier-postings';
 export type {
+    LiteralPhraseIdentifierRun,
+    LiteralPhraseIdentifierRunKind,
     IdentifierCandidatesResult,
     IdentifierPostingsDeltaInput,
     IdentifierPostingsFileInput,

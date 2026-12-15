@@ -123,8 +123,12 @@ import {
     type SearchRelationshipEvidenceAttachment,
 } from "./search-relationship-evidence.js";
 import {
+    extractIdentifierRunLiteralPhrases,
     extractLiteralPrefilterTermGroups,
+    extractSingleIdentifierLiteralPhrases,
     findSearchLiteralOccurrences,
+    LiteralUtf8WitnessStore,
+    restrictIndexedPathsToUtf8Witnesses,
     resolveLiteralRequest,
     unavailableLiteralCoverage,
     type LiteralCandidatePrefilter,
@@ -557,6 +561,11 @@ export interface SearchPreparedReadCollaborator {
         termGroups: readonly (readonly string[])[],
         signal?: AbortSignal,
     ): Promise<import("@satori-code/core").CandidatePathsForTermsResult | null>;
+    resolvePublicationIdentifierSubstringCandidates?(
+        publication: PublicationRef,
+        phrases: readonly string[],
+        signal?: AbortSignal,
+    ): Promise<import("@satori-code/core").IdentifierCandidatesResult | null>;
 
     loadPreparedNavigationManifest(
         preparedRead: Extract<TrackedRootReadinessState, { state: 'ready' }>,
@@ -683,6 +692,7 @@ export class SearchRequestCoordinator {
     private readonly freshness: SearchFreshnessCollaborator;
     private readonly environment: SearchEnvironmentCollaborator;
     private readonly verifiedRerankSourceCache = new VerifiedRerankSourceCache();
+    private readonly literalUtf8Witnesses = new LiteralUtf8WitnessStore();
     private cacheIdleTimer: ReturnType<typeof setTimeout> | undefined;
     private cacheIdleGeneration = 0;
     private activeSearchAttempts = 0;
@@ -718,6 +728,7 @@ export class SearchRequestCoordinator {
         this.cachesReleased = true;
         this.cancelCacheIdleEviction();
         this.verifiedRerankSourceCache.dispose();
+        this.literalUtf8Witnesses.clear();
         this.continuationCoordinator.unregisterOwner(this);
     }
 
@@ -732,7 +743,7 @@ export class SearchRequestCoordinator {
     private finishSearchCacheUse(): void {
         this.activeSearchAttempts -= 1;
         if (this.activeSearchAttempts !== 0 || this.cachesReleased) return;
-        if (this.verifiedRerankSourceCache.size === 0) return;
+        if (this.verifiedRerankSourceCache.size === 0 && this.literalUtf8Witnesses.size === 0) return;
         const generation = this.cacheIdleGeneration;
         this.cacheIdleTimer = (this.cacheLifecycle.setTimeout ?? setTimeout)(() => {
             if (generation !== this.cacheIdleGeneration || this.activeSearchAttempts !== 0 || this.cachesReleased) return;
@@ -740,6 +751,7 @@ export class SearchRequestCoordinator {
             // These are rebuildable acceleration caches; frozen continuation
             // results retain their own lifetime and are never evicted here.
             this.verifiedRerankSourceCache.clear();
+            this.literalUtf8Witnesses.clear();
         }, this.cacheLifecycle.idleMs ?? SEARCH_REQUEST_CACHE_IDLE_MS);
         this.cacheIdleTimer.unref?.();
     }
@@ -1662,34 +1674,98 @@ export class SearchRequestCoordinator {
                     }).filter(file => !ignores?.(file.path));
                     const publishedHashes = files ? this.preparedRead.getPublicationSourceHashes?.(lease) : null;
                     let literalCandidatePrefilter: LiteralCandidatePrefilter | undefined;
-                    if (workspacePolicy && files && publishedHashes !== null) {
+                    if (workspacePolicy && files && publishedHashes != null) {
                         const termGroups = extractLiteralPrefilterTermGroups(literalRequest.phrases);
-                        const sourceStats = termGroups ? this.preparedRead.getPublicationSourceStats?.(lease) : null;
-                        if (termGroups && sourceStats && sourceStats.size > 0 && this.preparedRead.resolvePublicationCandidatePathsForTerms) {
-                            try {
-                                const resolved = await this.preparedRead.resolvePublicationCandidatePathsForTerms(
-                                    lease,
-                                    termGroups,
-                                    signal,
-                                );
-                                if (resolved && resolved.indexedPaths.size > 0) {
+                        // Generalized identifier-run phrases (bare tokens,
+                        // suffix/prefix runs like "runExactRegistryFastPath(",
+                        // multi-run phrases like "foo.bar") resolve through
+                        // whole-file identifier postings: case-sensitive,
+                        // budget-safe, and lossless per run. They take
+                        // precedence over lexical term groups; the lexical
+                        // path remains the fallback when postings cannot
+                        // eliminate (missing artifact or no proven witness).
+                        const identifierRunPhrases = extractIdentifierRunLiteralPhrases(literalRequest.phrases);
+                        const singleIdentifierPhrases = termGroups
+                            ? null
+                            : extractSingleIdentifierLiteralPhrases(literalRequest.phrases);
+                        const sourceStats = (identifierRunPhrases || termGroups || singleIdentifierPhrases)
+                            ? this.preparedRead.getPublicationSourceStats?.(lease)
+                            : null;
+                        if (sourceStats && sourceStats.size > 0) {
+                            const dirtyFiles = initialDirtyFilesNotFreshened
+                                ? new Set([...initialObservedChangedFilesState.files].map(
+                                    (p) => p.replace(/\\/g, "/").replace(/^\/+/, ""),
+                                ))
+                                : undefined;
+                            const applyResolved = (
+                                resolved: import("@satori-code/core").IdentifierCandidatesResult
+                                    | import("@satori-code/core").CandidatePathsForTermsResult,
+                                budgetSafeElimination = false,
+                            ) => {
+                                if (resolved.indexedPaths.size > 0) {
                                     literalCandidatePrefilter = {
                                         indexedPaths: resolved.indexedPaths,
                                         candidatePaths: resolved.candidatePaths,
                                         sourceStats,
-                                        ...(initialDirtyFilesNotFreshened ? {
-                                            dirtyFiles: new Set(
-                                                [...initialObservedChangedFilesState.files].map((p) => p.replace(/\\/g, "/").replace(/^\/+/, "")),
-                                            ),
-                                        } : {}),
+                                        ...(dirtyFiles ? { dirtyFiles } : {}),
+                                        ...(budgetSafeElimination ? { budgetSafeElimination } : {}),
                                     };
                                 }
-                            } catch {
-                                signal?.throwIfAborted();
+                            };
+                            // Identifier-postings resolution runs even on a cold
+                            // (#1) request: files whose persisted valid-UTF-8
+                            // witness matches the publication hash eliminate
+                            // immediately, with no session witness needed. When
+                            // neither witness source proves any file (version 1
+                            // artifacts keep only session witnesses), the
+                            // resolution eliminates nothing and the paths below
+                            // fall through to lexical term groups or full scan;
+                            // the scan harvests session witnesses meanwhile.
+                            const identifierPhrases = identifierRunPhrases ?? singleIdentifierPhrases;
+                            if (identifierPhrases && this.preparedRead.resolvePublicationIdentifierSubstringCandidates) {
+                                try {
+                                    const resolved = await this.preparedRead.resolvePublicationIdentifierSubstringCandidates(
+                                        lease,
+                                        identifierPhrases,
+                                        signal,
+                                    );
+                                    if (resolved?.allSupported) {
+                                        // Only files proven valid UTF-8 over the exact
+                                        // publication bytes may be pre-eliminated and
+                                        // counted as inspected: session witnesses
+                                        // (fatal decode over hash-verified bytes,
+                                        // harvested during earlier scans) or the
+                                        // persisted postings witness. The hash must
+                                        // still equal the current publication hash;
+                                        // all other files keep exhaustive semantics.
+                                        const witnessedIndexedPaths = restrictIndexedPathsToUtf8Witnesses(
+                                            resolved.indexedPaths, publishedHashes, this.literalUtf8Witnesses,
+                                            resolved.validUtf8Paths);
+                                        // Budget-safe: eliminated files consume budgets at
+                                        // their exhaustive positions, preserving cap outcomes.
+                                        if (witnessedIndexedPaths.size > 0) {
+                                            applyResolved({ ...resolved, indexedPaths: witnessedIndexedPaths }, true);
+                                        }
+                                    }
+                                } catch {
+                                    signal?.throwIfAborted();
+                                }
+                            }
+                            if (!literalCandidatePrefilter && termGroups && this.preparedRead.resolvePublicationCandidatePathsForTerms) {
+                                try {
+                                    const resolved = await this.preparedRead.resolvePublicationCandidatePathsForTerms(
+                                        lease,
+                                        termGroups,
+                                        signal,
+                                    );
+                                    if (resolved) applyResolved(resolved);
+                                } catch {
+                                    signal?.throwIfAborted();
+                                }
                             }
                         }
                     }
-                    const scan = workspacePolicy && files && publishedHashes !== null
+                    const scan = workspacePolicy && files && publishedHashes != null
                         ? await perfSpan("search.literal_occurrences", () => findSearchLiteralOccurrences({
                             root: effectiveRoot, workspacePolicy, files, request: literalRequest,
                             publicationId: lease.id,
@@ -1704,6 +1780,8 @@ export class SearchRequestCoordinator {
                                 literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
                                 && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content])),
                             ...(literalCandidatePrefilter ? { candidatePrefilter: literalCandidatePrefilter } : {}),
+                            ...(this.preparedRead.resolvePublicationIdentifierSubstringCandidates
+                                ? { utf8WitnessSink: this.literalUtf8Witnesses } : {}),
                             signal,
                         }))
                         : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,

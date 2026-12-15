@@ -1214,6 +1214,31 @@ export class Context {
         }
     }
 
+    public async resolvePublicationIdentifierSubstringCandidates(
+        publication: PublicationRef,
+        phrases: readonly string[],
+        signal?: AbortSignal,
+    ): Promise<import('../navigation/identifier-postings').IdentifierCandidatesResult | null> {
+        signal?.throwIfAborted();
+        if (phrases.length === 0) return null;
+        const navigation = this.getPublicationNavigationAddress(publication);
+        const checkpoint = this.getPublicationSourceCheckpoint(publication);
+        if (!navigation || !checkpoint) return null;
+        const loaded = await this.navigationStore.getIdentifierPostings({
+            normalizedRootPath: publication.publication.canonicalRoot,
+            publicationId: navigation.publicationId,
+            navigationRoot: navigation.navigationRoot,
+        });
+        signal?.throwIfAborted();
+        if (loaded.status !== 'ok') return null;
+        try {
+            return loaded.index.resolveLiteralSubstringCandidates(phrases, new Map(checkpoint.fileHashes), signal);
+        } catch {
+            signal?.throwIfAborted();
+            return null;
+        }
+    }
+
     public getPublicationPackageOwnership(publication: PublicationRef): PublicationPackageOwnership | null {
         return this.publicationStore.getPackageOwnership(
             publication.publication.canonicalRoot,

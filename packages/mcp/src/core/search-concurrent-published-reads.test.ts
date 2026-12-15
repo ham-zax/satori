@@ -12,7 +12,7 @@ import { ToolResponseBuilders } from './tool-response-builders.js';
 import { buildGroupedSearchEnvelope } from './search-response-envelopes.js';
 import type { SearchResponseCommonInput } from './search-response-envelopes.js';
 import { SEARCH_RESPONSE_FORMAT_VERSION } from './search-types.js';
-import { buildSymbolRegistry, SYMBOL_REGISTRY_SCHEMA_VERSION, type PublicationLease, type PublicationRef, type SymbolRegistry } from '@satori-code/core';
+import { buildIdentifierPostingsBuffer, buildSymbolRegistry, extractWholeFileIdentifierTokens, parseIdentifierPostingsBuffer, SYMBOL_REGISTRY_SCHEMA_VERSION, type PublicationLease, type PublicationRef, type SymbolRegistry } from '@satori-code/core';
 import { createSessionWorkspacePolicy } from './session-workspace-policy.js';
 
 function publicationRef(
@@ -801,6 +801,244 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             assert.equal(exact.envelope.results[0]?.sourceExcerpt, undefined);
             assert.equal(exact.envelope.hydratedExactSource, undefined);
         });
+    } finally {
+        coordinator?.releaseContinuationOwnership();
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
+test('coordinator substring route: persisted validUtf8 witness eliminates cold on request #1 and stays warm', async t => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-lit-coord-'));
+    let coordinator: SearchRequestCoordinator | undefined;
+    try {
+        const contents: Record<string, string> = {
+            'src/hit.ts': 'export const lateRegistryFast = 1;\n',
+            'src/miss1.ts': 'export const fillerOne = 1;\n',
+            'src/miss2.ts': 'export const fillerTwo = 2;\n',
+            'src/miss3.ts': 'export const fillerThree = 3;\n',
+        };
+        const manifestFiles: Array<{ path: string; hash: string; language: string }> = [];
+        const publishedHashes = new Map<string, string>();
+        // Capture signatures aged >2s past the files' own timestamps, as the
+        // indexing pipeline records them (buildCapturedSourceStatSignature).
+        // The warm scan below mocks Date forward so the aged-current check
+        // passes deterministically without sleeping past the racy margin:
+        // freshly written files cannot be backdated (ctime is not settable).
+        const sourceStats = new Map<string, { size: number; mtimeMs: number; ctimeMs: number; observedAtMs: number }>();
+        for (const [rel, content] of Object.entries(contents)) {
+            const abs = path.join(tempRoot, rel);
+            fs.mkdirSync(path.dirname(abs), { recursive: true });
+            fs.writeFileSync(abs, content, 'utf8');
+            const fileHash = createHash('sha256').update(content).digest('hex');
+            manifestFiles.push({ path: rel, hash: fileHash, language: 'typescript' });
+            publishedHashes.set(rel, fileHash);
+            const st = fs.lstatSync(abs);
+            sourceStats.set(rel, {
+                size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs,
+                observedAtMs: Math.max(st.mtimeMs, st.ctimeMs) + 5_000,
+            });
+        }
+        const publication = publicationRef(tempRoot, 'publication-lit', 'col_gen_lit', 'pol-lit', 4);
+        const registry = buildSymbolRegistry({
+            manifest: {
+                schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION, normalizedRootPath: tempRoot,
+                rootFingerprint: 'fixture', indexPolicyHash: 'pol-lit', languageRouterVersion: 'fixture',
+                extractorVersion: 'fixture', relationshipVersion: 'relationship-v1',
+                builtAt: '2026-08-15T00:00:00Z',
+                files: manifestFiles.map(file => ({ ...file, symbolCount: 0, definitionStatus: 'definitions_present' })),
+            },
+            symbols: [],
+        });
+        // Real dictionary resolution over a real postings buffer; only the
+        // lease-to-address plumbing of Context is stubbed by the collaborator.
+        // Every fixture file is valid UTF-8 with a persisted witness, so the
+        // very first (cold) request must already eliminate proven misses.
+        const buffer = buildIdentifierPostingsBuffer(manifestFiles.map(file => ({
+            path: file.path, hash: file.hash,
+            tokens: extractWholeFileIdentifierTokens(fs.readFileSync(path.join(tempRoot, file.path)).toString('utf8')),
+            validUtf8: true,
+        })));
+        assert.ok(buffer);
+        const parsed = parseIdentifierPostingsBuffer(buffer);
+        assert.equal(parsed.status, 'ok');
+        let resolverCalls = 0;
+        const resolverPhrases: string[][] = [];
+        let semanticCalls = 0;
+
+        const capabilities = new CapabilityResolver({
+            name: 'test', version: '1.0.0', stateRoot: tempRoot, executionProfile: 'connected',
+            networkPolicy: { kind: 'local-only' }, vectorStoreProvider: 'Native',
+            encoderProvider: 'VoyageAI', encoderModel: 'voyage-4-large',
+            rankerModel: undefined,
+        } as any);
+        const support = new SearchQuerySupport({
+            normalizeSearchPath: (value) => value,
+            hasPathSegment: () => false,
+            isGeneratedPath: () => false,
+            isTestPath: () => false,
+            isFixturePath: () => false,
+            isDocPath: () => false,
+            getContextActiveIgnorePatterns: () => [],
+            getContextTrackedRelativePaths: () => [],
+            classifyPathCategory: () => 'core',
+            shouldIncludeCategoryInScope: () => true,
+            capabilities,
+            runtimeFingerprint: { schemaVersion: 'hybrid-v1' } as any,
+            reranker: null,
+            gitignoreForceReloadEveryN: 1000,
+        });
+        const toolResponseBuilders = new ToolResponseBuilders({
+            buildManageIndexRecommendedAction: () => ({ action: 'none', label: '' } as any),
+            buildCreateHint: () => ({ tool: 'manage_index', args: { action: 'create', path: tempRoot } }),
+            buildReindexHint: () => ({ tool: 'manage_index', args: { action: 'reindex', path: tempRoot } }),
+            buildSyncHint: () => ({ tool: 'manage_index', args: { action: 'sync', path: tempRoot } }),
+            buildStatusHint: () => ({ tool: 'manage_index', args: { action: 'status', path: tempRoot } }),
+            buildStaleLocalMessage: () => '',
+            buildIndexingMetadata: () => ({ formatVersion: 'test' } as any),
+            buildCompatibilityDiagnostics: () => ({ status: 'valid' } as any),
+            buildRuntimeMismatchHint: () => ({ tool: 'manage_index', args: { action: 'status', path: tempRoot } }),
+            isRuntimeFingerprintMismatch: () => false,
+            summarizeFingerprint: () => 'fp',
+        } as any);
+        const ready = {
+            state: 'ready' as const,
+            root: { path: tempRoot, info: { status: 'indexed' as const } },
+            proofDebugHint: undefined,
+            publication,
+            navigationStatus: 'valid' as const,
+        };
+        coordinator = new SearchRequestCoordinator({
+            readiness: {
+                touchWatchedCodebaseBestEffort: async () => {},
+                assessReadFreshness: async () => ({
+                    mode: 'read_only',
+                    checkedAt: new Date().toISOString(),
+                    thresholdMs: 0,
+                    sourceFreshness: { state: 'verified', reason: 'watcher_continuity' },
+                }),
+                prepareTrackedRootReadWithObservation: async (): Promise<any> => ready,
+                loadRegistryValidatedRelationshipNavigation: async () => ({ relationshipReady: false }),
+                getWatcherObservation: () => ({ coverage: 'ready', available: true, snapshot: 'watch' } as any),
+                getChangedFilesForCodebase: () => ({ available: true, files: new Set() }),
+                getTrackedRootReadiness: () => ({} as any),
+                isPartialIndexNavigationUnavailable: () => false,
+                getIndexingOperationForReadiness: () => undefined,
+                probeLocalSearchCollectionState: async (_root, collectionName) => ({ state: 'ready', collectionName }),
+            },
+            hints: {
+                stringifyToolJson: (p) => JSON.stringify(p),
+                getToolResponseBuilders: () => toolResponseBuilders,
+                getSearchNavigationHelpers: () => ({
+                    now: () => Date.now(),
+                    sanitizeIndexedRelativeFilePath: (f: string) => f,
+                    isCallGraphLanguageSupported: () => false,
+                    getOutlineStatusForLanguage: () => 'valid' as any,
+                }),
+                buildGeneratedArtifactsVerificationHint: () => undefined,
+                buildChangedCodeDebug: async () => undefined,
+                withProofDebugHint: (p) => p,
+                buildSyncHint: () => ({ tool: 'manage_index', args: { action: 'sync', path: tempRoot } }),
+                buildStaleLocalMessage: () => '',
+                buildRelationshipBackedCallGraph: async () => null,
+                buildManageIndexRecommendedAction: () => ({ action: 'none', label: '' } as any),
+                buildCreateHint: () => ({ tool: 'manage_index', args: { action: 'create', path: tempRoot } }),
+                sanitizeIndexedRelativeFilePath: (f) => f,
+            },
+            preparedRead: {
+                isPublishedSource: () => true,
+                getPublicationSourceHashes: () => publishedHashes,
+                getPublicationSourceStats: () => sourceStats,
+                resolvePublicationIdentifierSubstringCandidates: async (_publication, phrases) => {
+                    resolverCalls += 1;
+                    resolverPhrases.push([...phrases]);
+                    return parsed.index.resolveLiteralSubstringCandidates(phrases, publishedHashes);
+                },
+                loadPreparedNavigationManifest: async () => ({
+                    status: 'ok', registry, rootPath: tempRoot, manifestHash: 'fixture-manifest',
+                    registryManifestHash: 'fixture-manifest', warnings: [],
+                }),
+                getPreparedAuthorityObservation: () => 'obs-lit',
+                getPublicationNavigationAddress: (pub) => ({
+                    publicationId: pub.id,
+                    navigationRoot: path.join(tempRoot, '.navigation', pub.id),
+                }),
+                seedPreparedRead: () => {},
+                evictPreparedRead: () => {},
+                loadPreparedNavigationAdjacency: async (): Promise<any> => ({ status: 'unavailable', reason: 'unsupported', rootPath: tempRoot }),
+                getCachedPreparedRead: async (): Promise<any> => ({ status: 'miss', reason: 'cold_initial' }),
+                acquirePublicationLease: () => ({ ...publication, release: () => undefined }) satisfies PublicationLease,
+                isPublicationLeaseAdmitted: async () => true,
+                isPublicationAdmitted: async () => true,
+                getPublicationNavigationStatus: async () => 'valid',
+            },
+            freshness: {
+                inspectSourceFreshnessCheckpoint: async () => ({} as any),
+                compareAllSourceToFreshnessCheckpoint: async () => ({ status: 'matches', changedFiles: [] } as any),
+                compareSourceObservationToFreshnessCheckpoint: async () => ({ status: 'matches', changedFiles: [] } as any),
+                compareSourcePathsToFreshnessCheckpoint: async () => ({ status: 'matches', changedFiles: [] } as any),
+            },
+            environment: {
+                now: () => Date.now(),
+                getCapabilities: () => capabilities,
+                getReadFileMaxBytes: () => 100000,
+                parseIndexedAtMs: () => Date.now(),
+                getEmbeddingProviderName: () => 'test-encoder',
+                semanticSearch: async () => { semanticCalls += 1; return []; },
+                semanticSearchInPublication: async () => { semanticCalls += 1; return []; },
+            },
+        }, support, null, new SearchContinuationCoordinator());
+
+        const workspacePolicy = createSessionWorkspacePolicy({
+            roots: [tempRoot], homeDirectory: os.homedir(), stateRoot: path.join(tempRoot, '.satori'),
+        });
+        const search = async (query: string) => {
+            const response = await coordinator!.attempt(
+                { path: tempRoot, query, flags: { literal_occurrences: true } }, 0, undefined, workspacePolicy);
+            assert.equal(response.isError, undefined, JSON.stringify(response.content?.[0]?.text));
+            const envelope = JSON.parse(response.content[0]!.text);
+            const route = (response.meta?.searchDiagnostics as { routeKind?: string } | undefined)?.routeKind;
+            return { envelope, route };
+        };
+        const resultFiles = (envelope: any) => (envelope.results ?? []).map((r: any) => r.file ?? r.target?.file);
+
+        // Aged-stat checks compare against Date.now(); mock it forward before
+        // the first request so cold elimination is deterministic (no sleeps).
+        t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 10_000 });
+        const first = await search('"RegistryFast"');
+        assert.equal(first.route, 'literal');
+        assert.equal(first.envelope.hints.literalCoverage.status, 'complete');
+        assert.equal(first.envelope.hints.literalCoverage.eligibleFiles, 4);
+        assert.equal(resolverCalls, 1, 'cold request resolves via the persisted validUtf8 witness');
+        assert.deepEqual(resolverPhrases, [['RegistryFast']]);
+        assert.deepEqual(resultFiles(first.envelope), ['src/hit.ts']);
+        assert.equal(first.envelope.hints.literalCoverage.bytesBudgeted,
+            Buffer.byteLength(contents['src/hit.ts']),
+            'cold request reads only the candidate file, never proven misses');
+
+        const second = await search('must:RegistryFast "RegistryFast"');
+        assert.equal(second.route, 'literal');
+        assert.equal(resolverCalls, 2, 'warm request resolves candidates exactly once more');
+        assert.deepEqual(resolverPhrases, [['RegistryFast'], ['RegistryFast']]);
+        assert.deepEqual(resultFiles(second.envelope), resultFiles(first.envelope));
+        assert.equal(second.envelope.hints.literalCoverage.status, 'complete');
+        assert.equal(second.envelope.hints.literalCoverage.inspectedFiles,
+            first.envelope.hints.literalCoverage.inspectedFiles);
+        assert.equal(second.envelope.hints.literalCoverage.bytesBudgeted,
+            first.envelope.hints.literalCoverage.bytesBudgeted,
+            'warm request eliminates the same misses without reading them');
+
+        // Generalized phrase: a suffix run plus trailing punctuation never
+        // resolved through identifier postings before. It must take the
+        // same cold budget-safe path and return the same hit.
+        const third = await search('"lateRegistryFast ="');
+        assert.equal(third.route, 'literal');
+        assert.equal(resolverCalls, 3);
+        assert.deepEqual(resolverPhrases[2], ['lateRegistryFast =']);
+        assert.deepEqual(resultFiles(third.envelope), ['src/hit.ts']);
+        assert.equal(third.envelope.hints.literalCoverage.status, 'complete');
+        assert.equal(third.envelope.hints.literalCoverage.bytesBudgeted,
+            Buffer.byteLength(contents['src/hit.ts']));
+        assert.equal(semanticCalls, 0, 'literal route never falls through to semantic search');
     } finally {
         coordinator?.releaseContinuationOwnership();
         fs.rmSync(tempRoot, { recursive: true, force: true });

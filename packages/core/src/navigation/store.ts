@@ -918,7 +918,9 @@ export class JsonNavigationStore {
     public async getPublicationManifestsLight(
         input: NavigationStoreInput & { expectedRelationshipManifestHash?: string },
     ): Promise<ReadPublicationManifestsLightResult> {
-        const key = `${registryIdentity(input)}\0${input.expectedRelationshipManifestHash ?? ''}`;
+        const key = input.expectedRelationshipManifestHash === undefined
+            ? `${registryIdentity(input)}\0none`
+            : `${registryIdentity(input)}\0hash\0${input.expectedRelationshipManifestHash}`;
         return this.lightPublicationManifests.get(
             input.normalizedRootPath,
             key,

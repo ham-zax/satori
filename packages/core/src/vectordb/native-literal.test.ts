@@ -245,6 +245,10 @@ test('scanBatch computeMissHash returns exact SHA-256 digests on misses only', a
     const files: Record<string, Buffer> = {
         'empty.ts': Buffer.from('', 'utf8'),
         'abc.ts': Buffer.from('abc', 'utf8'),
+        'pad-55.ts': Buffer.from('a'.repeat(55), 'utf8'),
+        'pad-56.ts': Buffer.from('b'.repeat(56), 'utf8'),
+        'pad-63.ts': Buffer.from('c'.repeat(63), 'utf8'),
+        'pad-64.ts': Buffer.from('d'.repeat(64), 'utf8'),
         'long.ts': Buffer.from('export const café = "λ_val";\n'.repeat(20), 'utf8'),
         'hit.ts': Buffer.from('export function findNeedle() { return true; }\n', 'utf8'),
         'bad.bin': Buffer.from([0xff, 0xfe, 0x80]),

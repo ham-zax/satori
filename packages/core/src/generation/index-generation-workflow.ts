@@ -428,6 +428,7 @@ export class IndexGenerationWorkflow {
         onRelationshipProgress?: (progress: RelationshipResolutionProgress) => void,
         resourcePlan?: IndexingResourcePlan,
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
+        identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
     ): Promise<StagedPublicationNavigation | undefined> {
         if (indexPolicy) {
             this.ports.assertResolvedIndexPolicyRoot(codebasePath, indexPolicy);
@@ -710,6 +711,7 @@ export class IndexGenerationWorkflow {
             records: relationshipRecords,
             analysisByFile,
             identifierTokensByFile,
+            identifierValidUtf8ByFile,
             providerCoverage: [...providerCoverageByKey.values()],
         }));
         this.stagePreparedNavigationDelta(result, {
@@ -1003,6 +1005,7 @@ export class IndexGenerationWorkflow {
                     (progress) => progressCallback?.(relationshipIndexingProgress(progress)),
                     resourcePlan,
                     result.identifierTokensByFile,
+                    result.identifierValidUtf8ByFile,
                 );
                 navigationMs = Date.now() - navigationStartedAt;
                 const payloadDrainStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -1601,6 +1604,7 @@ export class IndexGenerationWorkflow {
                             symbolManifestFiles: [] as SymbolRegistryManifestFile[],
                             analysisByFile: new Map<string, RelationshipAnalysisEvidence>(),
                             identifierTokensByFile: new Map<string, readonly string[] | null>(),
+                            identifierValidUtf8ByFile: new Map<string, boolean>(),
                         };
                     return { indexedDelta, replacedPayloadCount };
                 },
@@ -1639,6 +1643,7 @@ export class IndexGenerationWorkflow {
                     (progress) => input.progressCallback?.(relationshipIndexingProgress(progress)),
                     input.resourcePlan,
                     indexedDelta.identifierTokensByFile,
+                    indexedDelta.identifierValidUtf8ByFile,
                 ),
             ).then((result) => {
                 if (!result.candidate) {
@@ -2090,6 +2095,7 @@ export class IndexGenerationWorkflow {
         onRelationshipProgress?: (progress: RelationshipResolutionProgress) => void,
         resourcePlan?: IndexingResourcePlan,
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
+        identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
     ): Promise<NavigationDeltaBuildResult> {
         const measurePhase = async <T>(
             phase:
@@ -2359,6 +2365,7 @@ export class IndexGenerationWorkflow {
                     records: relationshipDelta.records,
                     analysisByFile: retainedAnalysisByFile,
                     identifierTokensByFile,
+                    identifierValidUtf8ByFile,
                     providerCoverage: [...providerCoverageByKey.values()],
                     deltaReuse: {
                         basePublicationId: sourcePublicationId,

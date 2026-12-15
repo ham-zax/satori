@@ -7,6 +7,15 @@ import { compareContractStrings } from '../utils/compare-contract-strings';
 export const IDENTIFIER_POSTINGS_FILE_NAME = `identifier-postings.v${SATORI_IDENTIFIER_POSTINGS_VERSION}.bin`;
 
 /**
+ * Version 1 artifact name, read as a fallback so Publications indexed before
+ * the persisted valid-UTF-8 witness (v2) keep warm-request acceleration.
+ * Version 1 files never carry the valid-UTF-8 flag, so every decoded record
+ * reports `validUtf8: false` and cold elimination stays impossible for them.
+ */
+const LEGACY_IDENTIFIER_POSTINGS_FILE_NAME = 'identifier-postings.v1.bin';
+const LEGACY_IDENTIFIER_POSTINGS_VERSION = 1;
+
+/**
  * Provisional per-file unique-token cap. Generated assets such as tokenizer
  * tables (e.g. 120k+ unique tokens in one file) are recorded with `indexed=0`
  * and always fall back to authorized disk verification, keeping the artifact
@@ -22,20 +31,32 @@ export const MAX_IDENTIFIER_POSTINGS_BYTES = 128 * 1024 * 1024;
 const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 const ASCII_IDENTIFIER_TOKEN_RE = /[0-9A-Za-z_$]+/g;
 const UNICODE_IDENTIFIER_TOKEN_RE = /[\p{ID_Continue}$\u200C\u200D]+/gu;
+const ASCII_IDENTIFIER_TOKEN_ANCHORED_RE = /^[0-9A-Za-z_$]+$/;
+const UNICODE_IDENTIFIER_TOKEN_ANCHORED_RE = /^[\p{ID_Continue}$\u200C\u200D]+$/u;
 const LINE_BREAK_RE = /[\r\n]/;
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+
+const FLAG_INDEXED = 1;
+const FLAG_VALID_UTF8 = 2;
 
 export interface IdentifierPostingsFileInput {
     readonly path: string;
     readonly hash?: string;
     /** `null` or `undefined` marks the file unindexed (always falls back to disk verification). */
     readonly tokens: readonly string[] | ReadonlySet<string> | null | undefined;
+    /**
+     * True only when the exact hashed source bytes were proven strictly valid
+     * UTF-8 at indexing time (see `isValidUtf8Bytes`). Persisted so a fresh
+     * process can eliminate proven-indexed files cold, without re-decoding.
+     */
+    readonly validUtf8?: boolean;
 }
 
 export interface IdentifierPostingsFileRecord {
     readonly path: string;
     readonly hash: string;
     readonly indexed: boolean;
+    readonly validUtf8: boolean;
 }
 
 export interface IdentifierPostingsDeltaInput {
@@ -50,6 +71,13 @@ export interface IdentifierCandidatesResult {
     readonly indexedPaths: ReadonlySet<string>;
     /** Union of candidate files across all queried identifiers (excluding unindexed files; callers treat !indexedPaths as candidates). */
     readonly candidatePaths: ReadonlySet<string>;
+    /**
+     * Files whose persisted valid-UTF-8 witness matches the expected hash
+     * (or, without expected hashes, whose stored hash is well-formed). A
+     * fresh process can eliminate these files cold; version 1 artifacts and
+     * files without the witness never appear here.
+     */
+    readonly validUtf8Paths: ReadonlySet<string>;
     /**
      * Per-identifier candidate sets (trimmed identifier -> candidate paths, or `null` when
      * the identifier cannot be safely prefiltered and requires scanning every eligible file).
@@ -83,6 +111,29 @@ function normalizeSha256(hash?: string): string | null {
  * Returns `null` when the file exceeds `maxTokensPerFile` so callers mark it
  * unindexed and always verify it from disk (zero false negatives).
  */
+/**
+ * Strict UTF-8 validation over raw source bytes. Pure-ASCII input (the
+ * overwhelming majority of indexed source) is proven valid by the byte scan
+ * alone with zero allocation; the fatal decoder runs only when some byte is
+ * >= 0x80. `ignoreBOM: true` keeps validation identical to the lossy decode
+ * that produced the indexed text (a BOM is valid UTF-8 either way).
+ */
+const strictUtf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function isValidUtf8Bytes(bytes: Uint8Array): boolean {
+    for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i]! >= 0x80) {
+            try {
+                strictUtf8Decoder.decode(bytes);
+                return true;
+            } catch {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 export function extractWholeFileIdentifierTokens(
     source: string,
     maxTokensPerFile: number = IDENTIFIER_POSTINGS_MAX_TOKENS_PER_FILE,
@@ -129,6 +180,109 @@ export function extractExactIdentifierQueryTokens(rawIdentifier: string): string
         }
     }
     return tokens.length > 0 ? tokens : null;
+}
+
+/**
+ * Return `phrase` unchanged when the whole phrase is exactly one maximal
+ * identifier token run (no trimming), otherwise `null`.
+ *
+ * Soundness for literal substring search: the literal scanner matches the
+ * phrase's UTF-8 bytes in valid UTF-8 source text, so any occurrence lies
+ * inside the maximal token run containing those bytes, and that token
+ * contains the phrase as a substring. A file with no indexed token
+ * containing the phrase therefore cannot contain the phrase. Phrases with
+ * separators, whitespace, line breaks, or lone surrogates are rejected so
+ * callers fall back to a full scan with zero false negatives. Matching is
+ * case-sensitive, unlike the stemmed/lowercased lexical dictionary.
+ */
+export function extractSingleIdentifierLiteralPhrase(phrase: string): string | null {
+    if (!phrase || LINE_BREAK_RE.test(phrase) || LONE_SURROGATE_RE.test(phrase)) return null;
+    const regex = Buffer.byteLength(phrase, 'utf8') !== phrase.length
+        ? UNICODE_IDENTIFIER_TOKEN_ANCHORED_RE
+        : ASCII_IDENTIFIER_TOKEN_ANCHORED_RE;
+    return regex.test(phrase) ? phrase : null;
+}
+
+/** How a maximal identifier run sits inside its phrase; see the soundness proof on `extractLiteralPhraseIdentifierRuns`. */
+export type LiteralPhraseIdentifierRunKind = 'exact' | 'prefix' | 'suffix' | 'substring';
+
+export interface LiteralPhraseIdentifierRun {
+    readonly text: string;
+    readonly start: number;
+    readonly end: number;
+    readonly kind: LiteralPhraseIdentifierRunKind;
+}
+
+const LITERAL_RUN_RANK: Record<LiteralPhraseIdentifierRunKind, number> = {
+    exact: 0,
+    prefix: 1,
+    suffix: 2,
+    substring: 3,
+};
+
+/**
+ * Extract the identifier runs of an arbitrary literal phrase that whole-file
+ * identifier postings can use to prove absence, losslessly.
+ *
+ * Soundness: let `R` be a maximal `[\p{ID_Continue}$\u200C\u200D]+` run in
+ * the phrase `P`, and suppose a valid-UTF-8 source file contains `P` as a
+ * substring (UTF-8 is self-synchronizing, so the byte occurrence aligns to
+ * characters). The maximal token `T` of the file containing that occurrence
+ * of `R` then satisfies, by which neighbors bound `R` inside `P`:
+ * - both neighbors present in `P` (they are non-ID_PART by maximality), so
+ *   they are also the file neighbors of the occurrence: `T` equals `R`
+ *   ('exact');
+ * - only the right neighbor present: it ends the file token, so `T` ends
+ *   with `R` ('suffix');
+ * - only the left neighbor present: it starts the file token, so `T`
+ *   starts with `R` ('prefix');
+ * - neither (the whole phrase is one run): `T` contains `R` ('substring').
+ * Non-ASCII file characters adjacent to an ASCII run cannot break this: the
+ * bounding neighbor inside `P` is a literal file character too, so a token
+ * such as `fooé` is provably not the token containing a `foo(` occurrence.
+ * Every evaluated run is therefore a necessary condition; intersecting
+ * runs, and dropping any run, keeps zero false negatives.
+ *
+ * Returns the usable runs in evaluation order (exact, then prefix, then
+ * dictionary-scan runs; longest first within a class), or `null` when the
+ * phrase cannot be safely prefiltered (empty, line break, lone surrogate,
+ * no identifier run, or only sub-2-byte scan runs). Short suffix/substring
+ * runs are dropped when a stronger run exists; a lone short scan run falls
+ * back to a full scan instead of paying a near-unselective dictionary scan.
+ */
+export function extractLiteralPhraseIdentifierRuns(phrase: string): LiteralPhraseIdentifierRun[] | null {
+    if (!phrase || LINE_BREAK_RE.test(phrase) || LONE_SURROGATE_RE.test(phrase)) return null;
+    const regex = Buffer.byteLength(phrase, 'utf8') !== phrase.length
+        ? UNICODE_IDENTIFIER_TOKEN_RE
+        : ASCII_IDENTIFIER_TOKEN_RE;
+    regex.lastIndex = 0;
+    const runs: LiteralPhraseIdentifierRun[] = [];
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(phrase)) !== null) {
+        const start = match.index;
+        const end = start + match[0].length;
+        const kind: LiteralPhraseIdentifierRunKind = start > 0
+            ? (end < phrase.length ? 'exact' : 'prefix')
+            : (end < phrase.length ? 'suffix' : 'substring');
+        runs.push({ text: match[0], start, end, kind });
+    }
+    if (runs.length === 0) return null;
+    const byteLength = (run: LiteralPhraseIdentifierRun): number => Buffer.byteLength(run.text, 'utf8');
+    const hasStrongRun = runs.some((run) =>
+        run.kind === 'exact' || (run.kind === 'prefix' && byteLength(run) >= 2));
+    const usable = runs.filter((run) => {
+        const bytes = byteLength(run);
+        if (run.kind === 'exact') return true;
+        if (run.kind === 'prefix') return hasStrongRun ? bytes >= 2 : false;
+        // suffix / substring dictionary scans: keep only selective needles.
+        return bytes >= 2;
+    });
+    if (usable.length === 0) return null;
+    usable.sort((left, right) =>
+        LITERAL_RUN_RANK[left.kind] - LITERAL_RUN_RANK[right.kind]
+        || byteLength(right) - byteLength(left)
+        || left.start - right.start);
+    return usable;
 }
 
 class GrowableBuffer {
@@ -305,7 +459,7 @@ function encodeFileTable(files: readonly IdentifierPostingsFileRecord[]): Buffer
     out.writeUInt32LE(files.length, pos);
     pos += 4;
     for (let i = 0; i < files.length; i++) {
-        out[pos++] = files[i]!.indexed ? 1 : 0;
+        out[pos++] = (files[i]!.indexed ? FLAG_INDEXED : 0) | (files[i]!.validUtf8 ? FLAG_VALID_UTF8 : 0);
         const pb = pathBufs[i]!;
         out.writeUInt16LE(pb.length, pos);
         pos += 2;
@@ -322,6 +476,7 @@ function decodeFileTable(
     offset: number,
     endOffset: number,
     expectedFileCount: number,
+    version: number,
 ): { files: IdentifierPostingsFileRecord[]; pathToId: Map<string, number> } | null {
     if (offset + 4 > endOffset) return null;
     let pos = offset;
@@ -334,7 +489,9 @@ function decodeFileTable(
     for (let i = 0; i < count; i++) {
         if (pos + 3 > endOffset) return null;
         const flags = body[pos++]!;
-        if ((flags & ~1) !== 0) return null;
+        // Version 1 records carry only FLAG_INDEXED; the valid-UTF-8 flag
+        // exists from version 2 on. Any other bit is corruption.
+        if ((flags & ~(version >= 2 ? FLAG_INDEXED | FLAG_VALID_UTF8 : FLAG_INDEXED)) !== 0) return null;
         const pathLen = body.readUInt16LE(pos);
         pos += 2;
         if (pos + pathLen + 32 > endOffset) return null;
@@ -346,9 +503,10 @@ function decodeFileTable(
             return null;
         }
         prevPath = filePath;
-        const indexed = (flags & 1) === 1;
+        const indexed = (flags & FLAG_INDEXED) === FLAG_INDEXED;
+        const validUtf8 = version >= 2 && (flags & FLAG_VALID_UTF8) === FLAG_VALID_UTF8;
         const hash = hashBytes.toString('hex');
-        files[i] = { path: filePath, hash, indexed };
+        files[i] = { path: filePath, hash, indexed, validUtf8 };
         pathToId.set(filePath, i);
     }
     if (pos !== endOffset) return null;
@@ -439,6 +597,7 @@ export function buildIdentifierPostingsBuffer(
                 path: relPath,
                 hash: hash ?? '',
                 indexed: tokens !== null,
+                validUtf8: file.validUtf8 === true,
                 tokens,
             };
         })
@@ -450,7 +609,7 @@ export function buildIdentifierPostingsBuffer(
         if (docId > 0 && normalized[docId - 1]!.path === entry.path) {
             throw new Error(`Duplicate file path in identifier postings build: ${entry.path}`);
         }
-        fileRecords[docId] = { path: entry.path, hash: entry.hash, indexed: entry.indexed };
+        fileRecords[docId] = { path: entry.path, hash: entry.hash, indexed: entry.indexed, validUtf8: entry.validUtf8 };
     }
     const fileTableBuf = encodeFileTable(fileRecords);
     const fixedOverhead = HEADER_BYTES + fileTableBuf.length + DIGEST_BYTES;
@@ -557,6 +716,7 @@ export function updateIdentifierPostingsBuffer(
         readonly path: string;
         readonly hash: string;
         readonly indexed: boolean;
+        readonly validUtf8: boolean;
         readonly oldId: number;
         readonly tokens: readonly string[] | ReadonlySet<string> | null;
     }
@@ -574,6 +734,8 @@ export function updateIdentifierPostingsBuffer(
             path: existing.path,
             hash: existing.hash,
             indexed: existing.indexed,
+            // Retained files keep their persisted witness (false for v1 bases).
+            validUtf8: existing.validUtf8,
             oldId,
             tokens: null,
         });
@@ -592,6 +754,7 @@ export function updateIdentifierPostingsBuffer(
             path: relPath,
             hash: hash ?? '',
             indexed: tokens !== null,
+            validUtf8: item.validUtf8 === true,
             oldId: -1,
             tokens,
         });
@@ -606,7 +769,7 @@ export function updateIdentifierPostingsBuffer(
     const fileRecords: IdentifierPostingsFileRecord[] = new Array(nextEntries.length);
     for (let newId = 0; newId < nextEntries.length; newId++) {
         const entry = nextEntries[newId]!;
-        fileRecords[newId] = { path: entry.path, hash: entry.hash, indexed: entry.indexed };
+        fileRecords[newId] = { path: entry.path, hash: entry.hash, indexed: entry.indexed, validUtf8: entry.validUtf8 };
         if (entry.oldId >= 0) {
             oldToNew[entry.oldId] = newId;
             if (entry.oldId !== newId) isIdentityRemap = false;
@@ -881,6 +1044,72 @@ export class IdentifierPostingsIndex {
         return this.rawTermMeta.readUInt32LE(termIdx * TERM_META_STRIDE + 8);
     }
 
+    private termByteRange(termIdx: number): { start: number; end: number } {
+        return {
+            start: termIdx === 0 ? 0 : this.rawTermMeta.readUInt32LE((termIdx - 1) * TERM_META_STRIDE),
+            end: this.rawTermMeta.readUInt32LE(termIdx * TERM_META_STRIDE),
+        };
+    }
+
+    /** First term whose byte range ends after `offset`, or -1 when past the last term. */
+    private findTermIndexContainingOffset(offset: number): number {
+        let lo = 0;
+        let hi = this.termCount;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            if (this.rawTermMeta.readUInt32LE(mid * TERM_META_STRIDE) <= offset) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo < this.termCount ? lo : -1;
+    }
+
+    /** First term lexicographically >= `needle` (byte order), or termCount when past the last term. */
+    private findFirstTermIndexAtLeast(needle: Buffer): number {
+        let lo = 0;
+        let hi = this.termCount;
+        while (lo < hi) {
+            const mid = (lo + hi) >>> 1;
+            const { start, end } = this.termByteRange(mid);
+            if (compareBufferSlice(this.rawTermBytes, start, end, needle) < 0) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
+
+    private provenValidUtf8Paths(
+        expectedFileHashes?: ReadonlyMap<string, string>,
+    ): Set<string> {
+        const paths = new Set<string>();
+        for (const file of this.files) {
+            if (!file.indexed) continue;
+            if (!file.validUtf8 || !file.hash) continue;
+            if (expectedFileHashes) {
+                const expected = expectedFileHashes.get(file.path)?.trim().toLowerCase();
+                if (!expected || expected !== file.hash) continue;
+            }
+            paths.add(file.path);
+        }
+        return paths;
+    }
+
+    private provenIndexedDocIds(
+        expectedFileHashes?: ReadonlyMap<string, string>,
+    ): { indexedPaths: Set<string>; indexedDocIds: Set<number> } {
+        const indexedPaths = new Set<string>();
+        const indexedDocIds = new Set<number>();
+        for (let docId = 0; docId < this.files.length; docId++) {
+            const file = this.files[docId]!;
+            if (!file.indexed || !file.hash) continue;
+            if (expectedFileHashes) {
+                const expected = expectedFileHashes.get(file.path)?.trim().toLowerCase();
+                if (!expected || expected !== file.hash) continue;
+            }
+            indexedPaths.add(file.path);
+            indexedDocIds.add(docId);
+        }
+        return { indexedPaths, indexedDocIds };
+    }
+
     private readPostingDocIds(termIdx: number, restrictTo?: ReadonlySet<number>): Set<number> {
         const start = termIdx === 0 ? 0 : this.rawTermMeta.readUInt32LE((termIdx - 1) * TERM_META_STRIDE + 4);
         const end = this.rawTermMeta.readUInt32LE(termIdx * TERM_META_STRIDE + 4);
@@ -931,18 +1160,7 @@ export class IdentifierPostingsIndex {
         identifiers: readonly string[],
         expectedFileHashes?: ReadonlyMap<string, string>,
     ): IdentifierCandidatesResult {
-        const indexedPaths = new Set<string>();
-        const indexedDocIds = new Set<number>();
-        for (let docId = 0; docId < this.files.length; docId++) {
-            const file = this.files[docId]!;
-            if (!file.indexed || !file.hash) continue;
-            if (expectedFileHashes) {
-                const expected = expectedFileHashes.get(file.path)?.trim().toLowerCase();
-                if (!expected || expected !== file.hash) continue;
-            }
-            indexedPaths.add(file.path);
-            indexedDocIds.add(docId);
-        }
+        const { indexedPaths, indexedDocIds } = this.provenIndexedDocIds(expectedFileHashes);
 
         const candidatePaths = new Set<string>();
         const perIdentifierCandidates = new Map<string, ReadonlySet<string> | null>();
@@ -993,6 +1211,150 @@ export class IdentifierPostingsIndex {
         return {
             indexedPaths,
             candidatePaths,
+            validUtf8Paths: this.provenValidUtf8Paths(expectedFileHashes),
+            perIdentifierCandidates,
+            minPostingFrequencyByIdentifier,
+            allSupported,
+        };
+    }
+
+    /**
+     * Candidate docIds (subset of `restrictTo`) whose file contains a maximal
+     * token satisfying one identifier run's necessary condition. Exact runs
+     * are one binary search; prefix runs walk the contiguous lexicographic
+     * range of terms starting with the needle (one binary search plus the
+     * range); suffix/substring runs scan the concatenated term bytes with a
+     * native `indexOf`, rejecting cross-boundary hits. Scans stop once every
+     * restricted docId already matches. Corrupt postings throw.
+     */
+    private candidatesForLiteralRun(
+        run: LiteralPhraseIdentifierRun,
+        restrictTo: ReadonlySet<number>,
+        signal?: AbortSignal,
+    ): Set<number> {
+        const matched = new Set<number>();
+        if (restrictTo.size === 0 || this.termCount === 0) return matched;
+        const needleBytes = Buffer.from(run.text, 'utf8');
+        if (run.kind === 'exact') {
+            const termIdx = this.findTermIndex(run.text);
+            if (termIdx >= 0) {
+                for (const docId of this.readPostingDocIds(termIdx, restrictTo)) matched.add(docId);
+            }
+            return matched;
+        }
+        if (run.kind === 'prefix') {
+            let termIdx = this.findFirstTermIndexAtLeast(needleBytes);
+            let examined = 0;
+            while (termIdx < this.termCount) {
+                if (((++examined) & 0x3ff) === 0) signal?.throwIfAborted();
+                const { start, end } = this.termByteRange(termIdx);
+                // Terms are byte-lexicographically sorted, so terms starting
+                // with the needle form one contiguous range; the first term
+                // past it ends the walk (later terms sort even further away).
+                if (end - start < needleBytes.length
+                    || !this.rawTermBytes.subarray(start, start + needleBytes.length).equals(needleBytes)) {
+                    break;
+                }
+                for (const docId of this.readPostingDocIds(termIdx, restrictTo)) matched.add(docId);
+                if (matched.size === restrictTo.size) break;
+                termIdx += 1;
+            }
+            return matched;
+        }
+        // suffix / substring: native scan over concatenated term bytes.
+        if (this.rawTermBytes.length < needleBytes.length) return matched;
+        let pos = 0;
+        let examined = 0;
+        let lastTermIdx = -1;
+        while (pos <= this.rawTermBytes.length - needleBytes.length) {
+            const hit = this.rawTermBytes.indexOf(needleBytes, pos);
+            if (hit < 0) break;
+            if (((++examined) & 0x3ff) === 0) signal?.throwIfAborted();
+            const termIdx = this.findTermIndexContainingOffset(hit);
+            if (termIdx < 0) break;
+            const { end: termEnd } = this.termByteRange(termIdx);
+            if (hit + needleBytes.length > termEnd) {
+                // Cross-boundary false positive in concatenated term bytes.
+                pos = hit + 1;
+                continue;
+            }
+            const qualifies = run.kind === 'substring' || hit + needleBytes.length === termEnd;
+            if (!qualifies) {
+                // A later overlapping hit in this same term may still end at
+                // the term end, so advance by one byte, not past the term.
+                pos = hit + 1;
+                continue;
+            }
+            if (termIdx !== lastTermIdx) {
+                lastTermIdx = termIdx;
+                for (const docId of this.readPostingDocIds(termIdx, restrictTo)) matched.add(docId);
+                if (matched.size === restrictTo.size) break;
+            }
+            // Later hits inside this term add nothing; a valid hit in the
+            // next term starts at or after termEnd.
+            pos = termEnd;
+        }
+        return matched;
+    }
+
+    /**
+     * Resolve candidate paths for arbitrary literal phrases via their
+     * identifier runs (see `extractLiteralPhraseIdentifierRuns` for the
+     * lossless classification proof). Each run contributes a necessary
+     * condition — exact token, token prefix (contiguous dictionary range),
+     * token suffix, or token substring — and a phrase's candidates are the
+     * intersection of its runs' candidates, evaluated cheapest-first with
+     * immediate short-circuit at an empty intersection. Unlike
+     * `resolveCandidates`, matching is not equality across the whole token:
+     * `RegistryFast` inside `runExactRegistryFastPath` must retain its file.
+     * Phrases are never trimmed; an ineligible phrase (no usable run) yields
+     * a `null` per-phrase entry and `allSupported=false` (full-scan
+     * fallback). Corrupt postings throw, as in `resolveCandidates`.
+     */
+    resolveLiteralSubstringCandidates(
+        phrases: readonly string[],
+        expectedFileHashes?: ReadonlyMap<string, string>,
+        signal?: AbortSignal,
+    ): IdentifierCandidatesResult {
+        signal?.throwIfAborted();
+        const { indexedPaths, indexedDocIds } = this.provenIndexedDocIds(expectedFileHashes);
+        const candidatePaths = new Set<string>();
+        const perIdentifierCandidates = new Map<string, ReadonlySet<string> | null>();
+        const minPostingFrequencyByIdentifier = new Map<string, number>();
+        let allSupported = true;
+
+        for (const phrase of phrases) {
+            if (perIdentifierCandidates.has(phrase)) continue;
+            signal?.throwIfAborted();
+            const runs = extractLiteralPhraseIdentifierRuns(phrase);
+            if (!runs) {
+                perIdentifierCandidates.set(phrase, null);
+                allSupported = false;
+                continue;
+            }
+            const matchedPaths = new Set<string>();
+            // Intersect run conditions cheapest-first. Each run's candidates
+            // are restricted to the running intersection, so an empty
+            // intersection short-circuits before any dictionary scan.
+            let matchedDocIds: ReadonlySet<number> = indexedDocIds;
+            for (const run of runs) {
+                signal?.throwIfAborted();
+                matchedDocIds = this.candidatesForLiteralRun(run, matchedDocIds, signal);
+                if (matchedDocIds.size === 0) break;
+            }
+            for (const docId of matchedDocIds) {
+                const filePath = this.files[docId]!.path;
+                matchedPaths.add(filePath);
+                candidatePaths.add(filePath);
+            }
+            minPostingFrequencyByIdentifier.set(phrase, matchedPaths.size);
+            perIdentifierCandidates.set(phrase, matchedPaths);
+        }
+
+        return {
+            indexedPaths,
+            candidatePaths,
+            validUtf8Paths: this.provenValidUtf8Paths(expectedFileHashes),
             perIdentifierCandidates,
             minPostingFrequencyByIdentifier,
             allSupported,
@@ -1040,10 +1402,13 @@ export function parseIdentifierPostingsBuffer(
         return { status: 'corrupt', reason: 'Invalid identifier postings magic header.' };
     }
     const version = body.readUInt32LE(8);
-    if (version !== SATORI_IDENTIFIER_POSTINGS_VERSION) {
+    // Version 1 buffers decode with `validUtf8: false` on every record: the
+    // flag bit did not exist, so legacy artifacts keep session-witness
+    // (warm) acceleration but can never eliminate cold.
+    if (version !== SATORI_IDENTIFIER_POSTINGS_VERSION && version !== LEGACY_IDENTIFIER_POSTINGS_VERSION) {
         return {
             status: 'incompatible',
-            reason: `Unsupported identifier postings version ${version}; expected ${SATORI_IDENTIFIER_POSTINGS_VERSION}.`,
+            reason: `Unsupported identifier postings version ${version}; expected ${SATORI_IDENTIFIER_POSTINGS_VERSION} or ${LEGACY_IDENTIFIER_POSTINGS_VERSION}.`,
         };
     }
     const fileCount = body.readUInt32LE(12);
@@ -1065,7 +1430,7 @@ export function parseIdentifierPostingsBuffer(
         return { status: 'corrupt', reason: 'Invalid identifier postings section bounds.' };
     }
 
-    const decodedTable = decodeFileTable(body, fileTableOffset, termBytesOffset, fileCount);
+    const decodedTable = decodeFileTable(body, fileTableOffset, termBytesOffset, fileCount, version);
     if (!decodedTable) {
         return { status: 'corrupt', reason: 'Corrupt identifier postings file table.' };
     }
@@ -1075,6 +1440,21 @@ export function parseIdentifierPostingsBuffer(
     const postings = body.subarray(postingsOffset, bodyLength);
 
     if (termCount > 0) {
+        // Binary searches over term ends (findTermIndexContainingOffset,
+        // findFirstTermIndexAtLeast) require strictly increasing term ends
+        // and non-decreasing posting ends, even on a checksum-valid buffer
+        // crafted to violate them.
+        let prevTermEnd = 0;
+        let prevPostingEnd = 0;
+        for (let termIdx = 0; termIdx < termCount; termIdx++) {
+            const termEnd = termMeta.readUInt32LE(termIdx * TERM_META_STRIDE);
+            const postingEnd = termMeta.readUInt32LE(termIdx * TERM_META_STRIDE + 4);
+            if ((termIdx > 0 && termEnd <= prevTermEnd) || postingEnd < prevPostingEnd) {
+                return { status: 'corrupt', reason: 'Identifier postings term metadata is not monotonic.' };
+            }
+            prevTermEnd = termEnd;
+            prevPostingEnd = postingEnd;
+        }
         const lastTermEnd = termMeta.readUInt32LE((termCount - 1) * TERM_META_STRIDE);
         const lastPostingEnd = termMeta.readUInt32LE((termCount - 1) * TERM_META_STRIDE + 4);
         if (lastTermEnd !== termBytes.length || lastPostingEnd !== postings.length) {
@@ -1100,7 +1480,22 @@ export function parseIdentifierPostingsBuffer(
 export async function readIdentifierPostingsFile(
     navigationRoot: string,
 ): Promise<IdentifierPostingsReadResult> {
-    const filePath = path.join(path.resolve(navigationRoot), IDENTIFIER_POSTINGS_FILE_NAME);
+    const resolvedRoot = path.resolve(navigationRoot);
+    const primary = await readIdentifierPostingsNamedFile(
+        path.join(resolvedRoot, IDENTIFIER_POSTINGS_FILE_NAME),
+    );
+    if (primary.status !== 'missing') return primary;
+    // Publications indexed before the v2 witness flag carry only the legacy
+    // artifact; read it (all records `validUtf8: false`) rather than losing
+    // warm acceleration until the next reindex.
+    return readIdentifierPostingsNamedFile(
+        path.join(resolvedRoot, LEGACY_IDENTIFIER_POSTINGS_FILE_NAME),
+    );
+}
+
+async function readIdentifierPostingsNamedFile(
+    filePath: string,
+): Promise<IdentifierPostingsReadResult> {
     let handle: fs.promises.FileHandle;
     try {
         handle = await fs.promises.open(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);

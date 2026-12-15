@@ -709,6 +709,9 @@ export class ToolHandlers {
                 resolvePublicationCandidatePathsForTerms: (publication, termGroups, signal) => (
                     this.context.resolvePublicationCandidatePathsForTerms?.(publication, termGroups, signal) ?? Promise.resolve(null)
                 ),
+                resolvePublicationIdentifierSubstringCandidates: (publication, phrases, signal) => (
+                    this.context.resolvePublicationIdentifierSubstringCandidates?.(publication, phrases, signal) ?? Promise.resolve(null)
+                ),
                 loadPreparedNavigationManifest: (preparedRead, operations) => (
                     this.loadPreparedNavigationManifest(preparedRead, operations)
                 ),

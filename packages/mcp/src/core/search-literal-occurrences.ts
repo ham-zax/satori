@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import {
     compareContractStrings,
+    extractSingleIdentifierLiteralPhrase,
+    extractLiteralPhraseIdentifierRuns,
     isSourceStatWitnessCurrent,
     isSourceStatWitnessSafeAtCapture,
     MAX_INDEXED_SOURCE_FILE_BYTES,
@@ -28,6 +30,8 @@ const MAX_PHRASES = 4;
 const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
 const LITERAL_READ_BATCH_SIZE = 4;
+const SYNC_ELIMINATION_YIELD_BUDGET_MS = 8;
+const SYNC_ELIMINATION_YIELD_CHECK_STRIDE = 32;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 const INTERIOR_WORD_RUN = /[\p{L}\p{N}]+/gu;
@@ -77,13 +81,133 @@ export function extractLiteralPrefilterTermGroups(phrases: readonly string[]): s
     return groups;
 }
 
+/**
+ * Return the phrases unchanged only when every phrase is a single maximal
+ * identifier token run (core-owned token class, case-sensitive, untrimmed).
+ * Whole-file identifier postings can then prove absence by dictionary
+ * substring: any occurrence lies inside a maximal token containing the
+ * phrase. Otherwise null, preserving the full-scan fallback.
+ */
+export function extractSingleIdentifierLiteralPhrases(phrases: readonly string[]): string[] | null {
+    if (phrases.length === 0) return null;
+    const needles: string[] = [];
+    for (const phrase of phrases) {
+        const needle = extractSingleIdentifierLiteralPhrase(phrase);
+        if (!needle) return null;
+        needles.push(needle);
+    }
+    return needles;
+}
+
+/**
+ * Return the phrases unchanged only when every phrase has at least one
+ * usable identifier run for the generalized whole-file postings prefilter
+ * (core-owned classification; see `extractLiteralPhraseIdentifierRuns`).
+ * The resolver re-derives the runs itself, so eligibility here is only a
+ * cheap pre-check that avoids a wasted dictionary resolution. Phrases with
+ * no usable run (punctuation-only, lone 1-byte scan runs, line breaks)
+ * return null, preserving the full-scan fallback with zero false negatives.
+ */
+export function extractIdentifierRunLiteralPhrases(phrases: readonly string[]): string[] | null {
+    if (phrases.length === 0) return null;
+    for (const phrase of phrases) {
+        if (!extractLiteralPhraseIdentifierRuns(phrase)) return null;
+    }
+    return [...phrases];
+}
+
 export type LiteralCandidatePrefilter = Readonly<{
     indexedPaths: ReadonlySet<string>;
     candidatePaths: ReadonlySet<string>;
     sourceStats: ReadonlyMap<string, SnapshotFileStatSignature>;
     dirtyFiles?: ReadonlySet<string>;
     nowMs?: number;
+    /**
+     * When true, pre-eliminated files consume the file/byte budgets at
+     * their exhaustive-scan positions (and contribute no positions), so
+     * occurrences and file/byte/position cap outcomes are identical to
+     * the exhaustive scan. Eligibility is validated at each file's batch
+     * slot and revalidated at its position; any uncertainty falls through
+     * to a normal authorized read. The established lexical prefilter
+     * leaves this unset and keeps its beyond-cap complete-coverage semantics.
+     */
+    budgetSafeElimination?: boolean;
 }>;
+
+export type LiteralUtf8WitnessSink = {
+    record(file: string, hash: string): void;
+    /** True when this exact (file, publication hash) is already witnessed. */
+    isWitnessed?: (file: string, hash: string) => boolean;
+};
+
+/**
+ * Bounded, session-only witness set for substring pre-elimination.
+ * An entry exists only when a literal scan's fatal UTF-8 decode succeeded
+ * over bytes whose SHA-256 verified against the publication hash, so the
+ * lossy-decoded identifier postings for those exact bytes are faithful and
+ * absence is provable. Invalid-UTF-8 files are never recorded and keep
+ * exhaustive disk-scan semantics (not counted as inspected). Gate reuse on
+ * the current publication hash at lookup time; never persist this set.
+ */
+export class LiteralUtf8WitnessStore implements LiteralUtf8WitnessSink {
+    private readonly entries = new Map<string, string>();
+
+    constructor(private readonly maxEntries = 65_536) {}
+
+    record(file: string, hash: string): void {
+        if (!/^[a-f0-9]{64}$/.test(hash)) return;
+        if (!this.entries.has(file) && this.entries.size >= this.maxEntries) {
+            const oldest = this.entries.keys().next().value;
+            if (oldest !== undefined) this.entries.delete(oldest);
+        }
+        this.entries.set(file, hash);
+    }
+
+    get(file: string): string | undefined {
+        return this.entries.get(file);
+    }
+
+    isWitnessed(file: string, hash: string): boolean {
+        return this.entries.get(file) === hash;
+    }
+
+    clear(): void {
+        this.entries.clear();
+    }
+
+    get size(): number {
+        return this.entries.size;
+    }
+}
+
+/**
+ * Narrow a substring resolution's proven-indexed paths to the files proven
+ * valid UTF-8 over hash-verified bytes, by either witness:
+ * - this session proved it (fatal decode over hash-verified bytes during an
+ *   earlier scan; the witness hash must still equal the current publication
+ *   hash), or
+ * - the persisted postings artifact proved it at indexing time
+ *   (`persistedValidUtf8Paths`, already hash-matched against the same
+ *   publication by the resolver), which eliminates cold in a fresh process.
+ * Every other file keeps exhaustive disk-scan semantics. Cross-root entries
+ * can only lose the gate (hash mismatch), never unsoundly eliminate a file.
+ */
+export function restrictIndexedPathsToUtf8Witnesses(
+    indexedPaths: ReadonlySet<string>,
+    publishedHashes: ReadonlyMap<string, string>,
+    witness: { get(file: string): string | undefined },
+    persistedValidUtf8Paths?: ReadonlySet<string>,
+): Set<string> {
+    const witnessed = new Set<string>();
+    for (const file of indexedPaths) {
+        const publishedHash = publishedHashes.get(file);
+        if (!publishedHash) continue;
+        if (witness.get(file) === publishedHash || persistedValidUtf8Paths?.has(file)) {
+            witnessed.add(file);
+        }
+    }
+    return witnessed;
+}
 
 export type LiteralRequest = {
     phrases: string[];
@@ -285,6 +409,13 @@ export async function findSearchLiteralOccurrences(input: {
     accepts: (file: string, content: string, contextTruncated: boolean) => boolean | undefined;
     budget?: { files: number; bytes: number; positions?: number };
     candidatePrefilter?: LiteralCandidatePrefilter;
+    /**
+     * When present, every successfully fatal-decoded eligible file whose
+     * raw SHA-256 equals the publication hash is recorded as a UTF-8
+     * witness for later substring pre-elimination. Hashing reuses the
+     * bytes/scan already performed; no extra reads are introduced.
+     */
+    utf8WitnessSink?: LiteralUtf8WitnessSink;
     signal?: AbortSignal;
 }): Promise<LiteralScan> {
     input.signal?.throwIfAborted();
@@ -296,11 +427,40 @@ export async function findSearchLiteralOccurrences(input: {
         || compareContractStrings(a.path, b.path));
     const publishedRelativePaths = new Set(allEligibleFiles.map(file => file.path));
 
+    const maxFiles = Math.min(LITERAL_SCAN_MAX_FILES, input.budget?.files ?? LITERAL_SCAN_MAX_FILES);
+    const maxBytes = Math.min(LITERAL_SCAN_MAX_BYTES, input.budget?.bytes ?? LITERAL_SCAN_MAX_BYTES);
+    const maxPositions = Math.min(LITERAL_SCAN_MAX_POSITIONS, input.budget?.positions ?? LITERAL_SCAN_MAX_POSITIONS);
+    let budgetSafeElimination = input.candidatePrefilter?.budgetSafeElimination === true;
     let preEliminatedFiles = 0;
+    const prefilterNowMs = input.candidatePrefilter?.nowMs ?? Date.now();
+    // Legacy mode validates eliminations once up front and scans only the
+    // retained files (beyond-cap semantics). Budget-safe mode performs no
+    // up-front sweep: each provisionally eliminable file is validated at
+    // its batch slot and revalidated at its scan position (see
+    // validateBudgetSafeElimination), accounting virtual charges exactly
+    // at exhaustive positions without serializing concurrent reads.
+    // Per-file authorization, consulted at every elimination validation
+    // (batch formation AND scan-position consumption). No scan-long
+    // caching of any kind: implicit-session approval is re-read from
+    // workspace-policy.json behind a stat witness on every authorizePath
+    // call and can be revoked mid-scan, and canonicalization must reflect
+    // the filesystem as it is now (a parent directory replaced by a
+    // symlink mid-scan changes every child's canonical path). A cached
+    // "authorized" observation from earlier in the scan therefore proves
+    // nothing at consumption time; eliminating on one misreports revoked
+    // files as inspected instead of skipped. Callers combine this with
+    // their lstatSync leaf check (regular file, not a symlink).
+    const isAuthorizedAtCanonicalPath = (requestedPath: string): boolean => {
+        try {
+            return input.workspacePolicy.authorizePath(requestedPath).canonicalPath === requestedPath;
+        } catch {
+            return false;
+        }
+    };
     let files = allEligibleFiles;
-    if (input.candidatePrefilter && input.candidatePrefilter.indexedPaths.size > 0) {
+    if (input.candidatePrefilter && !budgetSafeElimination && input.candidatePrefilter.indexedPaths.size > 0) {
         const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
-        const nowMs = input.candidatePrefilter.nowMs ?? Date.now();
+        const nowMs = prefilterNowMs;
         const retainedForDiskScan: PublishedFile[] = [];
         for (const file of allEligibleFiles) {
             input.signal?.throwIfAborted();
@@ -322,26 +482,20 @@ export async function findSearchLiteralOccurrences(input: {
                 continue;
             }
             const requestedPath = path.resolve(input.root, normalized);
-            let authorizedPath: string;
-            try {
-                authorizedPath = input.workspacePolicy.authorizePath(requestedPath).canonicalPath;
-            } catch {
-                retainedForDiskScan.push(file);
-                continue;
-            }
-            if (authorizedPath !== requestedPath) {
+            if (!isAuthorizedAtCanonicalPath(requestedPath)) {
                 retainedForDiskScan.push(file);
                 continue;
             }
             let stat: fs.Stats;
             try {
-                stat = fs.lstatSync(authorizedPath);
+                stat = fs.lstatSync(requestedPath);
             } catch {
                 retainedForDiskScan.push(file);
                 continue;
             }
             if (
                 !stat.isFile()
+                || stat.isSymbolicLink()
                 || !isSourceStatWitnessCurrent({
                     expected: expectedStat,
                     current: { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs },
@@ -356,13 +510,15 @@ export async function findSearchLiteralOccurrences(input: {
         files = retainedForDiskScan;
     }
     const phrases = input.request.phrases.map(text => ({ text, bytes: Buffer.from(text, "utf8") }));
-    const maxFiles = Math.min(LITERAL_SCAN_MAX_FILES, input.budget?.files ?? LITERAL_SCAN_MAX_FILES);
-    const maxBytes = Math.min(LITERAL_SCAN_MAX_BYTES, input.budget?.bytes ?? LITERAL_SCAN_MAX_BYTES);
-    const maxPositions = Math.min(LITERAL_SCAN_MAX_POSITIONS, input.budget?.positions ?? LITERAL_SCAN_MAX_POSITIONS);
     const occurrences: LiteralOccurrence[] = [];
     const stamps = new Map<string, FileStamp>();
     const matchedByFile = new Map<string, number>();
     let inspectedFiles = 0, bytesBudgeted = 0, matchedOccurrences = 0, positions = 0, unverifiedFilterOccurrences = 0;
+    // Exhaustive-order budget accounting for budget-safe elimination:
+    // retained charges plus each eliminated file's verified size as the
+    // scan reaches its position. Reported bytesBudgeted stays actual
+    // read charges.
+    let virtualBytesBudgeted = 0;
     let cappedByFiles = false, cappedByBytes = false, cappedByOccurrences = false;
     const readFile = async (file: PublishedFile, maxBytes: number) => {
         let chargedBytes = 0;
@@ -385,36 +541,185 @@ export async function findSearchLiteralOccurrences(input: {
         }
     };
     let batch: Awaited<ReturnType<typeof readFile>>[] = [];
+    // Batch-aligned verified sizes for virtual no-read slots (budget-safe
+    // mode); undefined entries are ordinary reads held in `batch`.
+    let batchVirtualSizes: Array<number | undefined> = [];
     let batchStart = 0;
     const { publishedSource } = input;
+    // Budget-safe elimination check for one scan position. Returns the
+    // verified size when the file's indexed absence may be trusted right
+    // now (witnessed indexed non-candidate, published, clean aged stat,
+    // authorized in place); undefined means fall through to a normal
+    // authorized read. Batch formation uses it to pick read vs virtual
+    // slots; the scan position revalidates, so a same-size rewrite during
+    // an earlier batch fails the stat witness and is read fresh instead
+    // of being skipped as proven absent.
+    const validateBudgetSafeElimination = (file: PublishedFile): number | undefined => {
+        if (!budgetSafeElimination || !input.candidatePrefilter) return undefined;
+        const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
+        const normalized = file.path.replace(/\\/g, "/");
+        if (
+            !indexedPaths.has(normalized)
+            || candidatePaths.has(normalized)
+            || dirtyFiles?.has(normalized)
+        ) return undefined;
+        const publishedOk = typeof publishedSource === "function"
+            ? publishedSource(file)
+            : publishedSource.get(file.path) === file.hash;
+        if (!publishedOk) return undefined;
+        const expectedStat = sourceStats.get(normalized);
+        if (!expectedStat || !isSourceStatWitnessSafeAtCapture(expectedStat)) return undefined;
+        const requestedPath = path.resolve(input.root, normalized);
+        if (!isAuthorizedAtCanonicalPath(requestedPath)) return undefined;
+        let stat: fs.Stats;
+        try {
+            stat = fs.lstatSync(requestedPath);
+        } catch {
+            return undefined;
+        }
+        if (
+            !stat.isFile()
+            || stat.isSymbolicLink()
+            || !isSourceStatWitnessCurrent({
+                expected: expectedStat,
+                current: { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs },
+                nowMs: prefilterNowMs,
+            })
+        ) return undefined;
+        return stat.size;
+    };
+    // Responsiveness budget for the synchronous fast path below: thousands
+    // of consecutive eliminable files would otherwise occupy the main
+    // thread for >150ms without yielding, delaying notifications/cancelled
+    // and other concurrent requests. The streak resets whenever control
+    // passes through an async batch or an explicit yield.
+    let syncEliminationStreak = 0;
+    let syncEliminationBudgetStart = performance.now();
     for (let i = 0; i < files.length; i++) {
         input.signal?.throwIfAborted();
         if (i >= maxFiles) { cappedByFiles = true; break; }
-        if (bytesBudgeted >= maxBytes) { cappedByBytes = true; break; }
+        if ((budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted) >= maxBytes) { cappedByBytes = true; break; }
         if (positions >= maxPositions) { cappedByOccurrences = true; break; }
+        if (budgetSafeElimination && i >= batchStart + batch.length) {
+            // Synchronous scan-position fast path: with no batch in flight,
+            // validate this file right now, at its exact position, after
+            // every prior batch and accepts() callback has settled and
+            // with no await between check and consumption. That single
+            // authoritative validation (per-file authorizePath + lstatSync,
+            // zero caching) therefore suffices — no formation+revalidation
+            // pair, no empty Promise.all microtask. A non-eliminable result
+            // falls through to batch formation below in the same
+            // synchronous turn, so entries[0] there is already known
+            // non-eliminable; eliminable entries[1..] of a mixed batch
+            // still revalidate unconditionally at their scan positions
+            // after the concurrent reads settle, catching within-batch
+            // revocation, directory replacement, and rewrites identically.
+            // Virtual accounting mirrors the revalidation branch below
+            // exactly, so byte-cap outcomes are unchanged.
+            // Yield BEFORE validating files[i]: with no batch in flight and
+            // files[0..i-1] already consumed, the validation that follows
+            // the yield is still 100% current (per-file authorizePath +
+            // lstatSync), so there is zero staleness window.
+            if (syncEliminationStreak > 0
+                && (syncEliminationStreak & (SYNC_ELIMINATION_YIELD_CHECK_STRIDE - 1)) === 0
+                && performance.now() - syncEliminationBudgetStart >= SYNC_ELIMINATION_YIELD_BUDGET_MS) {
+                await new Promise<void>((resolve) => setImmediate(resolve));
+                input.signal?.throwIfAborted();
+                syncEliminationBudgetStart = performance.now();
+                syncEliminationStreak = 0;
+            }
+            const directEliminatedSize = validateBudgetSafeElimination(files[i]!);
+            if (directEliminatedSize !== undefined) {
+                syncEliminationStreak += 1;
+                if (directEliminatedSize > maxBytes - virtualBytesBudgeted
+                    || directEliminatedSize > MAX_INDEXED_SOURCE_FILE_BYTES) {
+                    cappedByBytes = true;
+                } else {
+                    virtualBytesBudgeted += directEliminatedSize;
+                    preEliminatedFiles += 1;
+                }
+                continue;
+            }
+        }
         if (i >= batchStart + batch.length) {
-            const remainingBytes = maxBytes - bytesBudgeted;
+            const remainingBytes = maxBytes - (budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted);
             // Reserve one full file allowance per concurrent read. Near the
             // byte limit only the next file may use the exact remaining budget.
             // Only a Publication's fixed hash map can authorize ahead of the
             // scan. A per-file authority must be consulted in inspection order.
+            // Budget-safe mode keeps these batch boundaries and allowances:
+            // provisionally eliminable files take virtual no-read slots in
+            // the batch and are charged virtually at their positions below,
+            // so retained reads stay concurrent exactly as in exhaustive.
             const width = typeof publishedSource === "function" ? 1
                 : Math.max(1, Math.min(LITERAL_READ_BATCH_SIZE,
                     Math.floor(remainingBytes / MAX_INDEXED_SOURCE_FILE_BYTES)));
             const entries = files.slice(i, Math.min(i + width, maxFiles));
-            const eligible = entries.map(file => typeof publishedSource === "function"
-                ? publishedSource(file)
-                : publishedSource.get(file.path) === file.hash);
             batchStart = i;
-            batch = await Promise.all(entries.map((file, index) => eligible[index]
-                ? readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
-                : null));
+            batchVirtualSizes = entries.map(() => undefined);
+            syncEliminationStreak = 0;
+            syncEliminationBudgetStart = performance.now();
+            batch = await Promise.all(entries.map((file, index) => {
+                // entries[0] was just validated synchronously on the fast
+                // path above (non-eliminable, same synchronous turn, no
+                // intervening await), so re-validating it here would only
+                // repeat the syscall pair. In non-budget-safe mode the
+                // validator is a no-op and this branch never triggers.
+                const eliminatedSize = budgetSafeElimination && index === 0
+                    ? undefined
+                    : validateBudgetSafeElimination(file);
+                if (eliminatedSize !== undefined) {
+                    batchVirtualSizes[index] = eliminatedSize;
+                    return null;
+                }
+                const eligible = typeof publishedSource === "function"
+                    ? publishedSource(file)
+                    : publishedSource.get(file.path) === file.hash;
+                return eligible
+                    ? readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
+                    : null;
+            }));
             input.signal?.throwIfAborted();
         }
         const file = files[i]!;
-        const read = batch[i - batchStart];
+        let read = batch[i - batchStart];
+        if (budgetSafeElimination) {
+            const eliminatedSize = batchVirtualSizes[i - batchStart];
+            if (eliminatedSize !== undefined) {
+                // Revalidate unconditionally at this file's scan position:
+                // formation-time validation is only a slot hint. A rewrite
+                // since formation fails the stat witness, a mid-scan policy
+                // revocation or canonical-path replacement fails the
+                // per-file authorization, and either falls through to a
+                // normal authorized read below with the exact remaining
+                // allowance, never overspending the byte budget.
+                const revalidatedSize = validateBudgetSafeElimination(file);
+                if (revalidatedSize !== undefined) {
+                    // Mirror the exhaustive read's byte ceiling: a file larger
+                    // than the remaining budget is too large (no charge, not
+                    // inspected, capped-by-bytes) and the scan continues.
+                    if (revalidatedSize > maxBytes - virtualBytesBudgeted
+                        || revalidatedSize > MAX_INDEXED_SOURCE_FILE_BYTES) {
+                        cappedByBytes = true;
+                    } else {
+                        virtualBytesBudgeted += revalidatedSize;
+                        preEliminatedFiles += 1;
+                    }
+                    continue;
+                }
+                const remainingBytes = maxBytes - virtualBytesBudgeted;
+                const eligible = typeof publishedSource === "function"
+                    ? publishedSource(file)
+                    : publishedSource.get(file.path) === file.hash;
+                read = eligible
+                    ? await readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
+                    : null;
+                input.signal?.throwIfAborted();
+            }
+        }
         if (!read) continue;
         bytesBudgeted += read.chargedBytes;
+        if (budgetSafeElimination) virtualBytesBudgeted += read.chargedBytes;
         cappedByBytes ||= read.tooLarge;
         const source = read.source;
         if (!source || source.relativePath !== file.path) continue;
@@ -422,9 +727,18 @@ export async function findSearchLiteralOccurrences(input: {
         try { fileText = decoder.decode(source.bytes); }
         catch { continue; }
         const bytes = source.bytes;
+        let fileHash: string | undefined;
+        if (input.utf8WitnessSink && !input.utf8WitnessSink.isWitnessed?.(file.path, file.hash)) {
+            // Only eligible files reach decode (ineligible reads are null
+            // above). Compute the hash now, synchronously, while the
+            // borrowed bytes are valid; the lazy hit path reuses it below.
+            // Already-witnessed (file, hash) pairs skip the duplicate hash;
+            // a hit still computes its evidence hash lazily below.
+            fileHash = createHash("sha256").update(bytes).digest("hex");
+            if (fileHash === file.hash) input.utf8WitnessSink.record(file.path, fileHash);
+        }
         const cursors = phrases.map(phrase => ({ ...phrase, start: bytes.indexOf(phrase.bytes) }));
         let line = 1, lineStart = 0, traversed = 0;
-        let fileHash: string | undefined;
         let returnedForFile = false;
         let ownerAt: ReturnType<typeof createLiteralOwnerLookup> | undefined;
         const returnedSymbols = input.groupBy === "symbol" ? new Set<string>() : undefined;

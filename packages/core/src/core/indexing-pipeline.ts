@@ -60,7 +60,7 @@ import type { IndexingResourcePlan } from '../indexing/resources';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import { withSourceVocabulary } from '../vocabulary/extract';
 import { resolveRepositoryVocabularyIndexingEnabled } from '../vocabulary/config';
-import { extractWholeFileIdentifierTokens } from '../navigation/identifier-postings';
+import { extractWholeFileIdentifierTokens, isValidUtf8Bytes } from '../navigation/identifier-postings';
 
 const DEFAULT_EMBEDDING_BATCH_SIZE = 100;
 const MAX_EMBEDDING_BATCH_SIZE = 1000;
@@ -80,6 +80,8 @@ export type IndexingPipelineMetrics = {
 export interface AnalyzedIndexedFile {
     readonly relativePath: RepositoryRelativePath;
     readonly source: string;
+    /** Strict UTF-8 validity of the exact hashed source bytes; absent means unproven. */
+    readonly sourceValidUtf8?: boolean;
     readonly sourceHash: string;
     readonly sourceStat: SnapshotFileStatSignature;
     readonly language: string;
@@ -123,6 +125,8 @@ export type ProcessedFileList = Readonly<{
     symbolManifestFiles: SymbolRegistryManifestFile[];
     analysisByFile: Map<string, RelationshipAnalysisEvidence>;
     identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>;
+    /** Per-file strict UTF-8 witness over the hashed source bytes, for the persisted postings flag. */
+    identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>;
     sourceFiles: readonly IndexedSourceFileObservation[];
     /** Embedding and vector-write metrics; final once payloadSettled resolves. */
     performance: IndexingPipelineMetrics;
@@ -399,7 +403,7 @@ export class IndexingPipeline {
         filePath: string,
         codebasePath: string,
         indexPolicy?: IndexingPolicy,
-    ): Promise<{ content: string; sourceHash: string; sourceStat: SnapshotFileStatSignature } | null> {
+    ): Promise<{ content: string; sourceValidUtf8?: boolean; sourceHash: string; sourceStat: SnapshotFileStatSignature } | null> {
         const canonicalRoot = this.canonicalizeCodebasePath(codebasePath);
         const observationStartedAtMs = Date.now();
         // Synchronous root-bound I/O: this runs once per indexed file, and the
@@ -456,6 +460,9 @@ export class IndexingPipeline {
             }
             return {
                 content,
+                // The raw bytes are already in hand: pure-ASCII files prove
+                // valid UTF-8 in the scan alone, others pay one fatal decode.
+                sourceValidUtf8: isValidUtf8Bytes(sourceBytes),
                 sourceHash: crypto.createHash('sha256').update(sourceBytes).digest('hex'),
                 sourceStat: buildCapturedSourceStatSignature(
                     {
@@ -522,6 +529,7 @@ export class IndexingPipeline {
         return {
             relativePath,
             source,
+            sourceValidUtf8: sourceObservation.sourceValidUtf8,
             sourceHash: sourceObservation.sourceHash,
             sourceStat: sourceObservation.sourceStat,
             language,
@@ -567,6 +575,7 @@ export class IndexingPipeline {
         return {
             relativePath,
             source,
+            sourceValidUtf8: sourceObservation.sourceValidUtf8,
             sourceHash: sourceObservation.sourceHash,
             sourceStat: sourceObservation.sourceStat,
             language,
@@ -724,6 +733,7 @@ export class IndexingPipeline {
         const symbolManifestFiles: SymbolRegistryManifestFile[] = [];
         const analysisByFile = new Map<string, RelationshipAnalysisEvidence>();
         const identifierTokensByFile = new Map<string, readonly string[] | null>();
+        const identifierValidUtf8ByFile = new Map<string, boolean>();
         const sourceFiles: IndexedSourceFileObservation[] = [];
         const performance: IndexingPipelineMetrics = {
             analysisMs: 0,
@@ -935,6 +945,7 @@ export class IndexingPipeline {
             const { relativePath } = analyzed;
             analysisByFile.set(relativePath, symbolFacts.relationshipEvidence);
             identifierTokensByFile.set(relativePath, extractWholeFileIdentifierTokens(analyzed.source));
+            identifierValidUtf8ByFile.set(relativePath, analyzed.sourceValidUtf8 === true);
             sourceFiles.push({
                 path: analyzed.relativePath,
                 sourceHash: analyzed.sourceHash,
@@ -1146,6 +1157,7 @@ export class IndexingPipeline {
             symbolManifestFiles,
             analysisByFile,
             identifierTokensByFile,
+            identifierValidUtf8ByFile,
             sourceFiles,
             performance,
             payloadSettled,

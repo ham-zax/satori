@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { SATORI_IDENTIFIER_POSTINGS_VERSION } from '../runtime-contract';
 import { SYMBOL_REGISTRY_SCHEMA_VERSION } from '../symbols/contracts';
 import { buildSymbolRecordsForFile, buildSymbolRegistry } from '../symbols/registry';
 import { stagePublicationNavigation } from '../symbols/sidecar-lifecycle';
@@ -13,7 +14,10 @@ import {
     IDENTIFIER_POSTINGS_MAX_TOKENS_PER_FILE,
     buildIdentifierPostingsBuffer,
     extractExactIdentifierQueryTokens,
+    extractSingleIdentifierLiteralPhrase,
+    extractLiteralPhraseIdentifierRuns,
     extractWholeFileIdentifierTokens,
+    isValidUtf8Bytes,
     parseIdentifierPostingsBuffer,
     readIdentifierPostingsFile,
     updateIdentifierPostingsBuffer,
@@ -527,4 +531,433 @@ test('reader returns corrupt and closes descriptor on EIO read/stat failures wit
     assert.equal(result.status, 'corrupt');
     assert.match(result.reason, /injected EIO read failure/);
     assert.equal(closedCount, 1, 'file descriptor must be closed after EIO read failure');
+});
+
+test('literal substring candidates equal brute-force maximal-token substring scan (exact, interior, longer-token, case, Unicode)', () => {
+    const corpus = [
+        { path: 'a.ts', text: 'export function runExactRegistryFastPath() { const my$registry_fast1 = 1; return RegistryFast; }\n' },
+        { path: 'b.ts', text: 'const RegistryFastPath = 1; const xRegistryFastY = 2; const registryfast = 3;\n' },
+        { path: 'c.ts', text: 'const café = 1; const cafe\u0301Token = 2; const astral𐐀id = 3;\n' },
+        { path: 'd.ts', text: 'const ab = 1; const cd = 2;\n' },
+        { path: 'e.ts', text: 'const runExactRegistryFastPath = 1;\n' },
+    ];
+    const hashes = new Map(corpus.map((f) => [f.path, sha256(f.text)]));
+    const tokensByPath = new Map(corpus.map((f) => [f.path, extractWholeFileIdentifierTokens(f.text)]));
+    const buffer = buildIdentifierPostingsBuffer(corpus.map((f) => ({
+        path: f.path,
+        hash: hashes.get(f.path),
+        // e.ts simulates a capped/unindexed file: present in the table, never proven.
+        tokens: f.path === 'e.ts' ? null : tokensByPath.get(f.path),
+    })));
+    assert.ok(buffer);
+    const parsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(parsed.status, 'ok');
+    const index = parsed.index;
+    const indexed = ['a.ts', 'b.ts', 'c.ts', 'd.ts'];
+
+    const bruteForce = (phrase: string): string[] => indexed.filter((p) =>
+        (tokensByPath.get(p) ?? []).some((token) => token.includes(phrase))).sort();
+
+    const queries = [
+        'runExactRegistryFastPath', // exact token equality is only one case
+        'RegistryFast', // interior substring of longer tokens
+        'runExact', // prefix substring
+        'FastPath', // suffix substring
+        'xRegistryFastY',
+        'registryfast', // case-sensitive: only b.ts has the lowercase token
+        'REGISTRYFAST', // case-sensitive miss everywhere
+        'café',
+        'afé',
+        'cafe\u0301', // combining-mark substring inside cafe\u0301Token
+        'cafe', // ASCII substring of the combining-mark token only
+        'astral𐐀id',
+        '𐐀id',
+        'Token',
+        '$registry',
+        'registry_fast1',
+        'ree', // short interior substring across many tokens of a.ts
+        'missingNeedle',
+    ];
+    for (const query of queries) {
+        assert.equal(extractSingleIdentifierLiteralPhrase(query), query, query);
+        const res = index.resolveLiteralSubstringCandidates([query], hashes);
+        assert.equal(res.allSupported, true, query);
+        assert.deepEqual([...res.indexedPaths].sort(), indexed, query);
+        assert.deepEqual([...res.candidatePaths].sort(), bruteForce(query), query);
+        assert.deepEqual([...res.perIdentifierCandidates.get(query)!].sort(), bruteForce(query), query);
+    }
+
+    // Multi-phrase union with per-phrase provenance.
+    const multi = index.resolveLiteralSubstringCandidates(['RegistryFast', 'café'], hashes);
+    assert.equal(multi.allSupported, true);
+    assert.deepEqual([...multi.perIdentifierCandidates.get('RegistryFast')!].sort(), ['a.ts', 'b.ts']);
+    assert.deepEqual([...multi.perIdentifierCandidates.get('café')!], ['c.ts']);
+    assert.deepEqual([...multi.candidatePaths].sort(), ['a.ts', 'b.ts', 'c.ts']);
+
+    // Hash-witness mutation: breaking a.ts's expected hash drops it from the
+    // proven set (callers then disk-scan it) while b.ts stays proven.
+    const mutated = new Map(hashes);
+    mutated.set('a.ts', '0'.repeat(64));
+    const mutatedRes = index.resolveLiteralSubstringCandidates(['RegistryFast'], mutated);
+    assert.equal(mutatedRes.indexedPaths.has('a.ts'), false);
+    assert.deepEqual([...mutatedRes.candidatePaths], ['b.ts']);
+    assert.deepEqual([...mutatedRes.perIdentifierCandidates.get('RegistryFast')!], ['b.ts']);
+
+    // Phrases with at least one usable identifier run now resolve through
+    // the generalized run prefilter (see the dedicated generalized test
+    // below); candidates remain a superset of files literally containing
+    // the phrase.
+    for (const supported of [' foo', 'foo ', 'foo bar', 'foo.bar', 'foo-bar', 'foo/bar']) {
+        assert.equal(extractSingleIdentifierLiteralPhrase(supported), null, JSON.stringify(supported));
+        const res = index.resolveLiteralSubstringCandidates([supported], hashes);
+        assert.equal(res.allSupported, true, JSON.stringify(supported));
+        const literalFiles = indexed.filter((p) => corpus.find((f) => f.path === p)!.text.includes(supported));
+        for (const file of literalFiles) {
+            assert.ok(res.candidatePaths.has(file), `FALSE NEGATIVE for ${JSON.stringify(supported)} in ${file}`);
+        }
+    }
+    // Unsupported phrases fall back: null per-phrase entry, allSupported=false.
+    for (const unsupported of ['', 'a\nb', 'lone\uD800x', '+++']) {
+        const res = index.resolveLiteralSubstringCandidates([unsupported], hashes);
+        assert.equal(res.allSupported, false, JSON.stringify(unsupported));
+        assert.equal(res.perIdentifierCandidates.get(unsupported), null, JSON.stringify(unsupported));
+    }
+    // One unsupported phrase poisons the batch even though the other resolves.
+    const mixed = index.resolveLiteralSubstringCandidates(['RegistryFast', '+++'], hashes);
+    assert.equal(mixed.allSupported, false);
+    assert.equal(mixed.perIdentifierCandidates.get('+++'), null);
+
+    // Cancellation is honored before scanning.
+    assert.throws(
+        () => index.resolveLiteralSubstringCandidates(['RegistryFast'], hashes, AbortSignal.abort()),
+        { name: 'AbortError' },
+    );
+});
+
+test('validUtf8 flag roundtrips, gates cold elimination, and version 1 buffers decode unproven', () => {
+    // ASCII proof is pure scan; any byte >= 0x80 pays the fatal decoder.
+    assert.equal(isValidUtf8Bytes(Buffer.from('plain ascii $foo();', 'utf8')), true);
+    assert.equal(isValidUtf8Bytes(Buffer.from('café \u{1F600}', 'utf8')), true);
+    assert.equal(isValidUtf8Bytes(Buffer.from([0xff, 0xfe])), false);
+    assert.equal(isValidUtf8Bytes(Buffer.from([0xc0, 0x80])), false, 'overlong encoding is invalid');
+    assert.equal(isValidUtf8Bytes(Buffer.from([0xe2, 0x82])), false, 'truncated sequence is invalid');
+    assert.equal(isValidUtf8Bytes(Buffer.alloc(0)), true);
+
+    const hashes = new Map([
+        ['good.ts', sha256('const alpha = 1;')],
+        ['bad.ts', sha256('const beta = 2;')],
+        ['plain.ts', sha256('const gamma = 3;')],
+    ]);
+    const buffer = buildIdentifierPostingsBuffer([
+        { path: 'good.ts', hash: hashes.get('good.ts'), tokens: ['alpha'], validUtf8: true },
+        { path: 'bad.ts', hash: hashes.get('bad.ts'), tokens: ['beta'], validUtf8: false },
+        { path: 'plain.ts', hash: hashes.get('plain.ts'), tokens: ['gamma'] },
+    ]);
+    assert.ok(buffer);
+    const parsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(parsed.status, 'ok');
+    assert.equal(parsed.index.version, 2);
+    const byPath = new Map(parsed.index.files.map((f) => [f.path, f]));
+    assert.equal(byPath.get('good.ts')!.validUtf8, true);
+    assert.equal(byPath.get('bad.ts')!.validUtf8, false);
+    assert.equal(byPath.get('plain.ts')!.validUtf8, false);
+
+    const res = parsed.index.resolveLiteralSubstringCandidates(['alpha'], hashes);
+    assert.deepEqual([...res.validUtf8Paths], ['good.ts'], 'only the persisted-witness file proves cold UTF-8 validity');
+    assert.deepEqual([...res.indexedPaths].sort(), ['bad.ts', 'good.ts', 'plain.ts']);
+    assert.deepEqual([...parsed.index.resolveCandidates(['alpha'], hashes).validUtf8Paths], ['good.ts']);
+
+    // Hash mismatch drops the persisted witness: the file falls back to a
+    // disk scan instead of cold elimination.
+    const mutated = new Map(hashes);
+    mutated.set('good.ts', '0'.repeat(64));
+    assert.deepEqual([...parsed.index.resolveLiteralSubstringCandidates(['alpha'], mutated).validUtf8Paths], []);
+
+    // Version 1: same body with every witness clear decodes as unproven.
+    const v1Body = buildIdentifierPostingsBuffer([
+        { path: 'good.ts', hash: hashes.get('good.ts'), tokens: ['alpha'] },
+    ]);
+    assert.ok(v1Body);
+    const v1 = Buffer.from(v1Body);
+    v1.writeUInt32LE(1, 8);
+    crypto.createHash('sha256').update(v1.subarray(0, v1.length - 32)).digest()
+        .copy(v1, v1.length - 32);
+    const v1Parsed = parseIdentifierPostingsBuffer(v1);
+    assert.equal(v1Parsed.status, 'ok');
+    assert.equal(v1Parsed.index.version, 1);
+    assert.equal(v1Parsed.index.files[0]!.validUtf8, false);
+    assert.deepEqual(
+        [...v1Parsed.index.resolveLiteralSubstringCandidates(['alpha'], hashes).validUtf8Paths],
+        [],
+        'version 1 artifacts never prove cold UTF-8 validity',
+    );
+
+    // Version 1 records must not smuggle the version 2 flag bit.
+    const v1Flagged = Buffer.from(buffer);
+    v1Flagged.writeUInt32LE(1, 8);
+    crypto.createHash('sha256').update(v1Flagged.subarray(0, v1Flagged.length - 32)).digest()
+        .copy(v1Flagged, v1Flagged.length - 32);
+    assert.equal(parseIdentifierPostingsBuffer(v1Flagged).status, 'corrupt');
+});
+
+test('generalized literal phrase runs: exact/prefix/suffix/substring classification with zero false negatives', () => {
+    const corpus = [
+        { path: 'a.ts', text: 'export function runExactRegistryFastPath() { return true; }\n' },
+        { path: 'b.ts', text: 'const fooValue = getFoo(); const barista = 1; const xfoo = 2; const foobar = 3;\n' },
+        { path: 'c.ts', text: 'const obj = { foo: 1, bar: 2 };\nconst café = 3; const caféToken = 4; const xcafé = 5;\n' },
+        { path: 'd.ts', text: 'const s = "foo.bar";\n' },
+        { path: 'e.ts', text: 'async function runExactRegistryFastPath() {}\nconst runExactRegistryFastPathExtra = 1;\n' },
+        { path: 'f.ts', text: 'const caféToken = 1;\nconst fooé = 2;\nfooé();\n' },
+        { path: 'g.ts', text: 'const unrelated = 1;\nreturn true;\n' },
+    ];
+    const hashes = new Map(corpus.map((f) => [f.path, sha256(f.text)]));
+    const buffer = buildIdentifierPostingsBuffer(corpus.map((f) => ({
+        path: f.path,
+        hash: hashes.get(f.path),
+        tokens: extractWholeFileIdentifierTokens(f.text),
+        validUtf8: true,
+    })));
+    assert.ok(buffer);
+    const parsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(parsed.status, 'ok');
+    const index = parsed.index;
+
+    // Classification and evaluation order (exact -> prefix -> suffix, longest first).
+    assert.deepEqual(
+        extractLiteralPhraseIdentifierRuns('runExactRegistryFastPath(')?.map((r) => [r.text, r.kind]),
+        [['runExactRegistryFastPath', 'suffix']],
+    );
+    assert.deepEqual(
+        extractLiteralPhraseIdentifierRuns('foo.bar')?.map((r) => [r.text, r.kind]),
+        [['bar', 'prefix'], ['foo', 'suffix']],
+    );
+    assert.deepEqual(
+        extractLiteralPhraseIdentifierRuns('async function runExactRegistryFastPath(')?.map((r) => [r.text, r.kind]),
+        [['runExactRegistryFastPath', 'exact'], ['function', 'exact'], ['async', 'suffix']],
+    );
+    assert.equal(extractLiteralPhraseIdentifierRuns('==='), null);
+    assert.equal(extractLiteralPhraseIdentifierRuns('a('), null, 'lone 1-byte suffix run falls back');
+    assert.equal(extractLiteralPhraseIdentifierRuns(''), null);
+
+    const expectations: Array<[string, string[]]> = [
+        // Suffix: token must END with the run; the Extra token in e.ts does not qualify.
+        ['runExactRegistryFastPath(', ['a.ts', 'e.ts']],
+        // Multi-run intersection: async suffix excludes a.ts, function exact keeps e.ts.
+        ['async function runExactRegistryFastPath(', ['e.ts']],
+        // Suffix foo (xfoo in b, foo in c/d) intersect prefix bar (barista/bar).
+        ['foo.bar', ['b.ts', 'c.ts', 'd.ts']],
+        // Suffix return intersect exact true.
+        ['return true;', ['a.ts', 'g.ts']],
+        // Prefix: token must START with the run.
+        ['(runExact', ['a.ts', 'e.ts']],
+        // Exact: token bounded on both sides inside the phrase.
+        ['= true;', ['a.ts', 'g.ts']],
+        // Unicode suffix: caféToken in f.ts does not end with café; fooé does not either.
+        ['café(', ['c.ts']],
+        // Unicode prefix: café and caféToken both start with café.
+        ['(café', ['c.ts', 'f.ts']],
+        // ASCII run next to non-ASCII token chars: fooé in f.ts is not a token ending in foo.
+        ['foo(', ['b.ts', 'c.ts', 'd.ts']],
+    ];
+    for (const [phrase, expected] of expectations) {
+        const res = index.resolveLiteralSubstringCandidates([phrase], hashes);
+        assert.equal(res.allSupported, true, phrase);
+        assert.deepEqual([...res.candidatePaths].sort(), expected, phrase);
+        assert.deepEqual([...res.validUtf8Paths].sort(), corpus.map((f) => f.path).sort(), phrase);
+        // Zero false negatives against literal containment in the source text.
+        for (const file of corpus) {
+            if (file.text.includes(phrase)) {
+                assert.ok(res.candidatePaths.has(file.path), `FALSE NEGATIVE for ${JSON.stringify(phrase)} in ${file.path}`);
+            }
+        }
+    }
+
+    // Punctuation-only fallback: no run at all.
+    const punct = index.resolveLiteralSubstringCandidates(['==='], hashes);
+    assert.equal(punct.allSupported, false);
+    assert.equal(punct.perIdentifierCandidates.get('==='), null);
+});
+
+test('literal substring scan rejects concatenated-term cross-boundary hits and throws on corrupt postings', () => {
+    const hashes = new Map([['f1.ts', sha256('ab')], ['f2.ts', sha256('cd')]]);
+    const buffer = buildIdentifierPostingsBuffer([
+        { path: 'f1.ts', hash: hashes.get('f1.ts'), tokens: ['ab'] },
+        { path: 'f2.ts', hash: hashes.get('f2.ts'), tokens: ['cd'] },
+    ]);
+    assert.ok(buffer);
+    const parsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(parsed.status, 'ok');
+    const index = parsed.index;
+    // Term bytes are "abcd": "bc" hits only across the f1/f2 boundary.
+    assert.deepEqual([...index.resolveLiteralSubstringCandidates(['bc'], hashes).candidatePaths], []);
+    assert.deepEqual([...index.resolveLiteralSubstringCandidates(['abcd'], hashes).candidatePaths], []);
+    assert.deepEqual([...index.resolveLiteralSubstringCandidates(['ab'], hashes).candidatePaths], ['f1.ts']);
+    assert.deepEqual([...index.resolveLiteralSubstringCandidates(['cd'], hashes).candidatePaths], ['f2.ts']);
+
+    // Corrupt a posting varint in-memory: resolution must throw (Context maps
+    // this to null -> full-scan fallback), never silently prove absence.
+    const corruptParsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(corruptParsed.status, 'ok');
+    (corruptParsed.index.rawPostings as Buffer)[0] = 0xff;
+    assert.throws(() => corruptParsed.index.resolveLiteralSubstringCandidates(['ab'], hashes));
+});
+
+function resignIdentifierPostingsBuffer(buffer: Buffer): Buffer {
+    const resigned = Buffer.from(buffer);
+    crypto.createHash('sha256').update(resigned.subarray(0, resigned.length - 32)).digest()
+        .copy(resigned, resigned.length - 32);
+    return resigned;
+}
+
+// Build a legacy v1 wire buffer: version field 1 over a body whose records
+// carry no validUtf8 witness (callers must not set validUtf8 here).
+function makeLegacyV1Buffer(
+    files: Parameters<typeof buildIdentifierPostingsBuffer>[0],
+): Buffer {
+    const v2 = buildIdentifierPostingsBuffer(files);
+    assert.ok(v2);
+    const v1 = Buffer.from(v2);
+    v1.writeUInt32LE(1, 8);
+    return resignIdentifierPostingsBuffer(v1);
+}
+
+test('validUtf8Paths excludes unindexed (capped) files even when validUtf8 witness is true', () => {
+    const hashes = new Map([
+        ['good.ts', sha256('const alpha = 1;')],
+        ['capped.ts', sha256('const cappedToken = 1;')],
+    ]);
+    const buffer = buildIdentifierPostingsBuffer([
+        { path: 'good.ts', hash: hashes.get('good.ts'), tokens: ['alpha'], validUtf8: true },
+        // Capped/unindexed record (tokens: null) with the witness supplied:
+        // the persisted flag roundtrips, but cold elimination requires indexed.
+        { path: 'capped.ts', hash: hashes.get('capped.ts'), tokens: null, validUtf8: true },
+    ]);
+    assert.ok(buffer);
+    const parsed = parseIdentifierPostingsBuffer(buffer);
+    assert.equal(parsed.status, 'ok');
+    const byPath = new Map(parsed.index.files.map((f) => [f.path, f]));
+    assert.equal(byPath.get('capped.ts')!.indexed, false);
+    assert.equal(byPath.get('capped.ts')!.validUtf8, true);
+    assert.equal(byPath.get('good.ts')!.indexed, true);
+
+    const res = parsed.index.resolveCandidates(['alpha'], hashes);
+    assert.equal(res.validUtf8Paths.has('capped.ts'), false, 'unindexed file must never prove cold UTF-8 validity');
+    assert.equal(res.validUtf8Paths.has('good.ts'), true);
+    const literal = parsed.index.resolveLiteralSubstringCandidates(['alpha'], hashes);
+    assert.equal(literal.validUtf8Paths.has('capped.ts'), false);
+    assert.equal(literal.validUtf8Paths.has('good.ts'), true);
+});
+
+test('updateIdentifierPostingsBuffer upgrades a legacy v1 base to v2 keeping retained files unproven', () => {
+    const retainedHash = sha256('const retainedToken = 1;');
+    const oldReplacedHash = sha256('const oldToken = 1;');
+    const newReplacedHash = sha256('const newToken = 2;');
+    const addedHash = sha256('const addedToken = 3;');
+    const v1Buffer = makeLegacyV1Buffer([
+        { path: 'replaced.ts', hash: oldReplacedHash, tokens: ['oldToken'] },
+        { path: 'retained.ts', hash: retainedHash, tokens: ['retainedToken'] },
+    ]);
+    const baseParsed = parseIdentifierPostingsBuffer(v1Buffer);
+    assert.equal(baseParsed.status, 'ok');
+    assert.equal(baseParsed.index.version, 1);
+    assert.ok(baseParsed.index.files.every((f) => f.validUtf8 === false));
+
+    const updated = updateIdentifierPostingsBuffer(baseParsed.index, {
+        replaced: [
+            { path: 'replaced.ts', hash: newReplacedHash, tokens: ['newToken'], validUtf8: true },
+            { path: 'added.ts', hash: addedHash, tokens: ['addedToken'], validUtf8: true },
+        ],
+        deletedPaths: [],
+    });
+    assert.ok(updated);
+    assert.equal(updated.readUInt32LE(8), SATORI_IDENTIFIER_POSTINGS_VERSION, 'encoded header must be v2');
+    const parsed = parseIdentifierPostingsBuffer(updated);
+    assert.equal(parsed.status, 'ok');
+    assert.equal(parsed.index.version, SATORI_IDENTIFIER_POSTINGS_VERSION);
+    const byPath = new Map(parsed.index.files.map((f) => [f.path, f]));
+    assert.equal(byPath.get('retained.ts')!.validUtf8, false, 'retained v1 file keeps validUtf8: false');
+    assert.equal(byPath.get('retained.ts')!.indexed, true);
+    assert.equal(byPath.get('replaced.ts')!.validUtf8, true, 'replaced file carries its supplied witness');
+    assert.equal(byPath.get('added.ts')!.validUtf8, true);
+
+    const hashes = new Map([
+        ['retained.ts', retainedHash],
+        ['replaced.ts', newReplacedHash],
+        ['added.ts', addedHash],
+    ]);
+    const res = parsed.index.resolveCandidates(['newToken'], hashes);
+    assert.deepEqual([...res.validUtf8Paths].sort(), ['added.ts', 'replaced.ts']);
+    assert.deepEqual([...parsed.index.resolveCandidates(['retainedToken'], hashes).candidatePaths], ['retained.ts']);
+    assert.deepEqual([...parsed.index.resolveCandidates(['oldToken'], hashes).candidatePaths], []);
+});
+
+test('readIdentifierPostingsFile reads legacy v1 only when v2 is missing and never falls back from a bad v2', async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-id-postings-legacy-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    // Legacy artifact name mirrors the private v1 file name in identifier-postings.ts.
+    const legacyPath = path.join(dir, 'identifier-postings.v1.bin');
+    const v2Path = path.join(dir, IDENTIFIER_POSTINGS_FILE_NAME);
+    const hash = sha256('export const alphaToken = 1;');
+    const files = [{ path: 'a.ts', hash, tokens: ['alphaToken'] }];
+    fs.writeFileSync(legacyPath, makeLegacyV1Buffer(files));
+
+    // v2 missing: the legacy sibling is read (all records unproven).
+    const legacyOnly = await readIdentifierPostingsFile(dir);
+    assert.equal(legacyOnly.status, 'ok');
+    assert.equal(legacyOnly.index.version, 1);
+    assert.equal(legacyOnly.index.files[0]!.validUtf8, false);
+
+    // v2 corrupt with a valid legacy sibling present: corrupt, never the sibling.
+    const validV2 = buildIdentifierPostingsBuffer(files);
+    assert.ok(validV2);
+    const corruptV2 = Buffer.from(validV2);
+    corruptV2[corruptV2.length - 35]! ^= 0xff;
+    fs.writeFileSync(v2Path, corruptV2);
+    assert.equal((await readIdentifierPostingsFile(dir)).status, 'corrupt');
+
+    // v2 unsupported version (valid checksum) with the same sibling: incompatible.
+    const unsupportedV2 = Buffer.from(validV2);
+    unsupportedV2.writeUInt32LE(99, 8);
+    fs.writeFileSync(v2Path, resignIdentifierPostingsBuffer(unsupportedV2));
+    assert.equal((await readIdentifierPostingsFile(dir)).status, 'incompatible');
+
+    // The sibling was valid throughout: removing v2 reads it again.
+    fs.unlinkSync(v2Path);
+    assert.equal((await readIdentifierPostingsFile(dir)).status, 'ok');
+});
+
+test('parse rejects non-monotonic term metadata even with a recomputed valid checksum', () => {
+    const buffer = buildIdentifierPostingsBuffer([
+        { path: 'a.ts', hash: sha256('const alphaBetaGamma = 1;'), tokens: ['alpha', 'beta', 'gamma'] },
+    ]);
+    assert.ok(buffer);
+    assert.equal(parseIdentifierPostingsBuffer(buffer).status, 'ok');
+    const termCount = buffer.readUInt32LE(16);
+    assert.equal(termCount, 3);
+    const termMetaOffset = buffer.readUInt32LE(32);
+    // TERM_META_STRIDE in identifier-postings.ts (not exported).
+    const stride = 12;
+    const readTermEnd = (buf: Buffer, i: number) => buf.readUInt32LE(termMetaOffset + i * stride);
+    const readPostingEnd = (buf: Buffer, i: number) => buf.readUInt32LE(termMetaOffset + i * stride + 4);
+
+    // Term ends 5,9,14 -> swap the first two: 9,5,14. The last end still
+    // equals the term-bytes length, so only the monotonicity check can reject it.
+    const termEndViolation = Buffer.from(buffer);
+    termEndViolation.writeUInt32LE(readTermEnd(buffer, 1), termMetaOffset);
+    termEndViolation.writeUInt32LE(readTermEnd(buffer, 0), termMetaOffset + stride);
+    assert.equal(
+        parseIdentifierPostingsBuffer(resignIdentifierPostingsBuffer(termEndViolation)).status,
+        'corrupt',
+        'non-strictly-increasing term ends must be corrupt',
+    );
+
+    // Posting ends 1,2,3 -> swap the first two: 2,1,3 (last end unchanged).
+    const postingEndViolation = Buffer.from(buffer);
+    postingEndViolation.writeUInt32LE(readPostingEnd(buffer, 1), termMetaOffset + 4);
+    postingEndViolation.writeUInt32LE(readPostingEnd(buffer, 0), termMetaOffset + stride + 4);
+    assert.equal(
+        parseIdentifierPostingsBuffer(resignIdentifierPostingsBuffer(postingEndViolation)).status,
+        'corrupt',
+        'decreasing posting ends must be corrupt',
+    );
 });

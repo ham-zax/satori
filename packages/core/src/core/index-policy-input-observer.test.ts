@@ -12,7 +12,9 @@ import {
 } from './index-policy-input-observer';
 
 function createRoot(): string {
-    return fs.mkdtempSync(path.join(os.tmpdir(), 'satori-index-policy-inputs-'));
+    // Canonical: the root-bound reader compares the opened descriptor's real
+    // path against this string, so a symlinked tmpdir would fail every read.
+    return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-index-policy-inputs-')));
 }
 
 test('policy observation preserves root anchoring and cross-file rule order', async () => {
@@ -210,6 +212,154 @@ test('.git/info/exclude is read only when .git is a directory and the file is re
         assert.deepEqual((await observeIndexPolicyInputs(root)).fileBasedIgnorePatterns, []);
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+type LinkedWorktree = Readonly<{
+    container: string;
+    worktreeRoot: string;
+    gitDir: string;
+    commonDir: string;
+    commondirPath: string;
+    excludePath: string;
+}>;
+
+/**
+ * Build the on-disk shape git writes for a linked worktree: `<root>/.git` is a
+ * regular file pointing at `<primary>/.git/worktrees/wt`, whose `commondir`
+ * file points back at the primary repository's `.git`.
+ */
+function createLinkedWorktree(options: {
+    pointer: 'relative' | 'absolute';
+    commondir: boolean;
+}): LinkedWorktree {
+    const container = createRoot();
+    const worktreeRoot = path.join(container, 'wt');
+    const gitDir = path.join(container, 'main/.git/worktrees/wt');
+    const commonDir = path.join(container, 'main/.git');
+    fs.mkdirSync(worktreeRoot, { recursive: true });
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.mkdirSync(path.join(commonDir, 'info'), { recursive: true });
+    const target = options.pointer === 'relative' ? path.relative(worktreeRoot, gitDir) : gitDir;
+    write(worktreeRoot, '.git', `gitdir: ${target}\n`);
+    if (options.commondir) write(gitDir, 'commondir', '../..\n');
+    return {
+        container,
+        worktreeRoot,
+        gitDir,
+        commonDir,
+        commondirPath: path.join(gitDir, 'commondir'),
+        excludePath: options.commondir
+            ? path.join(commonDir, 'info/exclude')
+            : path.join(gitDir, 'info/exclude'),
+    };
+}
+
+test('a linked worktree reads the shared info/exclude through gitdir and commondir', async () => {
+    const worktree = createLinkedWorktree({ pointer: 'relative', commondir: true });
+    try {
+        write(worktree.commonDir, 'info/exclude', 'shared-excluded.ts\n');
+        write(worktree.worktreeRoot, '.gitignore', 'root.ts\n');
+        write(worktree.worktreeRoot, 'nested/.gitignore', '/nested-only.ts\n');
+        write(worktree.worktreeRoot, '.satoriignore', 'last.ts\n');
+
+        const observed = await observeIndexPolicyInputs(worktree.worktreeRoot);
+        assert.deepEqual(observed.fileBasedIgnorePatterns, [
+            'shared-excluded.ts',
+            'root.ts',
+            'nested/nested-only.ts',
+            'last.ts',
+        ]);
+        assert.match(observed.controlSignature, /\|\.git\/info\/exclude:sha256:[0-9a-f]{64}:19\|/);
+        assert.deepEqual(
+            await observeFileBasedIgnorePatterns(worktree.worktreeRoot),
+            observed.fileBasedIgnorePatterns,
+        );
+    } finally {
+        fs.rmSync(worktree.container, { recursive: true, force: true });
+    }
+});
+
+test('a linked worktree with an absolute gitdir and no commondir reads that git directory', async () => {
+    const worktree = createLinkedWorktree({ pointer: 'absolute', commondir: false });
+    try {
+        write(worktree.gitDir, 'info/exclude', 'private.ts\n');
+        const observed = await observeIndexPolicyInputs(worktree.worktreeRoot);
+        assert.deepEqual(observed.fileBasedIgnorePatterns, ['private.ts']);
+        assert.match(observed.controlSignature, /\|\.git\/info\/exclude:sha256:[0-9a-f]{64}:11$/);
+    } finally {
+        fs.rmSync(worktree.container, { recursive: true, force: true });
+    }
+});
+
+test('a symlinked .git, commondir, or info/exclude is ignored rather than followed', async () => {
+    const worktree = createLinkedWorktree({ pointer: 'relative', commondir: true });
+    const outside = createRoot();
+    try {
+        // Every decoy holds a distinct pattern, so following any of these links
+        // shows up as leaked patterns rather than as a passing empty list.
+        write(outside, 'info/exclude', 'leaked-via-dotgit.ts\n');
+        write(outside, 'exclude', 'leaked-via-exclude.ts\n');
+        write(outside, 'commondir', `${outside}\n`);
+        write(worktree.commonDir, 'info/exclude', 'shared.ts\n');
+        const patterns = async () => (await observeIndexPolicyInputs(worktree.worktreeRoot)).fileBasedIgnorePatterns;
+        assert.deepEqual(await patterns(), ['shared.ts']);
+
+        const dotGitPath = path.join(worktree.worktreeRoot, '.git');
+        const gitDirPointer = fs.readFileSync(dotGitPath, 'utf8');
+        fs.rmSync(dotGitPath);
+        fs.symlinkSync(outside, dotGitPath);
+        assert.deepEqual(await patterns(), []);
+
+        fs.rmSync(dotGitPath);
+        fs.writeFileSync(dotGitPath, gitDirPointer, 'utf8');
+        fs.rmSync(worktree.commondirPath);
+        fs.symlinkSync(path.join(outside, 'commondir'), worktree.commondirPath);
+        assert.deepEqual(await patterns(), []);
+
+        fs.rmSync(worktree.commondirPath);
+        fs.writeFileSync(worktree.commondirPath, '../..\n', 'utf8');
+        fs.rmSync(worktree.excludePath);
+        fs.symlinkSync(path.join(outside, 'exclude'), worktree.excludePath);
+        assert.deepEqual(await patterns(), []);
+    } finally {
+        fs.rmSync(worktree.container, { recursive: true, force: true });
+        fs.rmSync(outside, { recursive: true, force: true });
+    }
+});
+
+test('a linked worktree control signature tracks the shared info/exclude on every change', async (t) => {
+    // Freezing the clock ahead makes every write look settled, so observations
+    // are reused; a stale signature can then only come from the cache witness.
+    t.mock.timers.enable({ apis: ['Date'], now: Date.now() + 30_000 });
+    const worktree = createLinkedWorktree({ pointer: 'relative', commondir: true });
+    try {
+        const signature = () => computeIndexPolicyControlSignature(worktree.worktreeRoot);
+        const absent = await signature();
+        assert.doesNotMatch(absent, /\.git\/info\/exclude/);
+        assert.equal(await signature(), absent);
+
+        write(worktree.commonDir, 'info/exclude', 'one.ts\n');
+        const created = await signature();
+        assert.notEqual(created, absent);
+        assert.match(created, /\|\.git\/info\/exclude:sha256:[0-9a-f]{64}:7$/);
+        assert.equal(await signature(), created);
+
+        write(worktree.commonDir, 'info/exclude', 'two.ts\n');
+        const edited = await signature();
+        assert.notEqual(edited, created);
+        assert.match(edited, /\|\.git\/info\/exclude:sha256:[0-9a-f]{64}:7$/);
+        assert.equal(await signature(), edited);
+
+        // Same length with restored mtime: only the content digest tells them apart.
+        const beforeRewrite = fs.statSync(worktree.excludePath);
+        write(worktree.commonDir, 'info/exclude', 'one.ts\n');
+        fs.utimesSync(worktree.excludePath, beforeRewrite.atime, beforeRewrite.mtime);
+        const restored = await signature();
+        assert.equal(restored, created);
+        assert.equal(await signature(), restored);
+    } finally {
+        fs.rmSync(worktree.container, { recursive: true, force: true });
     }
 });
 

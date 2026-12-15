@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { lstatSync } from 'node:fs';
+import { lstatSync, type BigIntStats } from 'node:fs';
 import { lstat } from 'node:fs/promises';
 import * as path from 'node:path';
 import {
@@ -65,6 +65,7 @@ type ObservedControlInputs = Readonly<{
     files: readonly ObservedControlFile[];
     fileBasedIgnorePatterns: string[];
     additionalIgnoreFiles: readonly ObservedIgnoreFile[];
+    additionalWitnessPaths: readonly string[];
 }>;
 
 function digestPart(label: string, content: Buffer): string {
@@ -119,13 +120,8 @@ const controlInputsCache = new Map<string, {
 }>();
 
 /** Returns null when a timestamp is at or after `racyAfterNs`. */
-function captureWitnessEntry(
-    canonicalRoot: string,
-    relativePath: string,
-    racyAfterNs: bigint,
-): ControlInputWitnessEntry | null {
-    const fullPath = relativePath ? path.join(canonicalRoot, relativePath) : canonicalRoot;
-    const stat = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
+function captureWitnessEntry(fullPath: string, racyAfterNs: bigint): ControlInputWitnessEntry | null {
+    const stat = lstatOrAbsent(fullPath);
     if (!stat) return { fullPath, absent: true };
     if (stat.mtimeNs >= racyAfterNs || stat.ctimeNs >= racyAfterNs) return null;
     return {
@@ -140,11 +136,26 @@ function captureWitnessEntry(
     };
 }
 
+/**
+ * `ENOTDIR` means an ancestor is not a directory, so the child cannot exist
+ * and will not appear until that ancestor is replaced. The ancestor has its own
+ * witness entry, so treating the child as absent is sound and keeps a linked
+ * worktree (whose `.git` is a file) cacheable.
+ */
+function lstatOrAbsent(fullPath: string): BigIntStats | undefined {
+    try {
+        return lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
+    } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOTDIR') return undefined;
+        throw error;
+    }
+}
+
 function isWitnessCurrent(witness: ControlInputsWitness): boolean {
     try {
         for (let index = 0; index < witness.length; index += 1) {
             const entry = witness[index]!;
-            const stat = lstatSync(entry.fullPath, { bigint: true, throwIfNoEntry: false });
+            const stat = lstatOrAbsent(entry.fullPath);
             if (entry.absent) {
                 if (stat !== undefined) return false;
                 continue;
@@ -170,14 +181,22 @@ function isWitnessCurrent(witness: ControlInputsWitness): boolean {
 function recordWitness(
     canonicalRoot: string,
     relativePaths: Iterable<string>,
+    /** Absolute paths outside the root, e.g. a linked worktree's shared git state. */
+    additionalAbsolutePaths: Iterable<string>,
     observationStartedAtMs: number,
 ): ControlInputsWitness | null {
     const racyAfterNs = BigInt(observationStartedAtMs) * 1_000_000n - RACY_TIMESTAMP_MARGIN_NS;
     const witness: ControlInputWitnessEntry[] = [];
     try {
         for (const relativePath of new Set(relativePaths)) {
-            const entry = captureWitnessEntry(canonicalRoot, relativePath, racyAfterNs);
+            const fullPath = relativePath ? path.join(canonicalRoot, relativePath) : canonicalRoot;
+            const entry = captureWitnessEntry(fullPath, racyAfterNs);
             if (entry === null || (relativePath === '' && entry.absent)) return null;
+            witness.push(entry);
+        }
+        for (const absolutePath of new Set(additionalAbsolutePaths)) {
+            const entry = captureWitnessEntry(absolutePath, racyAfterNs);
+            if (entry === null) return null;
             witness.push(entry);
         }
     } catch {
@@ -211,7 +230,7 @@ async function observeControlInputs(canonicalRoot: string): Promise<{
         '.git/info',
         ...visitedDirectories,
         ...inputs.additionalIgnoreFiles.map((file) => file.relativePath),
-    ], observationStartedAtMs);
+    ], inputs.additionalWitnessPaths, observationStartedAtMs);
     if (witness) {
         controlInputsCache.set(canonicalRoot, { witness, inputs, controlSignature });
         for (const key of controlInputsCache.keys()) {
@@ -241,6 +260,7 @@ async function observeControlInputsUncached(
         files,
         fileBasedIgnorePatterns: ignoreInputs.patterns,
         additionalIgnoreFiles: ignoreInputs.additionalFiles,
+        additionalWitnessPaths: ignoreInputs.additionalWitnessPaths,
     };
 }
 

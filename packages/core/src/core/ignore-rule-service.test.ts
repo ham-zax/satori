@@ -45,6 +45,40 @@ test("getMatcher keeps the built-in denylist authoritative over user re-includes
     assert.equal(matcher.ignores("vendor/x.min.js"), true);
 });
 
+test("loadIgnorePatterns reads a linked worktree's shared info/exclude below .gitignore and .satoriignore", async () => {
+    const container = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-ignore-service-worktree-")));
+    const root = path.join(container, "wt");
+    const gitDir = path.join(container, "main/.git/worktrees/wt");
+    const write = (base: string, relativePath: string, content: string): void => {
+        const filePath = path.join(base, relativePath);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, content, "utf8");
+    };
+    try {
+        fs.mkdirSync(root, { recursive: true });
+        write(root, ".git", `gitdir: ${path.relative(root, gitDir)}\n`);
+        write(gitDir, "commondir", "../..\n");
+        write(path.join(container, "main/.git"), "info/exclude", "*.gen\n");
+        write(root, ".gitignore", "!keep.gen\n");
+        write(root, ".satoriignore", "!always.gen\n");
+
+        const service = new IgnoreRuleService({
+            basePatterns: [],
+            canonicalizeCodebasePath: (codebasePath) => codebasePath,
+            resolveCollectionName: (codebasePath) => codebasePath,
+            ensureRuntimePolicyLoaded: () => {},
+        });
+        await service.loadIgnorePatterns(root);
+        assert.deepEqual(service.getActivePatterns(root), ["*.gen", "!keep.gen", "!always.gen"]);
+        const matcher = service.getMatcher(root);
+        assert.equal(matcher.ignores("debug.gen"), true);
+        assert.equal(matcher.ignores("keep.gen"), false);
+        assert.equal(matcher.ignores("always.gen"), false);
+    } finally {
+        fs.rmSync(container, { recursive: true, force: true });
+    }
+});
+
 test("loadIgnorePatterns applies git files then .satoriignore, including nested .gitignore", async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-ignore-service-"));
     try {

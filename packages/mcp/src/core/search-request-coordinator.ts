@@ -9,7 +9,9 @@ import { resolveSearchFlags } from './search-flags.js';
 import { resolveBehaviorSearchTerms } from './search-behavior-aliases.js';
 import { allowsRepositoryVocabulary, buildRepositoryVocabularyFilter, resolveRepositorySearchTerms } from './search-repository-vocabulary.js';
 import {
+    createNativeLiteralClient,
     getLanguageIdFromFilename,
+    type NativeLiteralClient,
     type PublicationLease,
     type PublicationRef,
     JsonNavigationStore,
@@ -693,6 +695,10 @@ export class SearchRequestCoordinator {
     private readonly environment: SearchEnvironmentCollaborator;
     private readonly verifiedRerankSourceCache = new VerifiedRerankSourceCache();
     private readonly literalUtf8Witnesses = new LiteralUtf8WitnessStore();
+    // Lazy NativeLiteralClient (Lever 3): one serialized native worker
+    // per coordinator, created on first literal scan, closed on release
+    // and on idle-cache eviction. Absent/failing worker = exact JS path.
+    private nativeLiteralClient: NativeLiteralClient | undefined;
     private cacheIdleTimer: ReturnType<typeof setTimeout> | undefined;
     private cacheIdleGeneration = 0;
     private activeSearchAttempts = 0;
@@ -727,6 +733,8 @@ export class SearchRequestCoordinator {
     public releaseContinuationOwnership(): void {
         this.cachesReleased = true;
         this.cancelCacheIdleEviction();
+        this.nativeLiteralClient?.close();
+        this.nativeLiteralClient = undefined;
         this.verifiedRerankSourceCache.dispose();
         this.literalUtf8Witnesses.clear();
         this.continuationCoordinator.unregisterOwner(this);
@@ -752,6 +760,8 @@ export class SearchRequestCoordinator {
             // results retain their own lifetime and are never evicted here.
             this.verifiedRerankSourceCache.clear();
             this.literalUtf8Witnesses.clear();
+            this.nativeLiteralClient?.close();
+            this.nativeLiteralClient = undefined;
         }, this.cacheLifecycle.idleMs ?? SEARCH_REQUEST_CACHE_IDLE_MS);
         this.cacheIdleTimer.unref?.();
     }
@@ -1782,6 +1792,7 @@ export class SearchRequestCoordinator {
                             ...(literalCandidatePrefilter ? { candidatePrefilter: literalCandidatePrefilter } : {}),
                             ...(this.preparedRead.resolvePublicationIdentifierSubstringCandidates
                                 ? { utf8WitnessSink: this.literalUtf8Witnesses } : {}),
+                            nativeLiteral: this.nativeLiteralClient ??= createNativeLiteralClient(),
                             signal,
                         }))
                         : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,
@@ -1794,14 +1805,16 @@ export class SearchRequestCoordinator {
                                     ...literalScope, files: [{ path: file, language: getLanguageIdFromFilename(file) }],
                                 }).length > 0;
                         });
-                    // An exact comparison covers precisely the observed paths. The scanner
-                    // reads current bytes for published paths, even when their hashes differ.
-                    const comparedKnownPaths = freshnessDecision.sourceFreshness?.state === "changed"
-                        && freshnessDecision.sourceFreshness.reason === "exact_source_comparison"
-                        && initialDirtyFilesNotFreshened && publishedHashes != null;
-                    const incomplete = partialIndexSearchWarnings.some(warning =>
-                        warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT
-                        && !(warning === WARNING_CODES.SOURCE_CHANGES_PENDING && comparedKnownPaths));
+                    // Inspection completeness vs freshness (Lever 1 #3): when
+                    // the scan inspected every published path, a freshness
+                    // warning alone no longer downgrades inspection to
+                    // partial — the warning stays in `warnings` and the
+                    // (possibly stale) current bytes are what was scanned.
+                    // Unscanned dirty files above still force partial.
+                    const fullyInspected = scan.coverage.inspectionStatus === "complete"
+                        && !scan.coverage.unavailableReason;
+                    const incomplete = !fullyInspected && partialIndexSearchWarnings.some(warning =>
+                        warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT);
                     if (staleWhileSync || incomplete || unscannedDirtyFile) {
                         scan.coverage = { ...scan.coverage, status: "partial", inspectionStatus: "partial" };
                     }

@@ -1,9 +1,12 @@
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::env;
-use std::fs::{self, File};
+use std::ffi::{CString, OsStr};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process;
 use std::time::Instant;
@@ -33,8 +36,9 @@ fn try_main() -> Result<(), String> {
         Some("fork") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), Some(Path::new("/proc/self/fd/3"))),
         Some("run") if args.len() == 4 => cmd_run(Path::new(&args[2]), Path::new(&args[3])),
         Some("serve") if args.len() == 3 => cmd_serve(Path::new(&args[2])),
+        Some("serve-literal") if args.len() == 2 => cmd_serve_literal(),
         _ => Err(format!(
-            "usage: {bin} <build|run> <DIR> <DB> | {bin} serve <DB>"
+            "usage: {bin} <build|run> <DIR> <DB> | {bin} serve <DB> | {bin} serve-literal"
         )),
     }
 }
@@ -1382,4 +1386,549 @@ fn read_proc_kib(path: &str, prefix: &str) -> u64 {
         }
     }
     0
+}
+
+// ============================================================================
+// Literal Scan Pipeline (serve-literal)
+//
+// Raw kernel-verified observations only: this side makes no policy or
+// staleness decisions. Caller (JS) authorized the canonical root; every
+// relative path is opened beneath it without following symlinks.
+// ============================================================================
+
+const LIT_MAX_FRAME: usize = 128 * 1024 * 1024;
+const LIT_OK: u8 = 0;
+const LIT_MISS: u8 = 1;
+const LIT_HIT: u8 = 2;
+const LIT_MISSING: u8 = 3;
+const LIT_NOT_REGULAR: u8 = 4;
+const LIT_SYMLINK_OR_ESCAPE: u8 = 5;
+const LIT_ERROR: u8 = 6;
+const LIT_TOO_LARGE: u8 = 7;
+const LIT_INVALID_UTF8: u8 = 8;
+const LIT_CHANGED: u8 = 9;
+
+const LIT_O_RDONLY: i32 = 0;
+// 0o4000 == 2048 on both x86_64- and aarch64-unknown-linux-musl (musl b64
+// O_NONBLOCK for both architectures).
+// Without it, opening a FIFO blocks until a writer appears; with it the
+// open succeeds at once and fstat rejects the FIFO as not-regular.
+const LIT_O_NONBLOCK: i32 = 0o4000;
+// O_DIRECTORY/O_NOFOLLOW differ on aarch64: there 0o200000 is O_LARGEFILE
+// and 0o400000 is O_DIRECT, so the x86_64 values must not be used.
+#[cfg(target_arch = "aarch64")]
+const LIT_O_DIRECTORY: i32 = 0o40000;
+#[cfg(not(target_arch = "aarch64"))]
+const LIT_O_DIRECTORY: i32 = 0o200000;
+#[cfg(target_arch = "aarch64")]
+const LIT_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(target_arch = "aarch64"))]
+const LIT_O_NOFOLLOW: i32 = 0o400000;
+const LIT_O_CLOEXEC: i32 = 0o2000000;
+const SYS_OPENAT2: i64 = 437;
+const RESOLVE_NO_MAGIC_LINKS: u64 = 0x02;
+const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+const RESOLVE_BENEATH: u64 = 0x08;
+
+#[repr(C)]
+#[allow(dead_code)]
+struct OpenHow {
+    flags: u64,
+    mode: u64,
+    resolve: u64,
+}
+
+unsafe extern "C" {
+    fn syscall(num: i64, ...) -> i64;
+    fn openat(dirfd: i32, pathname: *const u8, flags: i32, ...) -> i32;
+}
+
+#[derive(Clone, Copy)]
+struct LitStat {
+    size: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    dev: u64,
+    ino: u64,
+}
+
+impl LitStat {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            size: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        }
+    }
+
+    fn identity(&self) -> (u64, u64, u64, i64, i64, i64, i64) {
+        (
+            self.dev,
+            self.ino,
+            self.size,
+            self.mtime_sec,
+            self.mtime_nsec,
+            self.ctime_sec,
+            self.ctime_nsec,
+        )
+    }
+}
+
+struct LitResult {
+    status: u8,
+    stat: Option<LitStat>,
+    bytes: Option<Vec<u8>>,
+}
+
+impl LitResult {
+    fn new(status: u8, stat: Option<LitStat>) -> Self {
+        Self {
+            status,
+            stat,
+            bytes: None,
+        }
+    }
+
+    fn error() -> Self {
+        Self::new(LIT_ERROR, None)
+    }
+}
+
+struct LitCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> LitCursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if n > self.buf.len() - self.pos {
+            return Err("truncated literal request".to_string());
+        }
+        let slice = &self.buf[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(slice)
+    }
+
+    fn byte(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u32le(&mut self) -> Result<u32, String> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+
+    fn u64le(&mut self) -> Result<u64, String> {
+        let b = self.take(8)?;
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
+    }
+
+    fn len_bytes(&mut self) -> Result<&'a [u8], String> {
+        let n = self.u32le()? as usize;
+        self.take(n)
+    }
+
+    fn finish(&self) -> Result<(), String> {
+        if self.pos != self.buf.len() {
+            return Err("trailing bytes in literal request".to_string());
+        }
+        Ok(())
+    }
+}
+
+struct LitRequest {
+    op: u8,
+    root: Vec<u8>,
+    rel_paths: Vec<Vec<u8>>,
+    max_bytes_per_file: u64,
+    phrases: Vec<Vec<u8>>,
+}
+
+fn lit_parse_request(payload: &[u8]) -> Result<LitRequest, String> {
+    let mut cur = LitCursor { buf: payload, pos: 0 };
+    let op = cur.byte()?;
+    if op != 1 && op != 2 {
+        return Err(format!("unknown literal op {op}"));
+    }
+    let root = cur.len_bytes()?.to_vec();
+    let count = cur.u32le()?;
+    let mut rel_paths = Vec::new();
+    for _ in 0..count {
+        rel_paths.push(cur.len_bytes()?.to_vec());
+    }
+    let (max_bytes_per_file, phrases) = if op == 2 {
+        let max = cur.u64le()?;
+        let phrase_count = cur.u32le()?;
+        let mut phrases = Vec::new();
+        for _ in 0..phrase_count {
+            phrases.push(cur.len_bytes()?.to_vec());
+        }
+        (max, phrases)
+    } else {
+        (0, Vec::new())
+    };
+    cur.finish()?;
+    Ok(LitRequest {
+        op,
+        root,
+        rel_paths,
+        max_bytes_per_file,
+        phrases,
+    })
+}
+
+fn lit_read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
+    let mut header = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < 4 {
+        match reader.read(&mut header[filled..]) {
+            Ok(0) => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err("truncated literal frame header".to_string());
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("read stdin: {e}")),
+        }
+    }
+    let len = u32::from_le_bytes(header) as usize;
+    if len > LIT_MAX_FRAME {
+        return Err("literal request exceeds maximum frame size".to_string());
+    }
+    let mut payload = vec![0u8; len];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("read stdin: {e}"))?;
+    Ok(Some(payload))
+}
+
+fn lit_status_for_errno(errno: i32) -> u8 {
+    match errno {
+        40 | 18 => LIT_SYMLINK_OR_ESCAPE,
+        2 | 20 => LIT_MISSING,
+        _ => LIT_ERROR,
+    }
+}
+
+fn lit_is_escape(rel: &[u8]) -> bool {
+    if rel.is_empty() || rel[0] == b'/' {
+        return true;
+    }
+    rel.split(|&b| b == b'/').any(|c| c == b"..")
+}
+
+fn lit_errno() -> i32 {
+    io::Error::last_os_error().raw_os_error().unwrap_or(5)
+}
+
+fn lit_open_walk(root: &File, rel: &[u8]) -> Result<File, i32> {
+    let components: Vec<&[u8]> = rel
+        .split(|&b| b == b'/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    if components.is_empty() {
+        return Err(2);
+    }
+    // Defense in depth: callers reject escapes via lit_is_escape, but the
+    // walk itself must never follow a `..` component if reused directly.
+    if components.iter().any(|comp| *comp == b"..") {
+        return Err(18);
+    }
+    let mut current: Option<File> = None;
+    let last = components.len() - 1;
+    for comp in &components[..last] {
+        let dirfd = current
+            .as_ref()
+            .map_or_else(|| root.as_raw_fd(), |f| f.as_raw_fd());
+        let cpath = CString::new(*comp).map_err(|_| 22)?;
+        let fd = unsafe {
+            openat(
+                dirfd,
+                cpath.as_ptr() as *const u8,
+                LIT_O_DIRECTORY | LIT_O_CLOEXEC | LIT_O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(lit_errno());
+        }
+        current = Some(unsafe { File::from_raw_fd(fd) });
+    }
+    let dirfd = current
+        .as_ref()
+        .map_or_else(|| root.as_raw_fd(), |f| f.as_raw_fd());
+    let cpath = CString::new(components[last]).map_err(|_| 22)?;
+    let fd = unsafe {
+        openat(
+            dirfd,
+            cpath.as_ptr() as *const u8,
+            LIT_O_RDONLY | LIT_O_CLOEXEC | LIT_O_NOFOLLOW | LIT_O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return Err(lit_errno());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+fn lit_open(root: &File, rel: &[u8]) -> Result<File, u8> {
+    if rel.contains(&0) {
+        return Err(LIT_ERROR);
+    }
+    let cpath = CString::new(rel).map_err(|_| LIT_ERROR)?;
+    let how = OpenHow {
+        flags: (LIT_O_RDONLY | LIT_O_CLOEXEC | LIT_O_NOFOLLOW | LIT_O_NONBLOCK) as u64,
+        mode: 0,
+        resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGIC_LINKS,
+    };
+    let ret = unsafe {
+        syscall(
+            SYS_OPENAT2,
+            root.as_raw_fd() as i64,
+            cpath.as_ptr() as *const u8,
+            &how as *const OpenHow,
+            std::mem::size_of::<OpenHow>() as i64,
+        )
+    };
+    if ret >= 0 {
+        let fd = i32::try_from(ret).map_err(|_| LIT_ERROR)?;
+        return Ok(unsafe { File::from_raw_fd(fd) });
+    }
+    let errno = lit_errno();
+    if errno == 38 || errno == 22 || errno == 95 {
+        return lit_open_walk(root, rel).map_err(lit_status_for_errno);
+    }
+    Err(lit_status_for_errno(errno))
+}
+
+fn lit_verify_one(root: &File, rel: &[u8]) -> LitResult {
+    if lit_is_escape(rel) {
+        return LitResult::new(LIT_SYMLINK_OR_ESCAPE, None);
+    }
+    match lit_open(root, rel) {
+        Err(status) => LitResult::new(status, None),
+        Ok(file) => match file.metadata() {
+            Err(_) => LitResult::new(LIT_ERROR, None),
+            Ok(meta) => {
+                let stat = LitStat::from_metadata(&meta);
+                if meta.is_file() {
+                    LitResult::new(LIT_OK, Some(stat))
+                } else {
+                    LitResult::new(LIT_NOT_REGULAR, Some(stat))
+                }
+            }
+        },
+    }
+}
+
+fn lit_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    if needle.len() == 1 {
+        return haystack.contains(&needle[0]);
+    }
+    let mut skip = [needle.len(); 256];
+    for i in 0..needle.len() - 1 {
+        skip[needle[i] as usize] = needle.len() - 1 - i;
+    }
+    let last = needle.len() - 1;
+    let mut i = last;
+    while i < haystack.len() {
+        if haystack[i] == needle[last] && &haystack[i - last..=i] == needle {
+            return true;
+        }
+        i += skip[haystack[i] as usize];
+    }
+    false
+}
+
+fn lit_scan_one(
+    root: &File,
+    rel: &[u8],
+    max_bytes_per_file: u64,
+    phrases: &[Vec<u8>],
+) -> LitResult {
+    if lit_is_escape(rel) {
+        return LitResult::new(LIT_SYMLINK_OR_ESCAPE, None);
+    }
+    let mut file = match lit_open(root, rel) {
+        Err(status) => return LitResult::new(status, None),
+        Ok(file) => file,
+    };
+    let meta = match file.metadata() {
+        Err(_) => return LitResult::new(LIT_ERROR, None),
+        Ok(meta) => meta,
+    };
+    let prestat = LitStat::from_metadata(&meta);
+    if !meta.is_file() {
+        return LitResult::new(LIT_NOT_REGULAR, Some(prestat));
+    }
+    if meta.len() > max_bytes_per_file {
+        return LitResult::new(LIT_TOO_LARGE, Some(prestat));
+    }
+    let size = match usize::try_from(meta.len()) {
+        Ok(size) => size,
+        Err(_) => return LitResult::new(LIT_ERROR, Some(prestat)),
+    };
+    let mut buf = Vec::new();
+    if buf.try_reserve_exact(size).is_err() {
+        return LitResult::new(LIT_ERROR, Some(prestat));
+    }
+    buf.resize(size, 0);
+    if file.read_exact(&mut buf).is_err() {
+        return LitResult::new(LIT_CHANGED, Some(prestat));
+    }
+    let mut probe = [0u8; 1];
+    loop {
+        match file.read(&mut probe) {
+            Ok(0) => break,
+            Ok(_) => return LitResult::new(LIT_CHANGED, Some(prestat)),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return LitResult::new(LIT_CHANGED, Some(prestat)),
+        }
+    }
+    let poststat = match file.metadata() {
+        Err(_) => return LitResult::new(LIT_CHANGED, Some(prestat)),
+        Ok(post) => LitStat::from_metadata(&post),
+    };
+    if poststat.identity() != prestat.identity() {
+        return LitResult::new(LIT_CHANGED, Some(prestat));
+    }
+    if std::str::from_utf8(&buf).is_err() {
+        return LitResult::new(LIT_INVALID_UTF8, Some(prestat));
+    }
+    if phrases.iter().any(|phrase| lit_contains(&buf, phrase)) {
+        LitResult {
+            status: LIT_HIT,
+            stat: Some(prestat),
+            bytes: Some(buf),
+        }
+    } else {
+        LitResult::new(LIT_MISS, Some(prestat))
+    }
+}
+
+fn lit_scan_all(root: &File, req: &LitRequest) -> Vec<LitResult> {
+    let count = req.rel_paths.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    let workers = count.min(4);
+    let chunk_size = count.div_ceil(workers);
+    let mut results: Vec<LitResult> = (0..count).map(|_| LitResult::error()).collect();
+    std::thread::scope(|scope| {
+        let rel_paths = &req.rel_paths;
+        let phrases = &req.phrases;
+        let max_bytes = req.max_bytes_per_file;
+        let mut handles = Vec::new();
+        let mut start = 0usize;
+        while start < count {
+            let end = (start + chunk_size).min(count);
+            handles.push(scope.spawn(move || {
+                let mut out = Vec::with_capacity(end - start);
+                for idx in start..end {
+                    out.push((idx, lit_scan_one(root, &rel_paths[idx], max_bytes, phrases)));
+                }
+                out
+            }));
+            start = end;
+        }
+        for handle in handles {
+            if let Ok(chunk) = handle.join() {
+                for (idx, res) in chunk {
+                    results[idx] = res;
+                }
+            }
+        }
+    });
+    results
+}
+
+fn lit_process(req: &LitRequest) -> Vec<LitResult> {
+    let root_path = Path::new(OsStr::from_bytes(&req.root));
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(LIT_O_DIRECTORY | LIT_O_CLOEXEC)
+        .open(root_path);
+    let root = match root {
+        Ok(file) => file,
+        Err(_) => {
+            return (0..req.rel_paths.len())
+                .map(|_| LitResult::error())
+                .collect();
+        }
+    };
+    if req.op == 1 {
+        req.rel_paths
+            .iter()
+            .map(|rel| lit_verify_one(&root, rel))
+            .collect()
+    } else {
+        lit_scan_all(&root, req)
+    }
+}
+
+fn lit_encode(results: &[LitResult]) -> Result<Vec<u8>, String> {
+    let count = u32::try_from(results.len()).map_err(|_| "literal result count overflow")?;
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&count.to_le_bytes());
+    for res in results {
+        payload.push(res.status);
+        payload.push(u8::from(res.stat.is_some()));
+        if let Some(stat) = &res.stat {
+            payload.extend_from_slice(&stat.size.to_le_bytes());
+            payload.extend_from_slice(&stat.mtime_sec.to_le_bytes());
+            payload.extend_from_slice(&stat.mtime_nsec.to_le_bytes());
+            payload.extend_from_slice(&stat.ctime_sec.to_le_bytes());
+            payload.extend_from_slice(&stat.ctime_nsec.to_le_bytes());
+            payload.extend_from_slice(&stat.dev.to_le_bytes());
+            payload.extend_from_slice(&stat.ino.to_le_bytes());
+        }
+        if res.status == LIT_HIT {
+            let bytes = res.bytes.as_ref().ok_or("hit result missing bytes")?;
+            let len = u32::try_from(bytes.len()).map_err(|_| "hit bytes exceed u32")?;
+            let extra = 4usize.saturating_add(bytes.len());
+            if payload.len().saturating_add(extra) > LIT_MAX_FRAME {
+                return Err("literal response exceeds maximum frame size".to_string());
+            }
+            payload.extend_from_slice(&len.to_le_bytes());
+            payload.extend_from_slice(bytes);
+        }
+    }
+    if payload.len() > LIT_MAX_FRAME {
+        return Err("literal response exceeds maximum frame size".to_string());
+    }
+    Ok(payload)
+}
+
+fn cmd_serve_literal() -> Result<(), String> {
+    let stdin = io::stdin();
+    let mut reader = BufReader::with_capacity(1 << 16, stdin.lock());
+    let stdout = io::stdout();
+    let mut out = BufWriter::with_capacity(1 << 16, stdout.lock());
+    loop {
+        let Some(payload) = lit_read_frame(&mut reader)? else {
+            break;
+        };
+        let req = lit_parse_request(&payload)?;
+        let results = lit_process(&req);
+        let response = lit_encode(&results)?;
+        let len = u32::try_from(response.len()).map_err(|_| "literal response too large")?;
+        out.write_all(&len.to_le_bytes())
+            .map_err(|e| format!("stdout: {e}"))?;
+        out.write_all(&response)
+            .map_err(|e| format!("stdout: {e}"))?;
+        out.flush().map_err(|e| format!("flush stdout: {e}"))?;
+    }
+    Ok(())
 }

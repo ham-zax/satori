@@ -6,9 +6,11 @@ import path from "node:path";
 import test from "node:test";
 import {
     buildIdentifierPostingsBuffer,
+    createNativeLiteralClient,
     extractWholeFileIdentifierTokens,
     isValidUtf8Bytes,
     parseIdentifierPostingsBuffer,
+    type NativeLiteralClient,
 } from "@satori-code/core";
 import { createSessionWorkspacePolicy } from "./session-workspace-policy.js";
 import {
@@ -133,12 +135,14 @@ function scanOptimized(fx: Fixture, phrase: string, overrides: {
     accepts?: (file: string, content: string, truncated: boolean) => boolean | undefined;
     buffer?: Buffer;
     witnesses?: LiteralUtf8WitnessStore;
+    nativeLiteral?: NativeLiteralClient;
 } = {}): Promise<ScanResult> {
     const bases = {
         root: fx.root, workspacePolicy: fx.workspacePolicy, files: fx.files,
         request: quoted(phrase), publicationId: "pub-literal-differential", limit: 100,
         publishedSource: fx.publishedHashes, accepts: overrides.accepts ?? (() => true),
         budget: overrides.budget ?? { files: 1000, bytes: 64 * 1024 * 1024 },
+        ...(overrides.nativeLiteral ? { nativeLiteral: overrides.nativeLiteral } : {}),
     };
     if (!extractIdentifierRunLiteralPhrases([phrase])) return findSearchLiteralOccurrences(bases);
     const parsed = parseIdentifierPostingsBuffer(overrides.buffer ?? fx.buffer);
@@ -372,6 +376,200 @@ test("chaos: mid-scan parent-directory symlink swap never falsely eliminates swa
     assert.equal(optimized.coverage.skippedFiles, 2);
     const exhaustive = await scanExhaustive(fx, "RegistryFast");
     assertSameScan("symlink swap", optimized, exhaustive);
+});
+
+test("differential: native literal scan equals exhaustive oracle across corpus and caps", async (t) => {
+    const fx = buildCorpus(t);
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+    const tightBytes = Math.max(64, Math.floor(fx.totalBytes * 0.4));
+    for (let i = 0; i < PHRASES.length; i++) {
+        const phrase = PHRASES[i]!;
+        const exhaustive = await scanExhaustive(fx, phrase);
+        const native = await scanOptimized(fx, phrase, { nativeLiteral });
+        assertSameScan(`native phrase=${JSON.stringify(phrase)} generous`, native, exhaustive);
+        const rotating = i % 3 === 0
+            ? { files: 5, bytes: 64 * 1024 * 1024 }
+            : i % 3 === 1
+                ? { files: 1000, bytes: tightBytes }
+                : { files: 1000, bytes: 64 * 1024 * 1024, positions: 2 };
+        const exhaustiveCapped = await scanExhaustive(fx, phrase, { budget: rotating });
+        const nativeCapped = await scanOptimized(fx, phrase, { budget: rotating, nativeLiteral });
+        assertSameScan(`native phrase=${JSON.stringify(phrase)} rotating-cap`, nativeCapped, exhaustiveCapped);
+    }
+    const exhaustive = await scanExhaustive(fx, "RegistryFast");
+    const native = await scanOptimized(fx, "RegistryFast", { nativeLiteral });
+    assertSameScan("native RegistryFast elimination proof", native, exhaustive);
+    assert.ok(native.coverage.bytesBudgeted < exhaustive.coverage.bytesBudgeted,
+        "native elimination must skip reading proven non-candidates");
+    assert.ok(native.coverage.bytesBudgeted >= fx.badBytes.length,
+        "invalid-UTF-8 file must be charged, never cold-eliminated");
+    assert.equal(native.coverage.status, "partial", "undecodable file keeps coverage partial in both paths");
+});
+
+test("chaos: mid-scan rewrite is never missed on the native path", async (t) => {
+    const needle = "RegistryFast";
+    const originalTarget = "export const fillerZpad9 = 9;\n";
+    const rewrittenTarget = padPreservingSize("const xRegistryFast = 9;\n", Buffer.byteLength(originalTarget));
+    assert.equal(Buffer.byteLength(rewrittenTarget), Buffer.byteLength(originalTarget));
+    const fx = buildFixture(t, "satori-literal-native-rewrite-", {
+        "src/a-hit.ts": "const xRegistryFast = 1;\n",
+        "src/b-miss.ts": "export const fillerB = 2;\n",
+        "src/c-miss.ts": "export const fillerC = 3;\n",
+        "src/z-target.ts": originalTarget,
+    });
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+    let rewritten = false;
+    const optimized = await scanOptimized(fx, needle, {
+        nativeLiteral,
+        accepts: (file) => {
+            if (file === "src/a-hit.ts" && !rewritten) {
+                rewritten = true;
+                fs.writeFileSync(path.join(fx.root, "src/z-target.ts"), rewrittenTarget, "utf8");
+            }
+            return true;
+        },
+    });
+    assert.equal(rewritten, true);
+    assert.ok(optimized.occurrences.some((hit) => hit.file === "src/z-target.ts"),
+        "rewritten eliminable file must be read fresh and its hit must not be missed");
+    const exhaustive = await scanExhaustive(fx, needle);
+    assertSameScan("native rewrite", optimized, exhaustive);
+});
+
+test("chaos: mid-scan deletion skips cleanly on the native path", async (t) => {
+    const fx = buildFixture(t, "satori-literal-native-delete-", {
+        "src/a-hit.ts": "const xRegistryFast = 1;\n",
+        "src/b-miss.ts": "export const fillerB = 2;\n",
+        "src/m-hit.ts": "const yRegistryFast = 3;\n",
+        "src/z-miss.ts": "export const fillerZ = 4;\n",
+    });
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+    let deleted = false;
+    const optimized = await scanOptimized(fx, "RegistryFast", {
+        nativeLiteral,
+        budget: { files: 100, bytes: 4 * 1024 * 1024 },
+        accepts: (file) => {
+            if (file === "src/a-hit.ts" && !deleted) {
+                deleted = true;
+                fs.unlinkSync(path.join(fx.root, "src/m-hit.ts"));
+                fs.unlinkSync(path.join(fx.root, "src/z-miss.ts"));
+            }
+            return true;
+        },
+    });
+    assert.equal(deleted, true);
+    assert.deepEqual(optimized.occurrences.map((hit) => hit.file), ["src/a-hit.ts"]);
+    const exhaustive = await scanExhaustive(fx, "RegistryFast");
+    assertSameScan("native deletion", optimized, exhaustive);
+});
+
+test("chaos: mid-scan parent-directory symlink swap never falsely eliminates swapped children (native)", async (t) => {
+    const fx = buildFixture(t, "satori-literal-native-swap-", {
+        "src/a-hit.ts": "const xRegistryFast = 1;\n",
+        "src/sub/b-miss.ts": "export const fillerB = 2;\n",
+        "src/sub/c-miss.ts": "export const fillerC = 3;\n",
+    });
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+    let swapped = false;
+    const optimized = await scanOptimized(fx, "RegistryFast", {
+        nativeLiteral,
+        accepts: (file) => {
+            if (file === "src/a-hit.ts" && !swapped) {
+                swapped = true;
+                fs.renameSync(path.join(fx.root, "src/sub"), path.join(fx.root, "src/sub-moved"));
+                fs.symlinkSync(path.join(fx.root, "src/sub-moved"), path.join(fx.root, "src/sub"), "dir");
+            }
+            return true;
+        },
+    });
+    assert.equal(swapped, true);
+    assert.deepEqual(optimized.occurrences.map((hit) => hit.file), ["src/a-hit.ts"]);
+    assert.equal(optimized.coverage.inspectedFiles, 1, "swapped children must not count as inspected/eliminated");
+    assert.equal(optimized.coverage.skippedFiles, 2);
+    const exhaustive = await scanExhaustive(fx, "RegistryFast");
+    assertSameScan("native symlink swap", optimized, exhaustive);
+});
+
+test("chaos: policy epoch revocation during native IPC discards the chunk (native)", async (t) => {
+    // The eliminable miss sorts first: Attack A only verifies a chunk
+    // starting at the scan position, so a hit-first fixture would never
+    // reach verifyBatch (the eliminable file sits behind the first batch).
+    const fx = buildFixture(t, "satori-literal-native-revoked-", {
+        "src/a-miss.ts": "export const fillerB = 2;\n",
+        "src/z-hit.ts": "const xRegistryFast = 1;\n",
+    });
+    const stateRoot = path.join(fx.root, ".revoked-state");
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, "workspace-policy.json");
+    fs.writeFileSync(policyPath, JSON.stringify({ version: 1, mode: "automatic", approvedRoots: [] }), "utf8");
+    const basePolicy = createSessionWorkspacePolicy({
+        roots: [fx.root], homeDirectory: path.dirname(fx.root), stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    assert.equal(typeof basePolicy.policyEpoch, "function");
+    // The session policy object is frozen: wrap it, forwarding every
+    // method, with only policyEpochIsCurrent revoked mid-scan. All
+    // delegated methods preserve identity with the real policy
+    // (authorizePath/authoriseRoot equality), so `supportsPolicyEpoch`
+    // engages exactly as production would.
+    let revoked = false;
+    const revokedPolicy: typeof basePolicy = {
+        roots: basePolicy.roots,
+        authorizeRoot: (candidate) => basePolicy.authorizeRoot(candidate),
+        authorizePath: (candidate) => basePolicy.authorizePath(candidate),
+        authorizeDestructiveRoot: (candidate) => basePolicy.authorizeDestructiveRoot(candidate),
+        policyEpoch: () => basePolicy.policyEpoch!(),
+        policyEpochIsCurrent: (epoch) => !revoked && basePolicy.policyEpochIsCurrent!(epoch),
+        authorizeCanonicalChild: (root, pathValue, epoch) =>
+            basePolicy.authorizeCanonicalChild!(root, pathValue, epoch),
+    };
+    let counts = { verify: 0, scan: 0 };
+    const realClient = createNativeLiteralClient();
+    t.after(() => realClient.close());
+    // One counting wrapper also flips `revoked` after the first real IPC,
+    // deterministically simulating a mid-scan policy revocation.
+    const countingClient: NativeLiteralClient = {
+        verifyBatch: async (...args) => {
+            counts.verify += 1;
+            const result = await realClient.verifyBatch(...args);
+            revoked = true;
+            return result;
+        },
+        scanBatch: async (...args) => { counts.scan += 1; return realClient.scanBatch(...args); },
+        close: () => realClient.close(),
+    };
+    const base = {
+        root: fx.root, workspacePolicy: revokedPolicy, files: fx.files,
+        request: quoted("RegistryFast"), publicationId: "pub-literal-native-revoked", limit: 100,
+        publishedSource: fx.publishedHashes, accepts: () => true,
+        budget: { files: 1000, bytes: 64 * 1024 * 1024 },
+    };
+    const isAuthorized = () => {
+        try {
+            const requestedPath = path.resolve(fx.root, "src/a-miss.ts");
+            return revokedPolicy.authorizePath(requestedPath).canonicalPath === requestedPath;
+        } catch {
+            return false;
+        }
+    };
+    assert.equal(isAuthorized(), true);
+    const candidatePrefilter = {
+        indexedPaths: new Set(["src/a-miss.ts"]),
+        candidatePaths: new Set<string>(),
+        sourceStats: fx.sourceStats, nowMs: fx.nowMs, budgetSafeElimination: true,
+    };
+    const optimized = await findSearchLiteralOccurrences({
+        ...base, nativeLiteral: countingClient, candidatePrefilter,
+    });
+    assert.equal(revoked, true, "native verify must have run for the epoch-flip assertion");
+    assert.ok(counts.verify >= 1, "native verify IPC must have been attempted");
+    assert.equal(optimized.coverage.inspectedFiles, 2, "chunk discarded: no file eliminated on the revoked epoch");
+    const exhaustive = await findSearchLiteralOccurrences(base);
+    assertSameScan("policy revocation discards chunk", optimized, exhaustive);
 });
 
 test("chaos: corrupted, truncated, and v1-downgraded postings fall back without false negatives", async (t) => {

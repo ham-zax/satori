@@ -1,7 +1,10 @@
 import type { CodemodeSandbox, CodemodeTool } from "@earendil-works/pi-codemode";
+import { parseCodemodeSource, type ParsedCodemodeSource } from "@earendil-works/pi-codemode/source";
+import { withScriptRevisionScope } from "../core/navigation-revision.js";
+import { hasExactSymbolMarker } from "../core/symbol-context-public-contract.js";
 import type { ToolContext, ToolResponse } from "../tools/types.js";
-import { configureDownstream } from "./downstream.js";
-import { SCRIPT_TOOL_GUIDE } from "./tool-guide.js";
+import { configureDownstream, type DownstreamClientPool } from "./downstream.js";
+import { SCRIPT_ALL_TOOL_GUIDES } from "./tool-guide.js";
 
 const LOCAL_TOOLS = [
     "architecture_overview",
@@ -41,6 +44,10 @@ function errorMessage(error: unknown): string {
     return bound(error instanceof Error ? error.message : String(error), ERROR_BYTES);
 }
 
+function clamp(value: number, min: number, max: number): number {
+    return Math.min(max, Math.max(min, value));
+}
+
 type ScriptToolResult = {
     content?: ReadonlyArray<{ type: string; text?: unknown }>;
     isError?: boolean;
@@ -69,9 +76,9 @@ function nestedValue(name: string, result: ScriptToolResult, decodeJson: boolean
     return text;
 }
 
-function scriptResult(text: string, isError = false): ToolResponse {
+function scriptResult(text: string, isError = false, outputBytes = OUTPUT_BYTES): ToolResponse {
     return {
-        content: [{ type: "text", text: bound(text, OUTPUT_BYTES) }],
+        content: [{ type: "text", text: bound(text, outputBytes) }],
         ...(isError ? { isError: true } : {}),
     };
 }
@@ -82,12 +89,24 @@ export async function runScript(options: {
     configPath?: string;
     signal?: AbortSignal;
     timeoutMs?: number;
+    store?: Record<string, unknown>;
+    downstreamPool?: DownstreamClientPool;
 }): Promise<ToolResponse> {
     if (activeScripts >= MAX_SCRIPTS) return scriptResult("All CodeMode script slots are busy.", true);
+    let parsed: ParsedCodemodeSource;
+    try {
+        parsed = parseCodemodeSource(options.code);
+    } catch (error) {
+        return scriptResult(errorMessage(error), true);
+    }
+    const timeoutMs = options.timeoutMs ?? clamp(parsed.options.timeoutMs ?? TIMEOUT_MS, 1_000, 60_000);
+    const outputBytes = parsed.options.maxOutputTokens !== undefined
+        ? Math.min(OUTPUT_BYTES, Math.max(256, Math.floor(parsed.options.maxOutputTokens * 4)))
+        : OUTPUT_BYTES;
     activeScripts += 1;
     const scope = new AbortController();
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(new Error("Script timed out.")), options.timeoutMs ?? TIMEOUT_MS);
+    const timer = setTimeout(() => timeout.abort(new Error("Script timed out.")), timeoutMs);
     timer.unref();
     const signal = AbortSignal.any([scope.signal, timeout.signal, ...(options.signal ? [options.signal] : [])]);
     const pending: Promise<void>[] = [];
@@ -98,7 +117,7 @@ export async function runScript(options: {
     function tool(name: string, invoke: (args: unknown, signal: AbortSignal) => Promise<unknown>): CodemodeTool {
         return {
             name,
-            description: SCRIPT_TOOL_GUIDE.get(name),
+            description: SCRIPT_ALL_TOOL_GUIDES.get(name),
             inputSchema: { type: "object", additionalProperties: true },
             execute(args, context) {
                 const callSignal = AbortSignal.any([signal, context.signal]);
@@ -137,24 +156,37 @@ export async function runScript(options: {
         signal.throwIfAborted();
         const { CodemodeSandbox, toCodemodeIdentifier } = await import("@earendil-works/pi-codemode");
         if (options.configPath) {
-            downstream = await configureDownstream(options.configPath, LOCAL_TOOLS, toCodemodeIdentifier, signal);
+            downstream = await configureDownstream(
+                options.configPath, LOCAL_TOOLS, toCodemodeIdentifier, signal, options.downstreamPool);
         }
         const tools = LOCAL_TOOLS.map((name) => tool(name, async (args, callSignal) => {
             if (name === "manage_index"
                 && (args === null || typeof args !== "object" || !("action" in args) || args.action !== "status")) {
                 throw new Error("CodeMode supports only manage_index action='status'. Call manage_index directly for index mutations.");
             }
-            const read = args as { mode?: string; presentation?: string; open_symbol?: object } | null;
-            const symbol = read?.open_symbol;
-            const decodeJson = name !== "read_file" || read?.mode === "annotated" || read?.presentation === "compact"
-                || (!!symbol && typeof symbol === "object" && ("symbolId" in symbol || "symbolLabel" in symbol));
+            const read = args as {
+                mode?: string;
+                format?: string;
+                presentation?: string;
+                symbol?: unknown;
+                open_symbol?: unknown;
+            } | null;
+            const symbol = read?.symbol;
+            const decodeJson = name !== "read_file" || (
+                read?.format !== "text" && (
+                    read?.mode === "annotated"
+                    || read?.presentation === "compact"
+                    || (typeof symbol === "string" && symbol.trim().length > 0)
+                    || hasExactSymbolMarker(read?.open_symbol)
+                )
+            );
             return nestedValue(name, await options.callSessionTool(name, args, callSignal), decodeJson);
         }));
         for (const [name, invoke] of downstream?.tools ?? []) {
             tools.push(tool(name, async (args, callSignal) =>
                 nestedValue(name, await invoke(args ?? {}, callSignal), false)));
         }
-        sandbox = new CodemodeSandbox({
+        const activeSandbox = new CodemodeSandbox({
             tools,
             timeoutMs: Infinity,
             memoryLimitBytes: HEAP_BYTES,
@@ -165,16 +197,24 @@ export async function runScript(options: {
                 return () => { activeWorkers -= 1; };
             },
         });
-        const result = await sandbox.execute(options.code, { signal });
-        if (timeout.signal.aborted) return scriptResult("Script timed out.", true);
-        if (!result.ok) return scriptResult(`Script ${result.error.kind}: ${errorMessage(result.error.message)}`, true);
+        sandbox = activeSandbox;
+        const result = await withScriptRevisionScope(() => activeSandbox.execute(parsed.code, {
+            signal,
+            ...(options.store ? { store: options.store } : {}),
+        }));
+        if (timeout.signal.aborted) return scriptResult("Script timed out.", true, outputBytes);
+        if (!result.ok) return scriptResult(`Script ${result.error.kind}: ${errorMessage(result.error.message)}`, true, outputBytes);
+        if (options.store && result.storeWrites) {
+            for (const key of result.storeWrites.delete) delete options.store[key];
+            Object.assign(options.store, result.storeWrites.set);
+        }
         const parts = result.output.map((item) => item.type === "text" ? item.text : "[image omitted]");
         if (result.value !== undefined) {
             parts.push(typeof result.value === "string" ? result.value : JSON.stringify(result.value));
         }
-        return scriptResult(parts.join("\n"));
+        return scriptResult(parts.join("\n"), false, outputBytes);
     } catch (error) {
-        return scriptResult(errorMessage(error), true);
+        return scriptResult(errorMessage(error), true, outputBytes);
     } finally {
         clearTimeout(timer);
         scope.abort();

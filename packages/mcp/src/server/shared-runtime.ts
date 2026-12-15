@@ -52,6 +52,7 @@ import { getMcpToolList, isDirectMcpToolEnabled, resolveMcpTool, toolRegistry } 
 import { normalizeToolArgumentsForTool } from "../tools/input-normalization.js";
 import { parseContinueSearchRequest } from "../tools/continue_search.js";
 import { CODEMODE_AGENT_GUIDANCE } from "../codemode/tool-guide.js";
+import { createDownstreamClientPool, type DownstreamClientPool } from "../codemode/downstream.js";
 import type {
     McpTool,
     MissingProviderConfigIssue,
@@ -755,6 +756,8 @@ export class McpSession {
     private readonly server: Server;
     private readonly continuationCoordinator: SearchContinuationCoordinator;
     private readonly resources: SessionResources;
+    private readonly codeModeStore: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
+    private codeModeDownstreamPool: DownstreamClientPool | undefined;
     private activeToolCalls = 0;
     private connected = false;
     private closed = false;
@@ -868,6 +871,10 @@ export class McpSession {
             workspacePolicy: this.workspacePolicy,
             requestSignal: signal,
             ...(tool.name === "run_script" ? {
+                codeModeStore: this.codeModeStore,
+                ...(this.resources.toolContext.codeMode?.configPath ? {
+                    codeModeDownstreamPool: (this.codeModeDownstreamPool ??= createDownstreamClientPool()),
+                } : {}),
                 callSessionTool: (name: string, nestedArgs: unknown, nestedSignal: AbortSignal) => {
                     const nested = resolveMcpTool(name, this.resources.toolContext);
                     return nested
@@ -982,11 +989,17 @@ export class McpSession {
         } else {
             this.releaseResourcesIfIdle();
         }
+        const pool = this.codeModeDownstreamPool;
+        this.codeModeDownstreamPool = undefined;
+        await pool?.close().catch(() => undefined);
     }
 
     private releaseResourcesIfIdle(): void {
         if (!this.closed || this.activeToolCalls > 0 || this.resourcesReleased) return;
         this.resourcesReleased = true;
+        for (const key of Object.keys(this.codeModeStore)) {
+            delete this.codeModeStore[key];
+        }
         this.resources.localHandlers.releaseSearchContinuationOwnership();
         this.resources.providerRuntime.release();
         this.continuationCoordinator.releaseScope();

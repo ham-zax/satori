@@ -131,3 +131,105 @@ test("CodeMode distinguishes raw JSON source from structured read_file results",
     const parsed = JSON.parse(source);
     assert.deepEqual(JSON.parse(result.content[0]!.text), [source, source, parsed, parsed, parsed, { status: "not_ready" }]);
 });
+
+test("CodeMode decodes exact-symbol and continuation read_file payloads while preserving text and plain source", async () => {
+    const source = '{"a":1}';
+    const result = await runScript({
+        code: `
+            const values = [];
+            for (const args of [
+                { symbol: "foo" },
+                { open_symbol: { continuation: { kind: "source_range" } } },
+                { open_symbol: { contractVersion: 2, symbolId: "id" } },
+                { format: "text", symbol: "foo" },
+                { format: "text", mode: "annotated" },
+                { path: "/repo/package.json" },
+                { path: "/repo/package.json", open_symbol: { startLine: 1, endLine: 1 } },
+            ]) {
+                values.push(await tools.read_file(args));
+            }
+            return values;
+        `,
+        callSessionTool: async () => ({ content: [{ type: "text", text: source }] }),
+    });
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    const parsed = JSON.parse(source);
+    assert.deepEqual(JSON.parse(result.content[0]!.text), [parsed, parsed, parsed, source, source, source, source]);
+});
+
+test("CodeMode supplies a non-empty guide for every ALL_TOOLS entry", async () => {
+    const result = await runScript({
+        code: "return ALL_TOOLS.map(({ name, description }) => ({ name, description }));",
+        callSessionTool: unexpectedTool,
+    });
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    const entries = JSON.parse(result.content[0]!.text) as Array<{ name: string; description: string }>;
+    assert.deepEqual(entries.map((entry) => entry.name).sort(), [
+        "architecture_overview", "call_graph", "continue_search", "detect_changes",
+        "file_outline", "find_references", "list_codebases", "manage_index",
+        "read_file", "search_codebase", "trace_path",
+    ]);
+    for (const entry of entries) {
+        assert.equal(typeof entry.description, "string", entry.name);
+        assert.ok(entry.description.trim().length > 0, `${entry.name} must have a description`);
+    }
+});
+
+test("CodeMode honors @options output and timeout directives", async () => {
+    const capped = await runScript({
+        code: '// @options: {"max_output_tokens": 64}\nreturn "x".repeat(1024);',
+        callSessionTool: unexpectedTool,
+    });
+    assert.equal(capped.isError, undefined, capped.content[0]!.text);
+    assert.ok(Buffer.byteLength(capped.content[0]!.text) <= 256);
+    assert.match(capped.content[0]!.text, /\[truncated\]$/);
+
+    const timed = await runScript({
+        code: '// @options: {"timeout_ms": 1000}\nreturn 7;',
+        callSessionTool: unexpectedTool,
+    });
+    assert.equal(timed.isError, undefined, timed.content[0]!.text);
+    assert.equal(timed.content[0]!.text, "7");
+
+    const invalid = await runScript({
+        code: "// @options: {bad}\nreturn 7;",
+        callSessionTool: unexpectedTool,
+    });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0]!.text, /@options must be valid JSON/);
+});
+
+test("CodeMode shares a caller-owned store across successful scripts only", async () => {
+    const store: Record<string, unknown> = {};
+    const saved = await runScript({
+        code: 'store("k", { n: 1 }); return "saved";',
+        callSessionTool: unexpectedTool,
+        store,
+    });
+    assert.equal(saved.isError, undefined, saved.content[0]!.text);
+    assert.deepEqual(store, { k: { n: 1 } });
+
+    const loaded = await runScript({
+        code: 'return load("k");',
+        callSessionTool: unexpectedTool,
+        store,
+    });
+    assert.equal(loaded.isError, undefined, loaded.content[0]!.text);
+    assert.deepEqual(JSON.parse(loaded.content[0]!.text), { n: 1 });
+
+    const failed = await runScript({
+        code: 'store("k", { n: 999 }); store("extra", true); throw new Error("boom");',
+        callSessionTool: unexpectedTool,
+        store,
+    });
+    assert.equal(failed.isError, true);
+    assert.deepEqual(store, { k: { n: 1 } });
+
+    const removed = await runScript({
+        code: 'store("k", undefined); return "removed";',
+        callSessionTool: unexpectedTool,
+        store,
+    });
+    assert.equal(removed.isError, undefined, removed.content[0]!.text);
+    assert.deepEqual(store, {});
+});

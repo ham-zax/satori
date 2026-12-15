@@ -70,6 +70,12 @@ function installGitStatusGate() {
         release: () => fs.writeFileSync(path.join(dir, "release"), ""),
         started: () => fs.existsSync(path.join(dir, "started")),
         invoked: () => fs.existsSync(path.join(dir, "count")),
+        count: () => {
+            const file = path.join(dir, "count");
+            return fs.existsSync(file)
+                ? fs.readFileSync(file, "utf8").split("\n").filter((line) => line.length > 0).length
+                : 0;
+        },
         restore,
         cleanup: () => { restore(); fs.rmSync(dir, { recursive: true, force: true }); },
     };
@@ -246,5 +252,61 @@ test("unpinned early error or throw starts no checkout observation", async t => 
     }), /boom/);
     assert.equal(await waitUntil(() => gate.invoked(), 1000), false,
         "a throw must not start a git status observation");
+    gate.restore();
+});
+
+test("script revision scope skips read_file observation, coalesces unpinned calls, and keeps pinned checks fresh", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-script-revision-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim();
+    git("init", "-q");
+    fs.writeFileSync(path.join(root, "main.ts"), "export const x = 1;");
+    git("add", "main.ts");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.org", "commit", "-qm", "test");
+    const commit = git("rev-parse", "HEAD");
+    const clean = { commit, dirty: false };
+    const { withNavigationRevision, bindNavigationRevision, withScriptRevisionScope } =
+        await import("../core/navigation-revision.js");
+    const ref = {
+        id: "leased",
+        publication: { id: "leased", canonicalRoot: root, git: clean },
+    } as never;
+    const outline = async () => {
+        await bindNavigationRevision(ref);
+        return { content: [{ type: "text" as const, text: JSON.stringify({ status: "ok" }) }] };
+    };
+    const gate = installGitStatusGate();
+    t.after(() => gate.cleanup());
+    gate.reset();
+    gate.release();
+
+    await withScriptRevisionScope(async () => {
+        for (let index = 0; index < 2; index++) {
+            const read = await withNavigationRevision("read_file", undefined, undefined, async () => {
+                await bindNavigationRevision(ref);
+                return { content: [{ type: "text", text: '{"a":1}' }] };
+            });
+            assert.equal(read.content[0]?.text, '{"a":1}');
+        }
+        assert.equal(gate.count(), 0, "unpinned nested read_file calls must not run git status");
+
+        const results = await Promise.all([
+            withNavigationRevision("file_outline", undefined, undefined, outline),
+            withNavigationRevision("search_codebase", undefined, undefined, outline),
+            withNavigationRevision("call_graph", undefined, undefined, outline),
+        ]);
+        for (const result of results) {
+            const payload = JSON.parse(result.content[0]!.text);
+            assert.equal(payload.status, "ok");
+            assert.deepEqual(payload.revision.current, clean);
+        }
+        assert.equal(gate.count(), 1, "unpinned nested calls on one root share one git status");
+
+        const beforePinned = gate.count();
+        const pinned = await withNavigationRevision("file_outline", commit, undefined, outline);
+        assert.equal(pinned.isError, undefined);
+        assert.equal(JSON.parse(pinned.content[0]!.text).status, "ok");
+        assert.equal(gate.count() - beforePinned, 2, "pinned calls keep admission and post-read git status checks");
+    });
     gate.restore();
 });

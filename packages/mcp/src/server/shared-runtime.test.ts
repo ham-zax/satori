@@ -1133,6 +1133,73 @@ test("aborting CodeMode stops queued calls and keeps the session operation until
     assert.deepEqual(reused.content, [{ type: "text", text: "42" }]);
 });
 
+test("SharedRuntimeSession scopes CodeMode store and downstream pool to the session and releases both on shutdown", async (t) => {
+    const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-codemode-session-state-"));
+    const configPath = path.join(stateRoot, "servers.json");
+    const runtimeConfig: ContextMcpConfig = {
+        ...config(),
+        stateRoot,
+        codeMode: { enabled: true, compact: false, configPath },
+    };
+    const host = new SharedRuntimeHost(runtimeConfig, buildRuntimeIndexFingerprint(runtimeConfig, 1024), "host");
+    const { client, session } = await connectClient(host, "codemode-session-state", stateRoot);
+    const contexts: ToolContext[] = [];
+    t.mock.method(toolRegistry.run_script, "execute", async (_args: unknown, ctx: ToolContext) => {
+        contexts.push(ctx);
+        return { content: [{ type: "text", text: "ok" }] };
+    });
+    t.after(async () => {
+        await client.close();
+        await session.shutdown();
+        await host.shutdown();
+        fs.rmSync(stateRoot, { recursive: true, force: true });
+    });
+
+    const first = await client.callTool({ name: "run_script", arguments: { code: "store('x', 1)" } });
+    const second = await client.callTool({ name: "run_script", arguments: { code: "return load('x')" } });
+    assert.equal(first.isError, undefined, JSON.stringify(first));
+    assert.equal(second.isError, undefined, JSON.stringify(second));
+    assert.equal(contexts.length, 2);
+    const firstContext = contexts[0]!;
+    const secondContext = contexts[1]!;
+    assert.ok(firstContext.codeModeStore, "run_script must receive a session-scoped codeModeStore");
+    assert.equal(firstContext.codeModeStore, secondContext.codeModeStore);
+    assert.ok(firstContext.codeModeDownstreamPool, "run_script must receive a session-scoped downstream client pool");
+    assert.equal(firstContext.codeModeDownstreamPool, secondContext.codeModeDownstreamPool);
+
+    const store = firstContext.codeModeStore;
+    store.answer = 42;
+    const pool = firstContext.codeModeDownstreamPool;
+    const close = t.mock.method(pool, "close");
+    await client.close();
+    await session.shutdown();
+    assert.equal(close.mock.callCount(), 1);
+    assert.deepEqual(Object.keys(store), []);
+    assert.equal(store.answer, undefined);
+});
+
+test("sequential run_script calls on one session share store() and load() state", async (t) => {
+    const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-codemode-store-"));
+    const runtimeConfig = { ...config(), stateRoot };
+    const host = new SharedRuntimeHost(runtimeConfig, buildRuntimeIndexFingerprint(runtimeConfig, 1024), "host");
+    const { client, session } = await connectClient(host, "codemode-store", stateRoot);
+    t.after(async () => {
+        await client.close();
+        await session.shutdown();
+        await host.shutdown();
+        fs.rmSync(stateRoot, { recursive: true, force: true });
+    });
+
+    const stored = await client.callTool({
+        name: "run_script",
+        arguments: { code: 'store("x", 7); return "stored";' },
+    });
+    assert.equal(stored.isError, undefined, JSON.stringify(stored));
+    const loaded = await client.callTool({ name: "run_script", arguments: { code: 'return load("x");' } });
+    assert.equal(loaded.isError, undefined, JSON.stringify(loaded));
+    assert.deepEqual(loaded.content, [{ type: "text", text: "7" }]);
+});
+
 test("MCP boundary receipts correlate errors and successful calls to the exact advertised catalog", async (t) => {
     const stateRoot = fs.mkdtempSync(path.join(os.tmpdir(), "satori-invocation-receipt-"));
     const cfg = { ...config(), stateRoot, autoIndexWorkspace: false };

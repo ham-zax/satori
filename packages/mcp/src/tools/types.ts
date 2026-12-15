@@ -1,3 +1,4 @@
+import type { DownstreamClientPool } from "../codemode/downstream.js";
 import type { CodeModeSettings } from "../codemode/settings.js";
 import path from "node:path";
 import { z } from "zod";
@@ -50,6 +51,10 @@ export interface ToolContext {
     /** Exact MCP request cancellation scope; mutation handlers must opt in explicitly. */
     requestSignal?: AbortSignal;
     codeMode?: CodeModeSettings;
+    /** Session-scoped key/value state shared across run_script invocations. */
+    codeModeStore?: Record<string, unknown>;
+    /** Session-owned pool of idle downstream CodeMode MCP clients; closed on session shutdown. */
+    codeModeDownstreamPool?: DownstreamClientPool;
     /** Session-bound dispatcher supplied to run_script. Its caller owns operation drain. */
     callSessionTool?: (name: string, args: unknown, signal: AbortSignal) => Promise<ToolResponse>;
     providerRuntime?: {

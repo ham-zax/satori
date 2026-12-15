@@ -217,10 +217,11 @@ test('reference cache reloads a same-size same-times rename replacement with a n
         cache.load(root, WITNESS);
         assert.deepEqual(cache.get(saved.config, saved.fingerprint), state);
         const originalStat = fs.statSync(saved.file);
+        const originalBigIntStat = fs.statSync(saved.file, { bigint: true });
 
         // Another process atomically replaces the document: same byte size,
-        // a new inode, and (simulated here) the same mtime/ctime millisecond
-        // the witness was stamped with. Size and times alone cannot tell this
+        // a new inode, and (simulated here) the same mtime/ctime the witness
+        // was stamped with. Size and times alone cannot tell this
         // replacement apart; the inode must force a reload.
         const document = fs.readFileSync(saved.file, 'utf8');
         const replacementPath = `${saved.file}.replacement.tmp`;
@@ -230,6 +231,18 @@ test('reference cache reloads a same-size same-times rename replacement with a n
         t.mock.method(fs, 'statSync', (...args: Parameters<typeof originalStatSync>) => {
             const real = originalStatSync(...args);
             if (String(args[0]) !== saved.file) return real;
+            // Bigint stats (the file witness) and regular stats (the bounded
+            // reader) must both be made to describe the original generation
+            // on every field but device/inode, so only the new inode can
+            // force the reload. The bigint clone keeps the real stat
+            // prototype, whose isFile() understands a bigint mode.
+            if (typeof real?.dev === 'bigint') {
+                return Object.assign(Object.create(Object.getPrototypeOf(real)), real, {
+                    size: originalBigIntStat.size,
+                    mtimeNs: originalBigIntStat.mtimeNs,
+                    ctimeNs: originalBigIntStat.ctimeNs,
+                });
+            }
             return Object.assign(Object.create(fs.Stats.prototype), real, {
                 size: originalStat.size,
                 mtimeMs: originalStat.mtimeMs,

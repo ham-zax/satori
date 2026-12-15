@@ -2,6 +2,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
+import {
+    fileWitnessEqual, isRegularFileStat, readFileWitnessSync, type FileWitness,
+} from '../sync/file-witness';
 import { readTypeScriptFileBytes, TypeScriptReadLimitError } from './typescript-bounded-reader';
 import type { TypeScriptSourceBudget } from './typescript-configured-project';
 import type { TypeScriptFsBoundary } from './typescript-fs-boundary';
@@ -82,11 +85,7 @@ export class TypeScriptReferenceDeclarationCache {
     private savedLoaded?: {
         readonly filePath: string;
         readonly witness: string;
-        readonly dev: number;
-        readonly ino: number;
-        readonly size: number;
-        readonly mtimeMs: number;
-        readonly ctimeMs: number;
+        readonly fileWitness: Extract<FileWitness, { exists: true }>;
         readonly configPaths: readonly string[];
     };
     private dirty = false;
@@ -144,28 +143,31 @@ export class TypeScriptReferenceDeclarationCache {
         const witnessHash = savedWitness(witness, normalizedRoot);
         const filePath = referenceMetadataPath(stateDirectory, normalizedRoot);
         this.savedTarget = { filePath, witness: witnessHash };
-        // Stat witness: when the saved document is unchanged since the last
+        // File witness: when the saved document is unchanged since the last
         // load and every loaded entry is still retained, re-reading and
-        // re-parsing it would only re-store the same proofs. Any stat change,
-        // clear, eviction of a loaded entry, or different root/witness falls
-        // through to the full read below.
-        let stat: fs.Stats | undefined;
+        // re-parsing it would only re-store the same proofs. Any witness
+        // change, clear, eviction of a loaded entry, or different
+        // root/witness falls through to the full read below.
+        let beforeStat: fs.BigIntStats | undefined;
+        let beforeWitness: Extract<FileWitness, { exists: true }> | undefined;
         try {
-            stat = fs.statSync(filePath);
+            const before = readFileWitnessSync(filePath, { followSymlinks: true });
+            if (before.witness.exists) {
+                beforeStat = before.stat;
+                beforeWitness = before.witness;
+            }
         } catch {
             this.savedLoaded = undefined;
         }
         const loaded = this.savedLoaded;
         if (
-            stat?.isFile()
+            beforeStat !== undefined
+            && beforeWitness !== undefined
+            && isRegularFileStat(beforeStat)
             && loaded
             && loaded.filePath === filePath
             && loaded.witness === witnessHash
-            && loaded.dev === Number(stat.dev)
-            && loaded.ino === Number(stat.ino)
-            && loaded.size === stat.size
-            && loaded.mtimeMs === stat.mtimeMs
-            && loaded.ctimeMs === stat.ctimeMs
+            && fileWitnessEqual(loaded.fileWitness, beforeWitness)
             && loaded.configPaths.every((configPath) => this.entries.has(configPath))
         ) {
             return;
@@ -190,22 +192,27 @@ export class TypeScriptReferenceDeclarationCache {
             }, entry.observation, false);
         }
         try {
-            const afterStat = fs.statSync(filePath);
-            // Stamp the witness only when the filestat before the read and
-            // after it describe the same file on every field. A concurrent
-            // atomic replacement between them has a different inode (and
-            // usually different times), so stamping the post-read stat onto
-            // these already-parsed entries would poison later loads into
-            // skipping the replacement forever. Leaving the witness unset
-            // makes the next load re-read cleanly.
-            this.savedLoaded = stat?.isFile() && afterStat.isFile() && sameSavedStat(stat, afterStat) ? {
+            const after = readFileWitnessSync(filePath, { followSymlinks: true });
+            // Stamp the witness only when the file witness before the read
+            // and after it describe the same regular file on every field. A
+            // concurrent atomic replacement between them has a different
+            // inode (and usually different times), so stamping the post-read
+            // witness onto these already-parsed entries would poison later
+            // loads into skipping the replacement forever. Leaving the
+            // witness unset makes the next load re-read cleanly.
+            const stableWitness = beforeWitness !== undefined
+                && beforeStat !== undefined
+                && isRegularFileStat(beforeStat)
+                && after.witness.exists
+                && after.stat !== undefined
+                && isRegularFileStat(after.stat)
+                && fileWitnessEqual(beforeWitness, after.witness)
+                ? after.witness
+                : undefined;
+            this.savedLoaded = stableWitness ? {
                 filePath,
                 witness: witnessHash,
-                dev: Number(afterStat.dev),
-                ino: Number(afterStat.ino),
-                size: afterStat.size,
-                mtimeMs: afterStat.mtimeMs,
-                ctimeMs: afterStat.ctimeMs,
+                fileWitness: stableWitness,
                 configPaths: savedEntries
                     .map((entry) => entry.configPath)
                     .filter((configPath) => this.entries.has(configPath)),
@@ -229,27 +236,28 @@ export class TypeScriptReferenceDeclarationCache {
         try {
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             fs.writeFileSync(temporary, payload, 'utf8');
-            const temporaryStat = fs.statSync(temporary);
+            const temporaryWitness = readFileWitnessSync(temporary, { followSymlinks: true });
             fs.renameSync(temporary, filePath);
             this.dirty = false;
             try {
-                const stat = fs.statSync(filePath);
+                const targetWitness = readFileWitnessSync(filePath, { followSymlinks: true });
                 // The rename preserves our temporary file's inode, so the
                 // file now at the target is ours only when device, inode,
                 // and size still match it. A concurrent writer's rename
-                // landing between ours and this stat must not be stamped
+                // landing between ours and this witness must not be stamped
                 // with our witness.
-                this.savedLoaded = stat.isFile()
-                    && Number(stat.dev) === Number(temporaryStat.dev)
-                    && Number(stat.ino) === Number(temporaryStat.ino)
-                    && stat.size === temporaryStat.size ? {
+                this.savedLoaded = temporaryWitness.witness.exists
+                    && temporaryWitness.stat !== undefined
+                    && isRegularFileStat(temporaryWitness.stat)
+                    && targetWitness.witness.exists
+                    && targetWitness.stat !== undefined
+                    && isRegularFileStat(targetWitness.stat)
+                    && targetWitness.witness.dev === temporaryWitness.witness.dev
+                    && targetWitness.witness.ino === temporaryWitness.witness.ino
+                    && targetWitness.witness.size === temporaryWitness.witness.size ? {
                     filePath,
                     witness: this.savedTarget.witness,
-                    dev: Number(stat.dev),
-                    ino: Number(stat.ino),
-                    size: stat.size,
-                    mtimeMs: stat.mtimeMs,
-                    ctimeMs: stat.ctimeMs,
+                    fileWitness: targetWitness.witness,
                     configPaths: [...this.entries.keys()],
                 } : undefined;
             } catch {
@@ -338,15 +346,6 @@ export class TypeScriptReferenceDeclarationCache {
         this.entries.delete(configPath);
         this.retainedBytes -= entry.bytes;
     }
-}
-
-/** Every field that distinguishes one saved-document generation from another. */
-function sameSavedStat(left: fs.Stats, right: fs.Stats): boolean {
-    return Number(left.dev) === Number(right.dev)
-        && Number(left.ino) === Number(right.ino)
-        && left.size === right.size
-        && left.mtimeMs === right.mtimeMs
-        && left.ctimeMs === right.ctimeMs;
 }
 
 function normalizePath(filePath: string): string {

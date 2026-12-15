@@ -20,7 +20,7 @@ import { AuthorizedSourceReadError, readAuthorizedPublishedSource } from "./publ
 import { openAuthorizedPublishedFile } from "./published-file-authorization.js";
 import { isNonProductionDistractor } from "./search-non-production-path.js";
 import { readSearchQueryQuoteEnd, scanSearchQueryPrefix } from "./search-query-planning.js";
-import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
+import type { SessionWorkspacePolicy, WorkspacePolicyEpoch } from "./session-workspace-policy.js";
 import type { SearchLiteralCoverage, SearchLiteralEvidence, SearchSpan } from "./search-types.js";
 
 export const LITERAL_SCAN_MAX_FILES = 4096;
@@ -439,19 +439,75 @@ export async function findSearchLiteralOccurrences(input: {
     // its batch slot and revalidated at its scan position (see
     // validateBudgetSafeElimination), accounting virtual charges exactly
     // at exhaustive positions without serializing concurrent reads.
-    // Per-file authorization, consulted at every elimination validation
-    // (batch formation AND scan-position consumption). No scan-long
-    // caching of any kind: implicit-session approval is re-read from
-    // workspace-policy.json behind a stat witness on every authorizePath
-    // call and can be revoked mid-scan, and canonicalization must reflect
-    // the filesystem as it is now (a parent directory replaced by a
-    // symlink mid-scan changes every child's canonical path). A cached
-    // "authorized" observation from earlier in the scan therefore proves
-    // nothing at consumption time; eliminating on one misreports revoked
-    // files as inspected instead of skipped. Callers combine this with
-    // their lstatSync leaf check (regular file, not a symlink).
+    // Per-elimination authorization, consulted at every elimination
+    // validation (batch formation AND scan-position consumption). Two
+    // observationally identical implementations:
+    //
+    // Fast path (policy exposes epochs): the scan root is authorized ONCE
+    // via authorizeRoot, capturing {canonicalRoot, epoch}; each validation
+    // then costs exactly one policy-witness lstat — inside
+    // authorizeCanonicalChild's readIfEpochCurrent, which also reuses the
+    // cached projected policy (no second read) — plus one
+    // realpathSync.native, which proves the leaf AND every ancestor are
+    // canonical right now, so a parent/grandparent symlink swap is caught,
+    // plus authorizeCanonicalChild's containment and broad/stateRoot
+    // exclusions. authorizeCanonicalChild returning false on a stale epoch
+    // re-runs authorizeRoot once (revocation throws, the file is retained,
+    // and the authorized read path skips it); it returning false on a
+    // current epoch (containment/broad/stateRoot) never re-captures.
+    //
+    // Fallback (mock/test-double policies without epochs): the exact
+    // per-file authorizePath strict-equality check, unchanged.
+    //
+    // Neither path may eliminate on an observation stale w.r.t. a policy or
+    // filesystem change: doing so would misreport revoked files as
+    // inspected instead of skipped. Callers combine this with their
+    // lstatSync leaf check (regular file, not a symlink).
+    const epochPolicy = input.workspacePolicy;
+    const supportsPolicyEpoch = typeof epochPolicy.policyEpoch === "function"
+        && typeof epochPolicy.policyEpochIsCurrent === "function"
+        && typeof epochPolicy.authorizeCanonicalChild === "function";
+    let capturedRootAuthorization:
+        | Readonly<{ canonicalRoot: string; epoch: WorkspacePolicyEpoch }>
+        | undefined;
+    const captureRootAuthorization = (): typeof capturedRootAuthorization => {
+        const epoch = epochPolicy.policyEpoch!();
+        const canonicalRoot = epochPolicy.authorizeRoot(input.root).canonicalPath;
+        if (!epochPolicy.policyEpochIsCurrent!(epoch)) return undefined;
+        return { canonicalRoot, epoch };
+    };
     const isAuthorizedAtCanonicalPath = (requestedPath: string): boolean => {
         try {
+            if (supportsPolicyEpoch) {
+                if (capturedRootAuthorization === undefined) {
+                    capturedRootAuthorization = captureRootAuthorization();
+                    if (capturedRootAuthorization === undefined) return false;
+                }
+                let realPath: string;
+                try {
+                    realPath = fs.realpathSync.native(requestedPath);
+                } catch {
+                    return false;
+                }
+                if (realPath !== requestedPath) return false;
+                if (epochPolicy.authorizeCanonicalChild!(
+                    capturedRootAuthorization.canonicalRoot, realPath, capturedRootAuthorization.epoch,
+                )) {
+                    return true;
+                }
+                // authorizeCanonicalChild already re-checked epoch currency
+                // (its single lstat). Only a stale epoch earns one
+                // re-capture attempt; a current-epoch false (containment,
+                // broad-root, or stateRoot exclusion) is final.
+                if (!epochPolicy.policyEpochIsCurrent!(capturedRootAuthorization.epoch)) {
+                    capturedRootAuthorization = captureRootAuthorization();
+                    if (capturedRootAuthorization === undefined) return false;
+                    return epochPolicy.authorizeCanonicalChild!(
+                        capturedRootAuthorization.canonicalRoot, realPath, capturedRootAuthorization.epoch,
+                    );
+                }
+                return false;
+            }
             return input.workspacePolicy.authorizePath(requestedPath).canonicalPath === requestedPath;
         } catch {
             return false;
@@ -605,8 +661,9 @@ export async function findSearchLiteralOccurrences(input: {
             // validate this file right now, at its exact position, after
             // every prior batch and accepts() callback has settled and
             // with no await between check and consumption. That single
-            // authoritative validation (per-file authorizePath + lstatSync,
-            // zero caching) therefore suffices — no formation+revalidation
+            // authoritative validation (epoch-currency + realpath +
+            // authorizeCanonicalChild, or the per-file authorizePath fallback,
+            // plus lstatSync; zero stale caching) therefore suffices — no formation+revalidation
             // pair, no empty Promise.all microtask. A non-eliminable result
             // falls through to batch formation below in the same
             // synchronous turn, so entries[0] there is already known
@@ -618,8 +675,9 @@ export async function findSearchLiteralOccurrences(input: {
             // exactly, so byte-cap outcomes are unchanged.
             // Yield BEFORE validating files[i]: with no batch in flight and
             // files[0..i-1] already consumed, the validation that follows
-            // the yield is still 100% current (per-file authorizePath +
-            // lstatSync), so there is zero staleness window.
+            // the yield is still 100% current (the validation above re-checks
+            // policy epoch, canonical path, and lstatSync after the yield),
+            // so there is zero staleness window.
             if (syncEliminationStreak > 0
                 && (syncEliminationStreak & (SYNC_ELIMINATION_YIELD_CHECK_STRIDE - 1)) === 0
                 && performance.now() - syncEliminationBudgetStart >= SYNC_ELIMINATION_YIELD_BUDGET_MS) {

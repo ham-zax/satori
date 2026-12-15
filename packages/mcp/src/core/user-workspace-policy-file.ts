@@ -4,6 +4,12 @@ import {
     SATORI_WORKSPACE_POLICY_FILENAME,
     SATORI_WORKSPACE_POLICY_VERSION,
 } from "@satori-code/core/runtime-contract";
+import {
+    captureFileWitness,
+    fileWitnessEqual,
+    readFileWitnessSync,
+    type FileWitness,
+} from "@satori-code/core";
 import { WorkspaceAuthorizationError } from "./session-workspace-roots.js";
 
 export type UserWorkspacePolicyMode = "automatic" | "approved_only";
@@ -18,35 +24,38 @@ export type LoadedUserWorkspacePolicy =
     | Readonly<{ kind: "absent" }>
     | Readonly<{ kind: "loaded"; policy: UserWorkspacePolicyFile }>;
 
+/**
+ * Opaque interned token identifying one observed stat witness of
+ * `<stateRoot>/workspace-policy.json` (exists, dev, ino, size, mtimeNs,
+ * ctimeNs). Reference identity is stable while the witness is unchanged and
+ * changes on any edit, creation, deletion, symlink replacement, or atomic
+ * rename. Callers must compare tokens only through the issuing reader's
+ * `isEpochCurrent` — the witness behind a token is never exposed.
+ */
+export type WorkspacePolicyEpoch = Readonly<{ readonly _brand: "WorkspacePolicyEpoch" }>;
+
+export interface UserWorkspacePolicyStateReader<T> {
+    read(): T;
+    epoch(): WorkspacePolicyEpoch;
+    isEpochCurrent(epoch: WorkspacePolicyEpoch): boolean;
+    /**
+     * One-`lstat` fast path pairing an epoch with its cached value: returns
+     * `{ current: true, value }` only when the epoch is still current AND
+     * the cached result for that exact witness is a success (zero file
+     * re-reads). Any witness change, foreign epoch, inspection error, or
+     * cached failure is `{ current: false }` (fail closed; callers fall
+     * back to a full `read()` or re-authorization). Never throws.
+     */
+    readIfEpochCurrent(epoch: WorkspacePolicyEpoch): { current: true; value: T } | { current: false };
+}
+
 const WORKSPACE_POLICY_MAX_BYTES = 64 * 1024;
 export const USER_WORKSPACE_POLICY_APPROVED_ROOTS_MAX = 256;
 const ALLOWED_TOP_LEVEL_KEYS = new Set(["version", "mode", "approvedRoots"]);
 
-type PolicyFileWitness =
-    | Readonly<{ exists: false }>
-    | Readonly<{
-        exists: true;
-        dev: bigint;
-        ino: bigint;
-        size: bigint;
-        mtimeNs: bigint;
-        ctimeNs: bigint;
-    }>;
-
-function witnessesEqual(a: PolicyFileWitness, b: PolicyFileWitness): boolean {
-    if (!a.exists && !b.exists) return true;
-    if (!a.exists || !b.exists) return false;
-    return a.dev === b.dev
-        && a.ino === b.ino
-        && a.size === b.size
-        && a.mtimeNs === b.mtimeNs
-        && a.ctimeNs === b.ctimeNs;
-}
-
-function readWitness(policyPath: string): { witness: PolicyFileWitness; stat?: fs.BigIntStats } {
-    let stat: fs.BigIntStats | undefined;
+function readWitness(policyPath: string): { witness: FileWitness; stat?: fs.BigIntStats } {
     try {
-        stat = fs.lstatSync(policyPath, { bigint: true, throwIfNoEntry: false });
+        return readFileWitnessSync(policyPath);
     } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
         throw new WorkspaceAuthorizationError(
@@ -54,20 +63,6 @@ function readWitness(policyPath: string): { witness: PolicyFileWitness; stat?: f
             `Workspace policy file could not be inspected (${policyPath}): ${detail}`,
         );
     }
-    if (!stat) {
-        return { witness: { exists: false } };
-    }
-    return {
-        witness: {
-            exists: true,
-            dev: stat.dev,
-            ino: stat.ino,
-            size: stat.size,
-            mtimeNs: stat.mtimeNs,
-            ctimeNs: stat.ctimeNs,
-        },
-        stat,
-    };
 }
 
 function parseUserWorkspacePolicyJson(raw: string, policyPath: string): UserWorkspacePolicyFile {
@@ -133,7 +128,7 @@ function parseUserWorkspacePolicyJson(raw: string, policyPath: string): UserWork
     });
 }
 
-function readRegularPolicyFile(policyPath: string): { policy: UserWorkspacePolicyFile; witness: PolicyFileWitness } {
+function readRegularPolicyFile(policyPath: string): { policy: UserWorkspacePolicyFile; witness: FileWitness } {
     let fd: number;
     try {
         fd = fs.openSync(policyPath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
@@ -178,14 +173,7 @@ function readRegularPolicyFile(policyPath: string): { policy: UserWorkspacePolic
         const policy = parseUserWorkspacePolicyJson(buffer.subarray(0, offset).toString("utf8"), policyPath);
         return {
             policy,
-            witness: {
-                exists: true,
-                dev: stat.dev,
-                ino: stat.ino,
-                size: stat.size,
-                mtimeNs: stat.mtimeNs,
-                ctimeNs: stat.ctimeNs,
-            },
+            witness: captureFileWitness(stat),
         };
     } finally {
         fs.closeSync(fd);
@@ -204,20 +192,20 @@ export function resolveUserWorkspacePolicyPath(stateRoot: string): string {
  * throws `WorkspaceAuthorizationError("INVALID_WORKSPACE_ROOT", ...)` so policy
  * restrictions fail closed rather than silently reverting to automatic mode.
  */
-export function createUserWorkspacePolicyReader<T>(
+export function createUserWorkspacePolicyStateReader<T>(
     stateRoot: string,
     project: (loaded: LoadedUserWorkspacePolicy) => T,
-): () => T {
+): UserWorkspacePolicyStateReader<T> {
     const policyPath = resolveUserWorkspacePolicyPath(stateRoot);
-    let cachedWitness: PolicyFileWitness | undefined;
+    let cachedWitness: FileWitness | undefined;
     let cachedResult:
         | { ok: true; value: T }
         | { ok: false; error: WorkspaceAuthorizationError }
         | undefined;
 
-    return (): T => {
+    const read = (): T => {
         const { witness, stat } = readWitness(policyPath);
-        if (cachedWitness && cachedResult && witnessesEqual(cachedWitness, witness)) {
+        if (cachedWitness && cachedResult && fileWitnessEqual(cachedWitness, witness)) {
             if (cachedResult.ok) return cachedResult.value;
             throw cachedResult.error;
         }
@@ -254,7 +242,7 @@ export function createUserWorkspacePolicyReader<T>(
         } catch (error) {
             const code = (error as NodeJS.ErrnoException).code;
             if (code === "ENOENT" || code === "ENOTDIR") {
-                const absent: PolicyFileWitness = { exists: false };
+                const absent: FileWitness = { exists: false };
                 const value = project({ kind: "absent" });
                 cachedWitness = absent;
                 cachedResult = { ok: true, value };
@@ -271,4 +259,70 @@ export function createUserWorkspacePolicyReader<T>(
             throw authError;
         }
     };
+
+    // Epoch interning: a single-entry cache keyed by the full stat witness.
+    // While the witness is unchanged the same frozen token reference is
+    // returned; any witness change (edit, create, delete, symlink swap,
+    // atomic rename) mints a new token. The token-to-witness mapping lives
+    // in a closure WeakMap so `isEpochCurrent` can fail closed for foreign
+    // tokens and stay correct even if the file later reverts to an earlier
+    // witness. `epoch()` itself only interns the current witness; callers
+    // that need validation (regular file, parseable policy) call `read()`
+    // first — see `SessionWorkspacePolicy.policyEpoch()`.
+    const epochWitnessKeys = new WeakMap<WorkspacePolicyEpoch, string>();
+    let internedEpoch: WorkspacePolicyEpoch | undefined;
+    let internedEpochKey: string | undefined;
+    const witnessKeyOf = (witness: FileWitness): string => witness.exists
+        ? `1:${witness.dev}:${witness.ino}:${witness.size}:${witness.mtimeNs}:${witness.ctimeNs}`
+        : "0";
+    const currentEpochKey = (): string => witnessKeyOf(readWitness(policyPath).witness);
+    return {
+        read,
+        epoch: (): WorkspacePolicyEpoch => {
+            const key = currentEpochKey();
+            if (internedEpoch !== undefined && internedEpochKey === key) return internedEpoch;
+            const token: WorkspacePolicyEpoch = Object.freeze({ _brand: "WorkspacePolicyEpoch" as const });
+            epochWitnessKeys.set(token, key);
+            internedEpoch = token;
+            internedEpochKey = key;
+            return token;
+        },
+        isEpochCurrent: (epoch: WorkspacePolicyEpoch): boolean => {
+            const key = epochWitnessKeys.get(epoch);
+            if (key === undefined) return false;
+            try {
+                return currentEpochKey() === key;
+            } catch {
+                return false;
+            }
+        },
+        readIfEpochCurrent: (epoch: WorkspacePolicyEpoch): { current: true; value: T } | { current: false } => {
+            const expectedKey = epochWitnessKeys.get(epoch);
+            if (expectedKey === undefined) return { current: false };
+            let witness: FileWitness;
+            try {
+                witness = readWitness(policyPath).witness;
+            } catch {
+                return { current: false };
+            }
+            if (witnessKeyOf(witness) !== expectedKey) return { current: false };
+            if (cachedWitness && cachedResult && fileWitnessEqual(cachedWitness, witness)) {
+                // Cached failure for the current witness fails closed; the
+                // caller falls back to a full read()/re-authorization.
+                return cachedResult.ok ? { current: true, value: cachedResult.value } : { current: false };
+            }
+            return { current: false };
+        },
+    };
+}
+
+/**
+ * Back-compatible read-only view of {@link createUserWorkspacePolicyStateReader}:
+ * identical stat-witness caching and fail-closed parsing, without epochs.
+ */
+export function createUserWorkspacePolicyReader<T>(
+    stateRoot: string,
+    project: (loaded: LoadedUserWorkspacePolicy) => T,
+): () => T {
+    return createUserWorkspacePolicyStateReader(stateRoot, project).read;
 }

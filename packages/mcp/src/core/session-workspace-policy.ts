@@ -5,15 +5,17 @@ import {
     type WorkspaceAuthorizationCode,
 } from "./session-workspace-roots.js";
 import {
-    createUserWorkspacePolicyReader,
+    createUserWorkspacePolicyStateReader,
     type LoadedUserWorkspacePolicy,
     type UserWorkspacePolicyMode,
+    type WorkspacePolicyEpoch,
 } from "./user-workspace-policy-file.js";
 
 export {
     WorkspaceAuthorizationError,
     type WorkspaceAuthorizationCode,
     type UserWorkspacePolicyMode,
+    type WorkspacePolicyEpoch,
 };
 
 /**
@@ -43,6 +45,33 @@ export interface SessionWorkspacePolicy {
     authorizeRoot(candidateRoot: string): AuthorizedWorkspacePath;
     authorizePath(candidatePath: string): AuthorizedWorkspacePath;
     authorizeDestructiveRoot(candidateRoot: string): AuthorizedWorkspacePath;
+    /**
+     * Epoch of the user workspace policy right now. Explicit sessions return
+     * one frozen constant (currency by identity, zero syscalls). Implicit
+     * sessions validate the current policy file and return its interned
+     * stat-witness epoch; throws `WorkspaceAuthorizationError` when the
+     * policy file is malformed, symlinked, or unreadable (fail closed).
+     */
+    policyEpoch?(): WorkspacePolicyEpoch;
+    /**
+     * Fast currency check for a previously captured epoch: one `lstatSync`
+     * of `workspace-policy.json` for implicit sessions (zero syscalls for
+     * explicit sessions). Returns `false` on any policy-file change or
+     * inspection error — never throws.
+     */
+    policyEpochIsCurrent?(epoch: WorkspacePolicyEpoch): boolean;
+    /**
+     * Zero-staleness child authorization for callers that batch many files
+     * under one root authorized moments earlier. Returns `true` only when
+     * the epoch is still current, `canonicalPath` is inside
+     * `authorizedRoot`, and the exact broad-root/`stateRoot` exclusions of
+     * `authorize()` pass. Caller contract: `authorizedRoot` must be the
+     * `canonicalPath` returned by `authorizeRoot` under the same policy
+     * generation as `epoch` (pair them atomically, then re-verify currency
+     * per use); this method never re-derives root membership and never
+     * throws — any doubt is `false`, i.e. re-authorize via `authorizePath`.
+     */
+    authorizeCanonicalChild?(authorizedRoot: string, canonicalPath: string, epoch: WorkspacePolicyEpoch): boolean;
 }
 
 /**
@@ -272,9 +301,10 @@ export function createSessionWorkspacePolicy(input: {
         });
     };
 
-    const readUserPolicy = allowImplicitBroadContainerRoot
-        ? createUserWorkspacePolicyReader(canonicalStateRoot, projectUserPolicy)
+    const userPolicyStateReader = allowImplicitBroadContainerRoot
+        ? createUserWorkspacePolicyStateReader(canonicalStateRoot, projectUserPolicy)
         : undefined;
+    const readUserPolicy = userPolicyStateReader?.read;
 
     const resolveImplicitGitProjectRoot = (canonicalPath: string, containerRoot: string): string | null => {
         let cursor = canonicalPath;
@@ -366,7 +396,58 @@ export function createSessionWorkspacePolicy(input: {
         );
     };
 
-    return Object.freeze({
+    // Policy epoch: explicit sessions are immutable, so one frozen constant
+    // token is current forever (identity check, zero syscalls). Implicit
+    // sessions delegate to the policy-file state reader: currency is a
+    // single stat-witness comparison, so a mid-scan edit, creation,
+    // deletion, symlink replacement, or atomic rename of
+    // workspace-policy.json stale-checks every captured epoch immediately
+    // while authorization itself stays in this module.
+    const constantPolicyEpoch: WorkspacePolicyEpoch = Object.freeze({ _brand: "WorkspacePolicyEpoch" as const });
+    const policyEpoch = (): WorkspacePolicyEpoch => {
+        if (!userPolicyStateReader) return constantPolicyEpoch;
+        // Validate before minting: read() fails closed on a malformed,
+        // symlinked, or unreadable policy file.
+        userPolicyStateReader.read();
+        return userPolicyStateReader.epoch();
+    };
+    const policyEpochIsCurrent = (epoch: WorkspacePolicyEpoch): boolean =>
+        userPolicyStateReader ? userPolicyStateReader.isEpochCurrent(epoch) : epoch === constantPolicyEpoch;
+    const authorizeCanonicalChild = (
+        authorizedRoot: string,
+        canonicalPath: string,
+        epoch: WorkspacePolicyEpoch,
+    ): boolean => {
+        // One stat witness for implicit sessions (zero syscalls, identity
+        // check, for explicit): the current epoch's cached projected policy
+        // is reused directly, replacing the former epoch-currency lstat
+        // plus a second read() lstat. Any doubt is false (re-authorize).
+        let userPolicy: ProjectedUserPolicy | undefined;
+        if (userPolicyStateReader) {
+            const checked = userPolicyStateReader.readIfEpochCurrent(epoch);
+            if (!checked.current) return false;
+            userPolicy = checked.value;
+        } else if (epoch !== constantPolicyEpoch) {
+            return false;
+        }
+        if (!path.isAbsolute(authorizedRoot) || !path.isAbsolute(canonicalPath)) return false;
+        if (!isPathInsideRoot(canonicalPath, authorizedRoot)) return false;
+        // The exact broad-root and stateRoot exclusions of authorize(), for
+        // both the approved_only and automatic branches (no policy logic is
+        // duplicated outside this module).
+        if (userPolicy?.mode === "approved_only") {
+            const isBlockedStateSubpath = !userPolicy.hasExplicitChildUnderStateRoot
+                && isPathInsideRoot(canonicalPath, canonicalStateRoot);
+            if (!allowBroadRoots && (isBroadPath(canonicalPath) || isBlockedStateSubpath)) return false;
+            return true;
+        }
+        const isBlockedStateSubpath = !hasExplicitChildUnderStateRoot
+            && isPathInsideRoot(canonicalPath, canonicalStateRoot);
+        if (!allowBroadRoots && (isBroadPath(canonicalPath) || isBlockedStateSubpath)) return false;
+        return true;
+    };
+
+    const sessionPolicy: SessionWorkspacePolicy = {
         roots,
         authorizeRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
             authorize(candidateRoot, { allowAutomaticDiscovery: true }),
@@ -374,5 +455,17 @@ export function createSessionWorkspacePolicy(input: {
             authorize(candidatePath, { allowAutomaticDiscovery: true }),
         authorizeDestructiveRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
             authorize(candidateRoot, { allowAutomaticDiscovery: false }),
-    });
+        policyEpoch,
+        policyEpochIsCurrent,
+        authorizeCanonicalChild,
+    };
+    // Epoch methods are deliberately non-enumerable: an object-spread test
+    // double that overrides authorizePath/authorizeRoot must not silently
+    // inherit an epoch inconsistent with its override. Such doubles expose
+    // no policyEpoch and epoch-aware consumers take their per-file fallback
+    // authorization path instead (fail-safe, never stale).
+    for (const method of ["policyEpoch", "policyEpochIsCurrent", "authorizeCanonicalChild"] as const) {
+        Object.defineProperty(sessionPolicy, method, { enumerable: false });
+    }
+    return Object.freeze(sessionPolicy);
 }

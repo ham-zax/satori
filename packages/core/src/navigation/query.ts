@@ -485,7 +485,9 @@ export async function getRelationshipsForFile(input: GetRelationshipsForFileInpu
 }
 
 export async function getGraphNeighbors(input: GetGraphNeighborsInput): Promise<GetGraphNeighborsResult> {
-    const indexed = await input.navigationStore?.getIndexedAdjacency?.(input);
+    // Traversal loads are not compatibility-equivalent reads: never pay the
+    // gate's one-time witness validation here (see JsonNavigationStore).
+    const indexed = await input.navigationStore?.getIndexedAdjacency?.(input, { validateSnapshotWitness: false });
     const relationshipSidecar = indexed ?? await readCompatibleRelationshipState(input);
     if (relationshipSidecar.status !== 'ok') {
         return relationshipSidecar;

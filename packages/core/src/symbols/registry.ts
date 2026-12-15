@@ -695,6 +695,32 @@ export function indexSortedSymbols(manifest: SymbolRegistryManifest, symbols: Sy
     };
 }
 
+/**
+ * Returns the manifest with each file's nonFileSymbolCount populated from
+ * the registry symbols (kind !== 'file'). Applied at sidecar write time so
+ * the persisted manifest is the single source for the count; read paths
+ * keep the on-disk manifest untouched, preserving legacy manifest hashes.
+ */
+export function withNonFileSymbolCounts(
+    manifest: SymbolRegistryManifest,
+    symbols: readonly SymbolRecord[],
+): SymbolRegistryManifest {
+    if (manifest.files.length === 0) return manifest;
+    const countsByFile = new Map<string, number>();
+    for (const symbol of symbols) {
+        if (symbol.kind === 'file') continue;
+        const file = normalizeRelativePath(symbol.file);
+        countsByFile.set(file, (countsByFile.get(file) ?? 0) + 1);
+    }
+    return {
+        ...manifest,
+        files: manifest.files.map((file) => ({
+            ...file,
+            nonFileSymbolCount: countsByFile.get(normalizeRelativePath(file.path)) ?? 0,
+        })),
+    };
+}
+
 export function computeSymbolRegistryManifestHash(manifest: SymbolRegistryManifest): string {
     const payload = {
         schemaVersion: manifest.schemaVersion,
@@ -710,6 +736,9 @@ export function computeSymbolRegistryManifestHash(manifest: SymbolRegistryManife
                 hash: file.hash,
                 language: file.language,
                 symbolCount: file.symbolCount,
+                ...(file.nonFileSymbolCount !== undefined
+                    ? { nonFileSymbolCount: file.nonFileSymbolCount }
+                    : {}),
                 definitionStatus: file.definitionStatus,
                 ...(file.structuralStatus ? { structuralStatus: file.structuralStatus } : {}),
                 ...(file.structuralReason ? { structuralReason: file.structuralReason } : {}),

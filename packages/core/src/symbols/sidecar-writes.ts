@@ -9,6 +9,7 @@ import {
 } from './contracts';
 import {
     computeSymbolRegistryManifestHash,
+    withNonFileSymbolCounts,
 } from './registry';
 import type {
     RelationshipManifest,
@@ -292,7 +293,10 @@ async function writeSymbolRegistrySidecarInternal(
     const symbolsDir = path.join(rootPath, SYMBOLS_DIR_NAME);
     const temporarySymbolsDir = path.join(rootPath, uniqueSidecarEntryName(TEMP_ENTRY_PREFIX));
     const byFileDir = path.join(temporarySymbolsDir, 'by-file');
-    const manifestHash = computeSymbolRegistryManifestHash(input.registry.manifest);
+    // The persisted manifest carries per-file nonFileSymbolCounts so status
+    // readers can derive symbol quality without materializing all symbols.
+    const manifest = withNonFileSymbolCounts(input.registry.manifest, input.registry.symbols);
+    const manifestHash = computeSymbolRegistryManifestHash(manifest);
     const groupedSymbols = groupSymbolsByFile(
         reuse
             ? input.registry.symbols.filter((symbol) => reuse.filesToRewrite.has(symbol.file))
@@ -307,8 +311,8 @@ async function writeSymbolRegistrySidecarInternal(
         await fs.promises.mkdir(byFileDir, { recursive: true });
         if (timing) { timing.mkdirMs += performance.now() - mkdirStartedAt2; timing.mkdirCount++; }
 
-        for (let offset = 0; offset < input.registry.manifest.files.length; offset += SHARD_IO_CONCURRENCY) {
-            const batch = input.registry.manifest.files.slice(offset, offset + SHARD_IO_CONCURRENCY);
+        for (let offset = 0; offset < manifest.files.length; offset += SHARD_IO_CONCURRENCY) {
+            const batch = manifest.files.slice(offset, offset + SHARD_IO_CONCURRENCY);
             await settleShardBatch(batch.map(async (file) => {
                 const shardFileName = fileShardName(file.path, file.hash);
                 const targetPath = path.join(byFileDir, shardFileName);
@@ -344,12 +348,12 @@ async function writeSymbolRegistrySidecarInternal(
                 }
             }));
         }
-        await writeJson(path.join(temporarySymbolsDir, 'index.json'), buildSymbolIndex(input.registry.manifest, manifestHash), timing);
+        await writeJson(path.join(temporarySymbolsDir, 'index.json'), buildSymbolIndex(manifest, manifestHash), timing);
 
         await replaceDirectoryWithRollback(
             symbolsDir,
             temporarySymbolsDir,
-            () => writeJsonAtomically(path.join(rootPath, 'manifest.json'), input.registry.manifest, input.beforePublish, timing),
+            () => writeJsonAtomically(path.join(rootPath, 'manifest.json'), manifest, input.beforePublish, timing),
             input.beforePublish,
         );
 

@@ -61,7 +61,7 @@ type ToolTextResponse = {
 };
 
 type ManageMaintenanceHandlersHost = {
-    context: Pick<Context, "clearIndex" | "getCurrentPublication" | "listCurrentPublications" | "inspectSourceFreshnessCheckpoint">;
+    context: Pick<Context, "clearIndex" | "getCurrentPublication" | "listCurrentPublications" | "inspectSourceFreshnessCheckpoint" | "readPublicationSymbolRegistryManifest">;
     mutationRuntime: RootMutationRuntime;
     syncManager: Pick<
         SyncManager,
@@ -426,23 +426,28 @@ export class ManageMaintenanceHandlers {
                 );
             }
 
-            const sourceCheckpointEvidence = trackedRootState.state === "ready"
+            const readyCompleteState = trackedRootState.state === "ready"
                 && trackedRootState.publication.publication.status === "complete"
-                ? await this.host.context.inspectSourceFreshnessCheckpoint(
-                    trackedRootState.root.path,
-                    trackedRootState.publication,
-                )
+                ? trackedRootState
                 : null;
+            // Checkpoint and freshness reads are independent; run them in parallel.
+            const [sourceCheckpointEvidence, freshnessDecision] = await Promise.all([
+                readyCompleteState
+                    ? perfSpan("status.source_checkpoint", () => this.host.context.inspectSourceFreshnessCheckpoint(
+                        readyCompleteState.root.path,
+                        readyCompleteState.publication,
+                    ))
+                    : Promise.resolve(null),
+                readyCompleteState
+                    ? perfSpan("status.source_freshness", () => this.host.syncManager.assessReadFreshness(
+                        readyCompleteState.root.path,
+                        0,
+                        { preparedPublication: readyCompleteState.publication },
+                    ))
+                    : Promise.resolve(null),
+            ]);
             let sourceFreshness: SourceFreshnessAssessment | undefined;
-            if (
-                trackedRootState.state === "ready"
-                && trackedRootState.publication.publication.status === "complete"
-            ) {
-                const freshnessDecision = await this.host.syncManager.assessReadFreshness(
-                    trackedRootState.root.path,
-                    0,
-                    { preparedPublication: trackedRootState.publication },
-                );
+            if (freshnessDecision) {
                 signal?.throwIfAborted();
                 sourceFreshness = freshnessDecision.sourceFreshness;
             }
@@ -624,45 +629,85 @@ export class ManageMaintenanceHandlers {
                     const navigation = leaseMatchesReadiness && lease
                         ? this.host.getPublicationNavigationAddress(lease)
                         : null;
-                    const registryRead = navigation
+                    signal?.throwIfAborted();
+                    // Manifest-only fast path: publications whose manifest
+                    // carries per-file nonFileSymbolCounts derive quality and
+                    // capability evidence without materializing registry
+                    // symbols (or reading any shard). Legacy publications
+                    // fall back to the full registry read below, unchanged.
+                    const lightRead = navigation
+                        && typeof this.host.context.readPublicationSymbolRegistryManifest === "function"
+                        ? await perfSpan(
+                            "status.symbol_manifest_light",
+                            () => this.host.context.readPublicationSymbolRegistryManifest!(lease!),
+                        )
+                        : undefined;
+                    signal?.throwIfAborted();
+                    const useLightRead = lightRead?.status === "ok" && lightRead.hasNonFileSymbolCounts;
+                    const registryRead = navigation && !useLightRead
                         ? await perfSpan("status.symbol_registry_read", () => this.host.readPublicationSymbolRegistry(lease!))
                         : undefined;
                     signal?.throwIfAborted();
+                    const registryEvidenceReady = useLightRead || registryRead?.status === 'ok';
                     const evidenceAvailability: SymbolQualitySummary['evidenceAvailability'] =
                         trackedRootState.state === 'ready'
                             && trackedRootState.navigationStatus === 'valid'
-                            && registryRead?.status === 'ok'
+                            && registryEvidenceReady
                             ? 'ready'
-                            : !registryRead || registryRead.status === 'missing'
+                            : !registryEvidenceReady || registryRead?.status === 'missing'
                                 ? 'missing'
                                 : 'unverified';
-                    symbolQuality = registryRead
+                    symbolQuality = useLightRead && lightRead
                         ? {
-                            ...computeSymbolQualitySummaryFromSidecarRead(registryRead),
+                            ...computeSymbolQualitySummaryFromSidecarRead(lightRead),
                             evidenceAvailability,
                         }
-                        : {
-                            ...unknownSymbolQualitySummary('Observed symbol quality unavailable (Publication navigation missing).'),
-                            evidenceAvailability,
-                        };
-                    if (includeCapabilities && registryRead && navigation) {
-                        const relationshipsRead = lease
-                            && registryRead.status === "ok"
-                            && typeof this.host.readPublicationRelationshipManifest === "function"
-                            ? await this.host.readPublicationRelationshipManifest(
-                                lease,
-                                registryRead.manifestHash,
-                            )
-                            : undefined;
-                        languageCapabilities = await resolveLanguageCapabilityEvidence({
-                            normalizedRootPath: envelopePath,
-                            searchable: envelopeStatus === "ok" && evidenceAvailability === 'ready',
-                            publicationId: navigation.publicationId,
-                            navigationRoot: navigation.navigationRoot,
-                            registryRead,
-                            ...(relationshipsRead ? { relationshipsRead } : {}),
-                        });
-                        if (registryRead.status === "ok" && registryRead.registry) {
+                        : registryRead
+                            ? {
+                                ...computeSymbolQualitySummaryFromSidecarRead(registryRead),
+                                evidenceAvailability,
+                            }
+                            : {
+                                ...unknownSymbolQualitySummary('Observed symbol quality unavailable (Publication navigation missing).'),
+                                evidenceAvailability,
+                            };
+                    if (includeCapabilities && navigation && (useLightRead || registryRead)) {
+                        let manifestFiles: Array<{ path: string; language: string; definitionStatus: string }> | undefined;
+                        if (useLightRead && lightRead?.status === "ok") {
+                            manifestFiles = lightRead.manifest.files;
+                            languageCapabilities = await perfSpan("status.language_capabilities", () => resolveLanguageCapabilityEvidence({
+                                normalizedRootPath: envelopePath,
+                                searchable: envelopeStatus === "ok" && evidenceAvailability === 'ready',
+                                publicationId: navigation.publicationId,
+                                navigationRoot: navigation.navigationRoot,
+                                registryRead: lightRead,
+                                relationshipsRead: {
+                                    status: "ok",
+                                    manifest: { providerCoverage: lightRead.relationshipManifest.providerCoverage },
+                                },
+                            }));
+                        } else if (registryRead) {
+                            const relationshipsRead = lease
+                                && registryRead.status === "ok"
+                                && typeof this.host.readPublicationRelationshipManifest === "function"
+                                ? await this.host.readPublicationRelationshipManifest(
+                                    lease,
+                                    registryRead.manifestHash,
+                                )
+                                : undefined;
+                            languageCapabilities = await perfSpan("status.language_capabilities", () => resolveLanguageCapabilityEvidence({
+                                normalizedRootPath: envelopePath,
+                                searchable: envelopeStatus === "ok" && evidenceAvailability === 'ready',
+                                publicationId: navigation.publicationId,
+                                navigationRoot: navigation.navigationRoot,
+                                registryRead,
+                                ...(relationshipsRead ? { relationshipsRead } : {}),
+                            }));
+                            if (registryRead.status === "ok" && registryRead.registry) {
+                                manifestFiles = registryRead.registry.manifest.files;
+                            }
+                        }
+                        if (manifestFiles && languageCapabilities) {
                             const structuralLanguages = new Set(
                                 languageCapabilities.languages
                                     .filter((entry) => (
@@ -671,7 +716,7 @@ export class ManageMaintenanceHandlers {
                                     ))
                                     .map((entry) => entry.language),
                             );
-                            const eligibleFiles = registryRead.registry.manifest.files.filter((file) => (
+                            const eligibleFiles = manifestFiles.filter((file) => (
                                 structuralLanguages.has(file.language.trim().toLowerCase())
                             ));
                             const gapFiles = eligibleFiles

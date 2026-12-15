@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildSymbolRegistry } from '../symbols/registry';
 import { writeRelationshipSidecar, writeSymbolRegistrySidecar } from '../symbols/sidecar';
-import { SYMBOL_REGISTRY_SCHEMA_VERSION, type SymbolRecord } from '../symbols/contracts';
+import { SYMBOL_REGISTRY_SCHEMA_VERSION, type SymbolRecord, type SymbolRegistryManifest } from '../symbols/contracts';
 import { computeLanguageCapabilityEvidence, resolveLanguageCapabilityEvidence } from './evidence';
 
 test('language capability evidence combines declarations with observed registry and relationship state', () => {
@@ -228,6 +228,144 @@ test('language capability evidence returns bounded global evidence when registry
     assert.equal(summary.registryEvidence, 'missing');
     assert.equal(summary.relationshipEvidence, 'not_checked');
     assert.deepEqual(summary.languages, []);
+});
+
+const EVIDENCE_MANIFEST_FILES = [
+    { path: 'src/a.ts', hash: 'ha', language: 'typescript', symbolCount: 3, nonFileSymbolCount: 2, definitionStatus: 'definitions_present' },
+    { path: 'src/b.ts', hash: 'hb', language: 'typescript', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definitions_present' },
+    { path: 'src/c.py', hash: 'hc', language: 'python', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definition_free' },
+    { path: 'main.go', hash: 'hg', language: 'go', symbolCount: 2, nonFileSymbolCount: 1, definitionStatus: 'definitions_present' },
+    { path: 'README.md', hash: 'hm', language: 'markdown', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definition_free' },
+] as const;
+
+const EVIDENCE_SYMBOLS: SymbolRecord[] = EVIDENCE_MANIFEST_FILES.flatMap((file) => {
+    const base = {
+        symbolKey: `${file.path}-file`,
+        symbolInstanceId: `${file.path}-file-inst`,
+        language: file.language,
+        name: file.path,
+        qualifiedName: file.path,
+        label: file.path,
+        file: file.path,
+        span: { startLine: 1, endLine: 2 },
+        parentQualifiedNamePath: [] as string[],
+        fileHash: file.hash,
+        extractorVersion: 'extractor-v1',
+    };
+    const records: SymbolRecord[] = [{ ...base, kind: 'file' }];
+    for (let index = 0; index < file.nonFileSymbolCount; index += 1) {
+        records.push({
+            ...base,
+            symbolKey: `${file.path}-kind-${index}`,
+            symbolInstanceId: `${file.path}-inst-${index}`,
+            kind: 'function',
+            name: `fn${index}`,
+            qualifiedName: `fn${index}`,
+            label: `function fn${index}`,
+        });
+    }
+    return records;
+});
+
+function evidenceManifest(enriched: boolean): SymbolRegistryManifest {
+    return {
+        schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+        normalizedRootPath: '/repo',
+        rootFingerprint: 'root-fingerprint',
+        indexPolicyHash: 'policy-hash',
+        languageRouterVersion: 'router-v1',
+        extractorVersion: 'extractor-v1',
+        relationshipVersion: 'relationships-v1',
+        builtAt: '2026-07-11T00:00:00.000Z',
+        files: EVIDENCE_MANIFEST_FILES.map((file) => enriched
+            ? { ...file }
+            : { path: file.path, hash: file.hash, language: file.language, symbolCount: file.symbolCount, definitionStatus: file.definitionStatus }),
+    };
+}
+
+test('manifest-derived language capability evidence is deep-equal to the symbols-derived result without touching symbols', async () => {
+    const legacy = computeLanguageCapabilityEvidence({
+        searchable: true,
+        registryStatus: 'compatible',
+        relationshipStatus: 'compatible',
+        files: evidenceManifest(false).files,
+        symbols: EVIDENCE_SYMBOLS,
+    });
+
+    const manifestOnly = await resolveLanguageCapabilityEvidence({
+        normalizedRootPath: '/repo',
+        searchable: true,
+        publicationId: 'pub-1',
+        navigationRoot: '/unused/pub-1/navigation',
+        registryRead: {
+            status: 'ok',
+            publicationId: 'pub-1',
+            rootPath: '/unused/pub-1/navigation',
+            manifestHash: 'hash',
+            manifest: evidenceManifest(true),
+            hasNonFileSymbolCounts: true,
+        },
+        relationshipsRead: { status: 'ok', manifest: { providerCoverage: [] } },
+    });
+    assert.deepEqual(manifestOnly, legacy);
+
+    // Full read whose symbols getter throws: fast path must not access it.
+    const registry = buildSymbolRegistry({ manifest: evidenceManifest(true), symbols: EVIDENCE_SYMBOLS });
+    let accesses = 0;
+    Object.defineProperty(registry, 'symbols', {
+        enumerable: true,
+        get() { accesses += 1; throw new Error('bulk materialization'); },
+    });
+    const fromFullRead = await resolveLanguageCapabilityEvidence({
+        normalizedRootPath: '/repo',
+        searchable: true,
+        publicationId: 'pub-1',
+        navigationRoot: '/unused/pub-1/navigation',
+        registryRead: {
+            status: 'ok',
+            publicationId: 'pub-1',
+            rootPath: '/unused/pub-1/navigation',
+            manifestHash: 'hash',
+            registry,
+            warnings: [],
+        },
+        relationshipsRead: { status: 'ok', manifest: { providerCoverage: [] } },
+    });
+    assert.equal(accesses, 0);
+    assert.deepEqual(fromFullRead, legacy);
+});
+
+test('resolveLanguageCapabilityEvidence falls back to symbols for legacy manifests without counts', async () => {
+    const registry = buildSymbolRegistry({ manifest: evidenceManifest(false), symbols: EVIDENCE_SYMBOLS });
+    const legacySymbols = registry.symbols;
+    let accesses = 0;
+    Object.defineProperty(registry, 'symbols', {
+        enumerable: true,
+        get() { accesses += 1; return legacySymbols; },
+    });
+    const summary = await resolveLanguageCapabilityEvidence({
+        normalizedRootPath: '/repo',
+        searchable: true,
+        publicationId: 'pub-1',
+        navigationRoot: '/unused/pub-1/navigation',
+        registryRead: {
+            status: 'ok',
+            publicationId: 'pub-1',
+            rootPath: '/unused/pub-1/navigation',
+            manifestHash: 'hash',
+            registry,
+            warnings: [],
+        },
+        relationshipsRead: { status: 'ok', manifest: { providerCoverage: [] } },
+    });
+    assert.ok(accesses > 0);
+    assert.deepEqual(summary, computeLanguageCapabilityEvidence({
+        searchable: true,
+        registryStatus: 'compatible',
+        relationshipStatus: 'compatible',
+        files: evidenceManifest(false).files,
+        symbols: EVIDENCE_SYMBOLS,
+    }));
 });
 
 test('resolveLanguageCapabilityEvidence binds relationship evidence to the compatible registry generation', async () => {

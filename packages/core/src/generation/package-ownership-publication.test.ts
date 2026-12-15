@@ -135,6 +135,68 @@ test('warm publication admission reuses parsed navigation across validation read
     }
 });
 
+test('cold light validation and read admission do not hydrate publication navigation', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-light-admission-'));
+    const root = path.join(tempRoot, 'repo');
+    const vectorsPath = path.join(tempRoot, 'vectors');
+    writeFile(root, 'main.py', 'def main():\n    return 1\n');
+    const fixture = createContext(vectorsPath);
+    try {
+        await fixture.context.indexCodebase(root);
+        const publication = fixture.context.getCurrentPublication(root);
+        assert.ok(publication);
+        const navigationRoot = fixture.context.getPublicationNavigationAddress(publication)?.navigationRoot;
+        assert.ok(navigationRoot);
+
+        const cold = createContext(vectorsPath, new JsonNavigationStore({ persistentSnapshots: true }));
+        try {
+            const snapshotPath = path.join(path.dirname(navigationRoot), 'navigation-snapshot.v1.bin');
+            const hydrationReads: string[] = [];
+            const record = (file: unknown) => {
+                const candidate = String(file);
+                if (candidate === snapshotPath || candidate.startsWith(path.join(navigationRoot, 'symbols') + path.sep)) {
+                    hydrationReads.push(candidate);
+                }
+            };
+            const originalReadFile = fs.promises.readFile;
+            const originalOpen = fs.promises.open;
+            Object.defineProperty(fs.promises, 'readFile', {
+                configurable: true,
+                value: (...args: unknown[]) => {
+                    record(args[0]);
+                    return Reflect.apply(originalReadFile, fs.promises, args);
+                },
+            });
+            Object.defineProperty(fs.promises, 'open', {
+                configurable: true,
+                value: (...args: unknown[]) => {
+                    record(args[0]);
+                    return Reflect.apply(originalOpen, fs.promises, args);
+                },
+            });
+            try {
+                const validation = await cold.context.getCurrentPublicationForValidation(root, { navigation: 'light' });
+                assert.equal(validation.status, 'valid');
+                assert.equal(validation.navigationStatus, 'valid');
+                const coldPublication = cold.context.getCurrentPublication(root);
+                assert.ok(coldPublication);
+                assert.equal(await cold.context.isPublicationReadAdmitted(coldPublication), true);
+                assert.deepEqual(hydrationReads, []);
+            } finally {
+                Object.defineProperty(fs.promises, 'readFile', { configurable: true, value: originalReadFile });
+                Object.defineProperty(fs.promises, 'open', { configurable: true, value: originalOpen });
+            }
+        } finally {
+            await cold.context.dispose();
+            await cold.database.close();
+        }
+    } finally {
+        await fixture.context.dispose();
+        await fixture.database.close();
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
 test('getPublicationNavigationStatus reports corrupt when a relationship shard body is corrupt while its manifest stays intact', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-navigation-corrupt-shard-'));
     const root = path.join(tempRoot, 'repo');

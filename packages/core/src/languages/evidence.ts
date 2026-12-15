@@ -1,5 +1,9 @@
 import { readRelationshipSidecar, readSymbolRegistrySidecar } from '../symbols/sidecar';
-import type { ReadSymbolRegistrySidecarResult } from '../symbols/sidecar';
+import type {
+    ReadSymbolRegistryManifestSidecarResult,
+    ReadSymbolRegistrySidecarResult,
+} from '../symbols/sidecar-reads';
+import { manifestFilesHaveNonFileSymbolCounts } from '../symbols/contracts';
 import type { StructuralDefinitionStatus } from '../symbols/contracts';
 import type { RelationshipManifest } from '../symbols/contracts';
 import type { SemanticProviderCoverage } from '../semantic/contracts';
@@ -42,9 +46,27 @@ export interface LanguageCapabilityEvidenceInput {
     searchable: boolean;
     registryStatus: Exclude<NavigationEvidenceStatus, 'not_checked'>;
     relationshipStatus: NavigationEvidenceStatus;
-    files: readonly { language: string; definitionStatus: StructuralDefinitionStatus }[];
-    symbols: readonly { language: string; kind: string; file?: string }[];
+    files: readonly {
+        language: string;
+        definitionStatus: StructuralDefinitionStatus;
+        /** Manifest file path; only needed for the nonFileSymbolCount fast path. */
+        path?: string;
+        symbolCount?: number;
+        nonFileSymbolCount?: number;
+    }[];
+    symbols?: readonly { language: string; kind: string; file?: string }[];
     providerCoverage?: readonly SemanticProviderCoverage[];
+}
+
+function filesCarryValidNonFileCounts(
+    files: LanguageCapabilityEvidenceInput['files'],
+): boolean {
+    return files.every((file) => (
+        file.nonFileSymbolCount !== undefined
+        && Number.isSafeInteger(file.nonFileSymbolCount)
+        && file.nonFileSymbolCount >= 0
+        && (file.symbolCount === undefined || file.nonFileSymbolCount <= file.symbolCount)
+    ));
 }
 
 function compareStrings(left: string, right: string): number {
@@ -102,12 +124,24 @@ export function computeLanguageCapabilityEvidence(
     }
 
     const nonFileSymbolFilesByLanguage = new Map<string, Set<string>>();
-    for (const [symbolIndex, symbol] of input.symbols.entries()) {
-        if (symbol.kind === 'file') continue;
-        const language = canonicalLanguage(symbol.language);
-        const files = nonFileSymbolFilesByLanguage.get(language) || new Set<string>();
-        files.add(symbol.file || `#symbol-${symbolIndex}`);
-        nonFileSymbolFilesByLanguage.set(language, files);
+    if (filesCarryValidNonFileCounts(input.files)) {
+        // Manifest fast path: per-file counts decide presence without ever
+        // iterating symbol records (packed registries stay unmaterialized).
+        for (const [fileIndex, file] of input.files.entries()) {
+            if (!file.nonFileSymbolCount) continue;
+            const language = canonicalLanguage(file.language);
+            const files = nonFileSymbolFilesByLanguage.get(language) || new Set<string>();
+            files.add(file.path || `#file-${fileIndex}`);
+            nonFileSymbolFilesByLanguage.set(language, files);
+        }
+    } else {
+        for (const [symbolIndex, symbol] of (input.symbols ?? []).entries()) {
+            if (symbol.kind === 'file') continue;
+            const language = canonicalLanguage(symbol.language);
+            const files = nonFileSymbolFilesByLanguage.get(language) || new Set<string>();
+            files.add(symbol.file || `#symbol-${symbolIndex}`);
+            nonFileSymbolFilesByLanguage.set(language, files);
+        }
     }
 
     const languages = Array.from(filesByLanguage.entries())
@@ -208,7 +242,7 @@ export async function resolveLanguageCapabilityEvidence(input: {
     searchable: boolean;
     publicationId: string;
     navigationRoot: string;
-    registryRead?: ReadSymbolRegistrySidecarResult;
+    registryRead?: ReadSymbolRegistrySidecarResult | ReadSymbolRegistryManifestSidecarResult;
     /**
      * Relationship state a caller already validated for this Publication.
      * Supplying it skips re-parsing the relationship sidecar from disk.
@@ -217,8 +251,17 @@ export async function resolveLanguageCapabilityEvidence(input: {
         | { status: 'ok'; manifest: Pick<RelationshipManifest, 'providerCoverage'> }
         | { status: 'missing' | 'incompatible' | 'corrupt' };
 }): Promise<LanguageCapabilityEvidenceSummary> {
-    const registry = input.registryRead ?? await readSymbolRegistrySidecar(input);
-    if (registry.status !== 'ok' || !registry.registry) {
+    let registry = input.registryRead ?? await readSymbolRegistrySidecar(input);
+    if (
+        registry.status === 'ok'
+        && 'manifest' in registry
+        && !manifestFilesHaveNonFileSymbolCounts(registry.manifest.files)
+    ) {
+        // Manifest-only read of a legacy publication: fall back to the full
+        // sidecar read so symbol-derived evidence stays identical.
+        registry = await readSymbolRegistrySidecar(input);
+    }
+    if (registry.status !== 'ok') {
         return computeLanguageCapabilityEvidence({
             searchable: input.searchable,
             registryStatus: registry.status === 'corrupt' ? 'incompatible' : registry.status,
@@ -227,6 +270,8 @@ export async function resolveLanguageCapabilityEvidence(input: {
             symbols: [],
         });
     }
+    const manifest = 'manifest' in registry ? registry.manifest : registry.registry.manifest;
+    const useManifestCounts = manifestFilesHaveNonFileSymbolCounts(manifest.files);
 
     const relationships = input.relationshipsRead ?? await readRelationshipSidecar({
         normalizedRootPath: input.normalizedRootPath,
@@ -240,8 +285,11 @@ export async function resolveLanguageCapabilityEvidence(input: {
         relationshipStatus: relationships.status === 'ok'
             ? 'compatible'
             : relationships.status === 'corrupt' ? 'incompatible' : relationships.status,
-        files: registry.registry.manifest.files,
-        symbols: registry.registry.symbols,
+        files: manifest.files,
+        // With manifest counts present the symbols list is never read.
+        ...('registry' in registry && !useManifestCounts
+            ? { symbols: registry.registry.symbols }
+            : {}),
         ...(relationships.status === 'ok'
             ? { providerCoverage: relationships.manifest.providerCoverage }
             : {}),

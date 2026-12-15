@@ -7,6 +7,11 @@ import {
     resolveOwnerSymbolForChunk,
     verifyRelationshipSidecarChecksums,
 } from '../symbols';
+import {
+    readPublicationManifestsLight,
+    readSymbolRegistryManifestSidecar,
+    type ReadPublicationManifestsLightResult,
+} from '../symbols/sidecar-reads';
 import { lookupRegistryBucket, lookupRegistrySymbol, NavigationDirectory, selectSnapshotEdges, snapshotEdges } from './snapshot-index';
 import {
     encodeShard,
@@ -50,6 +55,7 @@ import type {
     RelationshipType,
     SymbolRecord,
     SymbolRegistry,
+    SymbolRegistryManifest,
     SymbolSpan,
 } from '../symbols';
 
@@ -870,6 +876,26 @@ export class JsonNavigationStore {
 
     public async getManifest(input: NavigationStoreInput): Promise<NavigationRegistryState> {
         return this.readRegistry(input);
+    }
+
+    /** Ownership validation needs only the immutable manifest's file list. */
+    public async getSymbolRegistryManifest(input: NavigationStoreInput): Promise<SymbolRegistryManifest | null> {
+        const resident = this.registries.getRetained(input.normalizedRootPath, registryIdentity(input));
+        if (resident?.status === 'ok') return resident.registry.manifest;
+        const read = await readSymbolRegistryManifestSidecar(input);
+        return read.status === 'ok' ? read.manifest : null;
+    }
+
+    /**
+     * Manifest-only navigation evidence for status reads: symbol and
+     * relationship manifests plus their hash linkage, with no snapshot
+     * hydration, shard reads, or shard-set sweeps. Full validation remains
+     * the path for semantic/navigation reads.
+     */
+    public async getPublicationManifestsLight(
+        input: NavigationStoreInput & { expectedRelationshipManifestHash?: string },
+    ): Promise<ReadPublicationManifestsLightResult> {
+        return readPublicationManifestsLight(input);
     }
 
     public async getIdentifierPostings(

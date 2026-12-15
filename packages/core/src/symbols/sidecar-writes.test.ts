@@ -495,3 +495,205 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
         /checksum mismatch/,
     );
 });
+
+async function stageLightFixture(t: TestContext) {
+    const { buildSymbolRegistry } = await import('./registry.js');
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-light-manifests-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const publicationId = 'fixture';
+    const navigationRoot = path.join(root, publicationId, 'navigation');
+    const mkSymbol = (file: string, hash: string, kind: string, name: string) => ({
+        symbolKey: `${file}-${name}-key`,
+        symbolInstanceId: `${file}-${name}-inst`,
+        language: 'typescript',
+        kind,
+        name,
+        qualifiedName: name === file ? file : name,
+        label: name === file ? file : `function ${name}`,
+        file,
+        span: { startLine: 1, endLine: 2 },
+        parentQualifiedNamePath: [],
+        fileHash: hash,
+        extractorVersion: 'extractor-v1',
+    });
+    const registry = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: root,
+            rootFingerprint: 'root',
+            indexPolicyHash: 'policy',
+            languageRouterVersion: 'router',
+            extractorVersion: 'extractor',
+            relationshipVersion: 'relationship',
+            builtAt: new Date(0).toISOString(),
+            files: [
+                { path: 'a.ts', hash: 'ha', language: 'typescript', symbolCount: 3, definitionStatus: 'definitions_present' },
+                { path: 'b.ts', hash: 'hb', language: 'typescript', symbolCount: 1, nonFileSymbolCount: 0, definitionStatus: 'definition_free' },
+            ],
+        },
+        symbols: [
+            mkSymbol('a.ts', 'ha', 'file', 'a.ts'),
+            mkSymbol('a.ts', 'ha', 'function', 'run'),
+            mkSymbol('a.ts', 'ha', 'class', 'Widget'),
+            mkSymbol('b.ts', 'hb', 'file', 'b.ts'),
+        ] as never,
+    });
+    const written = await writeSymbolRegistrySidecar({ registry, navigationRoot });
+    await writeRelationshipSidecar({
+        navigationRoot,
+        normalizedRootPath: root,
+        symbolRegistryManifestHash: written.manifestHash,
+        relationshipVersion: 'relationship',
+        builtAt: new Date(0).toISOString(),
+        files: registry.manifest.files,
+        records: [],
+    });
+    return { root, publicationId, navigationRoot, written, registry };
+}
+
+test('written manifest persists nonFileSymbolCount and light reads derive identical quality', async (t) => {
+    const { readPublicationManifestsLight, readSymbolRegistryManifestSidecar, readSymbolRegistrySidecar } = await import('./sidecar-reads.js');
+    const { computeSymbolRegistryManifestHash } = await import('./registry.js');
+    const { computeSymbolQualitySummary, computeSymbolQualitySummaryFromSidecarRead } = await import('./symbol-quality.js');
+    const fx = await stageLightFixture(t);
+    const diskManifest = JSON.parse(fs.readFileSync(path.join(fx.navigationRoot, 'manifest.json'), 'utf8'));
+    assert.deepEqual(
+        diskManifest.files.map((file: { path: string; nonFileSymbolCount?: number }) => [file.path, file.nonFileSymbolCount]),
+        [['a.ts', 2], ['b.ts', 0]],
+    );
+    assert.equal(computeSymbolRegistryManifestHash(diskManifest), fx.written.manifestHash);
+
+    const light = await readPublicationManifestsLight({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+        expectedRelationshipManifestHash: undefined,
+    });
+    assert.equal(light.status, 'ok', light.status === 'ok' ? '' : light.reason);
+    if (light.status !== 'ok') return;
+    assert.equal(light.manifestHash, fx.written.manifestHash);
+    assert.equal(light.hasNonFileSymbolCounts, true);
+
+    const manifestOnly = await readSymbolRegistryManifestSidecar({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.equal(manifestOnly.status, 'ok');
+    if (manifestOnly.status === 'ok') assert.equal(manifestOnly.hasNonFileSymbolCounts, true);
+
+    const full = await readSymbolRegistrySidecar({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.equal(full.status, 'ok', full.status === 'ok' ? '' : full.reason);
+    if (full.status !== 'ok') return;
+    const legacyOracle = computeSymbolQualitySummary({
+        files: full.registry.manifest.files.map(({ path, language, structuralStatus, structuralReason }) => ({ path, language, structuralStatus, structuralReason })),
+        symbols: full.registry.symbols,
+    });
+    assert.deepEqual(computeSymbolQualitySummaryFromSidecarRead(light), legacyOracle);
+    assert.deepEqual(computeSymbolQualitySummaryFromSidecarRead(full), legacyOracle);
+});
+
+test('light manifest read ignores shard corruption that the full read rejects', async (t) => {
+    const { readPublicationManifestsLight, readSymbolRegistrySidecar } = await import('./sidecar-reads.js');
+    const fx = await stageLightFixture(t);
+    const shardName = fileShardName('a.ts', 'ha');
+    fs.writeFileSync(path.join(fx.navigationRoot, 'symbols', 'by-file', shardName), 'not json at all');
+    const light = await readPublicationManifestsLight({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.equal(light.status, 'ok', light.status === 'ok' ? '' : light.reason);
+    const full = await readSymbolRegistrySidecar({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.notEqual(full.status, 'ok');
+});
+
+test('light manifest read fails closed on hash mismatch, missing, and malformed counts', async (t) => {
+    const { readPublicationManifestsLight } = await import('./sidecar-reads.js');
+
+    const mismatch = await stageLightFixture(t);
+    const relPath = path.join(mismatch.navigationRoot, 'relationships', 'manifest.json');
+    const relManifest = JSON.parse(fs.readFileSync(relPath, 'utf8'));
+    relManifest.symbolRegistryManifestHash = 'tampered';
+    fs.writeFileSync(relPath, `${JSON.stringify(relManifest, null, 2)}\n`);
+    const mismatchRead = await readPublicationManifestsLight({
+        normalizedRootPath: mismatch.root,
+        publicationId: mismatch.publicationId,
+        navigationRoot: mismatch.navigationRoot,
+    });
+    assert.equal(mismatchRead.status, 'incompatible');
+
+    const wrongExpected = await stageLightFixture(t);
+    const corruptRead = await readPublicationManifestsLight({
+        normalizedRootPath: wrongExpected.root,
+        publicationId: wrongExpected.publicationId,
+        navigationRoot: wrongExpected.navigationRoot,
+        expectedRelationshipManifestHash: '0'.repeat(64),
+    });
+    assert.equal(corruptRead.status, 'corrupt');
+
+    const missing = await stageLightFixture(t);
+    fs.rmSync(path.join(missing.navigationRoot, 'manifest.json'));
+    const missingRead = await readPublicationManifestsLight({
+        normalizedRootPath: missing.root,
+        publicationId: missing.publicationId,
+        navigationRoot: missing.navigationRoot,
+    });
+    assert.equal(missingRead.status, 'missing');
+
+    const malformed = await stageLightFixture(t);
+    const manifestPath = path.join(malformed.navigationRoot, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    manifest.files[0].nonFileSymbolCount = 99;
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const malformedRead = await readPublicationManifestsLight({
+        normalizedRootPath: malformed.root,
+        publicationId: malformed.publicationId,
+        navigationRoot: malformed.navigationRoot,
+    });
+    assert.equal(malformedRead.status, 'incompatible');
+});
+
+test('legacy disk manifest without nonFileSymbolCount stays readable and reports hasNonFileSymbolCounts false', async (t) => {
+    const { readPublicationManifestsLight, readSymbolRegistrySidecar } = await import('./sidecar-reads.js');
+    const { computeSymbolRegistryManifestHash } = await import('./registry.js');
+    const fx = await stageLightFixture(t);
+    const manifestPath = path.join(fx.navigationRoot, 'manifest.json');
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
+    for (const file of manifest.files) delete file.nonFileSymbolCount;
+    const legacyHash = computeSymbolRegistryManifestHash(manifest);
+    fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+    const indexPath = path.join(fx.navigationRoot, 'symbols', 'index.json');
+    const index = JSON.parse(fs.readFileSync(indexPath, 'utf8'));
+    index.manifestHash = legacyHash;
+    fs.writeFileSync(indexPath, `${JSON.stringify(index, null, 2)}\n`);
+    const relPath = path.join(fx.navigationRoot, 'relationships', 'manifest.json');
+    const relManifest = JSON.parse(fs.readFileSync(relPath, 'utf8'));
+    relManifest.symbolRegistryManifestHash = legacyHash;
+    fs.writeFileSync(relPath, `${JSON.stringify(relManifest, null, 2)}\n`);
+
+    const light = await readPublicationManifestsLight({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.equal(light.status, 'ok', light.status === 'ok' ? '' : light.reason);
+    if (light.status === 'ok') {
+        assert.equal(light.hasNonFileSymbolCounts, false);
+        assert.equal(light.manifestHash, legacyHash);
+    }
+    const full = await readSymbolRegistrySidecar({
+        normalizedRootPath: fx.root,
+        publicationId: fx.publicationId,
+        navigationRoot: fx.navigationRoot,
+    });
+    assert.equal(full.status, 'ok', full.status === 'ok' ? '' : full.reason);
+});

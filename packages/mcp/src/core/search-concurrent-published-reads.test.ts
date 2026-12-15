@@ -758,7 +758,13 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                 assert.equal((await search(query)).envelope.hints.literalCoverage.inspectionStatus, 'partial');
                 comparison = 'full_source_comparison';
                 changedFiles.clear();
-                assert.equal((await search(query)).envelope.hints.literalCoverage.inspectionStatus, 'partial');
+                // Lever 1 #3: the freshness warning is preserved, but the
+                // scan inspected every published path, so inspection stays
+                // complete (unknown *unpublished* dirty files above still
+                // force partial via unscannedDirtyFile).
+                const unknown = (await search(query)).envelope;
+                assert.ok(unknown.warnings.some((warning: { code: string }) => warning.code === 'SOURCE_CHANGES_PENDING'));
+                assert.equal(unknown.hints.literalCoverage.inspectionStatus, 'complete');
             } finally {
                 changedFiles.clear();
                 comparison = undefined;

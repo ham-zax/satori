@@ -11,6 +11,9 @@ import {
     sameRootBoundFileIdentity,
     sourceIoOwnerForCurrentOperation,
     tokenizeNativeLexicalTerms,
+    type NativeFileStat,
+    type NativeLiteralClient,
+    type NativeScanResult,
     type RootBoundFileIdentity,
     type SnapshotFileStatSignature,
     type SymbolRecord,
@@ -30,6 +33,11 @@ const MAX_PHRASES = 4;
 const MAX_PHRASE_BYTES = 4096;
 const MAX_CONTEXT_BYTES = 4096;
 const LITERAL_READ_BATCH_SIZE = 4;
+// Batched native elimination/scan chunk widths. Bounded so one epoch flip
+// (or one discarded chunk) costs a bounded re-run, and the scan frame
+// stays well under the client's 128 MiB frame cap.
+const NATIVE_VERIFY_CHUNK_SIZE = 128;
+const NATIVE_SCAN_CHUNK_SIZE = 16;
 const SYNC_ELIMINATION_YIELD_BUDGET_MS = 8;
 const SYNC_ELIMINATION_YIELD_CHECK_STRIDE = 32;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -416,6 +424,18 @@ export async function findSearchLiteralOccurrences(input: {
      * bytes/scan already performed; no extra reads are introduced.
      */
     utf8WitnessSink?: LiteralUtf8WitnessSink;
+    /**
+     * Native `serve-literal` worker (Lever 3). When present and the policy
+     * exposes epochs, `validateBudgetSafeElimination`'s per-file
+     * realpathSync+lstatSync pair is replaced by kernel-confined openat2
+     * observations in bounded chunks: the JS policy/stat-witness/budget
+     * checks stay authoritative and run in the same positions, and any
+     * doubt (mid-IPC epoch flip, non-ok observation, latch) falls back to
+     * the exact JS read path. Batch (Attack B) scans still parse/run the
+     * ordinary hit path on JS side; native misses/oversize/invalid-UTF-8
+     * observations map to the exact outcomes the JS read would produce.
+     */
+    nativeLiteral?: NativeLiteralClient;
     signal?: AbortSignal;
 }): Promise<LiteralScan> {
     input.signal?.throwIfAborted();
@@ -600,6 +620,13 @@ export async function findSearchLiteralOccurrences(input: {
     // Batch-aligned verified sizes for virtual no-read slots (budget-safe
     // mode); undefined entries are ordinary reads held in `batch`.
     let batchVirtualSizes: Array<number | undefined> = [];
+    // Batch-aligned consumed-entry markers for native scans (Attack B):
+    // `consumed` marks a slot the native observation already resolved
+    // (it must not re-read); `fallthrough` marks a slot whose native
+    // observation was unusable and must take the exact JS read. Marker
+    // objects keep the existing `batch[i - batchStart]` read indexing
+    // for ordinary reads untouched.
+    let batchNativeConsumed: Array<NativeScanResult | undefined> = [];
     let batchStart = 0;
     const { publishedSource } = input;
     // Budget-safe elimination check for one scan position. Returns the
@@ -610,6 +637,56 @@ export async function findSearchLiteralOccurrences(input: {
     // slots; the scan position revalidates, so a same-size rewrite during
     // an earlier batch fails the stat witness and is read fresh instead
     // of being skipped as proven absent.
+    // Convert a native kernel observation to the millisecond stat sample
+    // Node would report for the same file: integer sec + fractional nsec
+    // is bit-identical to Stats.mtimeMs/ctimeMs (Node derives Ms from the
+    // kernel nsec pair the same way). Sizes arrive as bigint;
+    // >2^53-byte files exceed MAX_INDEXED_SOURCE_FILE_BYTES anyway.
+    const nativeStatToObservedSample = (stat: NativeFileStat) => ({
+        size: Number(stat.size),
+        mtimeMs: Number(stat.mtimeNs / 1_000_000n) + Number(stat.mtimeNs % 1_000_000n) / 1e6,
+        ctimeMs: Number(stat.ctimeNs / 1_000_000n) + Number(stat.ctimeNs % 1_000_000n) / 1e6,
+    });
+    // Native-path gate: capture the root authorization once (same capture
+    // as `isAuthorizedAtCanonicalPath`), then pre-check containment with a
+    // pure-string `authorizeCanonicalChild` (no syscall) and re-check
+    // epoch currency after the IPC. Any flip discards the whole chunk and
+    // re-runs it on the JS path — the native observation is never trusted
+    // across a policy change.
+    const captureNativeRootAuthorization = (): { canonicalRoot: string; epoch: WorkspacePolicyEpoch } | undefined => {
+        if (!supportsPolicyEpoch || !input.nativeLiteral) return undefined;
+        if (capturedRootAuthorization !== undefined) {
+            return epochPolicy.policyEpochIsCurrent!(capturedRootAuthorization.epoch)
+                ? capturedRootAuthorization : undefined;
+        }
+        capturedRootAuthorization = captureRootAuthorization();
+        return capturedRootAuthorization;
+    };
+    const isWithinCapturedRoot = (
+        authorization: { canonicalRoot: string; epoch: WorkspacePolicyEpoch },
+        normalizedRelPath: string,
+    ): boolean =>
+        epochPolicy.authorizeCanonicalChild!(
+            authorization.canonicalRoot, path.join(authorization.canonicalRoot, normalizedRelPath),
+            authorization.epoch,
+        );
+    // Pure-string part of budget-safe elimination (no filesystem access):
+    // witnessed, non-candidate, published, clean aged stat. The native
+    // path uses it to pick chunk members; the kernel observation and the
+    // JS stat-witness check at consumption supply the filesystem part.
+    const isProvisionallyEliminable = (file: PublishedFile): boolean => {
+        if (!budgetSafeElimination || !input.candidatePrefilter) return false;
+        const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
+        const normalized = file.path.replace(/\\/g, "/");
+        const publishedOk = typeof publishedSource === "function"
+            ? publishedSource(file)
+            : publishedSource.get(file.path) === file.hash;
+        return indexedPaths.has(normalized)
+            && !candidatePaths.has(normalized)
+            && !dirtyFiles?.has(normalized)
+            && publishedOk
+            && isSourceStatWitnessSafeAtCapture(sourceStats.get(normalized));
+    };
     const validateBudgetSafeElimination = (file: PublishedFile): number | undefined => {
         if (!budgetSafeElimination || !input.candidatePrefilter) return undefined;
         const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
@@ -656,6 +733,75 @@ export async function findSearchLiteralOccurrences(input: {
         if (i >= maxFiles) { cappedByFiles = true; break; }
         if ((budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted) >= maxBytes) { cappedByBytes = true; break; }
         if (positions >= maxPositions) { cappedByOccurrences = true; break; }
+        // Native batched elimination (Attack A): with no batch in flight,
+        // collect a chunk of consecutive provisionally eliminable files,
+        // verify them with one kernel-confined IPC, then consume them at
+        // their exact positions with the same JS stat-witness + virtual
+        // accounting as the synchronous path. The kernel observation
+        // replaces the realpathSync+lstatSync pair; `ok` + a current
+        // witness proves a regular non-symlink file inside the root under
+        // the captured policy epoch (re-checked after the IPC), which is
+        // exactly what the pair proved. Any doubt leaves position i
+        // unconsumed and the code below goes through the JS path.
+        if (budgetSafeElimination && i >= batchStart + batch.length && input.nativeLiteral && supportsPolicyEpoch) {
+            const authorization = captureNativeRootAuthorization();
+            if (authorization !== undefined) {
+                const chunk: PublishedFile[] = [];
+                const chunkRelPaths: string[] = [];
+                for (let j = i; j < files.length && chunk.length < NATIVE_VERIFY_CHUNK_SIZE && j < maxFiles; j++) {
+                    const candidate = files[j]!;
+                    const normalized = candidate.path.replace(/\\/g, "/");
+                    if (!isProvisionallyEliminable(candidate) || !isWithinCapturedRoot(authorization, normalized)) break;
+                    chunk.push(candidate);
+                    chunkRelPaths.push(normalized);
+                }
+                let nativeResults: Awaited<ReturnType<NativeLiteralClient["verifyBatch"]>> | undefined;
+                if (chunk.length > 0) {
+                    try {
+                        nativeResults = await input.nativeLiteral.verifyBatch(
+                            authorization.canonicalRoot, chunkRelPaths, input.signal);
+                    } catch {
+                        input.signal?.throwIfAborted();
+                        // A frame-build/client error on this call only;
+                        // later calls re-decide from scratch.
+                        nativeResults = undefined;
+                    }
+                }
+                input.signal?.throwIfAborted();
+                if (nativeResults && epochPolicy.policyEpochIsCurrent!(authorization.epoch)) {
+                    let consumed = 0;
+                    for (let k = 0; k < chunk.length; k++) {
+                        const result = nativeResults[k]!;
+                        const normalized = chunkRelPaths[k]!;
+                        const expectedStat = input.candidatePrefilter!.sourceStats.get(normalized);
+                        const observed = result.status === "ok" && result.stat
+                            ? nativeStatToObservedSample(result.stat) : undefined;
+                        if (
+                            observed === undefined
+                            || !expectedStat
+                            || !isSourceStatWitnessCurrent({ expected: expectedStat, current: observed, nowMs: prefilterNowMs })
+                        ) break;
+                        if (observed.size > maxBytes - virtualBytesBudgeted
+                            || observed.size > MAX_INDEXED_SOURCE_FILE_BYTES) {
+                            // Mirror the JS fast path: this position is consumed
+                            // (capped, uncharged) so it is not re-checked in JS.
+                            cappedByBytes = true;
+                            consumed += 1;
+                            continue;
+                        }
+                        virtualBytesBudgeted += observed.size;
+                        preEliminatedFiles += 1;
+                        consumed += 1;
+                    }
+                    if (consumed > 0) {
+                        i += consumed - 1;
+                        syncEliminationStreak = 0;
+                        syncEliminationBudgetStart = performance.now();
+                        continue;
+                    }
+                }
+            }
+        }
         if (budgetSafeElimination && i >= batchStart + batch.length) {
             // Synchronous scan-position fast path: with no batch in flight,
             // validate this file right now, at its exact position, after
@@ -709,15 +855,99 @@ export async function findSearchLiteralOccurrences(input: {
             // provisionally eliminable files take virtual no-read slots in
             // the batch and are charged virtually at their positions below,
             // so retained reads stay concurrent exactly as in exhaustive.
+            const useNativeScanWidth = input.nativeLiteral && supportsPolicyEpoch
+                && typeof publishedSource !== "function";
             const width = typeof publishedSource === "function" ? 1
-                : Math.max(1, Math.min(LITERAL_READ_BATCH_SIZE,
+                : Math.max(1, Math.min(useNativeScanWidth ? NATIVE_SCAN_CHUNK_SIZE : LITERAL_READ_BATCH_SIZE,
                     Math.floor(remainingBytes / MAX_INDEXED_SOURCE_FILE_BYTES)));
-            const entries = files.slice(i, Math.min(i + width, maxFiles));
+            let entries = files.slice(i, Math.min(i + width, maxFiles));
             batchStart = i;
             batchVirtualSizes = entries.map(() => undefined);
+            batchNativeConsumed = entries.map(() => undefined);
             syncEliminationStreak = 0;
             syncEliminationBudgetStart = performance.now();
+            // Native batched scan (Attack B): for a Map-published batch,
+            // one IPC replaces the per-file descriptor reads. Only a
+            // prefix of observations is consumed: the first non-consumable
+            // result (`hit`/`changed_during_read`/`error`, a stat-less
+            // `miss`/`invalid_utf8`, or any other status) ends the prefix;
+            // that entry takes the exact JS read and entries after it are
+            // deferred to the next iteration's native chunk (entries[0]
+            // already proved non-eliminable synchronously above, but is
+            // still included in the scan). Consumption maps outcomes
+            // exactly as the JS read would: `miss` charges the verified
+            // size and counts inspected, `invalid_utf8` charges without
+            // counting inspected (the fatal decode throw), `too_large`
+            // charges nothing and caps by bytes. A hit never reaches
+            // stamp-rebind parity here (see `hit` fallthrough below).
+            if (input.nativeLiteral && supportsPolicyEpoch && typeof publishedSource !== "function") {
+                const authorization = captureNativeRootAuthorization();
+                if (authorization !== undefined) {
+                    const eligibleIndexes: number[] = [];
+                    for (let index = 0; index < entries.length; index++) {
+                        const candidate = entries[index]!;
+                        // entries[0] already failed elimination synchronously
+                        // above, so it belongs in the native scan; only its
+                        // redundant re-validation is skipped.
+                        if (!(index === 0 && budgetSafeElimination)
+                            && validateBudgetSafeElimination(candidate) !== undefined) continue;
+                        if (publishedSource.get(candidate.path) !== candidate.hash) continue;
+                        const normalized = candidate.path.replace(/\\/g, "/");
+                        if (!isWithinCapturedRoot(authorization, normalized)) continue;
+                        eligibleIndexes.push(index);
+                    }
+                    let nativeResults: Awaited<ReturnType<NativeLiteralClient["scanBatch"]>> | undefined;
+                    if (eligibleIndexes.length > 0) {
+                        try {
+                            nativeResults = await input.nativeLiteral.scanBatch(
+                                authorization.canonicalRoot,
+                                eligibleIndexes.map(index => entries[index]!.path.replace(/\\/g, "/")),
+                                phrases.map(phrase => phrase.text),
+                                Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes),
+                                input.signal,
+                            );
+                        } catch {
+                            input.signal?.throwIfAborted();
+                            nativeResults = undefined;
+                        }
+                    }
+                    input.signal?.throwIfAborted();
+                    if (nativeResults && epochPolicy.policyEpochIsCurrent!(authorization.epoch)) {
+                        let firstFallthroughIndex: number | undefined;
+                        for (const [position, index] of eligibleIndexes.entries()) {
+                            const result = nativeResults[position]!;
+                            const consumable = result.status === "too_large"
+                                || ((result.status === "miss" || result.status === "invalid_utf8")
+                                    && result.stat !== undefined);
+                            if (!consumable) {
+                                firstFallthroughIndex = index;
+                                break;
+                            }
+                            batchNativeConsumed[index] = result;
+                        }
+                        if (firstFallthroughIndex !== undefined) {
+                            // Defer every entry after the fallthrough to the
+                            // next iteration, which re-enters the native scan:
+                            // only the fallthrough entry itself (plus the
+                            // consumed prefix) runs below, so no JS reads are
+                            // wasted on files the next native chunk resolves.
+                            // A fallthrough at index 0 has no consumed prefix;
+                            // cap to the ordinary JS batch width instead so a
+                            // hit-heavy fallback keeps its 4-way concurrency.
+                            const keep = firstFallthroughIndex === 0
+                                ? Math.min(entries.length, LITERAL_READ_BATCH_SIZE)
+                                : firstFallthroughIndex + 1;
+                            if (keep < entries.length) {
+                                entries = entries.slice(0, keep);
+                                batchVirtualSizes = batchVirtualSizes.slice(0, keep);
+                                batchNativeConsumed = batchNativeConsumed.slice(0, keep);
+                            }
+                        }
+                    }
+                }
+            }
             batch = await Promise.all(entries.map((file, index) => {
+                if (batchNativeConsumed[index] !== undefined) return null;
                 // entries[0] was just validated synchronously on the fast
                 // path above (non-eliminable, same synchronous turn, no
                 // intervening await), so re-validating it here would only
@@ -774,6 +1004,29 @@ export async function findSearchLiteralOccurrences(input: {
                     : null;
                 input.signal?.throwIfAborted();
             }
+        }
+        // Native consumed slot (Attack B): charge and count exactly as
+        // the JS read just-consumed path would. Only `miss`,
+        // `invalid_utf8`, and `too_large` can reach here (every other
+        // status was routed to the exact JS read above). `miss` charges
+        // and counts inspected; `invalid_utf8` charges (the fatal decode
+        // throw charges bytesBudgeted in exhaustive JS) without counting
+        // inspected; `too_large` charges nothing and caps by bytes.
+        const nativeConsumed = batchNativeConsumed[i - batchStart];
+        if (nativeConsumed !== undefined && read === null && batchVirtualSizes[i - batchStart] === undefined) {
+            if (nativeConsumed.status === "too_large") {
+                cappedByBytes = true;
+            } else if (nativeConsumed.status === "invalid_utf8") {
+                const chargedBytes = Number(nativeConsumed.stat!.size);
+                bytesBudgeted += chargedBytes;
+                if (budgetSafeElimination) virtualBytesBudgeted += chargedBytes;
+            } else {
+                const chargedBytes = Number(nativeConsumed.stat!.size);
+                bytesBudgeted += chargedBytes;
+                if (budgetSafeElimination) virtualBytesBudgeted += chargedBytes;
+                inspectedFiles++;
+            }
+            continue;
         }
         if (!read) continue;
         bytesBudgeted += read.chargedBytes;

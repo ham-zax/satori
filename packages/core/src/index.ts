@@ -375,6 +375,8 @@ export type {
     CandidatePathsForTermsResult,
     VectorDatabase,
 } from './vectordb/types';
+export { createNativeLiteralClient } from './vectordb/native-literal';
+export type { NativeFileStat, NativeLiteralClient, NativeScanResult, NativeScanStatus, NativeVerifyResult, NativeVerifyStatus } from './vectordb/native-literal';
 
 export { IndexingResourcePlanner, restoreIndexingResourcePlan } from './indexing/resources';
 export type { IndexingResourcePlan, IndexingProgress, IndexingMemoryStatus } from './indexing/resources';

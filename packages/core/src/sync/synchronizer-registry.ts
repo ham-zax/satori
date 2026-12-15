@@ -11,6 +11,7 @@ import type { PublicationSourceCheckpoint } from './snapshot-codec';
 
 export type PublicationSourceComparison = Pick<FileSynchronizer,
     'comparePathsToOwnedCheckpoint'
+    | 'comparePathsToOwnedCheckpointFastPath'
     | 'compareAllSourceToOwnedCheckpoint'
     | 'compareSourceObservationToOwnedCheckpoint'>;
 
@@ -24,6 +25,11 @@ function isFrozenCheckpointData(value: unknown): boolean {
         && Object.values(Object.getOwnPropertyDescriptors(value)).every((descriptor) =>
             'value' in descriptor && isFrozenCheckpointData(descriptor.value));
 }
+
+// Per-checkpoint comparison cache bound: enough to keep the package-only
+// fast-path and full-control synchronizers resident side by side without
+// thrashing, small enough that stale policies are still evicted promptly.
+const MAX_SOURCE_COMPARISONS_PER_CHECKPOINT = 4;
 
 export interface SynchronizerRegistryPorts {
     canonicalizeCodebasePath(codebasePath: string): string;
@@ -46,8 +52,7 @@ export class SynchronizerRegistry {
     private readonly synchronizerMutationTargets = new Map<string, string>();
     private readonly sourceComparisons = new WeakMap<PublicationSourceCheckpoint, {
         canonicalRoot: string;
-        policySignature: string;
-        comparison: PublicationSourceComparison;
+        comparisons: Map<string, PublicationSourceComparison>;
     }>();
 
     constructor(private readonly ports: SynchronizerRegistryPorts) {}
@@ -60,9 +65,17 @@ export class SynchronizerRegistry {
         additionalObservablePaths: readonly string[] = [],
     ): PublicationSourceComparison {
         const policySignature = JSON.stringify([ignorePatterns, supportedExtensions, additionalObservablePaths]);
-        const cached = this.sourceComparisons.get(checkpoint);
-        if (cached?.canonicalRoot === canonicalRoot && cached.policySignature === policySignature) {
-            return cached.comparison;
+        let cached = this.sourceComparisons.get(checkpoint);
+        if (cached?.canonicalRoot === canonicalRoot) {
+            const hit = cached.comparisons.get(policySignature);
+            if (hit) {
+                // Refresh recency so alternating policies stay resident.
+                cached.comparisons.delete(policySignature);
+                cached.comparisons.set(policySignature, hit);
+                return hit;
+            }
+        } else {
+            cached = undefined;
         }
         // Construction still validates every miss. These instances never enter
         // the mutation registry, so commits cannot advance read-admission state.
@@ -71,7 +84,16 @@ export class SynchronizerRegistry {
             additionalObservablePaths,
         });
         if (isFrozenCheckpointData(checkpoint)) {
-            this.sourceComparisons.set(checkpoint, { canonicalRoot, policySignature, comparison });
+            if (!cached) {
+                cached = { canonicalRoot, comparisons: new Map() };
+                this.sourceComparisons.set(checkpoint, cached);
+            }
+            cached.comparisons.set(policySignature, comparison);
+            while (cached.comparisons.size > MAX_SOURCE_COMPARISONS_PER_CHECKPOINT) {
+                const oldest = cached.comparisons.keys().next().value;
+                if (oldest === undefined) break;
+                cached.comparisons.delete(oldest);
+            }
         }
         return comparison;
     }

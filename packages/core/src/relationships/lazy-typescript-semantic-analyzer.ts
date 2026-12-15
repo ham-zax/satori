@@ -23,12 +23,21 @@ type SourceControlInput = {
     readonly sourceFiles: readonly string[];
 };
 
+type SourceControlLanguagesInput = {
+    readonly rootPath: string;
+    readonly requests: readonly {
+        readonly language: string;
+        readonly sourceFiles: readonly string[];
+    }[];
+};
+
 type WorkerRequestBody =
     | { method: 'analyze'; input: ResolutionProjectInput }
     | { method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
     | { method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { method: 'getProviderMetadata'; language: string }
     | { method: 'getSourceControlFiles'; input: SourceControlInput }
+    | { method: 'getSourceControlFilesForLanguages'; input: SourceControlLanguagesInput }
     | { method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
 
 /**
@@ -74,6 +83,10 @@ class WorkerTypeScriptResolutionAnalyzer {
 
     getSourceControlFiles(input: SourceControlInput): Promise<readonly string[]> {
         return this.request({ method: 'getSourceControlFiles', input }) as Promise<readonly string[]>;
+    }
+
+    getSourceControlFilesForLanguages(input: SourceControlLanguagesInput): Promise<ReadonlyMap<string, readonly string[]>> {
+        return this.request({ method: 'getSourceControlFilesForLanguages', input }) as Promise<ReadonlyMap<string, readonly string[]>>;
     }
 
     getOwnedSourceFiles(
@@ -284,6 +297,10 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         return this.shards[0].getSourceControlFiles(input);
     }
 
+    getSourceControlFilesForLanguages(input: SourceControlLanguagesInput): Promise<ReadonlyMap<string, readonly string[]>> {
+        return this.shards[0].getSourceControlFilesForLanguages(input);
+    }
+
     getOwnedSourceFiles(
         input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
     ): Promise<ReadonlySet<string> | undefined> {
@@ -330,6 +347,26 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
         if (!this.supportsLanguage(input.language)) return [];
         const analyzer = await this.loadAnalyzer();
         return analyzer.getSourceControlFiles?.(input) ?? [];
+    }
+
+    async getSourceControlFilesForLanguages(input: SourceControlLanguagesInput): Promise<ReadonlyMap<string, readonly string[]>> {
+        const result = new Map<string, readonly string[]>();
+        const supported = input.requests.filter((request) => this.supportsLanguage(request.language));
+        for (const request of input.requests) {
+            if (!this.supportsLanguage(request.language)) result.set(request.language, []);
+        }
+        if (supported.length === 0) return result;
+        const analyzer = await this.loadAnalyzer();
+        if (analyzer.getSourceControlFilesForLanguages) {
+            for (const [language, controls] of await analyzer.getSourceControlFilesForLanguages({ rootPath: input.rootPath, requests: supported })) {
+                result.set(language, controls);
+            }
+            return result;
+        }
+        for (const request of supported) {
+            result.set(request.language, await analyzer.getSourceControlFiles?.({ rootPath: input.rootPath, ...request }) ?? []);
+        }
+        return result;
     }
 
     async getOwnedSourceFiles(

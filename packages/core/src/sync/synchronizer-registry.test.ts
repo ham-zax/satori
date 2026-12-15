@@ -142,6 +142,112 @@ test('new control paths invalidate cached comparison policy and detect additions
     });
 });
 
+test('alternating control sets stay resident without thrashing and the per-checkpoint cache is bounded', async () => {
+    await fixture(async (root, checkpoint) => {
+        freeze(checkpoint);
+        const owner = registry();
+        const packageOnly = owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json']);
+        const fullControl = owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json', 'tsconfig.json']);
+        assert.notEqual(fullControl, packageOnly);
+        for (let attempt = 0; attempt < 3; attempt++) {
+            assert.equal(owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json']), packageOnly);
+            assert.equal(owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json', 'tsconfig.json']), fullControl);
+        }
+        // Bounded at four entries per checkpoint: a fifth distinct policy
+        // evicts the least-recently-used entry, which is rebuilt on demand.
+        const bounded = registry();
+        const kept = [[], ['a.json'], ['b.json'], ['c.json'], ['d.json']].map((controls) =>
+            bounded.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], controls));
+        assert.equal(bounded.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['d.json']), kept[4]);
+        assert.notEqual(bounded.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], []), kept[0]);
+        assert.equal(bounded.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['d.json']), kept[4]);
+    });
+});
+
+test('fast-path exact comparison defers only when additional controls could flip a candidate', async () => {
+    await fixture(async (root, checkpoint) => {
+        const owner = registry();
+        const packageOnly = owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json']);
+        assert.deepEqual(
+            await packageOnly.comparePathsToOwnedCheckpointFastPath(['source.ts']),
+            { status: 'compared', comparison: { status: 'matches' } },
+        );
+        // Absent paths and paths already in the additional set cannot flip.
+        assert.deepEqual(
+            await packageOnly.comparePathsToOwnedCheckpointFastPath(['package.json', 'tsconfig.json']),
+            { status: 'compared', comparison: { status: 'matches' } },
+        );
+        fs.writeFileSync(path.join(root, 'tsconfig.json'), '{}\n');
+        assert.deepEqual(
+            await packageOnly.comparePathsToOwnedCheckpointFastPath(['tsconfig.json']),
+            { status: 'additional-controls-required' },
+        );
+        const full = owner.getPublicationSourceComparison(root, checkpoint, [], ['.ts'], ['package.json', 'tsconfig.json']);
+        assert.deepEqual(await full.comparePathsToOwnedCheckpoint(['tsconfig.json']), { status: 'differs' });
+        fs.writeFileSync(path.join(root, 'data.json'), '{}\n');
+        assert.deepEqual(
+            await packageOnly.comparePathsToOwnedCheckpointFastPath(['data.json']),
+            { status: 'additional-controls-required' },
+        );
+        fs.writeFileSync(path.join(root, 'source.ts'), 'export const changed = 2;\n');
+        assert.deepEqual(
+            await packageOnly.comparePathsToOwnedCheckpointFastPath(['source.ts']),
+            { status: 'compared', comparison: { status: 'differs' } },
+        );
+    });
+});
+
+test('fast-path exact comparison never proves matches across a same-inode size transition', async () => {
+    await fixture(async (root, checkpoint) => {
+        // The candidate is absent from the checkpoint, so its expected hash is
+        // undefined. It starts as a small policy-observable shebang script,
+        // then grows past the policy size cap on the same inode while being
+        // probed: a package-only observation then reads not_indexable while
+        // the full additional-controls comparison reads a hash, i.e. differs.
+        // The fast path must defer or report unavailable, never matches.
+        const candidate = path.join(root, 'run');
+        fs.writeFileSync(candidate, '#!/usr/bin/env python3\nprint("x")\n');
+        const comparison = new FileSynchronizer(root, [], ['.ts'], { sourceCheckpoint: checkpoint });
+        const probeHandle = await fs.promises.open(candidate, 'r');
+        const fileHandlePrototype = Object.getPrototypeOf(probeHandle) as {
+            read: (...args: unknown[]) => Promise<unknown>;
+        };
+        await probeHandle.close();
+        const originalRead = fileHandlePrototype.read;
+        let mutated = false;
+        fileHandlePrototype.read = async function (this: unknown, ...args: unknown[]) {
+            const result = await (originalRead as (...inner: unknown[]) => Promise<unknown>).apply(this, args);
+            if (!mutated) {
+                mutated = true;
+                const fd = fs.openSync(candidate, 'a');
+                try {
+                    fs.writeSync(fd, Buffer.alloc(8 * 1024 * 1024 + 1, 'x'));
+                } finally {
+                    fs.closeSync(fd);
+                }
+            }
+            return result;
+        };
+        try {
+            const fast = await comparison.comparePathsToOwnedCheckpointFastPath(['run']);
+            assert.ok(
+                fast.status !== 'compared' || fast.comparison.status !== 'matches',
+                `same-inode size transition must not prove matches: ${JSON.stringify(fast)}`,
+            );
+        } finally {
+            fileHandlePrototype.read = originalRead;
+        }
+        assert.equal(mutated, true);
+        // Once the mutation settles, the full comparison proves the difference
+        // the fast path was required to protect.
+        const full = new FileSynchronizer(root, [], ['.ts'], {
+            sourceCheckpoint: checkpoint,
+            additionalObservablePaths: ['run'],
+        });
+        assert.deepEqual(await full.comparePathsToOwnedCheckpoint(['run']), { status: 'differs' });
+    });
+});
+
 test('mutable and shallow frozen checkpoints never cache and hash mutation changes admission', async () => {
     await fixture(async (root, checkpoint) => {
         const owner = registry();

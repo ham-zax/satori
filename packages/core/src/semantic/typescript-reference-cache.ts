@@ -79,6 +79,16 @@ export class TypeScriptReferenceDeclarationCache {
     private readonly entries = new Map<string, CacheEntry>();
     private retainedBytes = 0;
     private savedTarget?: { readonly filePath: string; readonly witness: string };
+    private savedLoaded?: {
+        readonly filePath: string;
+        readonly witness: string;
+        readonly dev: number;
+        readonly ino: number;
+        readonly size: number;
+        readonly mtimeMs: number;
+        readonly ctimeMs: number;
+        readonly configPaths: readonly string[];
+    };
     private dirty = false;
 
     constructor(
@@ -134,22 +144,74 @@ export class TypeScriptReferenceDeclarationCache {
         const witnessHash = savedWitness(witness, normalizedRoot);
         const filePath = referenceMetadataPath(stateDirectory, normalizedRoot);
         this.savedTarget = { filePath, witness: witnessHash };
+        // Stat witness: when the saved document is unchanged since the last
+        // load and every loaded entry is still retained, re-reading and
+        // re-parsing it would only re-store the same proofs. Any stat change,
+        // clear, eviction of a loaded entry, or different root/witness falls
+        // through to the full read below.
+        let stat: fs.Stats | undefined;
+        try {
+            stat = fs.statSync(filePath);
+        } catch {
+            this.savedLoaded = undefined;
+        }
+        const loaded = this.savedLoaded;
+        if (
+            stat?.isFile()
+            && loaded
+            && loaded.filePath === filePath
+            && loaded.witness === witnessHash
+            && loaded.dev === Number(stat.dev)
+            && loaded.ino === Number(stat.ino)
+            && loaded.size === stat.size
+            && loaded.mtimeMs === stat.mtimeMs
+            && loaded.ctimeMs === stat.ctimeMs
+            && loaded.configPaths.every((configPath) => this.entries.has(configPath))
+        ) {
+            return;
+        }
         let document: Buffer;
         try {
             document = readTypeScriptFileBytes(filePath, REFERENCE_DECLARATION_METADATA_BYTES);
         } catch (error) {
             // An oversized or unreadable document is replaced by the next
             // complete snapshot; anything else leaves it untouched.
+            this.savedLoaded = undefined;
             if (error instanceof TypeScriptReadLimitError) this.dirty = true;
             return;
         }
-        for (const entry of parseSavedDocument(document, witnessHash)) {
+        const savedEntries = parseSavedDocument(document, witnessHash);
+        for (const entry of savedEntries) {
             this.store(entry.configPath, entry.fingerprint, {
                 outputs: entry.outputs,
                 ...(entry.origins.length ? { origins: entry.origins } : {}),
                 references: entry.references,
                 unproven: false,
             }, entry.observation, false);
+        }
+        try {
+            const afterStat = fs.statSync(filePath);
+            // Stamp the witness only when the filestat before the read and
+            // after it describe the same file on every field. A concurrent
+            // atomic replacement between them has a different inode (and
+            // usually different times), so stamping the post-read stat onto
+            // these already-parsed entries would poison later loads into
+            // skipping the replacement forever. Leaving the witness unset
+            // makes the next load re-read cleanly.
+            this.savedLoaded = stat?.isFile() && afterStat.isFile() && sameSavedStat(stat, afterStat) ? {
+                filePath,
+                witness: witnessHash,
+                dev: Number(afterStat.dev),
+                ino: Number(afterStat.ino),
+                size: afterStat.size,
+                mtimeMs: afterStat.mtimeMs,
+                ctimeMs: afterStat.ctimeMs,
+                configPaths: savedEntries
+                    .map((entry) => entry.configPath)
+                    .filter((configPath) => this.entries.has(configPath)),
+            } : undefined;
+        } catch {
+            this.savedLoaded = undefined;
         }
     }
 
@@ -167,8 +229,32 @@ export class TypeScriptReferenceDeclarationCache {
         try {
             fs.mkdirSync(path.dirname(filePath), { recursive: true });
             fs.writeFileSync(temporary, payload, 'utf8');
+            const temporaryStat = fs.statSync(temporary);
             fs.renameSync(temporary, filePath);
             this.dirty = false;
+            try {
+                const stat = fs.statSync(filePath);
+                // The rename preserves our temporary file's inode, so the
+                // file now at the target is ours only when device, inode,
+                // and size still match it. A concurrent writer's rename
+                // landing between ours and this stat must not be stamped
+                // with our witness.
+                this.savedLoaded = stat.isFile()
+                    && Number(stat.dev) === Number(temporaryStat.dev)
+                    && Number(stat.ino) === Number(temporaryStat.ino)
+                    && stat.size === temporaryStat.size ? {
+                    filePath,
+                    witness: this.savedTarget.witness,
+                    dev: Number(stat.dev),
+                    ino: Number(stat.ino),
+                    size: stat.size,
+                    mtimeMs: stat.mtimeMs,
+                    ctimeMs: stat.ctimeMs,
+                    configPaths: [...this.entries.keys()],
+                } : undefined;
+            } catch {
+                this.savedLoaded = undefined;
+            }
         } catch (error) {
             try {
                 fs.rmSync(temporary, { force: true });
@@ -183,6 +269,7 @@ export class TypeScriptReferenceDeclarationCache {
         this.entries.clear();
         this.retainedBytes = 0;
         this.savedTarget = undefined;
+        this.savedLoaded = undefined;
         this.dirty = false;
     }
 
@@ -251,6 +338,15 @@ export class TypeScriptReferenceDeclarationCache {
         this.entries.delete(configPath);
         this.retainedBytes -= entry.bytes;
     }
+}
+
+/** Every field that distinguishes one saved-document generation from another. */
+function sameSavedStat(left: fs.Stats, right: fs.Stats): boolean {
+    return Number(left.dev) === Number(right.dev)
+        && Number(left.ino) === Number(right.ino)
+        && left.size === right.size
+        && left.mtimeMs === right.mtimeMs
+        && left.ctimeMs === right.ctimeMs;
 }
 
 function normalizePath(filePath: string): string {

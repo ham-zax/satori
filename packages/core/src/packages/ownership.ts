@@ -639,6 +639,22 @@ function discoverCargoOwnership(canonicalRoot: string): {
     };
 }
 
+/**
+ * Node-ecosystem package ownership only: workspace record plus the sorted
+ * control-file pairs the Node discovery owns. Publication source controls
+ * contain no Cargo manifests, so freshness discovery uses this helper and
+ * never walks the tree for Cargo.toml files; `discoverPackageOwnership`
+ * remains the full publication authority (it still parses Cargo manifests).
+ */
+export function discoverNodePackageOwnershipControls(canonicalRootInput: string): {
+    readonly workspace: PackageWorkspaceRecord | null;
+    readonly controlFiles: readonly (readonly [string, string])[];
+} {
+    const canonicalRoot = canonicalizeRoot(canonicalRootInput);
+    const node = discoverNodePackageOwnership(canonicalRoot);
+    return { workspace: node.workspace, controlFiles: node.controlFiles };
+}
+
 export function discoverPackageOwnership(canonicalRootInput: string): DiscoveredPackageOwnership {
     const canonicalRoot = canonicalizeRoot(canonicalRootInput);
     const node = discoverNodePackageOwnership(canonicalRoot);

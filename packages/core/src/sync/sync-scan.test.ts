@@ -7,6 +7,7 @@ import path from 'node:path';
 import ignore from 'ignore';
 import {
     observeSynchronizerPath,
+    observeSynchronizerPathWithSensitivity,
     runBoundedWorkers,
     scanSynchronizerState,
     type SynchronizerScanContext,
@@ -54,6 +55,7 @@ function makeContext(
         forceFullHash?: boolean;
         hashConcurrency?: number;
         additionalObservablePaths?: ReadonlySet<string>;
+        excludedPaths?: ReadonlySet<string>;
         previousHashes?: Map<string, string>;
         previousStats?: Map<string, FileStatSignature>;
     } = {},
@@ -67,6 +69,7 @@ function makeContext(
         forceFullHash: options.forceFullHash ?? true,
         hashConcurrency: options.hashConcurrency ?? 4,
         additionalObservablePaths: options.additionalObservablePaths,
+        excludedPaths: options.excludedPaths,
         previousHashes: options.previousHashes ?? new Map(),
         previousStats: options.previousStats ?? new Map(),
     };
@@ -605,6 +608,74 @@ test('observeSynchronizerPath classifies explicit paths', async () => {
             assert.equal(linked.kind, 'not_indexable');
         } finally {
             fs.rmSync(outside, { recursive: true, force: true });
+        }
+    });
+});
+
+test('observeSynchronizerPathWithSensitivity derives sensitivity from the same observation', async (t) => {
+    await withTempDir(async (rootDir) => {
+        const context = makeContext(rootDir, {
+            ignorePatterns: ['ignored.ts'],
+            excludedPaths: new Set(['excluded.ts']),
+        });
+        const sensitivityOf = async (file: string, sensitivityContext: SynchronizerScanContext = context) => {
+            const withSensitivity = await observeSynchronizerPathWithSensitivity(sensitivityContext, file);
+            // The wrapped form is exactly the sensitivity derivation's observation.
+            assert.deepEqual(withSensitivity.observation, await observeSynchronizerPath(sensitivityContext, file));
+            return withSensitivity;
+        };
+
+        assert.deepEqual(
+            await sensitivityOf('missing.ts'),
+            { observation: { kind: 'absent' }, additionalControlCouldAffect: false },
+        );
+
+        fs.writeFileSync(path.join(rootDir, 'present.ts'), 'export const present = true;\n', 'utf8');
+        const present = await sensitivityOf('present.ts');
+        assert.equal(present.observation.kind, 'indexed');
+        assert.equal(present.additionalControlCouldAffect, false);
+
+        fs.writeFileSync(path.join(rootDir, 'ignored.ts'), 'export const ignored = true;\n', 'utf8');
+        const ignored = await sensitivityOf('ignored.ts');
+        assert.equal(ignored.observation.kind, 'not_indexable');
+        assert.equal(ignored.additionalControlCouldAffect, true, 'listing an ignored regular file would index it');
+        const ignoredListed = await sensitivityOf('ignored.ts', makeContext(rootDir, {
+            ignorePatterns: ['ignored.ts'],
+            additionalObservablePaths: new Set(['ignored.ts']),
+        }));
+        assert.equal(ignoredListed.observation.kind, 'indexed', 'already-listed paths keep their indexed observation');
+        assert.equal(ignoredListed.additionalControlCouldAffect, false);
+
+        fs.writeFileSync(path.join(rootDir, 'excluded.ts'), 'export const excluded = true;\n', 'utf8');
+        const excluded = await sensitivityOf('excluded.ts');
+        assert.equal(excluded.observation.kind, 'not_indexable');
+        assert.equal(excluded.additionalControlCouldAffect, false, 'exclusion wins over additional membership');
+
+        fs.writeFileSync(path.join(rootDir, 'notes.custom'), 'plain text without a shebang\n', 'utf8');
+        const policyRejected = await sensitivityOf('notes.custom');
+        assert.equal(policyRejected.observation.kind, 'not_indexable');
+        assert.equal(policyRejected.additionalControlCouldAffect, true, 'listing a policy-rejected regular file would index it');
+
+        // Same-inode oversize: policy rejects by size alone, listing flips it.
+        const oversizedPath = path.join(rootDir, 'oversized.ts');
+        const fd = fs.openSync(oversizedPath, 'w');
+        try {
+            fs.writeSync(fd, 'export const oversized = true;\n');
+            fs.ftruncateSync(fd, 8 * 1024 * 1024 + 1);
+        } finally {
+            fs.closeSync(fd);
+        }
+        const oversized = await sensitivityOf('oversized.ts');
+        assert.equal(oversized.observation.kind, 'not_indexable');
+        assert.equal(oversized.additionalControlCouldAffect, true);
+
+        try {
+            fs.symlinkSync(path.join(rootDir, 'present.ts'), path.join(rootDir, 'linked.ts'));
+            const linked = await sensitivityOf('linked.ts');
+            assert.equal(linked.observation.kind, 'not_indexable');
+            assert.equal(linked.additionalControlCouldAffect, false, 'a symlink observation cannot flip by listing');
+        } catch {
+            t.skip('symlinks are unavailable on this platform');
         }
     });
 });

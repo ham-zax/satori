@@ -8,9 +8,11 @@ import {
     openRegularFileInsideRootNoFollow,
     readFileHandleExactly,
     readStableRegularFileInsideRootNoFollowSync,
+    sourceIoOwnerForCurrentOperation,
     verifyStableFileObservation,
     type RootBoundFileIdentity,
     type SourceIoOwner,
+    type SourceMeasurementObservation,
 } from "@satori-code/core";
 import {
     openAuthorizedPublishedFile,
@@ -66,7 +68,7 @@ export type AuthorizedSourceRead = Readonly<{
      * was supplied; consumers use it for their own processing bookkeeping
      * (for example read_file's selector record).
      */
-    sourceMeasurementObservation?: import("@satori-code/core").SourceMeasurementObservation;
+    sourceMeasurementObservation?: SourceMeasurementObservation;
 }>;
 
 /**
@@ -145,6 +147,7 @@ export async function readAuthorizedPublishedSource(input: {
         // Measurement observation is finalized as completed only after verifyStableFileObservation passes.
         let bytes: Buffer;
         let readSucceeded = false;
+        let measurementFinished = false;
         try {
             bytes = await readFileHandleExactly(
                 handle,
@@ -164,13 +167,14 @@ export async function readAuthorizedPublishedSource(input: {
             input.signal?.throwIfAborted();
 
             if (measurementObservation) {
+                measurementFinished = true;
                 finishSourceMeasurementObservation({
                     observation: measurementObservation,
                     status: "completed",
                 });
             }
         } catch (error) {
-            if (readSucceeded && measurementObservation) {
+            if (readSucceeded && measurementObservation && !measurementFinished) {
                 finishSourceMeasurementObservation({
                     observation: measurementObservation,
                     status: bytes!.length > 0 ? "partial" : "failed",
@@ -248,6 +252,12 @@ export type AuthorizedPublishedSourceView = Readonly<{
     absolutePath: string;
     relativePath: string;
     observedStat: fs.Stats;
+    /**
+     * Measurement observation for this read when a source-measurement
+     * operation is active; consumers attach processing bookkeeping over
+     * these shared bytes to it instead of recording phantom I/O.
+     */
+    sourceMeasurementObservation?: SourceMeasurementObservation;
 }>;
 
 export interface AuthorizedPublishedSourceReader {
@@ -424,10 +434,20 @@ export function createAuthorizedPublishedSourceReader(input: {
         options?.signal?.throwIfAborted();
         let readResult: ReturnType<typeof readStableRegularFileInsideRootNoFollowSync>;
         try {
+            // This reader exists for navigation bulk scans, so its reads are
+            // measured whenever a ledger operation is active (owner derived
+            // from the operation, graph_site by default). With no active
+            // operation the observation is undefined and measurement is a
+            // no-op, keeping the disabled path cheap.
             readResult = readStableRegularFileInsideRootNoFollowSync(canonicalPath, canonicalRoot, {
                 maxBytes,
                 preStat,
                 scratchBuffer,
+                sourceMeasurement: {
+                    owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                    scanKind: "complete",
+                },
+                ...(options?.signal ? { signal: options.signal } : {}),
                 ...(options?.onBeforeRead ? { onBeforeRead: options.onBeforeRead } : {}),
             });
         } catch (error) {
@@ -454,6 +474,9 @@ export function createAuthorizedPublishedSourceReader(input: {
             absolutePath: canonicalPath,
             relativePath,
             observedStat: readResult.observedStat,
+            ...(readResult.sourceMeasurementObservation
+                ? { sourceMeasurementObservation: readResult.sourceMeasurementObservation }
+                : {}),
         });
     };
 
@@ -478,6 +501,11 @@ export function createAuthorizedPublishedSourceReader(input: {
                 publishedRelativePaths,
                 maxBytes,
                 signal: readInput.signal,
+                sourceMeasurement: {
+                    owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                    filePath: readInput.requestedPath,
+                    scanKind: "complete",
+                },
             });
             return consume(sourceRead);
         },
@@ -489,6 +517,9 @@ export function createAuthorizedPublishedSourceReader(input: {
                     absolutePath: source.absolutePath,
                     relativePath: source.relativePath,
                     observedStat: source.observedStat,
+                    ...(source.sourceMeasurementObservation
+                        ? { sourceMeasurementObservation: source.sourceMeasurementObservation }
+                        : {}),
                 }), { signal: readInput.signal });
             }
             return readAuthorizedPublishedSource({
@@ -498,6 +529,11 @@ export function createAuthorizedPublishedSourceReader(input: {
                 publishedRelativePaths,
                 maxBytes,
                 signal: readInput.signal,
+                sourceMeasurement: {
+                    owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                    filePath: readInput.requestedPath,
+                    scanKind: "complete",
+                },
             });
         },
     };

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import path from "node:path";
 import { z } from "zod";
+import { sourceIoOwnerForCurrentOperation } from "@satori-code/core";
 import { bindNavigationRevision } from "../core/navigation-revision.js";
 import { detectChangeImpact } from "../core/change-impact.js";
 import { createImpactReferenceBatch } from "../core/exact-reference-search.js";
@@ -98,6 +99,11 @@ export const detectChangesTool: McpTool = {
                         publishedRelativePaths: publishedRelativePaths ?? new Set([normalized]),
                         maxBytes: maxTriviaSourceBytes,
                         signal,
+                        sourceMeasurement: {
+                            owner: sourceIoOwnerForCurrentOperation("validation"),
+                            filePath: path.resolve(input.codebaseRoot, normalized),
+                            scanKind: "complete",
+                        },
                     }).catch((error) => {
                         if (signal?.aborted) throw error;
                         return undefined;

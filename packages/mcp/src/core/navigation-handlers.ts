@@ -9,6 +9,7 @@ import {
     getSupportedExtensionsForCapability,
     isLanguageCapabilitySupportedForLanguage,
     pathDeterminedLanguageId,
+    sourceIoOwnerForCurrentOperation,
     JsonNavigationStore,
     isProofBackedAuthoritativeCall,
     isSourceStatWitnessCurrent,
@@ -22,6 +23,7 @@ import {
     type PublicationPackageOwnership,
     type PublicationRef,
     type SnapshotFileStatSignature,
+    type SourceMeasurementObservation,
     type SymbolRecord,
     type SymbolRegistry,
     type SymbolStructuralAnalysis,
@@ -449,6 +451,8 @@ type NavigationHandlersHost = {
         symbols: SymbolRecord[];
         absoluteFile: string;
         sourceBytes: Buffer;
+        /** Observation of the read that produced `sourceBytes`, when measured; hashing records processing on it, never phantom I/O. */
+        sourceObservation?: SourceMeasurementObservation;
     }): { status: "fresh" | "stale" | "unknown" | "inconsistent"; registryHash?: string; currentHash?: string };
 
 
@@ -1534,6 +1538,11 @@ export class NavigationHandlers {
                         publishedRelativePaths,
                         maxBytes: this.host.readFileMaxBytes,
                         signal,
+                        sourceMeasurement: {
+                            owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                            filePath: path.resolve(leasedRootState.root.path, relativeFilePath),
+                            scanKind: "complete",
+                        },
                     });
                     signal?.throwIfAborted();
                     const sourceSha256 = this.sourceDigestFor(
@@ -1972,6 +1981,7 @@ export class NavigationHandlers {
                     registryState.registry.manifest.files.map((file) => file.path),
                 );
                 let sourceBytes: Buffer;
+                let sourceMeasurementObservation: SourceMeasurementObservation | undefined;
                 try {
                     const sourceRead = await readAuthorizedPublishedSource({
                         workspacePolicy,
@@ -1980,8 +1990,14 @@ export class NavigationHandlers {
                         publishedRelativePaths,
                         maxBytes: this.host.readFileMaxBytes,
                         signal,
+                        sourceMeasurement: {
+                            owner: sourceIoOwnerForCurrentOperation("outline"),
+                            filePath: absoluteFile,
+                            scanKind: "complete",
+                        },
                     });
                     sourceBytes = sourceRead.bytes;
+                    sourceMeasurementObservation = sourceRead.sourceMeasurementObservation;
                 } catch (error) {
                     return this.mapNavigationAuthorizationDenial({
                         error,
@@ -2000,6 +2016,7 @@ export class NavigationHandlers {
                     normalizedFile,
                     absoluteFile,
                     sourceBytes,
+                    ...(sourceMeasurementObservation ? { sourceMeasurementObservation } : {}),
                     registryState,
                     trackedRootState: leasedRootState,
                     proofDebugHint,
@@ -2229,6 +2246,7 @@ export class NavigationHandlers {
                             symbols: registryState.registry.symbolsByFile.get(relativeFile) ?? [],
                             absoluteFile: absFile,
                             sourceBytes: sourceRead.bytes,
+                            sourceObservation: sourceRead.sourceMeasurementObservation,
                         }).status === "stale" ? "stale" : "fresh"
                     ));
                 } catch (error) {
@@ -2700,13 +2718,16 @@ export class NavigationHandlers {
                 }
                 try {
                     const absoluteFile = path.resolve(codebaseRoot, relativeFilePath);
-                    const consume = (sourceRead: Pick<AuthorizedPublishedSourceView, "bytes">): string[] | undefined => {
+                    const consume = (sourceRead: Pick<AuthorizedPublishedSourceView, "bytes" | "sourceMeasurementObservation">): string[] | undefined => {
                         const bytes = relativeFilePath === normalizedSymbolFile && sourceOptions?.publishedSource !== undefined
                             ? sourceOptions.publishedSource : sourceRead.bytes;
                         const freshness = this.host.getRegistryFileFreshness({
                             symbols: registryState.registry.symbolsByFile.get(relativeFilePath) ?? [],
                             absoluteFile,
                             sourceBytes: bytes,
+                            // Witness bytes were not produced by this read, so
+                            // they carry no observation to attach hashing to.
+                            sourceObservation: bytes === sourceRead.bytes ? sourceRead.sourceMeasurementObservation : undefined,
                         });
                         return freshness.status === "fresh" ? bytes.toString("utf8").split(/\r?\n/) : undefined;
                     };
@@ -2720,6 +2741,11 @@ export class NavigationHandlers {
                         publishedRelativePaths,
                         maxBytes: this.host.readFileMaxBytes,
                         signal,
+                        sourceMeasurement: {
+                            owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                            filePath: absoluteFile,
+                            scanKind: "complete",
+                        },
                     });
                     return consume(sourceRead);
                 } catch (error) {
@@ -2825,6 +2851,11 @@ export class NavigationHandlers {
                             publishedRelativePaths,
                             maxBytes: this.host.readFileMaxBytes,
                             signal,
+                            sourceMeasurement: {
+                                owner: sourceIoOwnerForCurrentOperation("graph_site"),
+                                filePath: path.resolve(effectiveRoot, relativeFilePath),
+                                scanKind: "complete",
+                            },
                         });
                         signal?.throwIfAborted();
                         return projectExactSourceRead(relativeFilePath, sourceRead, identifierBytes);
@@ -2866,12 +2897,14 @@ export class NavigationHandlers {
 
             const absoluteSymbolFile = path.resolve(effectiveRoot, normalizedSymbolFile);
             let symbolSourceBytes: Buffer | undefined;
+            let symbolSourceObservation: SourceMeasurementObservation | undefined;
             try {
                 const sourceRead = await publishedSourceReader.readCopy({
                     requestedPath: absoluteSymbolFile,
                     signal,
                 });
                 symbolSourceBytes = sourceRead.bytes;
+                symbolSourceObservation = sourceRead.sourceMeasurementObservation;
             } catch (error) {
                 if (!(error instanceof PublishedFileAuthorizationError)
                     && !(error instanceof WorkspaceAuthorizationError)
@@ -2899,6 +2932,7 @@ export class NavigationHandlers {
                     symbols: [exactSeedSymbol],
                     absoluteFile: absoluteSymbolFile,
                     sourceBytes: symbolSourceBytes,
+                    sourceObservation: symbolSourceObservation,
                 });
                 seedSourceState = fileFreshness.status;
                 if (fileFreshness.status === "inconsistent") {
@@ -3051,6 +3085,7 @@ export class NavigationHandlers {
                                 symbols: registryState.registry.symbolsByFile.get(node.file) ?? [],
                                 absoluteFile: absoluteNodeFile,
                                 sourceBytes: sourceRead.bytes,
+                                sourceObservation: sourceRead.sourceMeasurementObservation,
                             }).status,
                         );
                     } catch (error) {
@@ -3440,6 +3475,7 @@ export class NavigationHandlers {
         normalizedFile: string;
         absoluteFile: string;
         sourceBytes: Buffer;
+        sourceMeasurementObservation?: SourceMeasurementObservation;
         registryState: Extract<
             Awaited<ReturnType<NavigationHandlersHost["loadPreparedNavigationSymbolsByFile"]>>,
             { status: "ok" }
@@ -3484,6 +3520,7 @@ export class NavigationHandlers {
             symbols: registrySymbols,
             absoluteFile,
             sourceBytes,
+            sourceObservation: input.sourceMeasurementObservation,
         });
         if (fileFreshness.status === "inconsistent") {
             const payload = this.host.withProofDebugHint(this.host.buildRequiresReindexFileOutlinePayload(effectiveRoot, {
@@ -3575,6 +3612,11 @@ export class NavigationHandlers {
                     publishedRelativePaths,
                     maxBytes: this.host.readFileMaxBytes,
                     signal: input.sourceOptions?.signal,
+                    sourceMeasurement: {
+                        owner: sourceIoOwnerForCurrentOperation("outline"),
+                        filePath: path.resolve(codebaseRoot, relativeFilePath),
+                        scanKind: "complete",
+                    },
                 });
                 return sourceRead.bytes.toString("utf8").split(/\r?\n/);
             } catch (error) {

@@ -3,8 +3,10 @@ import * as fsSync from 'fs';
 import * as path from 'path';
 import * as crypto from 'node:crypto';
 import {
+    beginSourceMeasurementObservation,
     finishSourceMeasurementObservation,
     recordSourceIo,
+    type SourceIoOwner,
     type SourceMeasurementObservation,
 } from '../measurement/source-ledger';
 
@@ -577,38 +579,65 @@ export async function readFileHandleExactly(
  * Synchronous form of readFileHandleExactly for a raw descriptor, with the
  * same exact-length contract: it reads at most one byte beyond the observed
  * size so growth is detected without an unbounded read-to-EOF allocation.
+ * When a measurement observation is supplied, each chunk's true range is
+ * recorded once as it is obtained and the observation finishes on success
+ * (unless deferred for post-read stability verification) or on failure as
+ * partial/failed by the bytes actually obtained.
  */
 export function readFileDescriptorExactlySync(
     fd: number,
     expectedSize: number,
     scratchBuffer?: Buffer,
+    measurementObservation?: SourceMeasurementObservation,
+    options: { deferSuccessfulObservationOutcome?: boolean } = {},
 ): Buffer {
-    if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
-        throw new Error(`Observed file size is invalid: ${expectedSize}`);
-    }
-    const limit = expectedSize + 1;
-    const buffer = scratchBuffer && scratchBuffer.length >= limit
-        ? scratchBuffer
-        : Buffer.allocUnsafe(limit);
     let totalBytes = 0;
-    while (totalBytes < limit) {
-        const bytesRead = fsSync.readSync(fd, buffer, totalBytes, limit - totalBytes, totalBytes);
-        if (bytesRead === 0) break;
-        totalBytes += bytesRead;
+    try {
+        if (!Number.isSafeInteger(expectedSize) || expectedSize < 0) {
+            throw new Error(`Observed file size is invalid: ${expectedSize}`);
+        }
+        const limit = expectedSize + 1;
+        const buffer = scratchBuffer && scratchBuffer.length >= limit
+            ? scratchBuffer
+            : Buffer.allocUnsafe(limit);
+        while (totalBytes < limit) {
+            const bytesRead = fsSync.readSync(fd, buffer, totalBytes, limit - totalBytes, totalBytes);
+            if (bytesRead === 0) break;
+            const startByte = totalBytes;
+            totalBytes += bytesRead;
+            recordSourceIo({
+                observation: measurementObservation,
+                startByte,
+                endByte: totalBytes,
+                basis: 'descriptor_read',
+            });
+            if (totalBytes > expectedSize) {
+                throw new RootBoundFileError(
+                    'source_changed_during_inspection',
+                    'File grew beyond the observed size while being read.',
+                );
+            }
+        }
+        if (totalBytes !== expectedSize) {
+            throw new RootBoundFileError(
+                'source_changed_during_inspection',
+                `File byte length ${totalBytes} does not match the observed size ${expectedSize}.`,
+            );
+        }
+        if (!options.deferSuccessfulObservationOutcome) {
+            finishSourceMeasurementObservation({
+                observation: measurementObservation,
+                status: 'completed',
+            });
+        }
+        return totalBytes === 0 ? Buffer.alloc(0) : buffer.subarray(0, totalBytes);
+    } catch (error) {
+        finishSourceMeasurementObservation({
+            observation: measurementObservation,
+            status: totalBytes > 0 ? 'partial' : 'failed',
+        });
+        throw error;
     }
-    if (totalBytes > expectedSize) {
-        throw new RootBoundFileError(
-            'source_changed_during_inspection',
-            'File grew beyond the observed size while being read.',
-        );
-    }
-    if (totalBytes !== expectedSize) {
-        throw new RootBoundFileError(
-            'source_changed_during_inspection',
-            `File byte length ${totalBytes} does not match the observed size ${expectedSize}.`,
-        );
-    }
-    return totalBytes === 0 ? Buffer.alloc(0) : buffer.subarray(0, totalBytes);
 }
 
 export function canUseDescriptorBoundSyncReads(): boolean {
@@ -620,6 +649,16 @@ export interface ReadStableRegularFileSyncOptions {
     maxBytes: number;
     preStat?: fsSync.Stats;
     scratchBuffer?: Buffer;
+    /**
+     * When supplied, the read is measured as one whole-file observation:
+     * true descriptor ranges are recorded as they are obtained and the
+     * outcome finishes completed only after post-read stability passes
+     * (partial/failed by bytes obtained on failure or abort). The byte
+     * ceiling is enforced before the observation begins, mirroring the
+     * async authorized reader, so denied oversized files record nothing.
+     */
+    sourceMeasurement?: { owner: SourceIoOwner; scanKind: 'complete' | 'partial' };
+    signal?: AbortSignal;
     /** Optional test hook invoked after open and size check, before content read. */
     onBeforeRead?: (observedStat: fsSync.Stats) => void;
 }
@@ -630,6 +669,8 @@ export type ReadStableRegularFileSyncResult =
         bytes: Buffer;
         observedStat: fsSync.Stats;
         realPath: string;
+        /** Measurement observation for processing reuse by the caller, when measured. */
+        sourceMeasurementObservation?: SourceMeasurementObservation;
     }
     | {
         status: 'too_large';
@@ -712,10 +753,48 @@ export function readStableRegularFileInsideRootNoFollowSync(
         if (postStat.size > options.maxBytes) {
             return { status: 'too_large', observedSize: postStat.size };
         }
-        options.onBeforeRead?.(postStat);
+        options.signal?.throwIfAborted();
+        const measurementObservation = options.sourceMeasurement
+            ? beginSourceMeasurementObservation({
+                owner: options.sourceMeasurement.owner,
+                filePath: normalizedPath,
+                logicalBytesRequested: postStat.size,
+                scanKind: options.sourceMeasurement.scanKind,
+            })
+            : undefined;
+        // The exact reader finishes the observation itself when it throws;
+        // after it returns (deferred success) this function owns finishing:
+        // completed only once stability passes, otherwise partial/failed by
+        // the bytes actually obtained, on failure and abort alike.
+        let obtainedBytes = 0;
+        let exactFinishedObservation = false;
+        let bytes: Buffer;
+        try {
+            options.onBeforeRead?.(postStat);
+            options.signal?.throwIfAborted();
+            try {
+                bytes = readFileDescriptorExactlySync(fd, postStat.size, options.scratchBuffer, measurementObservation, {
+                    deferSuccessfulObservationOutcome: true,
+                });
+            } catch (error) {
+                exactFinishedObservation = true;
+                throw error;
+            }
+            obtainedBytes = postStat.size;
+            options.signal?.throwIfAborted();
+        } catch (error) {
+            if (measurementObservation && !exactFinishedObservation) {
+                finishSourceMeasurementObservation({
+                    observation: measurementObservation,
+                    status: obtainedBytes > 0 ? 'partial' : 'failed',
+                });
+            }
+            throw error;
+        }
 
-        const bytes = readFileDescriptorExactlySync(fd, postStat.size, options.scratchBuffer);
-
+        let measurementFinished = false;
+        try {
+        options.signal?.throwIfAborted();
         const afterStat = fsSync.fstatSync(fd);
         if (
             !sameFileIdentity(postStat, afterStat)
@@ -762,12 +841,27 @@ export function readStableRegularFileInsideRootNoFollowSync(
                 `File path was replaced while being read: ${filePath}`,
             );
         }
+        options.signal?.throwIfAborted();
+        if (measurementObservation) {
+            measurementFinished = true;
+            finishSourceMeasurementObservation({ observation: measurementObservation, status: 'completed' });
+        }
         return {
             status: 'ok',
             bytes,
             observedStat: postStat,
             realPath,
+            ...(measurementObservation ? { sourceMeasurementObservation: measurementObservation } : {}),
         };
+        } catch (error) {
+            if (measurementObservation && !measurementFinished) {
+                finishSourceMeasurementObservation({
+                    observation: measurementObservation,
+                    status: obtainedBytes > 0 ? 'partial' : 'failed',
+                });
+            }
+            throw error;
+        }
     } finally {
         try {
             fsSync.closeSync(fd);

@@ -11,13 +11,9 @@ import {
     isLanguageCapabilitySupportedForExtension,
     isLanguageCapabilitySupportedForFilename,
     isLanguageCapabilitySupportedForLanguage,
-    beginSourceMeasurementObservation,
-    finishSourceMeasurementObservation,
-    recordSourceIo,
     recordSourceProcessing,
-    sourceIoOwnerForCurrentOperation,
 } from "@satori-code/core";
-import type { RelationshipRecord, SymbolRecord, SymbolRegistry } from "@satori-code/core";
+import type { RelationshipRecord, SourceMeasurementObservation, SymbolRecord, SymbolRegistry } from "@satori-code/core";
 import { CapabilityResolver } from "./capabilities.js";
 import {
     SyncManager,
@@ -1939,6 +1935,14 @@ export class ToolHandlers {
         symbols: SymbolRecord[];
         absoluteFile: string;
         sourceBytes: Buffer;
+        /**
+         * Observation of the read that produced `sourceBytes`, when the
+         * caller measured it. Hashing then records processing over that
+         * shared buffer only; without one (witness bytes, unmeasured read,
+         * or disabled measurement) freshness records nothing. It never
+         * records descriptor I/O over bytes it did not read.
+         */
+        sourceObservation?: SourceMeasurementObservation;
     }): { status: 'fresh' | 'stale' | 'unknown' | 'inconsistent'; registryHash?: string; currentHash?: string } {
         const hashes = Array.from(new Set(input.symbols.map((symbol) => symbol.fileHash).filter(Boolean)));
         if (hashes.length === 0 || hashes.some((hash) => !this.isSha256HexHash(hash))) {
@@ -1953,22 +1957,7 @@ export class ToolHandlers {
         // already read through an authorized descriptor; this path never
         // re-reads the file by pathname.
         const sourceBytes = input.sourceBytes;
-        const sourceObservation = beginSourceMeasurementObservation({
-            owner: sourceIoOwnerForCurrentOperation('outline'),
-            filePath: input.absoluteFile,
-            logicalBytesRequested: sourceBytes.length,
-            scanKind: 'complete',
-        });
-        recordSourceIo({
-            observation: sourceObservation,
-            startByte: 0,
-            endByte: sourceBytes.length,
-            basis: 'descriptor_read',
-        });
-        finishSourceMeasurementObservation({
-            observation: sourceObservation,
-            status: 'completed',
-        });
+        const sourceObservation = input.sourceObservation;
         const hashingStartedAt = performance.now();
         let hashingOutcome: 'success' | 'failed' = 'failed';
         let currentHash: string;

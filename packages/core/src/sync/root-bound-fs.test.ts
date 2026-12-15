@@ -698,3 +698,109 @@ test('readStableRegularFileInsideRootNoFollowSync preserves exact-length, scratc
         );
     }
 });
+
+function readLedgerRecords(ledgerFile: string): SourceMeasurementLedgerRecord[] {
+    if (!fs.existsSync(ledgerFile)) return [];
+    const text = fs.readFileSync(ledgerFile, 'utf8').trim();
+    return text.length === 0 ? [] : text.split('\n').map((line) => JSON.parse(line) as SourceMeasurementLedgerRecord);
+}
+
+test('readFileDescriptorExactlySync records true ranges once and finishes honestly', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-fd-sync-ledger-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const okPath = path.join(root, 'ok.ts');
+    const okContent = 'export const ok = 1;\n';
+    fs.writeFileSync(okPath, okContent, 'utf8');
+    const grownPath = path.join(root, 'grown.ts');
+    fs.writeFileSync(grownPath, 'abcdef', 'utf8');
+    const ledgerFile = path.join(root, 'source-ledger.jsonl');
+
+    await withSourceMeasurementOperation({ operation: 'call_graph', ledgerFile, rootDir: root }, async () => {
+        const run = (filePath: string, expectedSize: number) => {
+            const fd = fs.openSync(filePath, fs.constants.O_RDONLY);
+            try {
+                const observation = beginSourceMeasurementObservation({
+                    owner: 'graph_site', filePath, logicalBytesRequested: expectedSize, scanKind: 'complete',
+                });
+                assert.ok(observation);
+                return readFileDescriptorExactlySync(fd, expectedSize, undefined, observation);
+            } finally {
+                fs.closeSync(fd);
+            }
+        };
+        assert.equal(run(okPath, Buffer.byteLength(okContent)).toString('utf8'), okContent);
+        assert.throws(() => run(grownPath, 3), /grew beyond the observed size/);
+    });
+
+    const records = readLedgerRecords(ledgerFile);
+    const outcomes = records.filter((r): r is Extract<SourceMeasurementLedgerRecord, { kind: 'source_observation_outcome' }> => r.kind === 'source_observation_outcome');
+    assert.deepEqual(outcomes.map((r) => r.status), ['completed', 'partial']);
+    const io = records.filter((r): r is Extract<SourceMeasurementLedgerRecord, { kind: 'source_io' }> => r.kind === 'source_io');
+    const okIo = io.filter((r) => r.relativeFile === 'ok.ts');
+    assert.equal(okIo.reduce((sum, r) => sum + r.bytesObtained, 0), Buffer.byteLength(okContent));
+    assert.ok(okIo.every((r) => r.basis === 'descriptor_read' && r.startByte >= 0 && r.endByte >= r.startByte));
+    assert.equal(new Set(okIo.map((r) => r.readId)).size, okIo.length, 'each recorded range measured once');
+});
+
+test('readStableRegularFileInsideRootNoFollowSync measures success, silence on too_large, partial on truncation, failed on abort', async (t) => {
+    if (process.platform !== 'linux') {
+        t.skip('Linux O_NOFOLLOW and /proc/self/fd required');
+        return;
+    }
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-sync-stable-ledger-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const ledgerFile = path.join(root, 'source-ledger.jsonl');
+    const measure = { owner: 'graph_site', scanKind: 'complete' } as const;
+
+    await withSourceMeasurementOperation({ operation: 'call_graph', ledgerFile, rootDir: root }, async () => {
+        const okPath = path.join(root, 'ok.ts');
+        const okContent = 'export const ok = true;\n';
+        fs.writeFileSync(okPath, okContent, 'utf8');
+        const ok = readStableRegularFileInsideRootNoFollowSync(okPath, root, { maxBytes: 1024, sourceMeasurement: measure });
+        assert.equal(ok.status, 'ok');
+        if (ok.status === 'ok') {
+            assert.equal(ok.bytes.toString('utf8'), okContent);
+            assert.ok(ok.sourceMeasurementObservation, 'measured read exposes its observation for processing reuse');
+        }
+        // Oversized files are denied before any measured read begins.
+        const bigPath = path.join(root, 'big.ts');
+        fs.writeFileSync(bigPath, 'x'.repeat(64), 'utf8');
+        assert.equal(readStableRegularFileInsideRootNoFollowSync(bigPath, root, { maxBytes: 8, sourceMeasurement: measure }).status, 'too_large');
+
+        const truncPath = path.join(root, 'trunc.ts');
+        fs.writeFileSync(truncPath, 'export const trunc = "long content here";\n', 'utf8');
+        assert.throws(
+            () => readStableRegularFileInsideRootNoFollowSync(truncPath, root, {
+                maxBytes: 1024, sourceMeasurement: measure,
+                onBeforeRead: () => fs.truncateSync(truncPath, 5),
+            }),
+            (err: unknown) => err instanceof RootBoundFileError,
+        );
+
+        const abortPath = path.join(root, 'abort.ts');
+        fs.writeFileSync(abortPath, 'export const abort = true;\n', 'utf8');
+        const controller = new AbortController();
+        assert.throws(
+            () => readStableRegularFileInsideRootNoFollowSync(abortPath, root, {
+                maxBytes: 1024, sourceMeasurement: measure, signal: controller.signal,
+                onBeforeRead: () => controller.abort(new Error('client_disconnected')),
+            }),
+            /client_disconnected/,
+        );
+    });
+
+    const records = readLedgerRecords(ledgerFile);
+    const byFile = (kind: string) => records.filter((r) => r.kind === kind);
+    const observations = byFile('source_observation');
+    assert.deepEqual(observations.map((r) => r.relativeFile).sort(), ['abort.ts', 'ok.ts', 'trunc.ts']);
+    const outcomes = byFile('source_observation_outcome') as Extract<SourceMeasurementLedgerRecord, { kind: 'source_observation_outcome' }>[];
+    const statusByFile = new Map(outcomes.map((r) => [r.relativeFile, r.status]));
+    assert.equal(statusByFile.get('ok.ts'), 'completed');
+    assert.equal(statusByFile.get('trunc.ts'), 'partial');
+    assert.equal(statusByFile.get('abort.ts'), 'failed');
+    const io = byFile('source_io') as Extract<SourceMeasurementLedgerRecord, { kind: 'source_io' }>[];
+    assert.equal(io.filter((r) => r.relativeFile === 'ok.ts').reduce((s, r) => s + r.bytesObtained, 0), Buffer.byteLength('export const ok = true;\n'));
+    assert.equal(io.filter((r) => r.relativeFile === 'trunc.ts').reduce((s, r) => s + r.bytesObtained, 0), 5);
+    assert.equal(io.filter((r) => r.relativeFile === 'abort.ts').length, 0);
+    assert.equal(io.filter((r) => r.relativeFile === 'big.ts').length, 0);
+});

@@ -131,11 +131,14 @@ test('integration: all-text profile tracks unknown UTF-8 text and rejects binary
   }
 });
 
-test('integration: Publication source checkpoints survive canonical path variants', async () => {
+test('integration: Publication source checkpoints survive canonical path variants', async (t) => {
   resetSyncEnv();
   const codebasePath = createTempCodebase({
     'src/main.ts': 'export const value = 1;\n',
   });
+  // Exercise stat-witness hash reuse with files already past the 2s racy margin at capture time.
+  const agedNowMs = Date.now() + 10_000;
+  t.mock.method(Date, 'now', () => agedNowMs);
 
   const variants = [
     codebasePath,
@@ -174,11 +177,14 @@ test('integration: Publication source checkpoints survive canonical path variant
   }
 });
 
-test('integration: unchanged files do not rehash and touch-only changes settle', async () => {
+test('integration: unchanged files do not rehash and touch-only changes settle', async (t) => {
   resetSyncEnv();
   const codebasePath = createTempCodebase({
     'src/main.ts': 'export const value = 1;\n',
   });
+  // Exercise stat-witness hash reuse with files already past the 2s racy margin at capture time.
+  const baseMs = Date.now();
+  t.mock.method(Date, 'now', () => baseMs + 10_000);
 
   try {
     const synchronizer = await seedSynchronizer(codebasePath, []);
@@ -190,8 +196,7 @@ test('integration: unchanged files do not rehash and touch-only changes settle',
     assert.equal(baseline.changes.hashedCount, 0);
 
     const filePath = path.join(codebasePath, 'src/main.ts');
-    const now = new Date();
-    const next = new Date(now.getTime() + 5000);
+    const next = new Date(baseMs + 5_000);
     fs.utimesSync(filePath, next, next);
 
     const touched = await synchronizer.prepareChanges();

@@ -9,6 +9,7 @@ export type TypeScriptResolutionWorkerRequest =
     | { id: number; method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { id: number; method: 'getProviderMetadata'; language: string }
     | { id: number; method: 'getSourceControlFiles'; input: { rootPath: string; language: string; sourceFiles: readonly string[] } }
+    | { id: number; method: 'getSourceControlFilesForLanguages'; input: { rootPath: string; requests: readonly { language: string; sourceFiles: readonly string[] }[] } }
     | { id: number; method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
 
 export type TypeScriptResolutionWorkerResponse =
@@ -45,6 +46,7 @@ if (parentPort) {
                 case 'importProjectStates': value = analyzer.importProjectStates(request.rootPath, request.states, request.language); break;
                 case 'getProviderMetadata': value = analyzer.getProviderMetadata(request.language); break;
                 case 'getSourceControlFiles': value = await analyzer.getSourceControlFiles(request.input); break;
+                case 'getSourceControlFilesForLanguages': value = await analyzer.getSourceControlFilesForLanguages(request.input); break;
                 case 'getOwnedSourceFiles': value = analyzer.getOwnedSourceFiles(request.input); break;
             }
             port.postMessage({ id: request.id, ok: true, value } satisfies TypeScriptResolutionWorkerResponse);

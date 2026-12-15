@@ -231,6 +231,19 @@ export interface ResolutionProjectAnalyzer {
         readonly language: string;
         readonly sourceFiles: readonly string[];
     }): Promise<readonly string[]>;
+    /**
+     * Batched `getSourceControlFiles` over several languages in one discovery
+     * pass, so configs shared across languages are parsed once. The result is
+     * keyed by the language strings given and holds exactly the sorted,
+     * deduplicated control files the per-language calls would return.
+     */
+    getSourceControlFilesForLanguages?(input: {
+        readonly rootPath: string;
+        readonly requests: readonly {
+            readonly language: string;
+            readonly sourceFiles: readonly string[];
+        }[];
+    }): Promise<ReadonlyMap<string, readonly string[]>>;
     getOwnedSourceFiles?(input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>):
         Promise<ReadonlySet<string> | undefined> | ReadonlySet<string> | undefined;
     dispose?(): Promise<void>;

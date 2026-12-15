@@ -305,8 +305,20 @@ function potentialConfigPaths(rootPath: string, absoluteFile: string): string[] 
     return configs;
 }
 
-function candidateConfigPaths(rootPath: string, absoluteFile: string): string[] {
-    return potentialConfigPaths(rootPath, absoluteFile).filter((candidate) => fs.existsSync(candidate));
+function candidateConfigPaths(
+    rootPath: string,
+    absoluteFile: string,
+    existsCache?: Map<string, boolean>,
+): string[] {
+    return potentialConfigPaths(rootPath, absoluteFile).filter((candidate) => {
+        if (!existsCache) return fs.existsSync(candidate);
+        let exists = existsCache.get(candidate);
+        if (exists === undefined) {
+            exists = fs.existsSync(candidate);
+            existsCache.set(candidate, exists);
+        }
+        return exists;
+    });
 }
 
 function resolveConfigLike(candidate: string, boundary?: TypeScriptFsBoundary): string | undefined {
@@ -824,6 +836,44 @@ function assignProjectShards(plans: readonly ProjectPlan[], count: number): Map<
     return owner;
 }
 
+/**
+ * Per-discovery-pass caches. One pass is either one `discoverPlans` call or
+ * one batched multi-language control discovery, so a config shared by the
+ * typescript and javascript passes is parsed, stat-probed, and indexed once.
+ */
+interface DiscoverPlansSharedState {
+    readonly configCache: Map<string, TypeScriptConfiguredProject>;
+    readonly unreadableConfigs: Set<string>;
+    readonly configExistsCache: Map<string, boolean>;
+    readonly fileNameSets: Map<string, ReadonlySet<string>>;
+}
+
+interface DiscoverPlansOptions {
+    /**
+     * Control discovery only needs each plan's control files. The expensive
+     * `environmentConfigId` inputs (control content hashes over every control
+     * path) are discarded by control-only callers, so they are skipped; the
+     * returned control file lists are identical either way. Skipping
+     * `controlIdentity` hashing also intentionally omits its 1 MiB
+     * `TYPESCRIPT_METADATA_FILE_BYTES` bound (and the
+     * `TypeScriptReadLimitError` it raises) during control-list discovery:
+     * downstream synchronizer hashing streams oversized control files such
+     * as >1 MiB lockfiles unbounded, while full `analyzeProjects` discovery
+     * keeps the bounded check.
+     */
+    readonly controlsOnly?: boolean;
+    readonly shared?: DiscoverPlansSharedState;
+}
+
+function newDiscoverPlansSharedState(): DiscoverPlansSharedState {
+    return {
+        configCache: new Map(),
+        unreadableConfigs: new Set(),
+        configExistsCache: new Map(),
+        fileNameSets: new Map(),
+    };
+}
+
 export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnalyzer {
     private readonly sessions = new Map<string, CachedSession>();
     private readonly referenceDeclarations: TypeScriptReferenceDeclarationCache;
@@ -878,8 +928,39 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }): Promise<readonly string[]> {
         const language = normalizeCompilerLanguage(input.language);
         if (!language) return [];
-        const plans = this.discoverPlans(input.rootPath, input.sourceFiles.map(normalizeRelative), language);
+        const plans = this.discoverPlans(input.rootPath, input.sourceFiles.map(normalizeRelative), language, { controlsOnly: true });
         return [...new Set(plans.flatMap((plan) => plan.controlFiles))].sort();
+    }
+
+    /**
+     * Batched control discovery for several languages over one root. The
+     * per-language config parses are shared (each tsconfig/jsconfig is loaded
+     * once) and the result is keyed by the language strings given.
+     */
+    async getSourceControlFilesForLanguages(input: {
+        readonly rootPath: string;
+        readonly requests: readonly {
+            readonly language: string;
+            readonly sourceFiles: readonly string[];
+        }[];
+    }): Promise<ReadonlyMap<string, readonly string[]>> {
+        const shared = newDiscoverPlansSharedState();
+        const result = new Map<string, readonly string[]>();
+        for (const request of input.requests) {
+            const language = normalizeCompilerLanguage(request.language);
+            if (!language) {
+                result.set(request.language, []);
+                continue;
+            }
+            const plans = this.discoverPlans(
+                input.rootPath,
+                request.sourceFiles.map(normalizeRelative),
+                language,
+                { controlsOnly: true, shared },
+            );
+            result.set(request.language, [...new Set(plans.flatMap((plan) => plan.controlFiles))].sort());
+        }
+        return result;
     }
 
     getOwnedSourceFiles(
@@ -1594,7 +1675,9 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         rootPath: string,
         relativeFiles: readonly string[],
         language: CompilerSemanticLanguage = 'typescript',
+        options: DiscoverPlansOptions = {},
     ): ProjectPlan[] {
+        const discoverOptions = options;
         const normalizedRoot = normalizeAbsolute(rootPath);
         const boundary = new TypeScriptFsBoundary(normalizedRoot);
         // Saved reference proofs belong to one discovery root, so they are read
@@ -1603,14 +1686,15 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
             compilerVersion: ts.version,
         });
-        const configCache = new Map<string, TypeScriptConfiguredProject>();
+        const shared = options.shared ?? newDiscoverPlansSharedState();
+        const configCache = shared.configCache;
         const configuredGroups = new Map<string, string[]>();
         const inferredFiles: string[] = [];
 
         // An unreadable config is not a usable candidate: files it would have covered fall through to
         // the next candidate or the inferred group. It stays a control file of those plans, so fixing
         // it changes their environment identity.
-        const unreadableConfigs = new Set<string>();
+        const unreadableConfigs = shared.unreadableConfigs;
         const load = (configPath: string): TypeScriptConfiguredProject | undefined => {
             const normalized = normalizeAbsolute(configPath);
             if (!boundary.isInsideRepoRoot(normalized)) return undefined;
@@ -1620,6 +1704,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             try {
                 const project = loadTypeScriptConfiguredProject(normalized, { boundary });
                 configCache.set(normalized, project);
+                shared.fileNameSets.set(project.configPath, new Set(project.fileNames));
                 return project;
             } catch (error) {
                 if (!(error instanceof TypeScriptConfigReadError)) throw error;
@@ -1632,12 +1717,17 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         for (const relativeFile of relativeFiles) {
             const absoluteFile = normalizeAbsolute(path.join(normalizedRoot, relativeFile));
             let selected: TypeScriptConfiguredProject | undefined;
-            for (const configPath of candidateConfigPaths(normalizedRoot, absoluteFile)) {
+            for (const configPath of candidateConfigPaths(normalizedRoot, absoluteFile, shared.configExistsCache)) {
                 const project = load(configPath);
+                if (!project) continue;
+                let fileNames = shared.fileNameSets.get(project.configPath);
+                if (!fileNames) {
+                    fileNames = new Set(project.fileNames);
+                    shared.fileNameSets.set(project.configPath, fileNames);
+                }
                 if (
-                    project
-                    && (language === 'typescript' || project.options.allowJs === true)
-                    && project.fileNames.includes(absoluteFile)
+                    (language === 'typescript' || project.options.allowJs === true)
+                    && fileNames.has(absoluteFile)
                 ) {
                     selected = project;
                     break;
@@ -1672,17 +1762,19 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             const sortedFiles = [...files].sort();
             const absoluteFiles = sortedFiles.map((file) => normalizeAbsolute(path.join(normalizedRoot, file)));
             const control = projectControlFiles(normalizedRoot, project, absoluteFiles, load, stateFor, boundary, language);
-            const environmentConfigId = `${language}:${ts.version}:configured:${stableHash({
-                providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
-                compilerVersion: ts.version,
-                configPath: project.configPath,
-                projectHash: project.identity.projectHash,
-                compilerOptions: normalizedCompilerOptions(project.options),
-                registryFiles: sortedFiles,
-                configErrors: diagnosticIdentity(project.errors),
-                controls: controlIdentity(normalizedRoot, control.controls, boundary),
-                semanticResourceBudget: this.resourceBudget,
-            })}`;
+            const environmentConfigId = discoverOptions.controlsOnly
+                ? `${language}:${ts.version}:configured:controls-only`
+                : `${language}:${ts.version}:configured:${stableHash({
+                    providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
+                    compilerVersion: ts.version,
+                    configPath: project.configPath,
+                    projectHash: project.identity.projectHash,
+                    compilerOptions: normalizedCompilerOptions(project.options),
+                    registryFiles: sortedFiles,
+                    configErrors: diagnosticIdentity(project.errors),
+                    controls: controlIdentity(normalizedRoot, control.controls, boundary),
+                    semanticResourceBudget: this.resourceBudget,
+                })}`;
             plans.push({
                 key: configuredProjectKey(project.configPath, language),
                 mode: 'configured',
@@ -1710,15 +1802,17 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             const absoluteFiles = sortedFiles.map((file) => normalizeAbsolute(path.join(normalizedRoot, file)));
             const options = inferredCompilerOptions();
             const controls = packageControlFiles(normalizedRoot, absoluteFiles);
-            const environmentConfigId = `typescript:${ts.version}:inferred:${stableHash({
-                providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
-                compilerVersion: ts.version,
-                rootPath: normalizedRoot,
-                compilerOptions: normalizedCompilerOptions(options),
-                registryFiles: sortedFiles,
-                controls: controlIdentity(normalizedRoot, controls, boundary),
-                semanticResourceBudget: this.resourceBudget,
-            })}`;
+            const environmentConfigId = discoverOptions.controlsOnly
+                ? `typescript:${ts.version}:inferred:controls-only`
+                : `typescript:${ts.version}:inferred:${stableHash({
+                    providerVersion: TYPESCRIPT_COMPILER_PROVIDER_VERSION,
+                    compilerVersion: ts.version,
+                    rootPath: normalizedRoot,
+                    compilerOptions: normalizedCompilerOptions(options),
+                    registryFiles: sortedFiles,
+                    controls: controlIdentity(normalizedRoot, controls, boundary),
+                    semanticResourceBudget: this.resourceBudget,
+                })}`;
             plans.push({
                 key: inferredProjectKey(normalizedRoot),
                 mode: 'inferred',

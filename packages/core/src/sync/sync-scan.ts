@@ -677,11 +677,33 @@ async function hasSymbolicLinkParent(rootDir: string, relativePath: string): Pro
     return false;
 }
 
-/** Observe one explicit repository-relative path without advancing any state. */
-export async function observeSynchronizerPath(
+export interface ExactPathObservationWithSensitivity {
+    readonly observation: ExactPathObservation;
+    /**
+     * True when adding this path to `additionalObservablePaths` could change
+     * the very observation returned alongside it: the path is a regular file
+     * that this context ignores or does not observe by policy, so being
+     * listed as an additional observable path would flip it to `indexed`.
+     */
+    readonly additionalControlCouldAffect: boolean;
+}
+
+/**
+ * Observe one explicit repository-relative path without advancing any state,
+ * deriving additional-control sensitivity from that same single observation
+ * pass. The lstat that produces a `not_indexable` observation also decides
+ * the symlink/non-regular and excluded branches (neither can be flipped by
+ * listing), and a regular file that reaches hashing is classified by the
+ * indexability `hashFileBytes` itself decided over its descriptor-verified
+ * bytes. Sensitivity therefore never describes a different file state than
+ * the observation it accompanies: a same-inode content or size transition
+ * either lands before the descriptor read (and is classified as observed)
+ * or during it (and `hashFileBytes` throws, so no proof is issued at all).
+ */
+export async function observeSynchronizerPathWithSensitivity(
     context: SynchronizerScanContext,
     relativePath: string,
-): Promise<ExactPathObservation> {
+): Promise<ExactPathObservationWithSensitivity> {
     const absolutePath = path.join(context.rootDir, relativePath);
     let pathStat: fsSync.Stats;
     try {
@@ -690,35 +712,61 @@ export async function observeSynchronizerPath(
         // ENOTDIR: a parent component is a regular file, so the path cannot exist.
         const code = errorCode(error);
         if (code === 'ENOENT' || code === 'ENOTDIR') {
-            return { kind: 'absent' };
+            return { observation: { kind: 'absent' }, additionalControlCouldAffect: false };
         }
         throw error;
     }
 
-    if (
-        pathStat.isSymbolicLink()
-        || !pathStat.isFile()
-        || shouldIgnore(context, relativePath, false)
-        || await hasSymbolicLinkParent(context.rootDir, relativePath)
-    ) {
-        return {
-            kind: 'not_indexable',
-            dev: Number(pathStat.dev),
-            ino: Number(pathStat.ino),
-            size: Number(pathStat.size),
-            mtimeMs: Number(pathStat.mtimeMs),
-            ctimeMs: Number(pathStat.ctimeMs),
-        };
+    const notIndexable: ExactPathObservation = {
+        kind: 'not_indexable',
+        dev: Number(pathStat.dev),
+        ino: Number(pathStat.ino),
+        size: Number(pathStat.size),
+        mtimeMs: Number(pathStat.mtimeMs),
+        ctimeMs: Number(pathStat.ctimeMs),
+    };
+    if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
+        return { observation: notIndexable, additionalControlCouldAffect: false };
+    }
+    // Excluded paths are rejected before the additional-observable check in
+    // `shouldIgnore`, so listing one cannot flip its observation.
+    const normalizedPath = normalizeSynchronizerRelPath(context.rootDir, relativePath);
+    if (normalizedPath && context.excludedPaths?.has(normalizedPath)) {
+        return { observation: notIndexable, additionalControlCouldAffect: false };
+    }
+    if (await hasSymbolicLinkParent(context.rootDir, relativePath)) {
+        return { observation: notIndexable, additionalControlCouldAffect: false };
+    }
+    // Exclusion and existing additional membership are settled above or
+    // inside `shouldIgnore`, so a true here is ignore-matcher rejection of a
+    // regular file: listing it would flip both this branch and indexability.
+    if (shouldIgnore(context, relativePath, false)) {
+        return { observation: notIndexable, additionalControlCouldAffect: true };
     }
 
     const observation = await hashFileBytes(context, absolutePath);
     return {
-        kind: observation.indexable ? 'indexed' : 'not_indexable',
-        dev: observation.identity.dev,
-        ino: observation.identity.ino,
-        size: observation.signature.size,
-        mtimeMs: observation.signature.mtimeMs,
-        ctimeMs: observation.signature.ctimeMs,
-        ...(observation.indexable ? { hash: observation.hash } : {}),
+        observation: {
+            kind: observation.indexable ? 'indexed' : 'not_indexable',
+            dev: observation.identity.dev,
+            ino: observation.identity.ino,
+            size: observation.signature.size,
+            mtimeMs: observation.signature.mtimeMs,
+            ctimeMs: observation.signature.ctimeMs,
+            ...(observation.indexable ? { hash: observation.hash } : {}),
+        },
+        // Already listed paths are indexable here by definition; unlisted
+        // paths are indexable exactly when policy observed the hashed bytes.
+        // Either way, listing this path cannot change an indexed observation,
+        // and a non-indexable one flips only when listed.
+        additionalControlCouldAffect: !observation.indexable,
     };
+}
+
+/** Observe one explicit repository-relative path without advancing any state. */
+export async function observeSynchronizerPath(
+    context: SynchronizerScanContext,
+    relativePath: string,
+): Promise<ExactPathObservation> {
+    return (await observeSynchronizerPathWithSensitivity(context, relativePath)).observation;
 }

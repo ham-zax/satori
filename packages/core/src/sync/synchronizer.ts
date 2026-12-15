@@ -18,6 +18,7 @@ import {
 import {
     normalizeSynchronizerRelPath,
     observeSynchronizerPath,
+    observeSynchronizerPathWithSensitivity,
     scanSynchronizerState,
 } from './sync-scan';
 import type {
@@ -442,12 +443,18 @@ export class FileSynchronizer {
         return prepared;
     }
 
-    public async comparePathsToOwnedCheckpoint(
-        candidatePaths: readonly string[],
-    ): Promise<SourceFreshnessPathComparison> {
+    /**
+     * Shared exact-path preparation. `undefined` means the comparison is
+     * unavailable before any observation (no owned checkpoint, no candidates,
+     * or a candidate that does not normalize to itself).
+     */
+    private prepareExactPathComparison(candidatePaths: readonly string[]): {
+        readonly checkpointVersionBefore: number;
+        readonly observedPaths: readonly string[];
+    } | undefined {
         const checkpointVersionBefore = this.checkpointVersion;
         if (checkpointVersionBefore < 1 || candidatePaths.length === 0) {
-            return { status: 'unavailable' };
+            return undefined;
         }
         const requestedPaths = candidatePaths.map((value) => value.replace(/\\/g, '/'));
         const normalizedPaths = Array.from(new Set(requestedPaths.map((candidatePath) => {
@@ -455,26 +462,33 @@ export class FileSynchronizer {
             return normalized === candidatePath ? normalized : '';
         }))).filter((candidatePath) => candidatePath.length > 0).sort(compareContractStrings);
         if (normalizedPaths.length !== new Set(requestedPaths).size) {
-            return { status: 'unavailable' };
+            return undefined;
         }
         const unprocessedPaths = new Set(this.unprocessedPaths);
         const observedPaths = normalizedPaths.filter((relativePath) => !unprocessedPaths.has(relativePath));
-        if (observedPaths.length === 0) {
-            return { status: 'matches' };
-        }
+        return { checkpointVersionBefore, observedPaths };
+    }
+
+    private async compareObservedPaths(
+        observedPaths: readonly string[],
+        checkpointVersionBefore: number,
+        firstObservations?: ReadonlyMap<string, ExactPathObservation>,
+    ): Promise<SourceFreshnessPathComparison> {
         const expectedHashes = new Map(
             observedPaths.map((relativePath) => [relativePath, this.fileHashes.get(relativePath)]),
         );
-        const firstObservations = new Map<string, ExactPathObservation>();
+        const first = new Map<string, ExactPathObservation>(firstObservations);
         const observationContext = this.buildScanContext(false, new Map(), new Map());
         try {
             for (const relativePath of observedPaths) {
-                firstObservations.set(relativePath, await observeSynchronizerPath(observationContext, relativePath));
+                if (!first.has(relativePath)) {
+                    first.set(relativePath, await observeSynchronizerPath(observationContext, relativePath));
+                }
             }
             for (const relativePath of observedPaths) {
-                const first = firstObservations.get(relativePath);
+                const firstObservation = first.get(relativePath);
                 const second = await observeSynchronizerPath(observationContext, relativePath);
-                if (!first || JSON.stringify(first) !== JSON.stringify(second)) {
+                if (!firstObservation || JSON.stringify(firstObservation) !== JSON.stringify(second)) {
                     return { status: 'unavailable' };
                 }
             }
@@ -485,13 +499,76 @@ export class FileSynchronizer {
             return { status: 'unavailable' };
         }
         for (const relativePath of observedPaths) {
-            const current = firstObservations.get(relativePath);
+            const current = first.get(relativePath);
             const currentHash = current?.kind === 'indexed' ? current.hash : undefined;
             if (expectedHashes.get(relativePath) !== currentHash) {
                 return { status: 'differs' };
             }
         }
         return { status: 'matches' };
+    }
+
+    public async comparePathsToOwnedCheckpoint(
+        candidatePaths: readonly string[],
+    ): Promise<SourceFreshnessPathComparison> {
+        const prepared = this.prepareExactPathComparison(candidatePaths);
+        if (!prepared) {
+            return { status: 'unavailable' };
+        }
+        if (prepared.observedPaths.length === 0) {
+            return { status: 'matches' };
+        }
+        return this.compareObservedPaths(prepared.observedPaths, prepared.checkpointVersionBefore);
+    }
+
+    /**
+     * Exact-path comparison that reports when this synchronizer's own
+     * `additionalObservablePaths` might be too small to prove the result: if
+     * any observed candidate is ignored or non-observable by policy as a
+     * regular file (so listing it as an additional observable path could flip
+     * it to `indexed`), the caller must retry with the full additional set.
+     * Otherwise the comparison under the current additional set is identical
+     * to the full-set comparison, observation for observation.
+     */
+    public async comparePathsToOwnedCheckpointFastPath(
+        candidatePaths: readonly string[],
+    ): Promise<
+        | { readonly status: 'compared'; readonly comparison: SourceFreshnessPathComparison }
+        | { readonly status: 'additional-controls-required' }
+    > {
+        const prepared = this.prepareExactPathComparison(candidatePaths);
+        if (!prepared) {
+            return { status: 'compared', comparison: { status: 'unavailable' } };
+        }
+        if (prepared.observedPaths.length === 0) {
+            return { status: 'compared', comparison: { status: 'matches' } };
+        }
+        const observationContext = this.buildScanContext(false, new Map(), new Map());
+        const firstObservations = new Map<string, ExactPathObservation>();
+        try {
+            for (const relativePath of prepared.observedPaths) {
+                // Sensitivity is derived from this very observation pass, so
+                // it cannot describe a different file state than `first`: a
+                // mutation during the descriptor read throws instead and is
+                // reported unavailable below, never as a proven comparison.
+                const { observation: first, additionalControlCouldAffect } =
+                    await observeSynchronizerPathWithSensitivity(observationContext, relativePath);
+                firstObservations.set(relativePath, first);
+                if (additionalControlCouldAffect) {
+                    return { status: 'additional-controls-required' };
+                }
+            }
+        } catch {
+            return { status: 'compared', comparison: { status: 'unavailable' } };
+        }
+        return {
+            status: 'compared',
+            comparison: await this.compareObservedPaths(
+                prepared.observedPaths,
+                prepared.checkpointVersionBefore,
+                firstObservations,
+            ),
+        };
     }
 
     public async compareAllSourceToOwnedCheckpoint(): Promise<SourceFreshnessPathComparison> {

@@ -157,6 +157,147 @@ test('reference cache loads the saved proof of its discovery root into a new ins
     }
 });
 
+test('reference cache skips re-reading an unchanged saved document and reloads on change or clear', (t) => {
+    const root = fixture();
+    const stateDirectory = fs.mkdtempSync(path.join(root, 'state-'));
+    try {
+        const saved = warm(stateDirectory, root);
+        const cache = new TypeScriptReferenceDeclarationCache(128, 4 * 1024 * 1024, {
+            stateDirectory,
+            resourceBudget: TEST_BUDGET,
+        });
+        cache.load(root, WITNESS);
+        assert.deepEqual(cache.get(saved.config, saved.fingerprint), state);
+
+        const originalOpen = fs.openSync;
+        let metadataOpens = 0;
+        t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+            if (args[0] === saved.file) metadataOpens += 1;
+            return originalOpen(...args);
+        });
+        cache.load(root, WITNESS);
+        assert.equal(metadataOpens, 0, 'an unchanged saved document is not re-read');
+        assert.deepEqual(cache.get(saved.config, saved.fingerprint), state);
+
+        // Same-length content change: size alone cannot witness it, the
+        // mtime/ctime pair must force a reload.
+        const document = fs.readFileSync(saved.file, 'utf8');
+        assert.ok(document.includes(saved.fingerprint));
+        fs.writeFileSync(saved.file, document.replace(saved.fingerprint, 'fingerprint-two'));
+        metadataOpens = 0;
+        cache.load(root, WITNESS);
+        assert.equal(metadataOpens, 1, 'a changed saved document is re-read');
+        assert.deepEqual(cache.get(saved.config, 'fingerprint-two'), state);
+        t.mock.restoreAll();
+
+        cache.clear();
+        let opensAfterClear = 0;
+        t.mock.method(fs, 'openSync', (...args: Parameters<typeof fs.openSync>) => {
+            if (args[0] === saved.file) opensAfterClear += 1;
+            return originalOpen(...args);
+        });
+        cache.load(root, WITNESS);
+        assert.equal(opensAfterClear, 1, 'a cleared cache reloads the saved document');
+        assert.deepEqual(cache.get(saved.config, 'fingerprint-two'), state);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('reference cache reloads a same-size same-times rename replacement with a new inode', (t) => {
+    const root = fixture();
+    const stateDirectory = fs.mkdtempSync(path.join(root, 'state-'));
+    try {
+        const saved = warm(stateDirectory, root);
+        const cache = new TypeScriptReferenceDeclarationCache(128, 4 * 1024 * 1024, {
+            stateDirectory,
+            resourceBudget: TEST_BUDGET,
+        });
+        cache.load(root, WITNESS);
+        assert.deepEqual(cache.get(saved.config, saved.fingerprint), state);
+        const originalStat = fs.statSync(saved.file);
+
+        // Another process atomically replaces the document: same byte size,
+        // a new inode, and (simulated here) the same mtime/ctime millisecond
+        // the witness was stamped with. Size and times alone cannot tell this
+        // replacement apart; the inode must force a reload.
+        const document = fs.readFileSync(saved.file, 'utf8');
+        const replacementPath = `${saved.file}.replacement.tmp`;
+        fs.writeFileSync(replacementPath, document.replace(saved.fingerprint, 'fingerprint-two'), 'utf8');
+        fs.renameSync(replacementPath, saved.file);
+        const originalStatSync = fs.statSync;
+        t.mock.method(fs, 'statSync', (...args: Parameters<typeof originalStatSync>) => {
+            const real = originalStatSync(...args);
+            if (String(args[0]) !== saved.file) return real;
+            return Object.assign(Object.create(fs.Stats.prototype), real, {
+                size: originalStat.size,
+                mtimeMs: originalStat.mtimeMs,
+                ctimeMs: originalStat.ctimeMs,
+            });
+        });
+        try {
+            cache.load(root, WITNESS);
+        } finally {
+            t.mock.restoreAll();
+        }
+        assert.deepEqual(cache.get(saved.config, 'fingerprint-two'), state);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('reference cache does not stamp a post-read stat taken after a concurrent replacement', (t) => {
+    const root = fixture();
+    const stateDirectory = fs.mkdtempSync(path.join(root, 'state-'));
+    try {
+        const saved = warm(stateDirectory, root);
+        const cache = new TypeScriptReferenceDeclarationCache(128, 4 * 1024 * 1024, {
+            stateDirectory,
+            resourceBudget: TEST_BUDGET,
+        });
+        cache.load(root, WITNESS);
+        assert.deepEqual(cache.get(saved.config, saved.fingerprint), state);
+
+        // A concurrent process replaces the document after this load has read
+        // it but before its post-read stat. Stamping that stat onto the
+        // already-parsed entries would poison every later load into skipping
+        // the replacement; the witness must instead stay unset.
+        cache.clear();
+        const replacementDocument = fs.readFileSync(saved.file, 'utf8')
+            .replace(saved.fingerprint, 'fingerprint-two');
+        const originalStatSync = fs.statSync;
+        let statCalls = 0;
+        let replaced = false;
+        t.mock.method(fs, 'statSync', (...args: Parameters<typeof originalStatSync>) => {
+            if (String(args[0]) === saved.file) {
+                statCalls += 1;
+                // Calls during this load: witness stat, bounded-reader stat,
+                // then the post-read stat. Replace just before the last one.
+                if (statCalls === 3 && !replaced) {
+                    replaced = true;
+                    const replacementPath = `${saved.file}.concurrent.tmp`;
+                    fs.writeFileSync(replacementPath, replacementDocument, 'utf8');
+                    fs.renameSync(replacementPath, saved.file);
+                }
+            }
+            return originalStatSync(...args);
+        });
+        try {
+            cache.load(root, WITNESS);
+        } finally {
+            t.mock.restoreAll();
+        }
+        assert.equal(replaced, true);
+        cache.load(root, WITNESS);
+        assert.deepEqual(cache.get(saved.config, 'fingerprint-two'), state);
+    } finally {
+        t.mock.restoreAll();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test('reference cache treats a malformed saved document as empty', () => {
     const root = fixture();
     const stateDirectory = fs.mkdtempSync(path.join(root, 'state-'));

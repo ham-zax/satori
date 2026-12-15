@@ -86,7 +86,10 @@ import type {
     SnapshotFileStatSignature,
 } from '../sync/snapshot-codec';
 import { SynchronizerRegistry } from '../sync/synchronizer-registry';
-import { tryCollectPublicationSourceControls } from '../generation/publication-source-controls';
+import {
+    tryCollectPublicationSourceControls,
+    tryDiscoverPackageOwnershipSourceControls,
+} from '../generation/publication-source-controls';
 export type { ProvenSourceFreshnessCheckpointEvidence } from '../sync/synchronizer';
 
 import type {
@@ -822,6 +825,17 @@ export class Context {
         return this.publicationStore.getCurrent(codebasePath)?.id ?? null;
     }
 
+    private getPublicationSource(
+        canonicalRoot: string,
+        publication?: PublicationRef,
+    ): { ref: PublicationRef; checkpoint: PublicationSourceCheckpoint } | null {
+        const ref = publication ?? this.publicationStore.getCurrent(canonicalRoot);
+        if (!ref || ref.publication.canonicalRoot !== canonicalRoot) return null;
+        const checkpoint = this.publicationStore.getSourceCheckpoint(canonicalRoot, ref.id);
+        if (!checkpoint) return null;
+        return { ref, checkpoint };
+    }
+
     private async getPublicationSourceSynchronizer(
         canonicalRoot: string,
         publication?: PublicationRef,
@@ -829,10 +843,9 @@ export class Context {
         synchronizer: ReturnType<SynchronizerRegistry['getPublicationSourceComparison']>;
         publicationId: string;
     } | null> {
-        const ref = publication ?? this.publicationStore.getCurrent(canonicalRoot);
-        if (!ref || ref.publication.canonicalRoot !== canonicalRoot) return null;
-        const checkpoint = this.publicationStore.getSourceCheckpoint(canonicalRoot, ref.id);
-        if (!checkpoint) return null;
+        const source = this.getPublicationSource(canonicalRoot, publication);
+        if (!source) return null;
+        const { ref, checkpoint } = source;
         const controls = await tryCollectPublicationSourceControls(
             ref.id,
             canonicalRoot,
@@ -867,6 +880,47 @@ export class Context {
         const checkpoint = await this.inspectSourceFreshnessCheckpoint(canonicalRoot, publication);
         if (checkpoint.status !== 'valid') {
             return { status: 'unavailable' };
+        }
+        // Freshness prequel: package-ownership controls are validated first
+        // (a malformed pnpm-workspace.yaml stays unavailable), then the
+        // cached comparison synchronizer holding only those controls decides
+        // the explicit paths. Resolution source controls can only change a
+        // candidate's observation when the candidate is ignored or not
+        // observable by policy (tsconfig/jsconfig/package.json/lockfiles,
+        // referenced .d.ts outputs, ignored paths); for ordinary observable
+        // sources the package-only result is identical to the full one, so
+        // resolution control discovery (and its worker) is skipped entirely.
+        const sourceInfo = this.getPublicationSource(canonicalRoot, publication);
+        if (!sourceInfo) {
+            return { status: 'unavailable' };
+        }
+        if (sourceInfo.ref.id !== checkpoint.publicationId) {
+            return { status: 'unavailable' };
+        }
+        const packageOwnershipSourceControls = await tryDiscoverPackageOwnershipSourceControls(
+            sourceInfo.ref.id,
+            canonicalRoot,
+        );
+        if (!packageOwnershipSourceControls) {
+            return { status: 'unavailable' };
+        }
+        const fastSynchronizer = this.synchronizerRegistry.getPublicationSourceComparison(
+            canonicalRoot,
+            sourceInfo.checkpoint,
+            sourceInfo.ref.publication.policy.effectiveIgnorePatterns,
+            sourceInfo.ref.publication.policy.supportedExtensions,
+            packageOwnershipSourceControls,
+        );
+        const fast = await fastSynchronizer.comparePathsToOwnedCheckpointFastPath(relativePaths);
+        if (fast.status === 'compared') {
+            const comparison = fast.comparison;
+            if (comparison.status !== 'matches') {
+                return comparison;
+            }
+            if (!publication && this.publicationStore.getCurrent(canonicalRoot)?.id !== checkpoint.publicationId) {
+                return { status: 'unavailable' };
+            }
+            return comparison;
         }
         const source = await this.getPublicationSourceSynchronizer(canonicalRoot, publication);
         if (!source || source.publicationId !== checkpoint.publicationId) {

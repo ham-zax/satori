@@ -681,6 +681,63 @@ test('analyzer disposal releases its reference cache without clearing another an
     }
 });
 
+test('control-only and batched multilingual discovery return the full-discovery control files', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-controls-'));
+    const analyzer = new TypeScriptSemanticProjectAnalyzer(1);
+    try {
+        const composite = { composite: true, declaration: true, rootDir: 'src', outDir: 'dist', types: [], noLib: true };
+        writeJson(path.join(root, 'package.json'), { name: 'fixture' });
+        writeJson(path.join(root, 'lib/tsconfig.json'), { compilerOptions: composite, files: ['src/index.ts'] });
+        write(path.join(root, 'lib/src/index.ts'), 'export class Shared { run(): string { return "ok"; } }\n');
+        writeJson(path.join(root, 'app/tsconfig.json'), {
+            compilerOptions: { types: [], noLib: true },
+            references: [{ path: '../lib' }],
+            include: ['src/**/*.ts'],
+        });
+        write(path.join(root, 'app/src/main.ts'), 'import { Shared } from "../../lib/src/index";\nexport function useShared(): string { return new Shared().run(); }\n');
+        write(path.join(root, 'loose.ts'), 'export const loose = 1;\n');
+        writeJson(path.join(root, 'jsconfig.json'), {
+            compilerOptions: { allowJs: true, types: [], noLib: true },
+            include: ['web/**/*.js'],
+        });
+        write(path.join(root, 'web/app.js'), 'export function run() { return 1; }\n');
+
+        const discover = analyzer as unknown as {
+            discoverPlans(rootPath: string, files: readonly string[], language: string): readonly {
+                readonly controlFiles: readonly string[];
+            }[];
+        };
+        const fullControls = (files: readonly string[], language: 'typescript' | 'javascript') => [
+            ...new Set(discover.discoverPlans(root, files, language).flatMap((plan) => plan.controlFiles)),
+        ].sort();
+
+        const typescriptFiles = ['app/src/main.ts', 'lib/src/index.ts', 'loose.ts'];
+        const javascriptFiles = ['web/app.js'];
+        const expectedTypeScript = fullControls(typescriptFiles, 'typescript');
+        const expectedJavaScript = fullControls(javascriptFiles, 'javascript');
+        // Referenced-project declaration outputs and inferred controls are part of both.
+        assert.ok(expectedTypeScript.includes('lib/dist/index.d.ts'), expectedTypeScript.join('\n'));
+        assert.ok(expectedTypeScript.includes('tsconfig.json') || expectedTypeScript.includes('lib/tsconfig.json'));
+
+        assert.deepEqual(
+            await analyzer.getSourceControlFiles({ rootPath: root, language: 'typescript', sourceFiles: typescriptFiles }),
+            expectedTypeScript,
+        );
+        const batched = await analyzer.getSourceControlFilesForLanguages({
+            rootPath: root,
+            requests: [
+                { language: 'typescript', sourceFiles: typescriptFiles },
+                { language: 'javascript', sourceFiles: javascriptFiles },
+            ],
+        });
+        assert.deepEqual(batched.get('typescript'), expectedTypeScript);
+        assert.deepEqual(batched.get('javascript'), expectedJavaScript);
+    } finally {
+        await analyzer.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test('bounded JSON reads preserve compiler-dependent executable targets', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-json-types-'));
     const config = path.join(root, 'tsconfig.json');

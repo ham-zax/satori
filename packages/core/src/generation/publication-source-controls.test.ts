@@ -68,3 +68,67 @@ test('shared discovery preserves generation output for every analyzer and source
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test('batched multilingual discovery replaces per-language calls with identical controls', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-source-controls-')));
+    try {
+        fs.writeFileSync(path.join(root, 'package.json'), '{"name":"fixture"}\n');
+        const batchedRequests: unknown[] = [];
+        let singleCalls = 0;
+        const analyzer: ResolutionProjectAnalyzer = {
+            supportsLanguage: (language) => language === 'typescript' || language === 'javascript',
+            analyze: async () => { throw new Error('discovery must not analyze sources'); },
+            getSourceControlFiles: async () => {
+                singleCalls += 1;
+                throw new Error('batched discovery must replace per-language calls');
+            },
+            getSourceControlFilesForLanguages: async (input) => {
+                batchedRequests.push(input);
+                return new Map(input.requests.map((request) => [request.language, request.language === 'typescript'
+                    ? ['tsconfig.json', 'package.json', 'tsconfig.json']
+                    : ['jsconfig.json', 'package.json'] as readonly string[]]));
+            },
+        };
+        const current = await collectPublicationSourceControls(
+            root,
+            ['src/a.ts', 'src/b.js', 'src/c.py'],
+            analyzer,
+        );
+        assert.equal(singleCalls, 0);
+        assert.deepEqual(batchedRequests, [{
+            rootPath: root,
+            requests: [
+                { language: 'typescript', sourceFiles: ['src/a.ts'] },
+                { language: 'javascript', sourceFiles: ['src/b.js'] },
+            ],
+        }]);
+        assert.deepEqual(current, {
+            resolutionSourceControls: ['jsconfig.json', 'package.json', 'tsconfig.json'],
+            packageOwnershipSourceControls: ['package.json'],
+            publicationSourceControls: ['jsconfig.json', 'package.json', 'tsconfig.json'],
+        });
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('source control discovery ignores malformed Cargo manifests, which publication discovery still rejects', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-source-controls-')));
+    try {
+        fs.writeFileSync(path.join(root, 'package.json'), '{"name":"fixture"}\n');
+        // Unsupported by the Cargo workspace parser: full package ownership
+        // discovery throws on this, but Cargo manifests are filtered out of
+        // publication source controls, so freshness discovery must not walk
+        // or parse them at all.
+        fs.writeFileSync(path.join(root, 'Cargo.toml'), '[workspace]\nmembers = 42\n');
+        assert.throws(() => discoverPackageOwnership(root), /Cargo workspace members/);
+        const current = await collectPublicationSourceControls(root, ['src/a.ts'], undefined);
+        assert.deepEqual(current, {
+            resolutionSourceControls: [],
+            packageOwnershipSourceControls: ['package.json'],
+            publicationSourceControls: ['package.json'],
+        });
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

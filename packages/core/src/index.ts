@@ -306,6 +306,23 @@ export {
     readStableFileWithWitnessSync,
 } from './sync/file-witness';
 export type { FileWitness } from './sync/file-witness';
+export { SATORI_STRICT_BACKGROUND_ENV } from './runtime-contract';
+export {
+    MAX_BACKGROUND_DIAGNOSTICS,
+    assertNoActiveBackgroundTimers,
+    clearBackgroundDiagnostics,
+    getActiveBackgroundTimers,
+    getBackgroundDiagnostics,
+    isStrictBackgroundModeEnabled,
+    recordBackgroundError,
+    setBackgroundErrorSink,
+    trackBackgroundTimer,
+} from './runtime/background-diagnostics';
+export type {
+    BackgroundDiagnosticEntry,
+    BackgroundErrorSink,
+    TrackedBackgroundTimer,
+} from './runtime/background-diagnostics';
 export type { SnapshotFileStatSignature } from './sync/snapshot-codec';
 export {
     RootBoundFileWindowLimitError,

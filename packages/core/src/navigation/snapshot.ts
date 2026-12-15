@@ -12,6 +12,7 @@ import path from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import v8 from 'node:v8';
 import { SATORI_NAVIGATION_SNAPSHOT_VERSION } from '../runtime-contract';
+import { recordBackgroundError, trackBackgroundTimer } from '../runtime/background-diagnostics';
 import type { RelationshipManifest, SymbolRegistry } from '../symbols';
 import type { RelationshipAdjacency } from './relationship-adjacency';
 
@@ -378,10 +379,6 @@ async function sha256Hex(buffer: Buffer): Promise<string> {
     return hash.digest('hex');
 }
 
-/** Bounded warn-once diagnostics for snapshot persistence (see below). */
-const MAX_SNAPSHOT_PERSISTENCE_WARNINGS = 100;
-const warnedSnapshotPersistenceKeys = new Set<string>();
-
 function isExpectedSnapshotPersistenceSkip(error: unknown): boolean {
     if (typeof error !== 'object' || error === null) return false;
     const record = error as { code?: unknown; cause?: unknown; name?: unknown };
@@ -391,21 +388,21 @@ function isExpectedSnapshotPersistenceSkip(error: unknown): boolean {
 }
 
 /**
- * Logs an unexpected snapshot-persistence failure once per
- * `publicationId:phase` (at most 100 keys retained, oldest evicted).
- * Intentional aborts and missing-file (ENOENT) skips never warn: those
- * are expected fail-closed outcomes, not defects.
+ * Records an unexpected snapshot-persistence failure via the shared
+ * background diagnostic sink: warned once per `publicationId:phase`,
+ * retained in the bounded diagnostics ring, and thrown in strict
+ * background mode. Intentional aborts and missing-file (ENOENT) skips
+ * pass `expected: true` and never record, warn, or throw.
  */
 export function warnSnapshotPersistenceOnce(publicationId: string, phase: string, error: unknown): void {
-    if (isExpectedSnapshotPersistenceSkip(error)) return;
-    const key = `${publicationId}:${phase}`;
-    if (warnedSnapshotPersistenceKeys.has(key)) return;
-    if (warnedSnapshotPersistenceKeys.size >= MAX_SNAPSHOT_PERSISTENCE_WARNINGS) {
-        const oldest = warnedSnapshotPersistenceKeys.keys().next().value as string | undefined;
-        if (oldest !== undefined) warnedSnapshotPersistenceKeys.delete(oldest);
-    }
-    warnedSnapshotPersistenceKeys.add(key);
-    console.warn(`[satori navigation snapshot] ${phase} failed for publication ${publicationId}; snapshot persistence skipped`, error);
+    recordBackgroundError({
+        source: 'navigation.snapshot',
+        key: `${publicationId}:${phase}`,
+        error,
+        expected: isExpectedSnapshotPersistenceSkip(error),
+        warnOnce: true,
+        message: `[satori navigation snapshot] ${phase} failed for publication ${publicationId}; snapshot persistence skipped`,
+    });
 }
 
 /**
@@ -513,13 +510,36 @@ export async function runSnapshotPayloadWorker(
     executionTimer = setTimeout(() => {
         recordOutcome({ status: 'error', error: new Error('snapshot payload worker timed out before responding') });
     }, executionTimeoutMs);
-    executionTimer.unref?.();
+    const trackedExecutionTimer = trackBackgroundTimer(
+        `navigation.snapshot.worker.execution:${input.publicationId}`,
+        executionTimer,
+    );
     try {
         await outcomeRecorded;
     } finally {
-        if (executionTimer) clearTimeout(executionTimer);
+        trackedExecutionTimer.clear();
     }
-    const termination = await terminateSnapshotPayloadWorker(worker, terminateTimeoutMs);
+    const termination = await terminateSnapshotPayloadWorker(
+        worker,
+        terminateTimeoutMs,
+        `navigation.snapshot.worker.terminate:${input.publicationId}`,
+    );
+    if (termination !== 'terminated') {
+        try {
+            recordBackgroundError({
+                source: 'navigation.snapshot.worker',
+                key: input.publicationId,
+                error: new Error(`snapshot payload worker termination ${termination} for publication ${input.publicationId}`),
+                warnOnce: true,
+                message: `[satori navigation snapshot] payload worker termination ${termination} for publication ${input.publicationId}`,
+            });
+        } catch (diagnosticError) {
+            // Already recorded (and warned) by the sink; in strict mode the
+            // recorder throws, but a termination failure must never mask the
+            // recorded payload outcome (see the runner contract above).
+            void diagnosticError;
+        }
+    }
     if (signal) signal.removeEventListener('abort', onAbort);
     const detachWorkerError = () => {
         (worker.off ?? worker.removeListener)?.call(worker, 'error', onWorkerError);
@@ -543,19 +563,20 @@ export async function runSnapshotPayloadWorker(
 async function terminateSnapshotPayloadWorker(
     worker: SnapshotPayloadWorkerLike,
     timeoutMs: number,
+    label = 'navigation.snapshot.worker.terminate',
 ): Promise<'terminated' | 'failed' | 'timeout'> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timedOut = new Promise<'timeout'>((resolve) => {
         timer = setTimeout(() => resolve('timeout'), timeoutMs);
-        timer.unref?.();
     });
+    const trackedTimer = trackBackgroundTimer(label, timer!);
     const terminated = Promise.resolve()
         .then(() => worker.terminate())
         .then(() => 'terminated' as const, () => 'failed' as const);
     try {
         return await Promise.race([terminated, timedOut]);
     } finally {
-        if (timer) clearTimeout(timer);
+        trackedTimer.clear();
     }
 }
 

@@ -34,6 +34,10 @@ import {
     type VerifiedNavigationSnapshot,
 } from './snapshot';
 import {
+    isStrictBackgroundModeEnabled,
+    trackBackgroundTimer,
+} from '../runtime/background-diagnostics';
+import {
     readIdentifierPostingsFile,
     type IdentifierPostingsReadResult,
 } from './identifier-postings';
@@ -607,6 +611,8 @@ type ColdSnapshotBuildState = {
     relationshipsStateRef?: WeakRef<Extract<LoadedRelationshipState, { status: 'ok' }>>;
     persisted: boolean;
     timer?: ReturnType<typeof setTimeout>;
+    /** Tracked handle for `timer`, so drain/clear provably leave zero active background timers. */
+    trackedTimer?: { clear: () => void; markFired: () => void };
 };
 
 /**
@@ -665,6 +671,8 @@ export class JsonNavigationStore {
     private readonly coldSnapshotBuilds = new Map<string, ColdSnapshotBuildState>();
     private readonly coldSnapshotCompletions = new Map<string, ColdSnapshotCompletion>();
     private readonly pendingSnapshotWrites = new Set<Promise<void>>();
+    /** First strict-mode background error captured from a detached task, rethrown by the next drain. */
+    private firstStrictBackgroundError: Error | undefined;
     /**
      * Abort controllers for in-flight snapshot writes, keyed by
      * normalizedRootPath. Evicting/replacing the root's relationships
@@ -753,6 +761,25 @@ export class JsonNavigationStore {
         return this.pendingSnapshotWrites.size;
     }
 
+    /**
+     * Records a snapshot-persistence failure through the shared background
+     * sink without letting a strict-mode throw escape a detached task as an
+     * unhandled rejection: the recorder has already recorded and warned, so
+     * the captured error is rethrown deterministically by
+     * `drainPendingSnapshotWrites()` instead.
+     */
+    private recordSnapshotBackgroundError(publicationId: string, phase: string, error: unknown): void {
+        try {
+            warnSnapshotPersistenceOnce(publicationId, phase, error);
+        } catch (diagnosticError) {
+            if (this.firstStrictBackgroundError === undefined) {
+                this.firstStrictBackgroundError = diagnosticError instanceof Error
+                    ? diagnosticError
+                    : new Error(String(diagnosticError), { cause: diagnosticError });
+            }
+        }
+    }
+
     public async drainPendingSnapshotWrites(): Promise<void> {
         // Wake deferred completions immediately so shutdown never sleeps
         // out the remaining deferral before their tracked work can run.
@@ -772,6 +799,16 @@ export class JsonNavigationStore {
         for (const key of [...this.coldSnapshotBuilds.keys()]) {
             this.clearColdSnapshotBuild(key);
         }
+        // Strict background mode: surface the first unexpected background
+        // error captured from a detached snapshot task during this drain
+        // window instead of letting drain swallow it silently. Without
+        // strict mode, drain keeps its graceful shutdown behavior.
+        if (isStrictBackgroundModeEnabled() && this.firstStrictBackgroundError !== undefined) {
+            const error = this.firstStrictBackgroundError;
+            this.firstStrictBackgroundError = undefined;
+            throw error;
+        }
+        this.firstStrictBackgroundError = undefined;
     }
 
     /**
@@ -1617,7 +1654,8 @@ export class JsonNavigationStore {
     private clearColdSnapshotBuild(key: string): void {
         const entry = this.coldSnapshotBuilds.get(key);
         entry?.abortController?.abort();
-        if (entry?.timer) clearTimeout(entry.timer);
+        if (entry?.trackedTimer) entry.trackedTimer.clear();
+        else if (entry?.timer) clearTimeout(entry.timer);
         this.coldSnapshotBuilds.delete(key);
         this.cancelColdSnapshotCompletion(key);
     }
@@ -1661,12 +1699,15 @@ export class JsonNavigationStore {
             };
             // Release partial cold build references if a root is never queried for
             // all three states, so this map cannot pin registries past cache eviction.
+            let trackedTimer: { clear: () => void; markFired: () => void } | undefined;
             created.timer = setTimeout(() => {
+                trackedTimer?.markFired();
                 if (this.coldSnapshotBuilds.get(key) === created) {
                     this.clearColdSnapshotBuild(key);
                 }
             }, DEFAULT_SNAPSHOT_HANDOFF_TTL_MS);
-            created.timer.unref?.();
+            trackedTimer = trackBackgroundTimer(`navigation.store.cold-build-ttl:${key}`, created.timer);
+            created.trackedTimer = trackedTimer;
             state = created;
             this.coldSnapshotBuilds.set(key, state);
             while (this.coldSnapshotBuilds.size > MAX_SNAPSHOT_HANDOFF_ENTRIES) {
@@ -1725,16 +1766,21 @@ export class JsonNavigationStore {
             return;
         }
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let trackedTimer: { clear: () => void; markFired: () => void } | undefined;
         let wakeSleep: () => void = () => undefined;
         const sleeping = new Promise<void>((resolve) => {
             wakeSleep = resolve;
-            timer = setTimeout(resolve, this.coldCompletionDelayMs);
-            timer.unref?.();
+            timer = setTimeout(() => {
+                trackedTimer?.markFired();
+                resolve();
+            }, this.coldCompletionDelayMs);
+            trackedTimer = trackBackgroundTimer(`navigation.store.cold-completion:${key}`, timer);
         });
         const completion: ColdSnapshotCompletion = {
             promise: Promise.resolve(),
             wake: () => {
-                if (timer) clearTimeout(timer);
+                if (trackedTimer) trackedTimer.clear();
+                else if (timer) clearTimeout(timer);
                 wakeSleep();
             },
             cancelled: false,
@@ -1878,10 +1924,11 @@ export class JsonNavigationStore {
                 // per publication so unexpected failures are not invisible;
                 // a cancelled completion is intentional supersedence.
                 if (!completion.cancelled) {
-                    warnSnapshotPersistenceOnce(input.publicationId, 'cold-completion', error);
+                    this.recordSnapshotBackgroundError(input.publicationId, 'cold-completion', error);
                 }
             } finally {
-                if (timer) clearTimeout(timer);
+                if (trackedTimer) trackedTimer.clear();
+                else if (timer) clearTimeout(timer);
                 if (this.coldSnapshotCompletions.get(key) === completion) {
                     this.coldSnapshotCompletions.delete(key);
                 }
@@ -1934,7 +1981,8 @@ export class JsonNavigationStore {
         // completion cancel/wake: the completion already ran and handed
         // its lazy builder to this write, whose currency is sourceIsCurrent.
         const coldEntry = this.coldSnapshotBuilds.get(key);
-        if (coldEntry?.timer) clearTimeout(coldEntry.timer);
+        if (coldEntry?.trackedTimer) coldEntry.trackedTimer.clear();
+        else if (coldEntry?.timer) clearTimeout(coldEntry.timer);
         this.coldSnapshotBuilds.delete(key);
         this.coldSnapshotCompletions.delete(key);
         // Capture only the fields the write needs; the cold build entry
@@ -2020,7 +2068,7 @@ export class JsonNavigationStore {
             })
             .catch((error: unknown) => {
                 if (!abortController.signal.aborted) {
-                    warnSnapshotPersistenceOnce(publicationId, 'snapshot-write', error);
+                    this.recordSnapshotBackgroundError(publicationId, 'snapshot-write', error);
                 }
             })
             .finally(() => {

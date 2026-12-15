@@ -1633,6 +1633,12 @@ export async function composeSymbolContext(
         await delegatedAttempt.finalizer.release();
     }
 
+    const validatePreparedAuthority = async (): Promise<void> => {
+        if (!await snapshot.validateAuthority()) {
+            throw new PreparedAuthorityChangedError();
+        }
+    };
+
     if (!source.finalizer) {
         try {
             if (!await snapshot.validateAuthority()) {
@@ -1640,7 +1646,7 @@ export async function composeSymbolContext(
             }
             let finalDelegatedContext = context;
             if (delegatedFinalizer && context.delegatedImplementation) {
-                const calleeObservation = await delegatedFinalizer.finalize();
+                const calleeObservation = await delegatedFinalizer.finalize({ validatePreparedAuthority });
                 if (calleeObservation.status !== "available") {
                     finalDelegatedContext = withoutDelegatedImplementation(context);
                 }
@@ -1652,6 +1658,11 @@ export async function composeSymbolContext(
                     continuations: [...finalDelegatedContext.continuations],
                 }),
             };
+        } catch (error) {
+            if (error instanceof PreparedAuthorityChangedError) {
+                return { status: "stale", reason: "prepared_authority_changed" };
+            }
+            throw error;
         } finally {
             if (delegatedFinalizer) await delegatedFinalizer.release();
         }
@@ -1660,13 +1671,7 @@ export async function composeSymbolContext(
     try {
         let finalObservation: Awaited<ReturnType<InspectableSourceFinalizer["finalize"]>>;
         try {
-            finalObservation = await source.finalizer.finalize({
-                validatePreparedAuthority: async () => {
-                    if (!await snapshot.validateAuthority()) {
-                        throw new PreparedAuthorityChangedError();
-                    }
-                },
-            });
+            finalObservation = await source.finalizer.finalize({ validatePreparedAuthority });
         } catch (error) {
             if (error instanceof PreparedAuthorityChangedError) {
                 return { status: "stale", reason: "prepared_authority_changed" };
@@ -1690,7 +1695,7 @@ export async function composeSymbolContext(
             });
         if (delegatedFinalizer && finalObservation.status === "available" && finalContext.delegatedImplementation) {
             try {
-                const calleeObservation = await delegatedFinalizer.finalize();
+                const calleeObservation = await delegatedFinalizer.finalize({ validatePreparedAuthority });
                 if (calleeObservation.status !== "available") {
                     finalContext = withoutDelegatedImplementation(finalContext);
                 }

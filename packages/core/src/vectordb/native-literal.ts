@@ -26,6 +26,8 @@ export interface NativeScanResult {
     status: NativeScanStatus;
     stat?: NativeFileStat;
     bytes?: Buffer;
+    /** Lowercase hex SHA-256 of the validated UTF-8 miss file when requested via `computeMissHash`. */
+    missSha256?: string;
 }
 
 export interface NativeLiteralClient {
@@ -36,6 +38,7 @@ export interface NativeLiteralClient {
         phrases: readonly string[],
         maxBytesPerFile: number,
         signal?: AbortSignal,
+        options?: { computeMissHash?: boolean },
     ): Promise<NativeScanResult[] | null>;
     close(): void;
 }
@@ -44,6 +47,7 @@ const MAX_FRAME_BYTES = 128 * 1024 * 1024;
 const DEFAULT_IDLE_RETIRE_MS = 30_000;
 const OP_VERIFY = 1;
 const OP_SCAN = 2;
+const OP_SCAN_WITH_HASH = 3;
 
 const STATUS_BY_BYTE: readonly NativeScanStatus[] = [
     'ok',
@@ -66,6 +70,7 @@ interface Job {
     relPaths: readonly string[];
     phrases?: readonly string[];
     maxBytesPerFile?: number;
+    computeMissHash?: boolean;
     signal?: AbortSignal;
     resolve: (result: BatchResult) => void;
     reject: (error: unknown) => void;
@@ -94,8 +99,9 @@ function uint32(value: number): Buffer {
 }
 
 function buildFrame(job: Job, maxFrameBytes: number = MAX_FRAME_BYTES): Buffer | null {
+    const op = job.kind === 'verify' ? OP_VERIFY : (job.computeMissHash ? OP_SCAN_WITH_HASH : OP_SCAN);
     const chunks: Buffer[] = [
-        Buffer.from([job.kind === 'verify' ? OP_VERIFY : OP_SCAN]),
+        Buffer.from([op]),
         lengthPrefixed(job.root),
         uint32(job.relPaths.length),
     ];
@@ -167,17 +173,23 @@ function parseResponse(payload: Buffer, job: Job): BatchResult {
             };
         }
         let bytes: Buffer | undefined;
+        let missSha256: string | undefined;
         if (status === 'hit') {
             const length = readU32();
             ensure(length);
             bytes = Buffer.from(payload.subarray(pos, pos + length));
             pos += length;
+        } else if (status === 'miss' && job.computeMissHash) {
+            ensure(32);
+            missSha256 = payload.subarray(pos, pos + 32).toString('hex');
+            pos += 32;
         }
         results.push({
             relPath: job.relPaths[index]!,
             status,
             ...(stat === undefined ? {} : { stat }),
             ...(bytes === undefined ? {} : { bytes }),
+            ...(missSha256 === undefined ? {} : { missSha256 }),
         });
     }
     if (pos !== payload.length) throw new Error('Malformed native literal response length');
@@ -419,6 +431,7 @@ export function createNativeLiteralClient(options?: { idleRetireMs?: number; max
         phrases: readonly string[] | undefined,
         maxBytesPerFile: number | undefined,
         signal: AbortSignal | undefined,
+        computeMissHash?: boolean,
     ): Promise<BatchResult> {
         return new Promise<BatchResult>((resolve, reject) => {
             let job: Job;
@@ -441,6 +454,7 @@ export function createNativeLiteralClient(options?: { idleRetireMs?: number; max
                 relPaths,
                 ...(phrases === undefined ? {} : { phrases }),
                 ...(maxBytesPerFile === undefined ? {} : { maxBytesPerFile }),
+                ...(computeMissHash ? { computeMissHash: true } : {}),
                 ...(signal === undefined ? {} : { signal }),
                 resolve,
                 reject,
@@ -470,11 +484,20 @@ export function createNativeLiteralClient(options?: { idleRetireMs?: number; max
         phrases: readonly string[],
         maxBytesPerFile: number,
         signal?: AbortSignal,
+        options?: { computeMissHash?: boolean },
     ): Promise<NativeScanResult[] | null> {
         signal?.throwIfAborted();
         if (relPaths.length === 0) return [];
         if (closed || unavailable) return null;
-        return enqueue('scan', root, relPaths, phrases, maxBytesPerFile, signal) as Promise<NativeScanResult[] | null>;
+        return enqueue(
+            'scan',
+            root,
+            relPaths,
+            phrases,
+            maxBytesPerFile,
+            signal,
+            options?.computeMissHash,
+        ) as Promise<NativeScanResult[] | null>;
     }
 
     function close(): void {

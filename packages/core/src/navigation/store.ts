@@ -11,6 +11,7 @@ import {
     readPublicationManifestsLight,
     readSymbolRegistryManifestSidecar,
     type ReadPublicationManifestsLightResult,
+    type ReadSymbolRegistryManifestSidecarResult,
 } from '../symbols/sidecar-reads';
 import { lookupRegistryBucket, lookupRegistrySymbol, NavigationDirectory, selectSnapshotEdges, snapshotEdges } from './snapshot-index';
 import {
@@ -663,6 +664,8 @@ const COLD_COMPLETION_DELAY_MS = 1000;
  */
 export class JsonNavigationStore {
     private readonly registries: PublicationStateCache<NavigationRegistryState>;
+    private readonly symbolRegistryManifests: PublicationStateCache<ReadSymbolRegistryManifestSidecarResult>;
+    private readonly lightPublicationManifests: PublicationStateCache<ReadPublicationManifestsLightResult>;
     private readonly relationshipManifests: PublicationStateCache<NavigationRelationshipManifestState>;
     private readonly relationshipVerifications: PublicationStateCache<NavigationRelationshipVerificationState>;
     private readonly relationships: PublicationStateCache<LoadedRelationshipState>;
@@ -701,6 +704,20 @@ export class JsonNavigationStore {
         this.coldCompletionDelayMs = Math.max(0, options.coldCompletionDelayMs ?? COLD_COMPLETION_DELAY_MS);
         this.onSnapshotActivityChanged = options.onSnapshotActivityChanged;
         this.registries = new PublicationStateCache({
+            maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
+            idleMs,
+            maxRootsUnderPressure: 1,
+            lowMemoryThresholdBytes,
+            availableMemoryBytes: options.availableMemoryBytes,
+        });
+        this.symbolRegistryManifests = new PublicationStateCache({
+            maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
+            idleMs,
+            maxRootsUnderPressure: 1,
+            lowMemoryThresholdBytes,
+            availableMemoryBytes: options.availableMemoryBytes,
+        });
+        this.lightPublicationManifests = new PublicationStateCache({
             maxRoots: options.maxRegistryRoots ?? DEFAULT_MAX_REGISTRY_ROOTS,
             idleMs,
             maxRootsUnderPressure: 1,
@@ -880,9 +897,15 @@ export class JsonNavigationStore {
 
     /** Ownership validation needs only the immutable manifest's file list. */
     public async getSymbolRegistryManifest(input: NavigationStoreInput): Promise<SymbolRegistryManifest | null> {
-        const resident = this.registries.getRetained(input.normalizedRootPath, registryIdentity(input));
+        const key = registryIdentity(input);
+        const resident = this.registries.getRetained(input.normalizedRootPath, key);
         if (resident?.status === 'ok') return resident.registry.manifest;
-        const read = await readSymbolRegistryManifestSidecar(input);
+        const read = await this.symbolRegistryManifests.get(
+            input.normalizedRootPath,
+            key,
+            () => readSymbolRegistryManifestSidecar(input),
+            (state) => state.status === 'ok',
+        );
         return read.status === 'ok' ? read.manifest : null;
     }
 
@@ -895,7 +918,13 @@ export class JsonNavigationStore {
     public async getPublicationManifestsLight(
         input: NavigationStoreInput & { expectedRelationshipManifestHash?: string },
     ): Promise<ReadPublicationManifestsLightResult> {
-        return readPublicationManifestsLight(input);
+        const key = `${registryIdentity(input)}\0${input.expectedRelationshipManifestHash ?? ''}`;
+        return this.lightPublicationManifests.get(
+            input.normalizedRootPath,
+            key,
+            () => readPublicationManifestsLight(input),
+            (state) => state.status === 'ok',
+        );
     }
 
     public async getIdentifierPostings(

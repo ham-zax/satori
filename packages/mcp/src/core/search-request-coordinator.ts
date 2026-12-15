@@ -1684,7 +1684,6 @@ export class SearchRequestCoordinator {
                     }).filter(file => !ignores?.(file.path));
                     const publishedHashes = files ? this.preparedRead.getPublicationSourceHashes?.(lease) : null;
                     let literalCandidatePrefilter: LiteralCandidatePrefilter | undefined;
-                    let utf8WitnessLearningPaths: Set<string> | undefined;
                     if (workspacePolicy && files && publishedHashes != null) {
                         const termGroups = extractLiteralPrefilterTermGroups(literalRequest.phrases);
                         // Generalized identifier-run phrases (bare tokens,
@@ -1752,12 +1751,6 @@ export class SearchRequestCoordinator {
                                         const witnessedIndexedPaths = restrictIndexedPathsToUtf8Witnesses(
                                             resolved.indexedPaths, publishedHashes, this.literalUtf8Witnesses,
                                             resolved.validUtf8Paths);
-                                        // Native misses do not carry a publication byte hash. Keep
-                                        // unwitnessed postings paths on the hash-verifying JS read
-                                        // path so legacy postings can become warm within a session.
-                                        utf8WitnessLearningPaths = new Set(
-                                            [...resolved.indexedPaths].filter(file => !witnessedIndexedPaths.has(file)),
-                                        );
                                         // Budget-safe: eliminated files consume budgets at
                                         // their exhaustive positions, preserving cap outcomes.
                                         if (witnessedIndexedPaths.size > 0) {
@@ -1797,7 +1790,6 @@ export class SearchRequestCoordinator {
                                 literalOperators.must.every(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content]))
                                 && !literalOperators.exclude.some(token => this.searchQuerySupport.tokenMatchesAnyField(token, [file, content])),
                             ...(literalCandidatePrefilter ? { candidatePrefilter: literalCandidatePrefilter } : {}),
-                            ...(utf8WitnessLearningPaths?.size ? { utf8WitnessLearningPaths } : {}),
                             ...(this.preparedRead.resolvePublicationIdentifierSubstringCandidates
                                 ? { utf8WitnessSink: this.literalUtf8Witnesses } : {}),
                             nativeLiteral: this.nativeLiteralClient ??= createNativeLiteralClient(),

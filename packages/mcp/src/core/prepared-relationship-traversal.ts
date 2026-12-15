@@ -2,7 +2,6 @@ import {
     compareContractStrings,
     getGraphNeighbors,
     type GetRelationshipManifestInput,
-    type RelationshipManifest,
     type RelationshipRecord,
     type SymbolRecord,
     type SymbolRegistry,
@@ -11,6 +10,7 @@ import type {
     CallGraphEdgeResult as CallGraphEdge,
     CallGraphNoteResult as CallGraphNote,
 } from "./search-types.js";
+import type { TraversalRelationshipsState } from "./prepared-read-cache-owner.js";
 
 type PreparedNavigationReader = NonNullable<GetRelationshipManifestInput["navigationStore"]>;
 
@@ -24,6 +24,17 @@ export interface PreparedRelationshipDirectionTraversal {
 export interface PreparedRelationshipTraversals {
     callers: PreparedRelationshipDirectionTraversal;
     callees: PreparedRelationshipDirectionTraversal;
+}
+
+/**
+ * Directions requested by the caller. Omitted `include` keeps the
+ * historical both-direction preparation for direct callers; an explicit
+ * pair prepares only the flagged direction(s), so the opposite edges are
+ * neither traversed nor prepared.
+ */
+export interface PreparedRelationshipTraversalInclude {
+    callers: boolean;
+    callees: boolean;
 }
 
 function confidenceScore(confidence: RelationshipRecord["confidence"]): number {
@@ -41,14 +52,19 @@ function compareNotes(left: CallGraphNote, right: CallGraphNote): number {
         || compareContractStrings(left.detail || "", right.detail || "");
 }
 
-function createPreparedNavigationStore(input: {
+/**
+ * Reader over an already-gated traversal state. When the gate resolved to the
+ * indexed adjacency, `getGraphNeighbors` selects only the target's incident
+ * edges through the snapshot directory; the records branch is never read.
+ * When the gate fell back to the full relationship state (legacy or
+ * unavailable snapshot), the same records are served verbatim, preserving
+ * the full-parse integrity semantics of that fallback.
+ */
+function createTraversalGateNavigationStore(input: {
     rootPath: string;
     registryManifestIdentity: string;
-    relationshipManifestIdentity: string;
     registry: SymbolRegistry;
-    relationshipManifest: RelationshipManifest;
-    relationshipRecords: RelationshipRecord[];
-    relationshipWarnings: readonly string[];
+    gate: Extract<TraversalRelationshipsState, { status: "ok" }>;
 }): PreparedNavigationReader {
     const registryState = () => ({
         status: "ok" as const,
@@ -58,13 +74,15 @@ function createPreparedNavigationStore(input: {
         registry: input.registry,
         warnings: [] as string[],
     });
+    const gate = input.gate;
+    const indexedState = "adjacency" in gate ? gate : undefined;
     const relationshipsState = () => ({
         status: "ok" as const,
         rootPath: input.rootPath,
-        manifestHash: input.relationshipManifestIdentity,
-        manifest: input.relationshipManifest,
-        records: input.relationshipRecords,
-        warnings: [...input.relationshipWarnings],
+        manifestHash: gate.manifestHash,
+        manifest: gate.manifest,
+        records: "records" in gate ? gate.records : [],
+        warnings: [...gate.warnings],
     });
     return {
         getManifest: async () => registryState(),
@@ -79,8 +97,19 @@ function createPreparedNavigationStore(input: {
                     reason: "symbol_registry_manifest_mismatch",
                 };
             }
+            if (!("records" in gate)) {
+                // An indexed gate has no records to serve. Fail closed rather
+                // than fabricate an empty graph if a caller bypasses the
+                // indexed branch.
+                return {
+                    status: "incompatible",
+                    rootPath: input.rootPath,
+                    reason: "indexed_adjacency_gate_has_no_records",
+                };
+            }
             return relationshipsState();
         },
+        ...(indexedState ? { getIndexedAdjacency: async () => indexedState } : {}),
     };
 }
 
@@ -137,6 +166,15 @@ function suppressionNote(
     };
 }
 
+function emptyDirectionTraversal(): PreparedRelationshipDirectionTraversal {
+    return {
+        edges: [],
+        availableCount: 0,
+        suppressedCount: 0,
+        suppressionNotes: [],
+    };
+}
+
 async function prepareDirection(input: {
     direction: "callers" | "callees";
     registry: SymbolRegistry;
@@ -177,24 +215,26 @@ export async function prepareRelationshipTraversals(input: {
     publicationId: string;
     navigationRoot: string;
     registryManifestIdentity: string;
-    relationshipManifestIdentity: string;
     registry: SymbolRegistry;
     target: SymbolRecord;
-    relationshipManifest: RelationshipManifest;
-    relationshipRecords: RelationshipRecord[];
-    relationshipWarnings?: readonly string[];
+    // The traversal gate owns adaptation: indexed adjacency selects incident
+    // edges through the snapshot directory, full records are served verbatim.
+    gate: Extract<TraversalRelationshipsState, { status: "ok" }>;
+    include?: PreparedRelationshipTraversalInclude;
 }): Promise<PreparedRelationshipTraversals | undefined> {
-    if (input.relationshipManifest.symbolRegistryManifestHash !== input.registryManifestIdentity) {
+    if (input.gate.manifest.symbolRegistryManifestHash !== input.registryManifestIdentity) {
         return undefined;
     }
-    const navigationStore = createPreparedNavigationStore({
+    const includeCallers = input.include?.callers ?? true;
+    const includeCallees = input.include?.callees ?? true;
+    if (!includeCallers && !includeCallees) {
+        return { callers: emptyDirectionTraversal(), callees: emptyDirectionTraversal() };
+    }
+    const navigationStore = createTraversalGateNavigationStore({
         rootPath: input.rootPath,
         registryManifestIdentity: input.registryManifestIdentity,
-        relationshipManifestIdentity: input.relationshipManifestIdentity,
         registry: input.registry,
-        relationshipManifest: input.relationshipManifest,
-        relationshipRecords: input.relationshipRecords,
-        relationshipWarnings: input.relationshipWarnings || [],
+        gate: input.gate,
     });
     const neighbors = await getGraphNeighbors({
         normalizedRootPath: input.rootPath,
@@ -204,26 +244,33 @@ export async function prepareRelationshipTraversals(input: {
         navigationStore,
         symbolInstanceId: input.target.symbolInstanceId,
         depth: 1,
-        direction: "both",
+        // Only the requested direction(s) are traversed: on the indexed gate
+        // a single-direction traversal never decodes the opposite incident
+        // edges. The limit stays unbounded, so no raw rows are capped before
+        // per-direction filtering. Per-direction record order is the core
+        // traversal order in both modes (the both-mode merge only interleaves
+        // the directions), so a requested direction's edges, totals, and
+        // suppression match the both-direction result exactly.
+        direction: includeCallers && includeCallees ? "both" : includeCallers ? "callers" : "callees",
         allowedTypes: ["CALLS"],
         limit: Number.MAX_SAFE_INTEGER,
     });
     if (neighbors.status !== "ok") return undefined;
     const [callers, callees] = await Promise.all([
-        prepareDirection({
+        includeCallers ? prepareDirection({
             direction: "callers",
             registry: input.registry,
             target: input.target,
             records: neighbors.records,
             suppressedRecords: neighbors.suppressedLowConfidenceRecords,
-        }),
-        prepareDirection({
+        }) : Promise.resolve(emptyDirectionTraversal()),
+        includeCallees ? prepareDirection({
             direction: "callees",
             registry: input.registry,
             target: input.target,
             records: neighbors.records,
             suppressedRecords: neighbors.suppressedLowConfidenceRecords,
-        }),
+        }) : Promise.resolve(emptyDirectionTraversal()),
     ]);
     return { callers, callees };
 }

@@ -98,6 +98,7 @@ import {
     type ComposeSymbolContextResult,
     type PreparedRelationshipSnapshot,
     type PrepareSymbolContextSnapshotResult,
+    type SymbolContextInclude,
 } from "./symbol-context-composer.js";
 import { prepareRelationshipTraversals } from "./prepared-relationship-traversal.js";
 import { findExactRegistrySymbols } from "./registry-file-outline.js";
@@ -959,6 +960,16 @@ export class ToolHandlers {
         );
     }
 
+    private async loadTraversalRelationships(
+        preparedRead: Extract<TrackedRootReadinessState, { state: 'ready' }>,
+        expectedSymbolRegistryManifestHash: string,
+    ) {
+        return this.preparedReadCacheOwner.loadTraversalRelationships(
+            preparedRead,
+            expectedSymbolRegistryManifestHash,
+        );
+    }
+
     private async getCachedPreparedRead(
         absolutePath: string,
         operations: SearchReadinessDebugHint["operations"],
@@ -1161,6 +1172,7 @@ export class ToolHandlers {
         symbolId?: string;
         symbolLabel?: string;
         symbolQuery?: string;
+        include?: Pick<SymbolContextInclude, 'callers' | 'callees'>;
     }, signal?: AbortSignal): Promise<PrepareSymbolContextSnapshotResult> {
         signal?.throwIfAborted();
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
@@ -1210,11 +1222,6 @@ export class ToolHandlers {
                 };
             }
 
-            const compatibility = await this.loadPreparedNavigationCompatibility(
-                preparedRead,
-                registryState.manifestHash,
-            );
-            const relationshipState = compatibility.relationships;
             const exactTargets = findExactRegistrySymbols({
                 symbols: registryState.registry.symbolsByFile.get(input.relativeFile) || [],
                 ...(input.symbolId ? { symbolIdExact: input.symbolId } : {}),
@@ -1224,22 +1231,35 @@ export class ToolHandlers {
             if (exactTargets.length === 1 && exactTargets[0].fileHash !== publishedSource[1]) {
                 return { status: 'unavailable', reason: 'prepared_source_not_published' };
             }
-            const preparedTraversals = relationshipState.status === 'ok'
+            // Definition/source-only requests (and direct callers that omit
+            // `include` keep the historical load) never consume relationships:
+            // the composer projects them as not_requested, so no navigation
+            // relationship work is observable or needed here. A
+            // single-direction request forwards its flags below so only that
+            // direction is traversed and prepared.
+            const relationshipsRequested = input.include
+                ? (input.include.callers || input.include.callees)
+                : true;
+            const relationshipState = relationshipsRequested
+                ? await this.loadTraversalRelationships(
+                    preparedRead,
+                    registryState.manifestHash,
+                )
+                : undefined;
+            const preparedTraversals = relationshipState?.status === 'ok'
                 && exactTargets.length === 1
                 ? await prepareRelationshipTraversals({
                     rootPath: preparedRead.root.path,
                     publicationId: navigation.publicationId,
                     navigationRoot: navigation.navigationRoot,
                     registryManifestIdentity: registryState.manifestHash,
-                    relationshipManifestIdentity: relationshipState.manifestHash,
                     registry: registryState.registry,
                     target: exactTargets[0],
-                    relationshipManifest: relationshipState.manifest,
-                    relationshipRecords: relationshipState.records,
-                    relationshipWarnings: relationshipState.warnings || [],
+                    gate: relationshipState,
+                    include: input.include,
                 })
                 : undefined;
-            const relationships: PreparedRelationshipSnapshot = relationshipState.status === 'ok'
+            const relationships: PreparedRelationshipSnapshot = relationshipState?.status === 'ok'
                 && preparedTraversals
                 ? {
                     status: 'available',
@@ -1251,9 +1271,11 @@ export class ToolHandlers {
                 : {
                     status: 'unavailable',
                     authority: 'unavailable',
-                    reason: relationshipState.status === 'ok'
-                        ? 'relationship_traversal_unavailable'
-                        : `relationship_navigation_${relationshipState.status}`,
+                    reason: !relationshipsRequested
+                        ? 'relationship_not_requested'
+                        : relationshipState?.status === 'ok'
+                            ? 'relationship_traversal_unavailable'
+                            : `relationship_navigation_${relationshipState?.status}`,
                 };
             return {
                 status: 'ready',

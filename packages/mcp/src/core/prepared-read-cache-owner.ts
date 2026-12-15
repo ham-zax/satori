@@ -18,6 +18,16 @@ type NavigationSymbolsByFileState = Awaited<ReturnType<JsonNavigationStore["getS
 type NavigationCompatibilityState = Awaited<ReturnType<JsonNavigationStore["getCompatibilityState"]>>;
 type NavigationAnalysisEvidenceState = Awaited<ReturnType<JsonNavigationStore["getAnalysisEvidenceForFiles"]>>;
 type NavigationResolutionClaimsState = Awaited<ReturnType<JsonNavigationStore["getAllResolutionClaims"]>>;
+type NavigationIndexedAdjacencyState = NonNullable<Awaited<ReturnType<JsonNavigationStore["getIndexedAdjacency"]>>>;
+type NavigationRelationshipsState = Awaited<ReturnType<JsonNavigationStore["getRelationships"]>>;
+
+/**
+ * Runtime result of the traversal gate: the indexed adjacency state when a
+ * verified snapshot is resident, otherwise the full relationship state.
+ * Both variants carry the same status/manifest contract; only the indexed
+ * variant avoids materializing every relationship record.
+ */
+export type TraversalRelationshipsState = NavigationIndexedAdjacencyState | NavigationRelationshipsState;
 
 export interface Clock {
     now(): number;
@@ -110,7 +120,7 @@ export class PreparedReadCacheOwner {
     public async loadTraversalRelationships(
         preparedRead: PreparedReadState,
         expectedSymbolRegistryManifestHash: string,
-    ): ReturnType<JsonNavigationStore["verifyRelationships"]> {
+    ): Promise<TraversalRelationshipsState> {
         const input = this.getPreparedNavigationInput(preparedRead);
         if (!input) return this.missingNavigation(preparedRead.root.path);
         const address = { ...input, expectedSymbolRegistryManifestHash };

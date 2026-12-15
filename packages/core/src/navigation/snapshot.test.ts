@@ -25,6 +25,13 @@ import {
     writeNavigationSnapshot,
 } from './snapshot';
 import { JsonNavigationStore } from './store';
+import {
+    clearBackgroundDiagnostics,
+    getActiveBackgroundTimers,
+    getBackgroundDiagnostics,
+    setBackgroundErrorSink,
+} from '../runtime/background-diagnostics';
+import { SATORI_STRICT_BACKGROUND_ENV } from '../runtime-contract';
 
 function makeSymbol(file: string, name: string, instanceId: string, fileHash: string): SymbolRecord {
     return {
@@ -2559,3 +2566,164 @@ test('transient witness capture failure fails closed once without poisoning inde
     assert.equal((await reader.getIndexedAdjacency(input))?.status, 'ok', 'retry must revalidate after transient failure');
     assert.equal((await reader.getIndexedAdjacency(input))?.status, 'ok');
 });
+
+test('strict background mode throws an unexpected TypeError from snapshot persistence instead of swallowing it', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-strict-background-'));
+    const previousStrict = process.env[SATORI_STRICT_BACKGROUND_ENV];
+    t.after(() => {
+        fs.rmSync(root, { recursive: true, force: true });
+        clearBackgroundDiagnostics();
+        if (previousStrict === undefined) delete process.env[SATORI_STRICT_BACKGROUND_ENV];
+        else process.env[SATORI_STRICT_BACKGROUND_ENV] = previousStrict;
+    });
+    const fx = await createPublicationFixture(root, 'pub-strict-background');
+    const store = new JsonNavigationStore();
+    const registry = await store.getManifest(fx.baseInput);
+    assert.equal(registry.status, 'ok');
+    if (registry.status !== 'ok') return;
+    const relationships = await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
+    assert.equal(relationships.status, 'ok');
+    if (relationships.status !== 'ok') return;
+    const verification = {
+        status: 'ok' as const,
+        rootPath: relationships.rootPath,
+        manifestHash: relationships.manifestHash,
+        manifest: relationships.manifest,
+    };
+    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
+    assert.ok(witness);
+    t.mock.method(console, 'warn', (() => undefined) as unknown as typeof console.warn);
+    clearBackgroundDiagnostics();
+    process.env[SATORI_STRICT_BACKGROUND_ENV] = '1';
+    try {
+        const writeWithLazy = (lazyTrio: () => Promise<never>) => writeNavigationSnapshot({
+            ...fx.baseInput,
+            initialWitness: witness,
+            registry,
+            verification,
+            adjacency: undefined,
+            packed: true,
+            skipWorker: true,
+            lazyTrio,
+        });
+        // An unexpected TypeError in the background payload build must throw
+        // under strict mode, not be swallowed as a silent `false`.
+        await assert.rejects(
+            writeWithLazy(async () => { throw new TypeError('strict lazy trio boom'); }),
+            TypeError,
+            'strict mode must surface the unexpected TypeError',
+        );
+        const recorded = getBackgroundDiagnostics();
+        assert.equal(recorded.length, 1, 'the strict failure is recorded before throwing');
+        assert.equal(recorded[0]!.source, 'navigation.snapshot');
+        assert.equal(recorded[0]!.key, 'pub-strict-background:payload');
+        assert.ok(recorded[0]!.error instanceof TypeError);
+        // Intentional aborts stay fail-closed and silent even under strict mode.
+        assert.equal(
+            await writeWithLazy(async () => { throw new Error('superseded', { cause: 'aborted' }); }),
+            false,
+            'expected aborts must not throw under strict mode',
+        );
+        assert.equal(getBackgroundDiagnostics().length, 1, 'expected aborts never record');
+    } finally {
+        delete process.env[SATORI_STRICT_BACKGROUND_ENV];
+        clearBackgroundDiagnostics();
+        t.mock.restoreAll();
+    }
+    // Without strict mode the same unexpected failure fails closed to `false`.
+    assert.equal(await writeNavigationSnapshot({
+        ...fx.baseInput,
+        initialWitness: witness,
+        registry,
+        verification,
+        adjacency: undefined,
+        packed: true,
+        skipWorker: true,
+        lazyTrio: async () => { throw new TypeError('non-strict lazy trio boom'); },
+    }), false, 'non-strict mode preserves the graceful fail-closed behavior');
+});
+
+test('strict background errors captured from detached snapshot tasks rethrow deterministically at drain', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-strict-drain-'));
+    const previousStrict = process.env[SATORI_STRICT_BACKGROUND_ENV];
+    t.after(() => {
+        fs.rmSync(root, { recursive: true, force: true });
+        clearBackgroundDiagnostics();
+        if (previousStrict === undefined) delete process.env[SATORI_STRICT_BACKGROUND_ENV];
+        else process.env[SATORI_STRICT_BACKGROUND_ENV] = previousStrict;
+    });
+    const fx = await createPublicationFixture(root, 'pub-strict-drain');
+    const store = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
+    assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
+    assert.equal((await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash })).status, 'ok');
+    await waitForSnapshotWritesToSettle(store);
+    // Drive the detached-task capture boundary directly (same internals-cast
+    // pattern as the write-controller cleanup test above): in strict mode the
+    // recorder throws, the capture helper stores it instead of leaking an
+    // unhandled rejection, and drain rethrows it exactly once.
+    const internals = store as unknown as {
+        recordSnapshotBackgroundError(publicationId: string, phase: string, error: unknown): void;
+    };
+    const sinkEntries: string[] = [];
+    const restoreSink = setBackgroundErrorSink((entry) => { sinkEntries.push(`${entry.source}:${entry.key}`); });
+    t.mock.method(console, 'warn', (() => undefined) as unknown as typeof console.warn);
+    try {
+        process.env[SATORI_STRICT_BACKGROUND_ENV] = '1';
+        internals.recordSnapshotBackgroundError('pub-strict-drain', 'cold-completion', new TypeError('detached boom'));
+        assert.deepEqual(sinkEntries, ['navigation.snapshot:pub-strict-drain:cold-completion']);
+        await assert.rejects(store.drainPendingSnapshotWrites(), TypeError, 'strict drain must rethrow the captured background error');
+        // The captured error is consumed by the rethrow: a second drain is clean.
+        await store.drainPendingSnapshotWrites();
+        // Without strict mode, capture never engages and drain stays graceful.
+        delete process.env[SATORI_STRICT_BACKGROUND_ENV];
+        internals.recordSnapshotBackgroundError('pub-strict-drain', 'cold-completion', new TypeError('detached boom again'));
+        await store.drainPendingSnapshotWrites();
+    } finally {
+        restoreSink();
+        delete process.env[SATORI_STRICT_BACKGROUND_ENV];
+        clearBackgroundDiagnostics();
+        t.mock.restoreAll();
+    }
+});
+
+test('no active background timers remain after drain on interactive and drain paths', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-timer-leak-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    // Interactive path: the cold-completion timer fires on its own (short
+    // deferral) and the payload worker timers join and clear.
+    const interactiveFx = await createPublicationFixture(path.join(root, 'interactive'), 'pub-timer-interactive', 'ti');
+    const interactiveInput = { ...interactiveFx.baseInput, expectedSymbolRegistryManifestHash: interactiveFx.symbolManifestHash };
+    const interactiveStore = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
+    assert.equal((await interactiveStore.getManifest(interactiveFx.baseInput)).status, 'ok');
+    assert.equal((await interactiveStore.getRelationships(interactiveInput)).status, 'ok');
+    await waitForSnapshotWritesToSettle(interactiveStore);
+    assert.equal(fs.existsSync(interactiveFx.snapshotPath), true, 'interactive path must persist a snapshot');
+    assertNoLeakedTimersForThisTest();
+    await interactiveStore.drainPendingSnapshotWrites();
+    assertNoLeakedTimersForThisTest();
+    // Drain path: the completion sleeps on a long deferral; drain wakes it,
+    // clears its timer, and completes the write without the worker.
+    const drainFx = await createPublicationFixture(path.join(root, 'drain'), 'pub-timer-drain', 'td');
+    const drainInput = { ...drainFx.baseInput, expectedSymbolRegistryManifestHash: drainFx.symbolManifestHash };
+    const drainStore = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 60_000 });
+    assert.equal((await drainStore.getManifest(drainFx.baseInput)).status, 'ok');
+    assert.equal((await drainStore.getRelationships(drainInput)).status, 'ok');
+    await drainStore.drainPendingSnapshotWrites();
+    assert.equal(fs.existsSync(drainFx.snapshotPath), true, 'drain path must persist a snapshot');
+    assertNoLeakedTimersForThisTest();
+});
+
+/**
+ * The timer registry is process-wide, and earlier tests in this file
+ * intentionally abandon undrained stores whose cold-build TTL timers
+ * self-expire at their TTL. The drain guarantee proved here is scoped to
+ * this test's own stores: no tracked timer labeled with either fixture
+ * publication may remain active. (The guard itself is exercised globally
+ * in background-diagnostics.test.ts.)
+ */
+function assertNoLeakedTimersForThisTest(): void {
+    const leaked = getActiveBackgroundTimers().filter(
+        (timer) => timer.label.includes('pub-timer-interactive') || timer.label.includes('pub-timer-drain'),
+    );
+    assert.deepEqual(leaked, [], `no background timer from this test's stores may leak: ${JSON.stringify(leaked)}`);
+}

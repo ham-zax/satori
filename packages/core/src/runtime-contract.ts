@@ -34,3 +34,6 @@ export const POTION_MODEL_ID =
 export const POTION_DIMENSION = 256;
 export const LATEON_PROFILE_ID = 'lateon_offline_quality_projection_v7_d24' as const;
 export const LATEON_ACTIVATION_POLICY = 'lateon_context_v7_d24_owner_default' as const;
+
+/** When set to `'1'`, unexpected background errors throw instead of being swallowed (CI/tests). */
+export const SATORI_STRICT_BACKGROUND_ENV = 'SATORI_STRICT_BACKGROUND' as const;

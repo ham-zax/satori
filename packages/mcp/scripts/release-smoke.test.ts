@@ -7,10 +7,10 @@ import { fileURLToPath } from "node:url";
 
 import {
     installPackedRuntimeClosure,
-    packPackage,
     resolveInstalledPotionPaths,
     runPackedPotionSmoke,
 } from "./release-smoke.js";
+import { smokeTarballs } from "../../../scripts/release-workspace.mjs";
 
 const SUPPORTED_PACKED_LINUX_HOST = process.platform === "linux"
     && (process.arch === "x64" || process.arch === "arm64");
@@ -46,14 +46,18 @@ test("packed Potion smoke rejects a missing host helper on supported Linux", {
 test("packed Potion runtime repairs the helper mode and returns a 256-dimensional embedding", async (t) => {
     const currentFile = fileURLToPath(import.meta.url);
     const packageRoot = path.resolve(path.dirname(currentFile), "..");
-    const corePackageRoot = path.resolve(packageRoot, "..", "core");
+    const repoRoot = path.resolve(packageRoot, "..", "..");
     const smokePackDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-mcp-smoke-pack-"));
     const smokeExecDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-mcp-smoke-exec-"));
 
     try {
-        const coreTarballPath = packPackage(corePackageRoot, smokePackDir);
-        const tarballPath = packPackage(packageRoot, smokePackDir);
-        const packedRuntime = installPackedRuntimeClosure(coreTarballPath, tarballPath, smokeExecDir);
+        const packed = smokeTarballs(repoRoot, "mcp", smokePackDir);
+        const packedRuntime = installPackedRuntimeClosure(
+            packed.files.core,
+            packed.files.mcp,
+            smokeExecDir,
+            packed.assets,
+        );
 
         const { helperPath, modelPath } = resolveInstalledPotionPaths(packedRuntime.runtimeRoot);
         assert.ok(fs.existsSync(helperPath), `packed Potion helper exists at ${helperPath}`);

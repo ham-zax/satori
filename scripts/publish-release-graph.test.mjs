@@ -632,7 +632,35 @@ test('a local release still verifies the npm account and opens web login when ex
   assert.deepEqual(commands, ['whoami', 'login', 'whoami']);
 });
 
-test('default publish uses the exact verified tarballs in graph order', async () => {
+const GITHUB_ACTIONS_ENV_KEYS = [
+  'GITHUB_ACTIONS',
+  'GITHUB_WORKFLOW',
+  'GITHUB_EVENT_NAME',
+  'GITHUB_REF',
+  'GITHUB_REF_TYPE',
+  'GITHUB_JOB',
+  'GITHUB_SHA',
+  'ACTIONS_ID_TOKEN_REQUEST_URL',
+  'ACTIONS_ID_TOKEN_REQUEST_TOKEN',
+  'SATORI_TRUSTED_FANOUT_DIGEST',
+];
+
+function isolateLocalProcessEnv(t) {
+  const saved = new Map();
+  for (const key of GITHUB_ACTIONS_ENV_KEYS) {
+    if (Object.hasOwn(process.env, key)) saved.set(key, process.env[key]);
+    delete process.env[key];
+  }
+  t.after(() => {
+    for (const key of GITHUB_ACTIONS_ENV_KEYS) {
+      if (saved.has(key)) process.env[key] = saved.get(key);
+      else delete process.env[key];
+    }
+  });
+}
+
+test('default publish uses the exact verified tarballs in graph order', async (t) => {
+  isolateLocalProcessEnv(t);
   const calls = [];
   const execFileSyncImpl = (command, args, callOptions) => {
     calls.push({ command, args, callOptions });
@@ -1216,7 +1244,8 @@ test('authentication failures during dependency verification fail immediately', 
   assert.equal(dependencyCalls, 1);
 });
 
-test('publisher rejects a verified tarball outside the retained verification directory', async () => {
+test('publisher rejects a verified tarball outside the retained verification directory', async (t) => {
+  isolateLocalProcessEnv(t);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-publish-parent-'));
   const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-outside-tarball-'));
   const outsideTarball = path.join(outsideRoot, 'satori-code-core-3.6.0.tgz');
@@ -1248,7 +1277,8 @@ test('publisher rejects a verified tarball outside the retained verification dir
   fs.rmSync(outsideRoot, { recursive: true, force: true });
 });
 
-test('publisher rejects a symlink tarball before publishing', async () => {
+test('publisher rejects a symlink tarball before publishing', async (t) => {
+  isolateLocalProcessEnv(t);
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-publish-parent-'));
   const calls = [];
   let createdRetainedDir = null;
@@ -2009,7 +2039,8 @@ test('existing candidate tarball digest mismatch fails closed before publishing'
   assert.equal(fixture.addCalls.length, 0);
 });
 
-test('existing candidate mode fails closed without trusted fan-out evidence', async () => {
+test('existing candidate mode fails closed without trusted fan-out evidence', async (t) => {
+  isolateLocalProcessEnv(t);
   const { fixture } = existingCandidateFixture();
   delete fixture.options.trustedFanoutContext;
   await assert.rejects(

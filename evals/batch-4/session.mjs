@@ -41,12 +41,28 @@ export async function withSession(launcher, repo, run, { graph = false, watcher 
         SATORI_VECTOR_PATH: path.join(state, 'vector/native'),
         SATORI_WORKSPACE_ROOTS: repo, SATORI_SESSION_ROOTS_JSON: JSON.stringify([repo]),
         SATORI_AUTO_INDEX_WORKSPACE: 'false', MCP_ENABLE_WATCHER: String(watcher),
+        // Opt-in source-ledger capture for serial reconciliation runs only
+        // (SATORI_B4_SOURCE_LEDGER=1). Default off: workload unchanged. The
+        // ledger file lives under the disposable state root and is removed
+        // with it; callers must read/summarize it before the session ends.
+        ...(process.env.SATORI_B4_SOURCE_LEDGER ? {
+          SATORI_SOURCE_MEASUREMENT_LEDGER: path.join(state, 'source-ledger.jsonl'),
+          SATORI_SOURCE_MEASUREMENT_ROOT: repo,
+        } : {}),
         SATORI_RERANKER_PROVIDER: graph ? 'none' : 'lateon', POTION_REQUEST_TIMEOUT_MS: '15000',
       },
     });
     await client.connect(transport);
     const session = {
       state, runtimeEntry, launcherSha256, pids: () => processes(state),
+      sourceLedgerFile: process.env.SATORI_B4_SOURCE_LEDGER ? path.join(state, 'source-ledger.jsonl') : null,
+      // Append-only ledger size for bracketing one execution's byte window;
+      // null when capture is disabled, 0 when enabled but nothing flushed yet.
+      sourceLedgerSize: () => {
+        if (!process.env.SATORI_B4_SOURCE_LEDGER) return null;
+        const file = path.join(state, 'source-ledger.jsonl');
+        return fs.existsSync(file) ? fs.statSync(file).size : 0;
+      },
       async call(name, args, { timeoutMs = 300_000, signal } = {}) {
         const dispatchedAtMs = Date.now();
         const result = await client.callTool({ name, arguments: args }, { timeout: timeoutMs, signal });

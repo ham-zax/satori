@@ -158,6 +158,32 @@ export class TrackedRootReadiness {
         }
     }
 
+    // One caller's abort abandons only its own wait. The coalesced flight is
+    // shared work owned by every waiter (and may schedule automatic
+    // maintenance), so it is never cancelled or keyed by a signal here;
+    // abandoning callers simply stop observing its outcome.
+    private async awaitUnlessAborted<T>(
+        promise: Promise<T>,
+        signal: AbortSignal | undefined,
+    ): Promise<T> {
+        if (!signal) return promise;
+        signal.throwIfAborted();
+        let onAbort!: () => void;
+        const cancelled = new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(signal.reason);
+            signal.addEventListener("abort", onAbort, { once: true });
+        });
+        // An abandoned wait must not surface the flight's later outcome.
+        promise.catch(() => undefined);
+        try {
+            const result = await Promise.race([promise, cancelled]);
+            signal.throwIfAborted();
+            return result;
+        } finally {
+            signal.removeEventListener("abort", onAbort);
+        }
+    }
+
     private async measureAsyncPhase<T>(
         phase: ReadinessPhase,
         run: () => Promise<T>,
@@ -383,8 +409,9 @@ export class TrackedRootReadiness {
         absolutePath: string,
         accessMode: "semantic" | "navigation" = "semantic",
         onPhase?: (phase: ReadinessPhase, durationMs: number) => void,
-        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal },
     ): Promise<TrackedRootReadinessState> {
+        options?.signal?.throwIfAborted();
         const root = this.measurePhase(
             "tracked_root_resolution",
             () => this.resolveTrackedRoot(absolutePath, ["indexed", "indexing"]),
@@ -398,7 +425,10 @@ export class TrackedRootReadiness {
                 this.host.hasSearchableGeneration?.(indexingRoot.path) ?? false;
             let searchableRead: Extract<TrackedRootReadinessState, { state: "ready" }> | undefined;
             if (searchableGenerationAvailable && (operation?.action === "sync" || operation?.action === "reindex")) {
-                const evaluated = await this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase, options?.allowAutomaticReindex);
+                const evaluated = await this.awaitUnlessAborted(
+                    this.evaluateRootReadinessCoalesced(indexingRoot, accessMode, onPhase, options?.allowAutomaticReindex),
+                    options?.signal,
+                );
                 if (evaluated.state === "ready") {
                     searchableRead = evaluated;
                 }
@@ -443,7 +473,10 @@ export class TrackedRootReadiness {
             };
         }
 
-        return this.evaluateRootReadinessCoalesced(root, accessMode, onPhase, options?.allowAutomaticReindex);
+        return this.awaitUnlessAborted(
+            this.evaluateRootReadinessCoalesced(root, accessMode, onPhase, options?.allowAutomaticReindex),
+            options?.signal,
+        );
     }
 
     private resolveAutomaticCreateTarget(absolutePath: string): string | null {

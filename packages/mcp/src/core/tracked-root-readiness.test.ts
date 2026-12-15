@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { getEventListeners } from 'node:events';
 import test from 'node:test';
 
 import type { PublicationRef } from '@satori-code/core';
@@ -201,6 +202,212 @@ test('prepareTrackedRootForRead attaches searchableRead during reindex only when
         assert.equal(initialCreate.searchableRead, undefined);
     }
 });
+const flushTurns = async (turns = 2): Promise<void> => {
+    for (let turn = 0; turn < turns; turn += 1) {
+        await new Promise<void>((resolve) => { setImmediate(resolve); });
+    }
+};
+
+// 'pending' unless the promise settles within a couple of event-loop turns:
+// lets a broken (signal-dropping) implementation fail fast instead of hanging.
+const settledWithinTurns = async (promise: Promise<unknown>): Promise<string> => Promise.race([
+    promise.then(
+        () => 'settled',
+        (error: unknown) => `rejected:${error instanceof Error ? error.name : String(error)}`,
+    ),
+    (async () => {
+        await flushTurns();
+        return 'pending';
+    })(),
+]);
+
+test('a pre-aborted readiness signal rejects before any host evaluation starts', async () => {
+    let proofCalls = 0;
+    const host = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            proofCalls += 1;
+            return { outcome: 'valid' as const, publication: publication('/repo'), navigationStatus: 'valid' as const };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const controller = new AbortController();
+    controller.abort();
+    await assert.rejects(
+        new TrackedRootReadiness(host).prepareTrackedRootForRead('/repo', 'semantic', undefined, {
+            signal: controller.signal,
+        }),
+        (error: unknown) => error instanceof Error && error.name === 'AbortError',
+    );
+    assert.equal(proofCalls, 0);
+});
+
+test('aborting one readiness waiter abandons only that wait; the shared flight still serves other waiters', async () => {
+    let proofCalls = 0;
+    let releaseProof!: () => void;
+    const proofBlocked = new Promise<void>((resolve) => { releaseProof = resolve; });
+    const host = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            proofCalls += 1;
+            await proofBlocked;
+            return { outcome: 'valid' as const, publication: publication('/repo'), navigationStatus: 'valid' as const };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+    const controller = new AbortController();
+    const abortedWaiter = readiness.prepareTrackedRootForRead('/repo', 'navigation', undefined, {
+        signal: controller.signal,
+    });
+    const survivingWaiter = readiness.prepareTrackedRootForRead('/repo', 'navigation');
+    await flushTurns();
+    assert.equal(proofCalls, 1);
+
+    controller.abort();
+    const abortedOutcome = await settledWithinTurns(abortedWaiter);
+    const survivingOutcome = await settledWithinTurns(survivingWaiter);
+    releaseProof();
+    const surviving = await survivingWaiter;
+
+    assert.equal(abortedOutcome, 'rejected:AbortError');
+    assert.equal(survivingOutcome, 'pending');
+    assert.equal(surviving.state, 'ready');
+    assert.equal(proofCalls, 1);
+});
+
+test('an aborted sole readiness waiter leaves no unhandled rejection when the shared flight later fails', async () => {
+    let proofCalls = 0;
+    let releaseProof!: () => void;
+    const proofBlocked = new Promise<void>((resolve) => { releaseProof = resolve; });
+    const host = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            proofCalls += 1;
+            await proofBlocked;
+            throw new Error('proof boom');
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+    const controller = new AbortController();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (error: unknown): void => { unhandled.push(error); };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+        const waiter = readiness.prepareTrackedRootForRead('/repo', 'semantic', undefined, {
+            signal: controller.signal,
+        });
+        await flushTurns();
+        assert.equal(proofCalls, 1);
+        controller.abort();
+        const outcome = await settledWithinTurns(waiter);
+        releaseProof();
+        await flushTurns(3);
+        assert.equal(outcome, 'rejected:AbortError');
+        assert.deepEqual(unhandled, []);
+        // The abandoned flight still cleans itself up: the next read re-evaluates.
+        await assert.rejects(readiness.prepareTrackedRootForRead('/repo', 'semantic'), /proof boom/);
+        assert.equal(proofCalls, 2);
+    } finally {
+        process.off('unhandledRejection', onUnhandled);
+    }
+});
+
+test('settled and aborted readiness waits leave no abort listeners on the caller signal', async () => {
+    const settleHost = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => ({
+            outcome: 'valid' as const,
+            publication: publication('/repo'),
+            navigationStatus: 'valid' as const,
+        }),
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const settleController = new AbortController();
+    const settled = await new TrackedRootReadiness(settleHost).prepareTrackedRootForRead('/repo', 'semantic', undefined, {
+        signal: settleController.signal,
+    });
+    assert.equal(settled.state, 'ready');
+    assert.equal(getEventListeners(settleController.signal, 'abort').length, 0);
+
+    let proofCalls = 0;
+    let releaseProof!: () => void;
+    const proofBlocked = new Promise<void>((resolve) => { releaseProof = resolve; });
+    const abortHost = {
+        isPathWithinCodebase: () => true,
+        listTrackedRoots: () => [{ path: '/repo', info: { status: 'indexed' as const } }],
+        validateCompletionProof: async () => {
+            proofCalls += 1;
+            await proofBlocked;
+            return {
+                outcome: 'valid' as const,
+                publication: publication('/repo'),
+                navigationStatus: 'valid' as const,
+            };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const controller = new AbortController();
+    const waiter = new TrackedRootReadiness(abortHost).prepareTrackedRootForRead('/repo', 'semantic', undefined, {
+        signal: controller.signal,
+    });
+    await flushTurns();
+    assert.equal(proofCalls, 1);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 1);
+    controller.abort();
+    assert.equal(await settledWithinTurns(waiter), 'rejected:AbortError');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    releaseProof();
+    await flushTurns(3);
+});
+
+test('aborting the indexing-branch searchableRead wait rejects promptly and leaves the shared flight usable', async () => {
+    const root = '/repo';
+    let proofCalls = 0;
+    let releaseProof!: () => void;
+    const proofBlocked = new Promise<void>((resolve) => { releaseProof = resolve; });
+    const host = {
+        isPathWithinCodebase: (targetPath: string, rootPath: string) => targetPath === rootPath,
+        listTrackedRoots: () => [{ path: root, info: { status: 'indexing' as const } }],
+        getIndexingOperation: () => ({ action: 'reindex' as const, phase: 'vector', generation: 4 }),
+        hasSearchableGeneration: () => true,
+        validateCompletionProof: async () => {
+            proofCalls += 1;
+            await proofBlocked;
+            return {
+                outcome: 'valid' as const,
+                publication: publication(root),
+                navigationStatus: 'valid' as const,
+            };
+        },
+        probeLocalSearchCollectionState: async () => ({ state: 'ready' as const, collectionName: 'collection-1' }),
+    } as unknown as TrackedRootReadinessHost;
+    const readiness = new TrackedRootReadiness(host);
+    const controller = new AbortController();
+    const waiter = readiness.prepareTrackedRootForRead(root, 'semantic', undefined, {
+        signal: controller.signal,
+    });
+    await flushTurns();
+    assert.equal(proofCalls, 1);
+    controller.abort();
+    assert.equal(await settledWithinTurns(waiter), 'rejected:AbortError');
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+    releaseProof();
+    await flushTurns(3);
+    const after = await readiness.prepareTrackedRootForRead(root, 'semantic');
+    assert.equal(after.state, 'indexing');
+    if (after.state === 'indexing') {
+        assert.equal(after.searchableGenerationAvailable, true);
+        assert.equal(after.searchableRead?.publication.id, 'publication-1');
+    }
+    assert.equal(proofCalls, 2);
+});
+
 test('read-only and automatic-reindex readiness flights keep distinct mutation authority', async () => {
     let reindexes = 0;
     const host = {

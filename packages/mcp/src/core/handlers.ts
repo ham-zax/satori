@@ -91,7 +91,7 @@ import {
     type TrackedRootFailedIndexOperation,
     type TrackedRootReadinessState,
 } from "./tracked-root-readiness.js";
-import { NavigationHandlers, type NavigationSourceOptions } from "./navigation-handlers.js";
+import { NavigationHandlers, type CompleteFileOutlineInput, type NavigationSourceOptions } from "./navigation-handlers.js";
 import {
     composeSymbolContext as composePreparedSymbolContext,
     type ComposeSymbolContextInput,
@@ -433,7 +433,7 @@ export class ToolHandlers {
             args: Record<string, unknown>,
             detail?: string,
             reason?: string,
-        ): object => this.buildRequiresReindexFileOutlinePayload(
+        ): FileOutlineResponseEnvelope => this.buildRequiresReindexFileOutlinePayload(
             codebasePath,
             args as unknown as FileOutlineInput,
             detail,
@@ -1012,7 +1012,7 @@ export class ToolHandlers {
         absolutePath: string,
         onPhase: (phase: ReadinessPhase, durationMs: number) => void,
         accessMode: 'semantic' | 'navigation' = 'semantic',
-        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean },
+        options?: { allowAutomaticCreate?: boolean; allowAutomaticReindex?: boolean; signal?: AbortSignal },
     ): Promise<TrackedRootReadinessState> {
         const state = await this.trackedRootReadiness.prepareTrackedRootForRead(
             absolutePath,
@@ -1020,6 +1020,7 @@ export class ToolHandlers {
             onPhase,
             options,
         );
+        options?.signal?.throwIfAborted();
         if (state.state !== 'ready') {
             return state;
         }
@@ -1067,7 +1068,8 @@ export class ToolHandlers {
         };
     }
 
-    private async prepareNavigationRead(absolutePath: string): Promise<TrackedRootReadinessState> {
+    private async prepareNavigationRead(absolutePath: string, signal?: AbortSignal): Promise<TrackedRootReadinessState> {
+        signal?.throwIfAborted();
         const operations: SearchReadinessDebugHint['operations'] = {
             preparedCacheLookups: 0,
             preparedCacheHits: 0,
@@ -1080,6 +1082,7 @@ export class ToolHandlers {
         const prepareReadableState = async (
             ready: Extract<TrackedRootReadinessState, { state: 'ready' }>,
         ): Promise<TrackedRootReadinessState> => {
+            signal?.throwIfAborted();
             const activeOperation = this.getIndexingOperationForReadiness(ready.root.path);
             if (activeOperation?.action === 'create') {
                 return {
@@ -1106,11 +1109,13 @@ export class ToolHandlers {
                 };
             }
 
+            signal?.throwIfAborted();
             const freshnessDecision = await this.syncManager.assessReadFreshness(
                 ready.root.path,
                 0,
                 { preparedPublication: ready.publication },
             );
+            signal?.throwIfAborted();
             const operationAfterAssessment = this.getIndexingOperationForReadiness(ready.root.path);
             if (operationAfterAssessment?.action === 'create') {
                 return {
@@ -1140,6 +1145,7 @@ export class ToolHandlers {
         };
 
         const cached = await this.getCachedPreparedRead(absolutePath, operations, true);
+        signal?.throwIfAborted();
         if (cached.status === 'hit') {
             return prepareReadableState(cached.state);
         }
@@ -1148,7 +1154,9 @@ export class ToolHandlers {
             absolutePath,
             () => undefined,
             'navigation',
+            { signal },
         );
+        signal?.throwIfAborted();
         const readable = state.state === 'indexing'
             && (state.operation?.action === 'sync' || state.operation?.action === 'reindex')
             && state.searchableGenerationAvailable
@@ -1160,6 +1168,7 @@ export class ToolHandlers {
         }
 
         const prepared = await prepareReadableState(readable);
+        signal?.throwIfAborted();
         if (prepared.state === 'ready') {
             this.seedPreparedRead(prepared, false);
         }
@@ -1177,7 +1186,7 @@ export class ToolHandlers {
         signal?.throwIfAborted();
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
             // Keep the caller's root: resolving the absolute file could select a nested Publication.
-            prepareReadiness: () => this.prepareNavigationRead(input.codebaseRoot),
+            prepareReadiness: () => this.prepareNavigationRead(input.codebaseRoot, signal),
             acquirePublicationLease: (prepared) => (
                 prepared.state === 'ready'
                     ? this.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -1246,6 +1255,7 @@ export class ToolHandlers {
                     registryState.manifestHash,
                 )
                 : undefined;
+            if (relationshipState) signal?.throwIfAborted();
             const preparedTraversals = relationshipState?.status === 'ok'
                 && exactTargets.length === 1
                 ? await prepareRelationshipTraversals({
@@ -2154,6 +2164,11 @@ export class ToolHandlers {
 
     public async handleFileOutline(args: FileOutlineInput, workspacePolicy: SessionWorkspacePolicy, sourceOptions?: NavigationSourceOptions) {
         return this.navigationHandlers.handleFileOutline(args, workspacePolicy, sourceOptions);
+    }
+
+    /** Internal single-pass complete outline for detect_changes seeding; see NavigationHandlers.resolveCompleteFileOutline. */
+    public async resolveCompleteFileOutline(args: CompleteFileOutlineInput, workspacePolicy: SessionWorkspacePolicy, sourceOptions?: NavigationSourceOptions) {
+        return this.navigationHandlers.resolveCompleteFileOutline(args, workspacePolicy, sourceOptions);
     }
 
     public async handleCallGraph(args: ToolArgs, workspacePolicy: SessionWorkspacePolicy, signal?: AbortSignal, sourceOptions?: NavigationSourceOptions) {

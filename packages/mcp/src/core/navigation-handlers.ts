@@ -357,6 +357,37 @@ export type NavigationSourceOptions = {
     signal?: AbortSignal;
 };
 
+/**
+ * Internal complete-outline request for `detect_changes` change seeding:
+ * summary outline only, no window/exact/detail selection. Unlike the public
+ * `file_outline` tool it never paginates, budgets, or serializes; readiness,
+ * the publication lease, the registry load, the authorized source read, the
+ * freshness hash, and relationship navigation each happen once per file.
+ */
+export type CompleteFileOutlineInput = {
+    path: string;
+    file: string;
+};
+
+/**
+ * Output symbol ceiling for one internal complete outline: at most this
+ * many symbols are returned. This bounds the response, not the work before
+ * it — `buildRegistryFileOutlinePayload` still maps and sorts every symbol
+ * in the file before slicing to this limit, so pre-slice CPU and memory
+ * scale with the file's total symbol count. It is not the public page
+ * budget and is not equivalent to the former fallback walk: a public
+ * `file_outline` page is capped by
+ * both `limitSymbols` (500 in that walk) and a 48 KiB serialized-response
+ * budget (`FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES`), so a typical page fits
+ * only a fraction of 500 summary symbols, and the walk's 40-page cap
+ * (`MAX_OUTLINE_PAGES` in `detect_changes`) could return only a few
+ * thousand symbols of a large file. The internal path skips the byte
+ * budget and serialization, so it returns every symbol up to this ceiling
+ * in one pass; a file beyond the ceiling keeps `hasMore: true` so callers
+ * disclose the truncation.
+ */
+export const COMPLETE_FILE_OUTLINE_MAX_SYMBOLS = 20_000;
+
 type ToolArgs = Record<string, unknown>;
 
 type ToolTextResponse = {
@@ -383,7 +414,7 @@ type NavigationHandlersHost = {
     >;
 
 
-    prepareNavigationRead(absolutePath: string): Promise<TrackedRootReadinessState>;
+    prepareNavigationRead(absolutePath: string, signal?: AbortSignal): Promise<TrackedRootReadinessState>;
 
 
     acquirePublicationLease(codebasePath: string, publicationId?: string): PublicationLease | undefined;
@@ -439,7 +470,7 @@ type NavigationHandlersHost = {
     normalizeRelativeFilePath(relativeFilePath: string): string;
 
 
-    buildRequiresReindexFileOutlinePayload(codebasePath: string, args: Record<string, unknown>, detail?: string, reason?: string): object;
+    buildRequiresReindexFileOutlinePayload(codebasePath: string, args: Record<string, unknown>, detail?: string, reason?: string): FileOutlineResponseEnvelope;
 
 
     withProofDebugHint<T extends object>(payload: T, proofDebugHint?: CompletionProbeDebugHint): T;
@@ -862,7 +893,7 @@ export class NavigationHandlers {
             content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
         });
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-            prepareReadiness: () => this.host.prepareNavigationRead(requestedPath),
+            prepareReadiness: () => this.host.prepareNavigationRead(requestedPath, signal),
             acquirePublicationLease: (prepared) => prepared.state === "ready"
                 ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
                 : null,
@@ -1003,7 +1034,7 @@ export class NavigationHandlers {
         trackCodebasePath(requestedRoot);
 
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-            prepareReadiness: () => this.host.prepareNavigationRead(requestedRoot),
+            prepareReadiness: () => this.host.prepareNavigationRead(requestedRoot, signal),
             acquirePublicationLease: (prepared) => (
                 prepared.state === "ready"
                     ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -1325,7 +1356,7 @@ export class NavigationHandlers {
         };
 
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-            prepareReadiness: () => this.host.prepareNavigationRead(requestedRoot),
+            prepareReadiness: () => this.host.prepareNavigationRead(requestedRoot, signal),
             acquirePublicationLease: (prepared) => (
                 prepared.state === "ready"
                     ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -1661,11 +1692,41 @@ export class NavigationHandlers {
         workspacePolicy: SessionWorkspacePolicy,
         sourceOptions?: NavigationSourceOptions,
     ): Promise<ToolTextResponse> {
+        const { payload, isError } = await this.executeFileOutline(args, workspacePolicy, sourceOptions, false);
+        return {
+            content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
+            ...(isError ? { isError: true } : {}),
+        };
+    }
+
+    /**
+     * Internal single-pass complete outline for `detect_changes`: shares
+     * every validation, readiness, freshness, dirty-source, and ordering
+     * rule with `handleFileOutline`, but returns the envelope directly with
+     * no pagination, response-budget fitting, or serialization round-trip.
+     */
+    public async resolveCompleteFileOutline(
+        args: CompleteFileOutlineInput,
+        workspacePolicy: SessionWorkspacePolicy,
+        sourceOptions?: NavigationSourceOptions,
+    ): Promise<FileOutlineResponseEnvelope> {
+        const { payload } = await this.executeFileOutline({ path: args.path, file: args.file }, workspacePolicy, sourceOptions, true);
+        return payload;
+    }
+
+    private async executeFileOutline(
+        args: FileOutlineInput,
+        workspacePolicy: SessionWorkspacePolicy,
+        sourceOptions: NavigationSourceOptions | undefined,
+        complete: boolean,
+    ): Promise<{ payload: FileOutlineResponseEnvelope; isError?: boolean }> {
         const signal = sourceOptions?.signal;
         signal?.throwIfAborted();
-        const limitSymbols = Number.isFinite(args?.limitSymbols)
-            ? Math.max(1, Number(args.limitSymbols))
-            : 500;
+        const limitSymbols = complete
+            ? COMPLETE_FILE_OUTLINE_MAX_SYMBOLS
+            : Number.isFinite(args?.limitSymbols)
+                ? Math.max(1, Number(args.limitSymbols))
+                : 500;
         const requestedStartLine = Number.isFinite(args?.start_line) ? Math.max(1, Number(args.start_line)) : undefined;
         const requestedEndLine = Number.isFinite(args?.end_line) ? Math.max(1, Number(args.end_line)) : undefined;
         const resolveMode = args?.resolveMode === "exact" ? "exact" : "outline";
@@ -1688,10 +1749,7 @@ export class NavigationHandlers {
                     "not_indexed",
                     "not_indexed",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
             const absoluteRoot = absoluteRootResult.absolutePath;
             const fileValidation = validateBoundaryFileInput(args.file, "file");
@@ -1702,10 +1760,7 @@ export class NavigationHandlers {
                     fileValidation.message,
                     "not_found",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
             let normalizedFile: string;
             if (fileValidation.isAbsolute) {
@@ -1722,10 +1777,7 @@ export class NavigationHandlers {
                         "not_found",
                         "invalid_request",
                     );
-                    return {
-                        content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                        isError: true,
-                    };
+                    return { payload, isError: true };
                 }
                 normalizedFile = this.host.normalizeRelativeFilePath(preliminaryRelative.relativePath);
             } else {
@@ -1742,10 +1794,7 @@ export class NavigationHandlers {
                     "not_ready",
                     "invalid_request",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
 
             if (
@@ -1760,10 +1809,7 @@ export class NavigationHandlers {
                     "not_ready",
                     "invalid_request",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
 
             if (!fs.existsSync(absoluteRoot)) {
@@ -1774,10 +1820,7 @@ export class NavigationHandlers {
                     "not_indexed",
                     "not_indexed",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
 
             const rootStat = fs.statSync(absoluteRoot);
@@ -1789,16 +1832,13 @@ export class NavigationHandlers {
                     "not_indexed",
                     "not_indexed",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
 
             trackCodebasePath(absoluteRoot);
 
             const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-                prepareReadiness: () => this.host.prepareNavigationRead(absoluteRoot),
+                prepareReadiness: () => this.host.prepareNavigationRead(absoluteRoot, signal),
                 acquirePublicationLease: (prepared) => (
                     prepared.state === 'ready'
                         ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -1806,16 +1846,14 @@ export class NavigationHandlers {
                 ),
                 isLeaseAdmitted: (_prepared, lease) => this.host.isPublicationAdmitted(lease),
             });
-            const outcome = await session.read(async (trackedRootState, lease): Promise<ToolTextResponse> => {
+            const outcome = await session.read(async (trackedRootState, lease): Promise<{ payload: FileOutlineResponseEnvelope; isError?: boolean }> => {
             signal?.throwIfAborted();
             if (trackedRootState.state === "requires_reindex") {
                 const payload = this.host.buildRequiresReindexFileOutlinePayload(trackedRootState.codebasePath, {
                     ...args,
                     file: normalizedFile,
                 }, trackedRootState.message);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (trackedRootState.state === "index_failed") {
@@ -1825,23 +1863,17 @@ export class NavigationHandlers {
                     normalizedFile,
                     trackedRootState.info,
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (trackedRootState.state === "not_indexed") {
                 const payload = this.host.toolResponseBuilders.buildNotIndexedFileOutlinePayload(normalizedFile, absoluteRoot);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (trackedRootState.state === "indexing") {
                 const payload = this.host.toolResponseBuilders.buildNotReadyFileOutlinePayload(trackedRootState.codebasePath, normalizedFile, absoluteRoot);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (trackedRootState.state === "stale_local") {
@@ -1849,9 +1881,7 @@ export class NavigationHandlers {
                     codebaseRoot: trackedRootState.codebasePath,
                     reason: trackedRootState.reason,
                 });
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (trackedRootState.state === "missing_collection") {
@@ -1861,9 +1891,7 @@ export class NavigationHandlers {
                     normalizedFile,
                     trackedRootState.collectionName,
                 ), trackedRootState.proofDebugHint);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             if (lease === null) {
@@ -1889,10 +1917,7 @@ export class NavigationHandlers {
                     "not_found",
                     "invalid_request",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
             normalizedFile = this.host.normalizeRelativeFilePath(effectiveFileResult.relativePath);
             const canonicalRequestedOutlineRoot = canonicalizeBoundaryRoot(absoluteRoot);
@@ -1911,10 +1936,7 @@ export class NavigationHandlers {
                     "not_found",
                     "invalid_request",
                 );
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                    isError: true,
-                };
+                return { payload, isError: true };
             }
             const absoluteFile = path.resolve(effectiveRoot, normalizedFile);
 
@@ -1930,9 +1952,7 @@ export class NavigationHandlers {
                     PARTIAL_INDEX_NAVIGATION_UNAVAILABLE_DETAIL,
                     "partial_index_navigation_unavailable",
                 ), proofDebugHint);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             const windowStart = requestedStartLine;
@@ -1973,9 +1993,7 @@ export class NavigationHandlers {
                         hasMore: false,
                         message: `File '${normalizedFile}' does not exist under codebase root '${effectiveRoot}'.`,
                     };
-                    return {
-                        content: [{ type: "text", text: this.host.stringifyToolJson(this.host.withProofDebugHint(payload, proofDebugHint)) }],
-                    };
+                    return { payload: this.host.withProofDebugHint(payload, proofDebugHint) };
                 }
             } else {
                 const publishedRelativePaths = new Set(
@@ -2011,7 +2029,7 @@ export class NavigationHandlers {
                     });
                 }
                 signal?.throwIfAborted();
-                return await this.buildFileOutlineFromAuthorizedFile({
+                return { payload: await this.buildFileOutlineFromAuthorizedFile({
                     args,
                     effectiveRoot,
                     normalizedFile,
@@ -2032,7 +2050,8 @@ export class NavigationHandlers {
                     workspacePolicy,
                     publishedRelativePaths,
                     sourceOptions,
-                });
+                    complete,
+                }) };
             }
 
 
@@ -2041,9 +2060,7 @@ export class NavigationHandlers {
                     ...args,
                     file: normalizedFile,
                 }, `Symbol registry is incompatible: ${registryState.reason}`, "incompatible_symbol_registry"), proofDebugHint);
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                };
+                return { payload };
             }
 
             let outlineSupported = this.host.getOutlineStatusForLanguage(normalizedFile) === "ok";
@@ -2065,26 +2082,18 @@ export class NavigationHandlers {
                     hasMore: false,
                     message: `File '${normalizedFile}' is not supported for sidecar outline. Supported extensions: ${OUTLINE_SUPPORTED_EXTENSIONS.join(", ")}.`,
                 };
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(this.host.withProofDebugHint(payload, proofDebugHint)) }],
-                };
+                return { payload: this.host.withProofDebugHint(payload, proofDebugHint) };
             }
 
             const payload = this.host.withProofDebugHint(this.host.buildRequiresReindexFileOutlinePayload(effectiveRoot, {
                 ...args,
                 file: normalizedFile,
             }, registryState.reason, "missing_symbol_registry"), proofDebugHint);
-            return {
-                content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-            };
+            return { payload };
             }, { signal });
             signal?.throwIfAborted();
             return outcome.status === 'stale'
-                ? {
-                    content: [{ type: "text" as const, text: this.host.stringifyToolJson(
-                        buildSourceStateUnverifiedFileOutlinePayload(this.host, effectiveRoot, normalizedFile),
-                    ) }],
-                }
+                ? { payload: buildSourceStateUnverifiedFileOutlinePayload(this.host, effectiveRoot, normalizedFile) }
                 : outcome.result;
         } catch (error: unknown) {
             signal?.throwIfAborted();
@@ -2098,10 +2107,7 @@ export class NavigationHandlers {
                 `Unexpected file_outline failure: ${formatUnknownError(error)}`,
                 "not_ready",
             );
-            return {
-                content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-                isError: true,
-            };
+            return { payload, isError: true };
         }
     }
 
@@ -2159,7 +2165,7 @@ export class NavigationHandlers {
         }
 
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-            prepareReadiness: () => this.host.prepareNavigationRead(absolutePath),
+            prepareReadiness: () => this.host.prepareNavigationRead(absolutePath, signal),
             acquirePublicationLease: (prepared) => (
                 prepared.state === "ready"
                     ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -2305,6 +2311,7 @@ export class NavigationHandlers {
         sourceOptions: NavigationSourceOptions | undefined,
         projectEvidence: boolean,
     ): Promise<{ payload: CallGraphResponseEnvelope; isError?: boolean }> {
+        signal = signal ?? sourceOptions?.signal;
         signal?.throwIfAborted();
         const rawDirection = args?.direction;
         const direction: CallGraphDirection = rawDirection === "callers" || rawDirection === "callees" || rawDirection === "both"
@@ -2449,7 +2456,7 @@ export class NavigationHandlers {
             trackCodebasePath(absolutePath);
 
             const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
-                prepareReadiness: () => this.host.prepareNavigationRead(absolutePath),
+                prepareReadiness: () => this.host.prepareNavigationRead(absolutePath, signal),
                 acquirePublicationLease: (prepared) => (
                     prepared.state === 'ready'
                         ? this.host.acquirePublicationLease(prepared.root.path, prepared.publication.id)
@@ -3449,7 +3456,7 @@ export class NavigationHandlers {
         proofDebugHint?: CompletionProbeDebugHint;
         fallbackStatus: FileOutlineStatus;
         fallbackMessage: string;
-    }): ToolTextResponse {
+    }): { payload: FileOutlineResponseEnvelope; isError: true } {
         const payload: FileOutlineResponseEnvelope = {
             status: input.fallbackStatus,
             path: input.effectiveRoot,
@@ -3458,10 +3465,7 @@ export class NavigationHandlers {
             hasMore: false,
             message: input.fallbackMessage,
         };
-        return {
-            content: [{ type: "text", text: this.host.stringifyToolJson(this.host.withProofDebugHint(payload, input.proofDebugHint)) }],
-            isError: true,
-        };
+        return { payload: this.host.withProofDebugHint(payload, input.proofDebugHint), isError: true };
     }
 
     /**
@@ -3494,7 +3498,8 @@ export class NavigationHandlers {
         workspacePolicy: SessionWorkspacePolicy;
         publishedRelativePaths: ReadonlySet<string>;
         sourceOptions?: NavigationSourceOptions;
-    }): Promise<ToolTextResponse> {
+        complete: boolean;
+    }): Promise<FileOutlineResponseEnvelope> {
         const {
             args,
             effectiveRoot,
@@ -3528,9 +3533,7 @@ export class NavigationHandlers {
                 ...args,
                 file: normalizedFile,
             }, `Symbol registry contains inconsistent file hashes for '${normalizedFile}'.`, "incompatible_symbol_registry"), proofDebugHint);
-            return {
-                content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-            };
+            return payload;
         }
         const witnessFreshness = input.sourceOptions?.publishedSource !== undefined
             ? this.host.getRegistryFileFreshness({
@@ -3544,9 +3547,7 @@ export class NavigationHandlers {
                 ...args,
                 file: normalizedFile,
             }, `File '${normalizedFile}' has changed since the symbol registry snapshot was published.`), proofDebugHint);
-            return {
-                content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
-            };
+            return payload;
         }
 
         const manifestFile = registryState.registry.manifest.files.find((file) => file.path === normalizedFile);
@@ -3554,6 +3555,7 @@ export class NavigationHandlers {
             const detectedLanguage = detectLanguageId(normalizedFile, sourceBytes.toString("utf8"), "");
             if (!detectedLanguage || !isLanguageCapabilitySupportedForLanguage(detectedLanguage, "fileOutline")) {
                 await this.host.touchWatchedCodebase(effectiveRoot);
+                input.sourceOptions?.signal?.throwIfAborted();
                 const payload: FileOutlineResponseEnvelope = {
                     status: "unsupported",
                     reason: "unsupported_language",
@@ -3563,11 +3565,10 @@ export class NavigationHandlers {
                     hasMore: false,
                     message: `File '${normalizedFile}' (${detectedLanguage || "unknown"}) is not supported for sidecar outline.`,
                 };
-                return {
-                    content: [{ type: "text", text: this.host.stringifyToolJson(this.host.withProofDebugHint(payload, proofDebugHint)) }],
-                };
+                return this.host.withProofDebugHint(payload, proofDebugHint);
             }
             await this.host.touchWatchedCodebase(effectiveRoot);
+            input.sourceOptions?.signal?.throwIfAborted();
             const payload = withNavigationFreshness({
                 status: "not_ready",
                 reason: "structural_evidence_unavailable",
@@ -3593,11 +3594,7 @@ export class NavigationHandlers {
                     sourceState: fileFreshness.status,
                 },
             }, trackedRootState.freshnessDecision);
-            return {
-                content: [{ type: "text", text: this.host.stringifyToolJson(
-                    this.host.withProofDebugHint(payload, proofDebugHint),
-                ) }],
-            };
+            return this.host.withProofDebugHint(payload, proofDebugHint);
         }
 
         const readSourceLines = async (
@@ -3635,6 +3632,7 @@ export class NavigationHandlers {
             registryManifestHash: registryState.manifestHash,
             preparedRead: trackedRootState,
         });
+        input.sourceOptions?.signal?.throwIfAborted();
         const outlineWarnings: string[] = fileFreshness.status === "stale"
             ? ["NAVIGATION_SOURCE_DRIFT_DETECTED", "OUTLINE_PUBLISHED_SPANS"] : [];
         if (relationshipGraph.warning) {
@@ -3668,6 +3666,7 @@ export class NavigationHandlers {
                 }),
             })).mappings
             : undefined;
+        input.sourceOptions?.signal?.throwIfAborted();
         const payload = await buildRegistryFileOutlinePayload({
             codebaseRoot: effectiveRoot,
             file: normalizedFile,
@@ -3686,7 +3685,9 @@ export class NavigationHandlers {
             buildOutlineSpanWarningCodes: (repair) => this.host.buildOutlineSpanWarningCodes(repair),
             readSourceLines,
         });
+        input.sourceOptions?.signal?.throwIfAborted();
         await this.host.touchWatchedCodebase(effectiveRoot);
+        input.sourceOptions?.signal?.throwIfAborted();
         let projectedPayload = payload;
         if (detail === "analysis" && payload.status === "ok") {
             const selectedSymbol = payload.outline?.symbols[0];
@@ -3844,15 +3845,16 @@ export class NavigationHandlers {
             trackedRootState.freshnessDecision,
         );
         recordOutlineWindow(continuationArgs, windowStart);
-        const budgetedPayload = fitFileOutlineResponseBudget({
-            payload: this.host.withProofDebugHint(freshnessProjectedPayload, proofDebugHint),
+        const proofPayload = this.host.withProofDebugHint(freshnessProjectedPayload, proofDebugHint);
+        // Complete internal outlines skip the public byte budget: the caller
+        // bounds the symbol count instead and consumes the envelope directly.
+        if (input.complete) return proofPayload;
+        return fitFileOutlineResponseBudget({
+            payload: proofPayload,
             maxResponseBytes: FILE_OUTLINE_RESPONSE_MAX_UTF8_BYTES,
             continuationArgs,
             requestedStartLine: windowStart,
             stringify: (payload) => this.host.stringifyToolJson(payload),
         });
-        return {
-            content: [{ type: "text", text: this.host.stringifyToolJson(budgetedPayload) }],
-        };
     }
 }

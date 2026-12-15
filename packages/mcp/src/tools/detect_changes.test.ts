@@ -22,6 +22,7 @@ import {
 import { ToolHandlers } from "../core/handlers.js";
 import { NavigationHandlers } from "../core/navigation-handlers.js";
 import { PreparedReadCacheOwner } from "../core/prepared-read-cache-owner.js";
+import { prepareRelationshipTraversals } from "../core/prepared-relationship-traversal.js";
 import { RelationshipBackedCallGraph } from "../core/relationship-backed-call-graph.js";
 import { createSessionWorkspacePolicy } from "../core/session-workspace-policy.js";
 import type { CallGraphResponseEnvelope, FileOutlineResponseEnvelope } from "../core/search-types.js";
@@ -482,6 +483,80 @@ test("detect_changes surfaces direct and indirect TypeScript tests derived from 
     assert.equal(relRead.status, "ok");
     if (relRead.status !== "ok") throw new Error("Missing relationships");
     assert.equal(relRead.records.filter((record) => record.type === "TESTS").length, 2);
+
+    // Prepared traversal differential on the real published store: persist a
+    // snapshot with a reopened writer, then require the indexed gate from a
+    // fresh reader to project the same traversals as the full-records gate
+    // for `leaf` (called by wrapper and testLeaf before the edit below) and
+    // for `wrapper`, whose callers (testWrapper) and callees (leaf) are both
+    // nonempty, including one-sided requests where the opposite direction
+    // must not be prepared.
+    const snapshotWriter = new JsonNavigationStore({ persistentSnapshots: true });
+    const publicationInput = {
+        normalizedRootPath: root,
+        publicationId: navAddress.publicationId,
+        navigationRoot: navAddress.navigationRoot,
+        expectedSymbolRegistryManifestHash: registryRead.manifestHash,
+    };
+    assert.equal((await snapshotWriter.getManifest(publicationInput)).status, "ok");
+    assert.equal((await snapshotWriter.verifyRelationships({
+        ...publicationInput,
+        expectedRelationshipManifestHash: relRead.manifestHash,
+    })).status, "ok");
+    assert.equal((await snapshotWriter.getRelationshipAdjacency(publicationInput)).status, "ok");
+    await snapshotWriter.drainPendingSnapshotWrites();
+
+    const reopenedReader = new JsonNavigationStore({ persistentSnapshots: true });
+    const indexedGate = await reopenedReader.getIndexedAdjacency(publicationInput);
+    if (!indexedGate || indexedGate.status !== "ok") {
+        assert.fail("reopened snapshot must serve an indexed traversal gate");
+    }
+    assert.equal(reopenedReader.hasResidentRelationships(publicationInput), false);
+    const leafTarget = registryRead.registry.symbols.find((symbol) => symbol.name === "leaf");
+    assert.ok(leafTarget);
+    const traversalInput = {
+        rootPath: root,
+        publicationId: navAddress.publicationId,
+        navigationRoot: navAddress.navigationRoot,
+        registryManifestIdentity: registryRead.manifestHash,
+        registry: registryRead.registry,
+        target: leafTarget,
+    };
+    const recordsTraversals = await prepareRelationshipTraversals({ ...traversalInput, gate: relRead });
+    const indexedTraversals = await prepareRelationshipTraversals({ ...traversalInput, gate: indexedGate });
+    assert.ok(recordsTraversals);
+    assert.ok(recordsTraversals.callers.edges.some((edge) => edge.dstSymbolId === leafTarget.symbolInstanceId));
+    assert.deepEqual(indexedTraversals, recordsTraversals);
+
+    const wrapperTarget = registryRead.registry.symbols.find((symbol) => symbol.name === "wrapper");
+    assert.ok(wrapperTarget);
+    const wrapperInput = { ...traversalInput, target: wrapperTarget };
+    const wrapperRecords = await prepareRelationshipTraversals({ ...wrapperInput, gate: relRead });
+    const wrapperIndexed = await prepareRelationshipTraversals({ ...wrapperInput, gate: indexedGate });
+    assert.ok(wrapperRecords);
+    assert.ok(wrapperRecords.callers.edges.some((edge) => edge.dstSymbolId === wrapperTarget.symbolInstanceId));
+    assert.ok(wrapperRecords.callees.edges.some((edge) => edge.srcSymbolId === wrapperTarget.symbolInstanceId));
+    assert.deepEqual(wrapperIndexed, wrapperRecords);
+
+    const emptyDirection = { edges: [], availableCount: 0, suppressedCount: 0, suppressionNotes: [] };
+    const wrapperIndexedCallersOnly = await prepareRelationshipTraversals({
+        ...wrapperInput, gate: indexedGate, include: { callers: true, callees: false },
+    });
+    assert.deepEqual(wrapperIndexedCallersOnly?.callers, wrapperRecords.callers);
+    assert.deepEqual(wrapperIndexedCallersOnly?.callees, emptyDirection);
+    const wrapperIndexedCalleesOnly = await prepareRelationshipTraversals({
+        ...wrapperInput, gate: indexedGate, include: { callers: false, callees: true },
+    });
+    assert.deepEqual(wrapperIndexedCalleesOnly?.callees, wrapperRecords.callees);
+    assert.deepEqual(wrapperIndexedCalleesOnly?.callers, emptyDirection);
+    const wrapperRecordsCallersOnly = await prepareRelationshipTraversals({
+        ...wrapperInput, gate: relRead, include: { callers: true, callees: false },
+    });
+    assert.deepEqual(wrapperRecordsCallersOnly, wrapperIndexedCallersOnly);
+    const wrapperRecordsCalleesOnly = await prepareRelationshipTraversals({
+        ...wrapperInput, gate: relRead, include: { callers: false, callees: true },
+    });
+    assert.deepEqual(wrapperRecordsCalleesOnly, wrapperIndexedCalleesOnly);
 
     fs.writeFileSync(path.join(root, "src/leaf.ts"), leafEdited);
 

@@ -4,6 +4,7 @@ import path from "node:path";
 import {
     compareContractStrings,
     extractSingleIdentifierLiteralPhrase,
+    canPublishRootBoundFileIdentity,
     extractLiteralPhraseIdentifierRuns,
     isSourceStatWitnessCurrent,
     isSourceStatWitnessSafeAtCapture,
@@ -327,7 +328,9 @@ export type LiteralScan = {
     coverage: SearchLiteralCoverage;
 };
 
-type FileStamp = { identity: RootBoundFileIdentity; size: number; mtimeMs: number; ctimeMs: number };
+type FileStamp =
+    | { identity: RootBoundFileIdentity; size: number; mtimeMs: number; ctimeMs: number }
+    | { nativeStat: NativeFileStat };
 type PublishedFile = { path: string; language: string; hash: string };
 
 export function unavailableLiteralCoverage(request: LiteralRequest, publicationId: string, reason: string): SearchLiteralCoverage {
@@ -424,9 +427,6 @@ export async function findSearchLiteralOccurrences(input: {
      * bytes/scan already performed; no extra reads are introduced.
      */
     utf8WitnessSink?: LiteralUtf8WitnessSink;
-    /** Indexed paths without a persisted or session UTF-8 witness. Native
-     * misses cannot establish a byte hash, so learn these via the JS scan. */
-    utf8WitnessLearningPaths?: ReadonlySet<string>;
     /**
      * Native `serve-literal` worker (Lever 3). When present and the policy
      * exposes epochs, `validateBudgetSafeElimination`'s per-file
@@ -624,12 +624,11 @@ export async function findSearchLiteralOccurrences(input: {
     // mode); undefined entries are ordinary reads held in `batch`.
     let batchVirtualSizes: Array<number | undefined> = [];
     // Batch-aligned consumed-entry markers for native scans (Attack B):
-    // `consumed` marks a slot the native observation already resolved
-    // (it must not re-read); `fallthrough` marks a slot whose native
-    // observation was unusable and must take the exact JS read. Marker
-    // objects keep the existing `batch[i - batchStart]` read indexing
-    // for ordinary reads untouched.
+    // contiguous prefix from index 0 resolved by one Rust `scanBatch` IPC
+    // (misses, invalid_utf8, too_large, and hit bytes).
     let batchNativeConsumed: Array<NativeScanResult | undefined> = [];
+    let batchNativeAuth: { canonicalRoot: string; epoch: WorkspacePolicyEpoch } | undefined;
+    let batchAcceptsMutated = false;
     let batchStart = 0;
     const { publishedSource } = input;
     // Budget-safe elimination check for one scan position. Returns the
@@ -867,41 +866,42 @@ export async function findSearchLiteralOccurrences(input: {
             batchStart = i;
             batchVirtualSizes = entries.map(() => undefined);
             batchNativeConsumed = entries.map(() => undefined);
+            batchNativeAuth = undefined;
+            batchAcceptsMutated = false;
             syncEliminationStreak = 0;
             syncEliminationBudgetStart = performance.now();
             // Native batched scan (Attack B): for a Map-published batch,
-            // one IPC replaces the per-file descriptor reads. Only a
-            // prefix of observations is consumed: the first non-consumable
-            // result (`hit`/`changed_during_read`/`error`, a stat-less
-            // `miss`/`invalid_utf8`, or any other status) ends the prefix;
-            // that entry takes the exact JS read and entries after it are
-            // deferred to the next iteration's native chunk (entries[0]
-            // already proved non-eliminable synchronously above, but is
-            // still included in the scan). Consumption maps outcomes
-            // exactly as the JS read would: `miss` charges the verified
-            // size and counts inspected, `invalid_utf8` charges without
-            // counting inspected (the fatal decode throw), `too_large`
-            // charges nothing and caps by bytes. A hit never reaches
-            // stamp-rebind parity here (see `hit` fallthrough below).
+            // one IPC scans a strict contiguous prefix from index 0
+            // (never skipping ahead of an earlier JS-read or virtual slot).
+            // Consumes misses (with optional SHA-256 witness digest),
+            // invalid_utf8, too_large, and hit bytes directly so hit-heavy
+            // common phrases avoid double disk reads. Any fallback/flip
+            // caps JS concurrency back to LITERAL_READ_BATCH_SIZE (4).
             if (input.nativeLiteral && supportsPolicyEpoch && typeof publishedSource !== "function") {
                 const authorization = captureNativeRootAuthorization();
+                let nativeHandled = false;
                 if (authorization !== undefined) {
                     const eligibleIndexes: number[] = [];
                     for (let index = 0; index < entries.length; index++) {
                         const candidate = entries[index]!;
-                        // entries[0] already failed elimination synchronously
-                        // above, so it belongs in the native scan; only its
-                        // redundant re-validation is skipped.
+                        // Strict contiguous prefix from index 0: break on any
+                        // virtual-eliminated, unpublished, or out-of-root entry
+                        // so later files are never scanned ahead of an earlier
+                        // JS read whose accepts() could mutate them.
                         if (!(index === 0 && budgetSafeElimination)
-                            && validateBudgetSafeElimination(candidate) !== undefined) continue;
-                        if (publishedSource.get(candidate.path) !== candidate.hash) continue;
+                            && validateBudgetSafeElimination(candidate) !== undefined) break;
+                        if (publishedSource.get(candidate.path) !== candidate.hash) break;
                         const normalized = candidate.path.replace(/\\/g, "/");
-                        if (input.utf8WitnessLearningPaths?.has(normalized)) continue;
-                        if (!isWithinCapturedRoot(authorization, normalized)) continue;
+                        if (!isWithinCapturedRoot(authorization, normalized)) break;
                         eligibleIndexes.push(index);
                     }
                     let nativeResults: Awaited<ReturnType<NativeLiteralClient["scanBatch"]>> | undefined;
                     if (eligibleIndexes.length > 0) {
+                        const computeMissHash = input.utf8WitnessSink !== undefined
+                            && eligibleIndexes.some(index => {
+                                const candidate = entries[index]!;
+                                return !input.utf8WitnessSink!.isWitnessed?.(candidate.path, candidate.hash);
+                            });
                         try {
                             nativeResults = await input.nativeLiteral.scanBatch(
                                 authorization.canonicalRoot,
@@ -909,6 +909,7 @@ export async function findSearchLiteralOccurrences(input: {
                                 phrases.map(phrase => phrase.text),
                                 Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes),
                                 input.signal,
+                                computeMissHash ? { computeMissHash: true } : undefined,
                             );
                         } catch {
                             input.signal?.throwIfAborted();
@@ -917,12 +918,16 @@ export async function findSearchLiteralOccurrences(input: {
                     }
                     input.signal?.throwIfAborted();
                     if (nativeResults && epochPolicy.policyEpochIsCurrent!(authorization.epoch)) {
+                        batchNativeAuth = authorization;
                         let firstFallthroughIndex: number | undefined;
                         for (const [position, index] of eligibleIndexes.entries()) {
                             const result = nativeResults[position]!;
                             const consumable = result.status === "too_large"
                                 || ((result.status === "miss" || result.status === "invalid_utf8")
-                                    && result.stat !== undefined);
+                                    && result.stat !== undefined)
+                                || (result.status === "hit"
+                                    && result.stat !== undefined
+                                    && result.bytes !== undefined);
                             if (!consumable) {
                                 firstFallthroughIndex = index;
                                 break;
@@ -930,14 +935,6 @@ export async function findSearchLiteralOccurrences(input: {
                             batchNativeConsumed[index] = result;
                         }
                         if (firstFallthroughIndex !== undefined) {
-                            // Defer every entry after the fallthrough to the
-                            // next iteration, which re-enters the native scan:
-                            // only the fallthrough entry itself (plus the
-                            // consumed prefix) runs below, so no JS reads are
-                            // wasted on files the next native chunk resolves.
-                            // A fallthrough at index 0 has no consumed prefix;
-                            // cap to the ordinary JS batch width instead so a
-                            // hit-heavy fallback keeps its 4-way concurrency.
                             const keep = firstFallthroughIndex === 0
                                 ? Math.min(entries.length, LITERAL_READ_BATCH_SIZE)
                                 : firstFallthroughIndex + 1;
@@ -946,8 +943,25 @@ export async function findSearchLiteralOccurrences(input: {
                                 batchVirtualSizes = batchVirtualSizes.slice(0, keep);
                                 batchNativeConsumed = batchNativeConsumed.slice(0, keep);
                             }
+                            nativeHandled = true;
+                        } else if (eligibleIndexes.length > 0) {
+                            // Keep only the contiguous native prefix so the next
+                            // iteration cleanly re-enters Attack A / JS read for
+                            // entries after the prefix without mixed-batch skew.
+                            const keep = eligibleIndexes.length;
+                            if (keep < entries.length) {
+                                entries = entries.slice(0, keep);
+                                batchVirtualSizes = batchVirtualSizes.slice(0, keep);
+                                batchNativeConsumed = batchNativeConsumed.slice(0, keep);
+                            }
+                            nativeHandled = true;
                         }
                     }
+                }
+                if (!nativeHandled && entries.length > LITERAL_READ_BATCH_SIZE) {
+                    entries = entries.slice(0, LITERAL_READ_BATCH_SIZE);
+                    batchVirtualSizes = batchVirtualSizes.slice(0, LITERAL_READ_BATCH_SIZE);
+                    batchNativeConsumed = batchNativeConsumed.slice(0, LITERAL_READ_BATCH_SIZE);
                 }
             }
             batch = await Promise.all(entries.map((file, index) => {
@@ -1009,39 +1023,110 @@ export async function findSearchLiteralOccurrences(input: {
                 input.signal?.throwIfAborted();
             }
         }
-        // Native consumed slot (Attack B): charge and count exactly as
-        // the JS read just-consumed path would. Only `miss`,
-        // `invalid_utf8`, and `too_large` can reach here (every other
-        // status was routed to the exact JS read above). `miss` charges
-        // and counts inspected; `invalid_utf8` charges (the fatal decode
-        // throw charges bytesBudgeted in exhaustive JS) without counting
-        // inspected; `too_large` charges nothing and caps by bytes.
-        const nativeConsumed = batchNativeConsumed[i - batchStart];
+        // Native consumed slot (Attack B): charge and count identically to the
+        // JS read path. If a prior hit in this same chunk invoked accepts(),
+        // revalidate policy epoch, canonical path, and aged 5-field stat
+        // before trusting any pre-scanned result (falling back to JS read on
+        // any doubt so mid-scan rewrites/deletions/symlinks/revocations stay
+        // 100% equivalent to exhaustive scanning).
+        let nativeConsumed = batchNativeConsumed[i - batchStart];
+        if (nativeConsumed !== undefined && read === null && batchVirtualSizes[i - batchStart] === undefined) {
+            let nativeStillValid = true;
+            if (batchAcceptsMutated) {
+                const stat = nativeConsumed.stat;
+                const safeCutoffNs = BigInt(Date.now() - 2000) * 1_000_000n;
+                if (
+                    batchNativeAuth === undefined
+                    || !epochPolicy.policyEpochIsCurrent!(batchNativeAuth.epoch)
+                    || stat === undefined
+                    || stat.mtimeNs > safeCutoffNs
+                    || stat.ctimeNs > safeCutoffNs
+                ) {
+                    nativeStillValid = false;
+                } else {
+                    const requestedPath = path.resolve(input.root, file.path);
+                    try {
+                        if (fs.realpathSync.native(requestedPath) !== requestedPath) {
+                            nativeStillValid = false;
+                        } else {
+                            const live = fs.lstatSync(requestedPath, { bigint: true });
+                            if (
+                                !live.isFile()
+                                || live.isSymbolicLink()
+                                || live.dev !== stat.dev
+                                || live.ino !== stat.ino
+                                || live.size !== stat.size
+                                || live.mtimeNs !== stat.mtimeNs
+                                || live.ctimeNs !== stat.ctimeNs
+                            ) {
+                                nativeStillValid = false;
+                            }
+                        }
+                    } catch {
+                        nativeStillValid = false;
+                    }
+                }
+            }
+            if (!nativeStillValid) {
+                nativeConsumed = undefined;
+                const remainingBytes = maxBytes - (budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted);
+                const eligible = typeof publishedSource === "function"
+                    ? publishedSource(file)
+                    : publishedSource.get(file.path) === file.hash;
+                read = eligible
+                    ? await readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
+                    : null;
+                input.signal?.throwIfAborted();
+            }
+        }
+        let bytes: Buffer;
+        let stampEntry: FileStamp;
         if (nativeConsumed !== undefined && read === null && batchVirtualSizes[i - batchStart] === undefined) {
             if (nativeConsumed.status === "too_large") {
                 cappedByBytes = true;
-            } else if (nativeConsumed.status === "invalid_utf8") {
-                const chargedBytes = Number(nativeConsumed.stat!.size);
-                bytesBudgeted += chargedBytes;
-                if (budgetSafeElimination) virtualBytesBudgeted += chargedBytes;
-            } else {
-                const chargedBytes = Number(nativeConsumed.stat!.size);
-                bytesBudgeted += chargedBytes;
-                if (budgetSafeElimination) virtualBytesBudgeted += chargedBytes;
-                inspectedFiles++;
+                continue;
             }
-            continue;
+            const chargedBytes = Number(nativeConsumed.stat!.size);
+            const remainingBudget = maxBytes - (budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted);
+            if (chargedBytes > remainingBudget || chargedBytes > MAX_INDEXED_SOURCE_FILE_BYTES) {
+                cappedByBytes = true;
+                continue;
+            }
+            bytesBudgeted += chargedBytes;
+            if (budgetSafeElimination) virtualBytesBudgeted += chargedBytes;
+            if (nativeConsumed.status === "invalid_utf8") {
+                continue;
+            }
+            if (nativeConsumed.status === "miss") {
+                if (
+                    input.utf8WitnessSink
+                    && nativeConsumed.missSha256 === file.hash
+                    && !input.utf8WitnessSink.isWitnessed?.(file.path, file.hash)
+                ) {
+                    input.utf8WitnessSink.record(file.path, file.hash);
+                }
+                inspectedFiles++;
+                continue;
+            }
+            // Native hit: reuse validated bytes + stat directly (zero second disk read).
+            bytes = nativeConsumed.bytes!;
+            stampEntry = { nativeStat: nativeConsumed.stat! };
+        } else {
+            if (!read) continue;
+            bytesBudgeted += read.chargedBytes;
+            if (budgetSafeElimination) virtualBytesBudgeted += read.chargedBytes;
+            cappedByBytes ||= read.tooLarge;
+            const source = read.source;
+            if (!source || source.relativePath !== file.path) continue;
+            bytes = source.bytes;
+            stampEntry = {
+                identity: source.identity, size: source.observedStat.size,
+                mtimeMs: source.observedStat.mtimeMs, ctimeMs: source.observedStat.ctimeMs,
+            };
         }
-        if (!read) continue;
-        bytesBudgeted += read.chargedBytes;
-        if (budgetSafeElimination) virtualBytesBudgeted += read.chargedBytes;
-        cappedByBytes ||= read.tooLarge;
-        const source = read.source;
-        if (!source || source.relativePath !== file.path) continue;
         let fileText: string;
-        try { fileText = decoder.decode(source.bytes); }
+        try { fileText = decoder.decode(bytes); }
         catch { continue; }
-        const bytes = source.bytes;
         let fileHash: string | undefined;
         if (input.utf8WitnessSink && !input.utf8WitnessSink.isWitnessed?.(file.path, file.hash)) {
             // Only eligible files reach decode (ineligible reads are null
@@ -1073,7 +1158,10 @@ export async function findSearchLiteralOccurrences(input: {
             const endByte = startByte + first.bytes.length;
             const matchedText = first.text;
             first.start = bytes.indexOf(first.bytes, startByte + 1);
-            filterDecision ??= { accepted: input.accepts(file.path, fileText, false) };
+            if (filterDecision === undefined) {
+                batchAcceptsMutated = true;
+                filterDecision = { accepted: input.accepts(file.path, fileText, false) };
+            }
             if (filterDecision.accepted === false) break;
             if (filterDecision.accepted === undefined) {
                 unverifiedFilterOccurrences++;
@@ -1116,10 +1204,7 @@ export async function findSearchLiteralOccurrences(input: {
                 },
             });
             returnedForFile = true;
-            stamps.set(file.path, {
-                identity: source.identity, size: source.observedStat.size,
-                mtimeMs: source.observedStat.mtimeMs, ctimeMs: source.observedStat.ctimeMs,
-            });
+            stamps.set(file.path, stampEntry);
         }
         if (fileComplete) inspectedFiles++;
         if (cappedByOccurrences) break;
@@ -1135,10 +1220,20 @@ export async function findSearchLiteralOccurrences(input: {
                 requestedPath: path.resolve(input.root, file), publishedRelativePaths,
             });
             try {
-                const stat = current.observedStat;
-                if (current.relativePath !== file || !sameRootBoundFileIdentity(stamp.identity, current.identity)
-                    || stat.size !== stamp.size || stat.mtimeMs !== stamp.mtimeMs || stat.ctimeMs !== stamp.ctimeMs) {
-                    invalidated.add(file);
+                if ("nativeStat" in stamp) {
+                    const curBig = await current.handle.stat({ bigint: true });
+                    const ns = stamp.nativeStat;
+                    if (current.relativePath !== file || !canPublishRootBoundFileIdentity(current.identity)
+                        || curBig.dev !== ns.dev || curBig.ino !== ns.ino || curBig.size !== ns.size
+                        || curBig.mtimeNs !== ns.mtimeNs || curBig.ctimeNs !== ns.ctimeNs) {
+                        invalidated.add(file);
+                    }
+                } else {
+                    const stat = current.observedStat;
+                    if (current.relativePath !== file || !sameRootBoundFileIdentity(stamp.identity, current.identity)
+                        || stat.size !== stamp.size || stat.mtimeMs !== stamp.mtimeMs || stat.ctimeMs !== stamp.ctimeMs) {
+                        invalidated.add(file);
+                    }
                 }
             } finally { await current.handle.close(); }
         } catch { input.signal?.throwIfAborted(); invalidated.add(file); }

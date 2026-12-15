@@ -1484,6 +1484,7 @@ struct LitResult {
     status: u8,
     stat: Option<LitStat>,
     bytes: Option<Vec<u8>>,
+    miss_sha256: Option<[u8; 32]>,
 }
 
 impl LitResult {
@@ -1492,12 +1493,90 @@ impl LitResult {
             status,
             stat,
             bytes: None,
+            miss_sha256: None,
         }
     }
 
     fn error() -> Self {
         Self::new(LIT_ERROR, None)
     }
+}
+
+fn lit_sha256(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+        0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    };
+    let mut chunks = data.chunks_exact(64);
+    for chunk in &mut chunks {
+        let block: &[u8; 64] = chunk.try_into().unwrap();
+        compress(&mut h, block);
+    }
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let pad_len = if rem.len() < 56 { 64 } else { 128 };
+    tail[pad_len - 8..pad_len].copy_from_slice(&bit_len.to_be_bytes());
+    let first: &[u8; 64] = tail[..64].try_into().unwrap();
+    compress(&mut h, first);
+    if pad_len == 128 {
+        let second: &[u8; 64] = tail[64..128].try_into().unwrap();
+        compress(&mut h, second);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
 }
 
 struct LitCursor<'a> {
@@ -1555,7 +1634,7 @@ struct LitRequest {
 fn lit_parse_request(payload: &[u8]) -> Result<LitRequest, String> {
     let mut cur = LitCursor { buf: payload, pos: 0 };
     let op = cur.byte()?;
-    if op != 1 && op != 2 {
+    if op != 1 && op != 2 && op != 3 {
         return Err(format!("unknown literal op {op}"));
     }
     let root = cur.len_bytes()?.to_vec();
@@ -1564,7 +1643,7 @@ fn lit_parse_request(payload: &[u8]) -> Result<LitRequest, String> {
     for _ in 0..count {
         rel_paths.push(cur.len_bytes()?.to_vec());
     }
-    let (max_bytes_per_file, phrases) = if op == 2 {
+    let (max_bytes_per_file, phrases) = if op == 2 || op == 3 {
         let max = cur.u64le()?;
         let phrase_count = cur.u32le()?;
         let mut phrases = Vec::new();
@@ -1757,6 +1836,7 @@ fn lit_scan_one(
     rel: &[u8],
     max_bytes_per_file: u64,
     phrases: &[Vec<u8>],
+    compute_miss_hash: bool,
 ) -> LitResult {
     if lit_is_escape(rel) {
         return LitResult::new(LIT_SYMLINK_OR_ESCAPE, None);
@@ -1812,9 +1892,19 @@ fn lit_scan_one(
             status: LIT_HIT,
             stat: Some(prestat),
             bytes: Some(buf),
+            miss_sha256: None,
         }
     } else {
-        LitResult::new(LIT_MISS, Some(prestat))
+        LitResult {
+            status: LIT_MISS,
+            stat: Some(prestat),
+            bytes: None,
+            miss_sha256: if compute_miss_hash {
+                Some(lit_sha256(&buf))
+            } else {
+                None
+            },
+        }
     }
 }
 
@@ -1823,6 +1913,7 @@ fn lit_scan_all(root: &File, req: &LitRequest) -> Vec<LitResult> {
     if count == 0 {
         return Vec::new();
     }
+    let compute_miss_hash = req.op == 3;
     let workers = count.min(4);
     let chunk_size = count.div_ceil(workers);
     let mut results: Vec<LitResult> = (0..count).map(|_| LitResult::error()).collect();
@@ -1837,7 +1928,10 @@ fn lit_scan_all(root: &File, req: &LitRequest) -> Vec<LitResult> {
             handles.push(scope.spawn(move || {
                 let mut out = Vec::with_capacity(end - start);
                 for idx in start..end {
-                    out.push((idx, lit_scan_one(root, &rel_paths[idx], max_bytes, phrases)));
+                    out.push((
+                        idx,
+                        lit_scan_one(root, &rel_paths[idx], max_bytes, phrases, compute_miss_hash),
+                    ));
                 }
                 out
             }));
@@ -1878,7 +1972,7 @@ fn lit_process(req: &LitRequest) -> Vec<LitResult> {
     }
 }
 
-fn lit_encode(results: &[LitResult]) -> Result<Vec<u8>, String> {
+fn lit_encode(results: &[LitResult], include_miss_hash: bool) -> Result<Vec<u8>, String> {
     let count = u32::try_from(results.len()).map_err(|_| "literal result count overflow")?;
     let mut payload = Vec::new();
     payload.extend_from_slice(&count.to_le_bytes());
@@ -1903,6 +1997,12 @@ fn lit_encode(results: &[LitResult]) -> Result<Vec<u8>, String> {
             }
             payload.extend_from_slice(&len.to_le_bytes());
             payload.extend_from_slice(bytes);
+        } else if include_miss_hash && res.status == LIT_MISS {
+            let digest = res.miss_sha256.as_ref().ok_or("miss result missing sha256")?;
+            if payload.len().saturating_add(32) > LIT_MAX_FRAME {
+                return Err("literal response exceeds maximum frame size".to_string());
+            }
+            payload.extend_from_slice(digest);
         }
     }
     if payload.len() > LIT_MAX_FRAME {
@@ -1922,7 +2022,7 @@ fn cmd_serve_literal() -> Result<(), String> {
         };
         let req = lit_parse_request(&payload)?;
         let results = lit_process(&req);
-        let response = lit_encode(&results)?;
+        let response = lit_encode(&results, req.op == 3)?;
         let len = u32::try_from(response.len()).map_err(|_| "literal response too large")?;
         out.write_all(&len.to_le_bytes())
             .map_err(|e| format!("stdout: {e}"))?;

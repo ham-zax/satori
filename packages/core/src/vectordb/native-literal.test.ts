@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { createNativeLiteralClient } from './native-literal.js';
-import type { NativeFileStat } from './native-literal.js';
+import type { NativeFileStat, NativeScanResult } from './native-literal.js';
 
 function makeFixture(t: { after: (callback: () => void) => void }) {
     const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-native-literal-')));
@@ -237,4 +238,43 @@ test('a pre-aborted signal rejects with the abort reason', async (t) => {
         client.scanBatch(root, ['a.ts'], ['value'], 1024, controller.signal),
         (error: unknown) => error === controller.signal.reason,
     );
+});
+
+test('scanBatch computeMissHash returns exact SHA-256 digests on misses only', async (t) => {
+    const { root, client } = makeFixture(t);
+    const files: Record<string, Buffer> = {
+        'empty.ts': Buffer.from('', 'utf8'),
+        'abc.ts': Buffer.from('abc', 'utf8'),
+        'long.ts': Buffer.from('export const café = "λ_val";\n'.repeat(20), 'utf8'),
+        'hit.ts': Buffer.from('export function findNeedle() { return true; }\n', 'utf8'),
+        'bad.bin': Buffer.from([0xff, 0xfe, 0x80]),
+    };
+    for (const [name, content] of Object.entries(files)) {
+        fs.writeFileSync(path.join(root, name), content);
+    }
+    const names = Object.keys(files);
+
+    const withoutHash = await client.scanBatch(root, names, ['findNeedle'], 4096);
+    if (!withoutHash) assert.fail('expected withoutHash results');
+    for (const item of withoutHash) assert.equal(item.missSha256, undefined);
+
+    const withHash = await client.scanBatch(root, names, ['findNeedle'], 4096, undefined, { computeMissHash: true });
+    if (!withHash) assert.fail('expected withHash results');
+    assert.equal(withHash.length, names.length);
+    for (let i = 0; i < names.length; i++) {
+        const name = names[i]!;
+        const item: NativeScanResult = withHash[i]!;
+        if (name === 'hit.ts') {
+            assert.equal(item.status, 'hit');
+            assert.equal(item.missSha256, undefined);
+            assert.deepEqual(item.bytes, files[name]);
+        } else if (name === 'bad.bin') {
+            assert.equal(item.status, 'invalid_utf8');
+            assert.equal(item.missSha256, undefined);
+        } else {
+            assert.equal(item.status, 'miss');
+            const expectedHex = createHash('sha256').update(files[name]!).digest('hex');
+            assert.equal(item.missSha256, expectedHex, `SHA-256 mismatch for ${name}`);
+        }
+    }
 });

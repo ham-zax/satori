@@ -1239,3 +1239,30 @@ test("followDelegator omits an oversized callee that cannot be returned complete
     if (result.status !== "ok") return;
     assert.equal(result.context.delegatedImplementation, undefined);
 });
+
+test("followDelegator returns stale when prepared authority changes during callee finalization", async () => {
+    let authorityChecks = 0;
+    const baseDeps = delegatorDependencies({
+        symbols: delegatorSymbols(),
+        edges: [delegatorEdge("callee-0")],
+    });
+    const result = await composeSymbolContext(delegatorRequest(), {
+        ...baseDeps,
+        prepareSnapshot: async (input) => {
+            const prepared = await baseDeps.prepareSnapshot(input);
+            if (prepared.status !== "ready") return prepared;
+            return {
+                status: "ready",
+                snapshot: {
+                    ...prepared.snapshot,
+                    // Target finalization passes (check #1), callee finalization sees stale authority (check #2).
+                    validateAuthority: async () => ++authorityChecks === 1,
+                },
+            };
+        },
+    });
+    assert.deepEqual(result, {
+        status: "stale",
+        reason: "prepared_authority_changed",
+    });
+});

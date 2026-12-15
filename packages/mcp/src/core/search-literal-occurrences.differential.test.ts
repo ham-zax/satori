@@ -159,11 +159,9 @@ function scanOptimized(fx: Fixture, phrase: string, overrides: {
         resolved.indexedPaths, fx.publishedHashes,
         overrides.witnesses ?? new LiteralUtf8WitnessStore(), resolved.validUtf8Paths,
     );
-    const utf8WitnessLearningPaths = new Set([...resolved.indexedPaths].filter(file => !witnessed.has(file)));
-    if (witnessed.size === 0) return findSearchLiteralOccurrences({ ...bases, utf8WitnessLearningPaths });
+    if (witnessed.size === 0) return findSearchLiteralOccurrences(bases);
     return findSearchLiteralOccurrences({
         ...bases,
-        utf8WitnessLearningPaths,
         candidatePrefilter: {
             indexedPaths: witnessed, candidatePaths: resolved.candidatePaths,
             sourceStats: fx.sourceStats, nowMs: fx.nowMs, budgetSafeElimination: true,
@@ -615,16 +613,87 @@ test("chaos: corrupted, truncated, and v1-downgraded postings fall back without 
     assert.equal(coldV1.coverage.bytesBudgeted, exhaustive.coverage.bytesBudgeted,
         "v1 cold must not eliminate (no persisted witness, empty session store)");
 
-    // v1 warm-only: harvest session witnesses with one exhaustive scan, then
-    // the same v1 artifact eliminates soundly without false negatives.
+    // v1 warm-only: harvest session witnesses natively via computeMissHash
+    // on scan #1, then verify warm v1 eliminates soundly via verifyBatch.
     const witnesses = new LiteralUtf8WitnessStore();
-    const nativeLiteral = createNativeLiteralClient();
-    t.after(() => nativeLiteral.close());
-    const learnedV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral });
+    const realNative = createNativeLiteralClient();
+    t.after(() => realNative.close());
+    let nativeScanCalls = 0;
+    let nativeVerifyCalls = 0;
+    const countingNative: NativeLiteralClient = {
+        verifyBatch: (...args) => { nativeVerifyCalls += 1; return realNative.verifyBatch(...args); },
+        scanBatch: (...args) => { nativeScanCalls += 1; return realNative.scanBatch(...args); },
+        close: () => realNative.close(),
+    };
+    const learnedV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral: countingNative });
     assertSameScan("native v1 learns hash-verified witnesses", learnedV1, exhaustive);
+    assert.ok(nativeScanCalls > 0, "v1 witness learning must use native scanBatch (computeMissHash)");
     assert.ok(witnesses.size > 0);
-    const warmV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral });
+    const warmV1 = await scanOptimized(fx, phrase, { buffer: v1, witnesses, nativeLiteral: countingNative });
     assertSameScan("v1 warm elimination", warmV1, exhaustive);
+    assert.ok(nativeVerifyCalls > 0, "warm v1 elimination must engage native verifyBatch");
     assert.ok(warmV1.coverage.bytesBudgeted < exhaustive.coverage.bytesBudgeted,
         "warm v1 elimination must actually skip proven non-candidate reads");
+});
+
+test("chaos: accepts() mutation and policy revocation inside a multi-hit native chunk stay equivalent to exhaustive", async (t) => {
+    const fx = buildFixture(t, "satori-literal-native-chunk-chaos-", {
+        "src/01-first-hit.ts": "export const trigger = 'NeedleChunk';\n",
+        "src/02-later-rewrite.ts": "export const filler = 'xxxxxxxxxxx';\n",
+        "src/03-later-hit.ts": "export const tail = 'NeedleChunk';\n",
+    });
+    const nativeLiteral = createNativeLiteralClient();
+    t.after(() => nativeLiteral.close());
+
+    // Case 1: accepts() on file 01 rewrites file 02 (same size) inside the same 16-file chunk.
+    let mutated = false;
+    const rewriteAccepts = (file: string) => {
+        if (file === "src/01-first-hit.ts" && !mutated) {
+            mutated = true;
+            fs.writeFileSync(path.join(fx.root, "src/02-later-rewrite.ts"), "export const filler = 'NeedleChunk';\n", "utf8");
+        }
+        return true;
+    };
+    const nativeRes = await findSearchLiteralOccurrences({
+        root: fx.root, workspacePolicy: fx.workspacePolicy, files: fx.files,
+        request: quoted("NeedleChunk"), publicationId: "pub-chunk-chaos", limit: 100,
+        publishedSource: fx.publishedHashes, accepts: rewriteAccepts,
+        budget: { files: 1000, bytes: 64 * 1024 * 1024 },
+        nativeLiteral,
+    });
+    assert.equal(mutated, true);
+    assert.deepEqual(
+        nativeRes.occurrences.map(o => o.file),
+        ["src/01-first-hit.ts", "src/02-later-rewrite.ts", "src/03-later-hit.ts"],
+        "same-size rewrite of a later file inside a native chunk must not be missed",
+    );
+
+    // Case 2: accepts() on file 01 revokes workspace-policy.json before file 03 is consumed.
+    const stateRoot = path.join(fx.root, ".chunk-revoke-state");
+    fs.mkdirSync(stateRoot, { recursive: true });
+    const policyPath = path.join(stateRoot, "workspace-policy.json");
+    fs.writeFileSync(policyPath, JSON.stringify({ version: 1, mode: "automatic", approvedRoots: [] }), "utf8");
+    const policy = createSessionWorkspacePolicy({
+        roots: [fx.root], homeDirectory: path.dirname(fx.root), stateRoot,
+        allowImplicitBroadContainerRoot: true,
+    });
+    let revoked = false;
+    const revokeAccepts = (file: string) => {
+        if (file === "src/01-first-hit.ts" && !revoked) {
+            revoked = true;
+            fs.writeFileSync(policyPath, JSON.stringify({ version: 1, mode: "approved_only", approvedRoots: [] }), "utf8");
+        }
+        return true;
+    };
+    const revokedNative = await findSearchLiteralOccurrences({
+        root: fx.root, workspacePolicy: policy, files: fx.files,
+        request: quoted("NeedleChunk"), publicationId: "pub-chunk-revoke", limit: 100,
+        publishedSource: fx.publishedHashes, accepts: revokeAccepts,
+        budget: { files: 1000, bytes: 64 * 1024 * 1024 },
+        nativeLiteral,
+    });
+    assert.equal(revoked, true);
+    assert.equal(revokedNative.coverage.inspectedFiles, 1,
+        "revoked files after accepts() inside a native chunk must not be counted as inspected");
+    assert.equal(revokedNative.coverage.skippedFiles, 2);
 });

@@ -252,6 +252,14 @@ export function renderSymbolContextText(input: {
         sections.push([`Source: ${envelope.source.status} (${envelope.source.emptyReason})`]);
     }
 
+    if (envelope.delegatedImplementation) {
+        const delegated = envelope.delegatedImplementation;
+        sections.push([
+            `Delegated implementation (${delegated.relation}, complete): ${formatSymbolHeaderLabel(delegated.symbol.kind, delegated.symbol.symbolLabel)} (${delegated.symbol.file}:${delegated.symbol.span.startLine}-${delegated.symbol.span.endLine}) [${delegated.symbol.symbolId}]`,
+            ...renderSelectedSourceLines(delegated.source),
+        ]);
+    }
+
     const callersSection = renderRelationshipSection("Callers", envelope.relationships.callers);
     if (callersSection.length > 0) {
         sections.push(callersSection);

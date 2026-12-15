@@ -521,6 +521,7 @@ export function buildSearchGroupRecommendedAction(
                     context: {
                         preset,
                         ...(focus && query && query.length <= 512 ? { query } : {}),
+                        ...(preset !== "definition" ? { include: { followDelegator: true } } : {}),
                     },
                 },
             },

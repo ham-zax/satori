@@ -744,3 +744,138 @@ test("composer populates symbolLabel and file on relationship evidence and text 
     assert.match(rendered, /Callers \(1\/1\):\n- function invokeTarget\(\) \(sym_caller_1\) @ src\/caller\.ts:12/);
     assert.match(rendered, /Callees \(1\/1\):\n- function helperFn\(\) \(sym_callee_1\) in src\/helper\.ts @ src\/worker\.ts:2/);
 });
+
+function delegatedRenderContext(withDelegated: boolean): ComposedSymbolContext {
+    const capabilities = {
+        localLexical: "available" as const,
+        lineWindows: "available" as const,
+        syntaxBoundaries: "unavailable_streaming_source" as const,
+        controlFlowAnchors: "unavailable_streaming_source" as const,
+    };
+    const sourceFor = (startLine: number, endLine: number, content: string) => ({
+        selectionPolicyVersion: "bounded_source_selection_v3" as const,
+        mode: "bounded" as const,
+        status: "available" as const,
+        span: { startLine, endLine, startByte: 0, endByte: content.length },
+        completeSymbolReturned: true,
+        totalLines: endLine - startLine + 1,
+        totalBytes: content.length,
+        returnedLines: endLine - startLine + 1,
+        returnedBytes: content.length,
+        excerptCount: 1,
+        excerpts: [{
+            startLine,
+            endLine,
+            startByte: 0,
+            endByte: content.length,
+            reason: "complete_symbol" as const,
+            selectionBases: ["complete_symbol"],
+            content,
+        }],
+        omittedRanges: [],
+        truncated: false,
+        selectionCapabilities: capabilities,
+        limitations: [] as never[],
+    });
+    return {
+        status: "ok",
+        symbol: {
+            symbolId: "sym_target",
+            symbolKey: "key:handleSearchCode",
+            name: "handleSearchCode",
+            qualifiedName: "handleSearchCode",
+            symbolLabel: "function handleSearchCode()",
+            kind: "function",
+            language: "typescript",
+            file: "src/worker.ts",
+            span: { startLine: 1, endLine: 3 },
+            parentQualifiedNamePath: [],
+            parentResolution: "not_applicable",
+        },
+        outline: { siblings: { items: [], returnedCount: 0, availableCount: 0, truncated: false } },
+        source: sourceFor(1, 3, "function handleSearchCode() {\n  return attempt(request);\n}"),
+        ...(withDelegated ? {
+            delegatedImplementation: {
+                symbol: {
+                    symbolId: "sym_callee",
+                    symbolKey: "key:attempt",
+                    name: "attempt",
+                    qualifiedName: "attempt",
+                    symbolLabel: "function attempt(request)",
+                    kind: "function" as const,
+                    language: "typescript",
+                    file: "src/helper.ts",
+                    span: { startLine: 10, endLine: 12 },
+                    parentQualifiedNamePath: [],
+                    parentResolution: "not_applicable" as const,
+                },
+                source: sourceFor(10, 12, "function attempt(request) {\n  return runAttempt(request);\n}"),
+                relation: "single_static_callee" as const,
+            },
+        } : {}),
+        relationships: {
+            callers: { status: "not_requested", relationship: "caller" },
+            callees: { status: "not_requested", relationship: "callee" },
+        },
+        authority: {
+            vector: "not_required",
+            navigation: "remote_generation_proven",
+            source: { freshness: "current_at_final_observation", spanResolution: "index_snapshot_matched" },
+            relationships: "not_requested",
+        },
+        continuations: [],
+        limitations: [],
+    };
+}
+
+test("renderSymbolContextText renders the delegated implementation right after target source", () => {
+    const request = exactSymbolOpenRequestSchema.parse({
+        contractVersion: 2,
+        symbolId: "sym_target",
+        context: { preset: "implementation", include: { followDelegator: true } },
+    });
+    const resolved = resolveSymbolContextOperation({ mode: "plain", format: "text", request });
+    assert.equal(resolved.kind, "context");
+    if (resolved.kind !== "context") return;
+    assert.equal(resolved.include.followDelegator, true);
+    assert.equal(resolved.effectiveRequest.include.followDelegator, true);
+
+    const rendered = renderSymbolContextText({
+        codebaseRoot: "/repo",
+        envelope: composePublicSymbolContextEnvelope({
+            effectiveRequest: resolved.effectiveRequest,
+            context: delegatedRenderContext(true),
+        }),
+    });
+    assert.match(
+        rendered,
+        /Delegated implementation \(single_static_callee, complete\): function attempt\(request\) \(src\/helper\.ts:10-12\) \[sym_callee\]/,
+    );
+    assert.match(rendered, /10\| function attempt\(request\) \{\n11\| {3}return runAttempt\(request\);\n12\| \}/);
+    const targetIndex = rendered.indexOf("return attempt(request);");
+    const delegatedIndex = rendered.indexOf("Delegated implementation");
+    assert.ok(targetIndex >= 0 && delegatedIndex > targetIndex);
+
+    const without = renderSymbolContextText({
+        codebaseRoot: "/repo",
+        envelope: composePublicSymbolContextEnvelope({
+            effectiveRequest: resolved.effectiveRequest,
+            context: delegatedRenderContext(false),
+        }),
+    });
+    assert.doesNotMatch(without, /Delegated implementation/);
+});
+
+test("followDelegator defaults stay out of the effective request so default envelopes are unchanged", () => {
+    const request = exactSymbolOpenRequestSchema.parse({
+        contractVersion: 2,
+        symbolId: "sym_target",
+        context: { preset: "implementation" },
+    });
+    const resolved = resolveSymbolContextOperation({ mode: "plain", request });
+    assert.equal(resolved.kind, "context");
+    if (resolved.kind !== "context") return;
+    assert.equal(resolved.include.followDelegator, undefined);
+    assert.equal(resolved.effectiveRequest.include.followDelegator, undefined);
+    assert.equal(JSON.stringify(resolved.effectiveRequest).includes("followDelegator"), false);
+});

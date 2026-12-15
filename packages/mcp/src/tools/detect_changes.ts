@@ -13,8 +13,12 @@ import { resolveVectorBackedToolContext } from "./provider-context.js";
 const MAX_OUTLINE_PAGES = 40;
 
 /**
- * file_outline pages large files under its byte budget; change seeding needs every
- * member symbol, or hunks inside a big class map only to the enclosing class.
+ * Fallback complete-outline walk over the public paginated `file_outline`:
+ * change seeding needs every member symbol, or hunks inside a big class map
+ * only to the enclosing class. Hosts with the internal single-pass
+ * `resolveCompleteFileOutline` bypass this loop (and its repeated
+ * readiness, source reads, hashes, and serializations); this walk remains
+ * for handler implementations that only expose the public page operation.
  */
 export async function readCompleteFileOutline(
     fetchPage: (startLine: number | undefined, symbolOffset?: number) => Promise<FileOutlineResponseEnvelope>,
@@ -80,16 +84,22 @@ export const detectChangesTool: McpTool = {
                 : READ_FILE_MAX_BYTES_DEFAULT;
             let impactReferences: ReturnType<typeof createImpactReferenceBatch> | undefined;
             const result = await detectChangeImpact(input, {
-                outline: (file, publishedSource) => readCompleteFileOutline(async (startLine, symbolOffset) => {
-                    const response = await handlers.handleFileOutline({ path: input.path, file, limitSymbols: 500,
-                        ...(symbolOffset === undefined ? {} : { symbolOffset }),
-                        ...(startLine === undefined ? {} : { start_line: startLine }) }, ctx.workspacePolicy, {
+                outline: (file, publishedSource) => {
+                    const sourceOptions = {
                         requireCurrentSource: true,
                         signal: ctx.requestSignal,
                         ...(publishedSource ? { publishedSource } : {}),
-                    });
-                    return JSON.parse(response.content[0].text) as FileOutlineResponseEnvelope;
-                }, ctx.requestSignal),
+                    };
+                    if (typeof handlers.resolveCompleteFileOutline === "function") {
+                        return handlers.resolveCompleteFileOutline({ path: input.path, file }, ctx.workspacePolicy, sourceOptions);
+                    }
+                    return readCompleteFileOutline(async (startLine, symbolOffset) => {
+                        const response = await handlers.handleFileOutline({ path: input.path, file, limitSymbols: 500,
+                            ...(symbolOffset === undefined ? {} : { symbolOffset }),
+                            ...(startLine === undefined ? {} : { start_line: startLine }) }, ctx.workspacePolicy, sourceOptions);
+                        return JSON.parse(response.content[0].text) as FileOutlineResponseEnvelope;
+                    }, ctx.requestSignal);
+                },
                 readCurrentSource: async (file, signal) => {
                     const normalized = file.replace(/\\/g, "/");
                     const sourceRead = await readAuthorizedPublishedSource({

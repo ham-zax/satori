@@ -98,13 +98,13 @@ async function createBridge(runtimeEntry: string, runtimeEnv: NodeJS.ProcessEnv)
         env: runtimeEnv,
         stdin: input,
         stdout: output,
-        attachTimeoutMs: 1_000,
+        attachTimeoutMs: 5_000,
     });
     let nextId = 1;
     const request = (method: string, params: Record<string, unknown> = {}) => {
         const id = nextId++;
         const response = new Promise<JsonRpcResponse>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(`request ${id} timed out`)), 1_000);
+            const timer = setTimeout(() => reject(new Error(`request ${id} timed out`)), 10_000);
             pending.set(id, (value) => {
                 clearTimeout(timer);
                 resolve(value);

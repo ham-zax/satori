@@ -108,3 +108,45 @@ test('search adjacency binds the prepared publication and never loads a full rel
     assert.equal(full.mock.callCount(), 0);
     assert.equal(compatibility.mock.callCount(), 0);
 });
+
+test('traversal gate prefers indexed adjacency and falls back to full relationships only when indexed is unavailable', async (t) => {
+    const state = prepared('traversal-gate-publication');
+    const navigationRoot = '/repo/state/traversal-gate-publication/navigation';
+    const address = {
+        normalizedRootPath: state.root.path,
+        publicationId: state.publication.id,
+        navigationRoot,
+        expectedSymbolRegistryManifestHash: 'registry-hash',
+    };
+    const makeCache = (navigationStore: JsonNavigationStore) => new PreparedReadCacheOwner({
+        navigationStore, clock: { now: () => 0 }, getCurrentPublication: () => state.publication,
+        getPublicationNavigationAddress: () => ({ publicationId: state.publication.id, navigationRoot }),
+    });
+
+    const indexedStore = new JsonNavigationStore();
+    const indexedState = {
+        status: 'ok', rootPath: navigationRoot, manifestHash: 'relationship-hash',
+        manifest: { symbolRegistryManifestHash: 'registry-hash' },
+        adjacency: {
+            recordsBySourceInstanceId: new Map(), recordsByTargetInstanceId: new Map(),
+            recordCount: 0, validatedRecordCount: 0,
+        },
+        warnings: [] as string[],
+    } as never;
+    const indexed = t.mock.method(indexedStore, 'getIndexedAdjacency', async () => indexedState);
+    const fullWhenIndexed = t.mock.method(indexedStore, 'getRelationships');
+    assert.equal(await makeCache(indexedStore).loadTraversalRelationships(state, 'registry-hash'), indexedState);
+    assert.deepEqual(indexed.mock.calls.map(({ arguments: [input] }) => input), [address]);
+    assert.equal(fullWhenIndexed.mock.callCount(), 0);
+
+    const fallbackStore = new JsonNavigationStore();
+    const recordsState = {
+        status: 'ok', rootPath: navigationRoot, manifestHash: 'relationship-hash',
+        manifest: { symbolRegistryManifestHash: 'registry-hash' }, records: [], warnings: [] as string[],
+    } as never;
+    t.mock.method(fallbackStore, 'getIndexedAdjacency', async () => undefined);
+    const full = t.mock.method(fallbackStore, 'getRelationships', async () => recordsState);
+    assert.equal(await makeCache(fallbackStore).loadTraversalRelationships(state, 'registry-hash'), recordsState);
+    assert.deepEqual(full.mock.calls.map(({ arguments: [input] }) => input), [address]);
+    assert.equal(full.mock.callCount(), 1);
+});

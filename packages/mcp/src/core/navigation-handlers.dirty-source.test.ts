@@ -65,7 +65,7 @@ function fixture(t: { after: (cleanup: () => void) => void }, options: { seedHas
         withProofDebugHint: (payload: unknown) => payload, normalizeRelativeFilePath: (file: string) => file, stringifyToolJson: JSON.stringify,
         touchWatchedCodebase: async () => undefined, isCallGraphLanguageSupported: () => true, getOutlineStatusForLanguage: () => "ok",
         loadPreparedNavigationSymbolsByFile: async (_prepared: unknown, file: string) => ({ status: "ok", registry, manifestHash: "registry", symbols: registry.symbolsByFile.get(file) ?? [] }),
-        loadTraversalRelationships: async () => ({ status: "ok", manifestHash: "relationships", manifest: relationshipManifest }),
+        loadTraversalRelationships: async () => ({ status: "ok", rootPath: root, manifestHash: "relationships", manifest: relationshipManifest, records: relationships, warnings: [] }),
         loadPreparedNavigationCompatibility: async () => ({ relationships: { status: "ok", manifestHash: "relationships", manifest: relationshipManifest, records: relationships, warnings: [] } }),
         loadPreparedNavigationAnalysisEvidence: async () => ({ status: "ok", analysisByFile: new Map() }),
         getPublicationNavigationAddress: () => ({ publicationId: "publication", navigationRoot: root }),

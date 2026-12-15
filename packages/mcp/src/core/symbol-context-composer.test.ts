@@ -15,6 +15,7 @@ import {
     type PreparedRelationshipSnapshot,
     type PreparedSymbolContextSnapshot,
     type SymbolContextComposerDependencies,
+    type SymbolContextInclude,
 } from "./symbol-context-composer.js";
 import { SourceContextEvidenceOwner } from "./source-context-evidence.js";
 
@@ -204,14 +205,14 @@ function dependencies(input: {
     symbols: SymbolRecord[];
     relationships?: PreparedRelationshipSnapshot;
     validateAuthority?: () => Promise<boolean>;
-    onPrepare?: () => void;
+    onPrepare?: (request: Parameters<SymbolContextComposerDependencies["prepareSnapshot"]>[0]) => void;
     onValidate?: () => void;
     finalSourceObservation?: () => Promise<InspectableSourceFinalizationResult>;
 }): SymbolContextComposerDependencies {
     const preparedSource = sourceResult(input.source, input.finalSourceObservation);
     return {
-        prepareSnapshot: async (): Promise<{ status: "ready"; snapshot: PreparedSymbolContextSnapshot }> => {
-            input.onPrepare?.();
+        prepareSnapshot: async (snapshotRequest): Promise<{ status: "ready"; snapshot: PreparedSymbolContextSnapshot }> => {
+            input.onPrepare?.(snapshotRequest);
             return {
                 status: "ready",
                 snapshot: {
@@ -305,6 +306,19 @@ function boundedGuardFixture() {
             maxSourceLines: 14, maxExcerptLines: 8, contextLines: 0 } } });
     return { source, data, input, guard: { startLine: 28, endLine: 31 } };
 }
+
+test("composer forwards include flags to prepareSnapshot so definition requests skip relationship preparation", async () => {
+    const { source, data, input } = boundedGuardFixture();
+    let captured: SymbolContextInclude | undefined;
+    const deps = dependencies({ source, symbols: data.symbols,
+        onPrepare: (snapshotRequest) => { captured = snapshotRequest.include; } });
+    const result = await composeSymbolContext(input, deps);
+    assert.equal(result.status, "ok");
+    assert.deepEqual(captured, input.include);
+    if (result.status !== "ok") return;
+    assert.equal(result.context.relationships.callers.status, "not_requested");
+    assert.equal(result.context.relationships.callees.status, "not_requested");
+});
 
 test("bounded context returns a complete internal guard through the source-evidence owner", async () => {
     const { source, data, input, guard } = boundedGuardFixture();

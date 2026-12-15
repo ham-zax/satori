@@ -82,6 +82,7 @@ import {
     mapPublishedSymbolsToCurrentSpans,
 } from "./current-source-symbols.js";
 import { prepareRelationshipTraversals } from "./prepared-relationship-traversal.js";
+import type { TraversalRelationshipsState } from "./prepared-read-cache-owner.js";
 import { PreparedPublicationReadSession } from "./prepared-publication-read-session.js";
 import {
     InvalidCallGraphEvidenceContinuationError,
@@ -418,7 +419,7 @@ type NavigationHandlersHost = {
     loadTraversalRelationships(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
         expectedSymbolRegistryManifestHash: string,
-    ): ReturnType<JsonNavigationStore["verifyRelationships"]>;
+    ): Promise<TraversalRelationshipsState>;
     loadPreparedNavigationCompatibility(
         preparedRead: Extract<TrackedRootReadinessState, { state: "ready" }>,
         expectedSymbolRegistryManifestHash: string,
@@ -3800,25 +3801,21 @@ export class NavigationHandlers {
                 );
             } else {
                 const navigationBinding = this.host.getPublicationNavigationAddress(lease);
-                const compatibility = navigationBinding
-                    ? await this.host.loadPreparedNavigationCompatibility(
+                const relationshipState = navigationBinding
+                    ? await this.host.loadTraversalRelationships(
                         trackedRootState,
                         registryState.manifestHash,
                     )
                     : undefined;
-                const relationshipState = compatibility?.relationships;
                 const traversals = navigationBinding && relationshipState?.status === "ok"
                     ? await prepareRelationshipTraversals({
                         rootPath: effectiveRoot,
                         publicationId: navigationBinding.publicationId,
                         navigationRoot: navigationBinding.navigationRoot,
                         registryManifestIdentity: registryState.manifestHash,
-                        relationshipManifestIdentity: relationshipState.manifestHash,
                         registry: registryState.registry,
                         target,
-                        relationshipManifest: relationshipState.manifest,
-                        relationshipRecords: relationshipState.records,
-                        relationshipWarnings: relationshipState.warnings || [],
+                        gate: relationshipState,
                     })
                     : undefined;
                 if (!traversals) {

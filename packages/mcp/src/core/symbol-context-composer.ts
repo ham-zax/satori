@@ -108,6 +108,7 @@ export interface SymbolContextComposerDependencies {
         symbolId?: string;
         symbolLabel?: string;
         symbolQuery?: string;
+        include?: SymbolContextInclude;
     }): Promise<PrepareSymbolContextSnapshotResult>;
     prepareSource?: typeof prepareInspectableSource;
     resolveCurrentSpans?: typeof validateCurrentSourceSymbolSpansFromEvidence;
@@ -1165,6 +1166,7 @@ export async function composeSymbolContext(
         ...(input.symbolId ? { symbolId: input.symbolId } : {}),
         ...(input.symbolLabel ? { symbolLabel: input.symbolLabel } : {}),
         ...(input.symbolQuery ? { symbolQuery: input.symbolQuery } : {}),
+        include: input.include,
     });
     dependencies.signal?.throwIfAborted();
     if (prepared.status !== "ready") {

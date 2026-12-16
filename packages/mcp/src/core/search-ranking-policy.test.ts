@@ -95,6 +95,160 @@ test("neutral owner preference splits neutral queries by role without overriding
     assert.deepEqual(prefer("cleanup", true, true).ordered, candidates);
 });
 
+test("schema, IDL, and type-stub sources rank behind executable code in every language", () => {
+    // A .proto, .d.ts, or .pyi describes a shape that executable code consumes;
+    // it is never the body an implementation query asks for.
+    const candidates = [
+        { path: "api/contracts/events.proto", name: "events.proto" },
+        { path: "internal/wire/events.go", name: "DecodeEvent" },
+        { path: "packages/client/src/api.d.ts", name: "ApiClient" },
+        { path: "packages/client/src/api.ts", name: "ApiClientImpl" },
+        { path: "service/models.pyi", name: "Model" },
+        { path: "service/models.py", name: "ModelStore" },
+    ];
+    const orderNames = (query: string) => {
+        const parsed = parseSearchOperators(query);
+        const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+        assert.equal(plan.declarationSeeking, false, query);
+        return preferImplementationCandidates({
+            candidates,
+            relativePath: (candidate) => candidate.path,
+            answerFocus: resolveSearchAnswerFocus(plan).focus,
+            queryPlan: plan,
+            hasPathConstraint: false,
+        }).map((candidate) => candidate.name);
+    };
+
+    // No schema/IDL/type term: every stub moves behind the executable bodies of
+    // the same language while keeping its provider order inside each role.
+    assert.deepEqual(orderNames("how does the client handle event decoding"), [
+        "DecodeEvent", "ApiClientImpl", "ModelStore",
+        "events.proto", "ApiClient", "Model",
+    ]);
+
+    // An explicit schema term keeps the contract sources in place.
+    assert.deepEqual(orderNames("how does the client handle the protobuf schema for events"), [
+        "events.proto", "DecodeEvent", "ApiClient", "ApiClientImpl", "Model", "ModelStore",
+    ]);
+
+    // An explicit declaration request keeps every non-executable source in place.
+    const declarationQuery = "show me the interface definition for events";
+    const declarationParsed = parseSearchOperators(declarationQuery);
+    const declarationPlan = buildSearchQueryPlan(declarationParsed.semanticQuery, true, declarationParsed);
+    assert.equal(declarationPlan.declarationSeeking, true);
+    assert.deepEqual(
+        preferImplementationCandidates({
+            candidates,
+            relativePath: (candidate) => candidate.path,
+            answerFocus: resolveSearchAnswerFocus(declarationPlan).focus,
+            queryPlan: declarationPlan,
+            hasPathConstraint: false,
+        }).map((candidate) => candidate.name),
+        ["events.proto", "DecodeEvent", "ApiClient", "ApiClientImpl", "Model", "ModelStore"],
+    );
+});
+
+test("standalone scripts rank behind runtime code unless the query asks for tooling", () => {
+    const candidates = [
+        { path: "scripts/bench.py", name: "bench.py" },
+        { path: "src/core/engine.py", name: "Engine" },
+    ];
+    const orderNames = (query: string) => {
+        const parsed = parseSearchOperators(query);
+        const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+        return preferImplementationCandidates({
+            candidates,
+            relativePath: (candidate) => candidate.path,
+            answerFocus: resolveSearchAnswerFocus(plan).focus,
+            queryPlan: plan,
+            hasPathConstraint: false,
+        }).map((candidate) => candidate.name);
+    };
+
+    // Behavioral query: the runtime body wins, the script stays in the result
+    // set behind it instead of being dropped or outranking it.
+    assert.deepEqual(orderNames("how does the engine handle scoring"), ["Engine", "bench.py"]);
+    // Explicit tooling query: the script is the requested answer.
+    assert.deepEqual(
+        orderNames("where is the benchmark script that scores the engine"),
+        ["bench.py", "Engine"],
+    );
+    assert.deepEqual(
+        orderNames("which release automation publishes the engine"),
+        ["bench.py", "Engine"],
+    );
+});
+
+test("behavioral verbs and ambiguous stems do not bypass script or schema demotion", () => {
+    const scriptCandidates = [
+        { path: "scripts/bench.py", name: "bench.py" },
+        { path: "src/core/engine.py", name: "Engine" },
+    ];
+    const scriptOrder = (query: string) => {
+        const parsed = parseSearchOperators(query);
+        const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+        return preferImplementationCandidates({
+            candidates: scriptCandidates,
+            relativePath: (candidate) => candidate.path,
+            answerFocus: resolveSearchAnswerFocus(plan).focus,
+            queryPlan: plan,
+            hasPathConstraint: false,
+            neutralPrefersImplementation: true,
+        }).map((candidate) => candidate.name);
+    };
+    // Generic verbs and prefix lookalikes are behavioral asks, not tooling:
+    // "build combinations", "tool calling", "evaluate", "build a nested router".
+    for (const query of [
+        "how does the engine build combinations of scoring rules",
+        "how does the engine handle tool calling results",
+        "how does the engine evaluate scoring rules",
+        "how does the engine build a nested router for scoring",
+    ]) {
+        assert.deepEqual(scriptOrder(query), ["Engine", "bench.py"], query);
+    }
+    // Exact/unambiguous tooling terms still request the script.
+    for (const query of [
+        "where is the benchmark script that scores the engine",
+        "which eval script scores the engine",
+        "where is the migration script for the engine schema",
+    ]) {
+        assert.deepEqual(scriptOrder(query), ["bench.py", "Engine"], query);
+    }
+
+    const schemaCandidates = [
+        { path: "api/contracts/events.proto", name: "events.proto" },
+        { path: "internal/wire/events.go", name: "DecodeEvent" },
+    ];
+    const schemaOrder = (query: string) => {
+        const parsed = parseSearchOperators(query);
+        const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+        return preferImplementationCandidates({
+            candidates: schemaCandidates,
+            relativePath: (candidate) => candidate.path,
+            answerFocus: resolveSearchAnswerFocus(plan).focus,
+            queryPlan: plan,
+            hasPathConstraint: false,
+            neutralPrefersImplementation: true,
+        }).map((candidate) => candidate.name);
+    };
+    // Behavioral pairings demote the stub: "exception type" (type is not a
+    // schema stem), "schema changes", and validated collection schema.
+    for (const query of [
+        "how does the client handle the exception type for events",
+        "how does the client handle schema changes for events",
+        "where is the collection schema validated for events",
+    ]) {
+        assert.deepEqual(schemaOrder(query), ["DecodeEvent", "events.proto"], query);
+    }
+    // Explicit IDL terms and a bare schema ask still request the contract.
+    for (const query of [
+        "how does the client handle the protobuf schema for events",
+        "show me the event schema for decoding",
+    ]) {
+        assert.deepEqual(schemaOrder(query), ["events.proto", "DecodeEvent"], query);
+    }
+});
+
 test("implementation preference orders non-executable declarations behind executable code unless query seeks a declaration", () => {
     const candidates = [
         { path: "src/billing/stripe.ts", kind: "interface", name: "StripeWebhookResult" },

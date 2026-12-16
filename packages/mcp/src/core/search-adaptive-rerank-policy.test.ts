@@ -279,10 +279,30 @@ test("A3.2/A3.3: strict competitor veto blocks aggressive skips (ais6) and prote
     assert.equal(crossFileDecision.skip, false);
     assert.equal(crossFileDecision.reason, "cross_file_tie");
 
-    // Higher-ratio rival in top-12 vetoes skip.
+    // A wrapper or client helper covering half the query concepts is NOT an
+    // uncontested owner: the neural reranker must read the bodies instead.
+    const wrapper = makeSearchCandidate({
+        relativePath: "src/remote/client.ts",
+        symbolLabel: "function createDecisionRemoteClient",
+        ownerSymbolInstanceId: "sym-wrapper",
+    });
+    const wrapperDecision = decideAdaptiveTier0Skip({
+        scored: [wrapper, encoder],
+        zeroInferenceOrder: [wrapper, encoder],
+        zeroInferenceTop: wrapper,
+        definitionFusionApplied: false,
+        semanticQuery: query,
+        answerFocus: "implementation",
+        queryPlan: plan,
+        hasPathConstraint: false,
+    });
+    assert.equal(wrapperDecision.skip, false);
+    assert.equal(wrapperDecision.reason, "low_top1_coverage");
+
+    // Higher-ratio rival in top-12 vetoes skip once the top clears the floor.
     const weakerTop = makeSearchCandidate({
         relativePath: "src/a.ts",
-        symbolLabel: "function createDecisionHelperExtra",
+        symbolLabel: "function createDecisionRequestHelper",
         ownerSymbolInstanceId: "sym-weak",
     });
     const higherRatioDecision = decideAdaptiveTier0Skip({
@@ -297,6 +317,31 @@ test("A3.2/A3.3: strict competitor veto blocks aggressive skips (ais6) and prote
     });
     assert.equal(higherRatioDecision.skip, false);
     assert.equal(higherRatioDecision.reason, "higher_ratio_rival");
+
+    // Veto 1b reaches a rank-7 cross-file executable rival, not just the top 6.
+    const nearRival = makeSearchCandidate({
+        relativePath: "src/remote/rival.ts",
+        symbolLabel: "function createDecisionThing",
+        ownerSymbolInstanceId: "sym-near-rival",
+    });
+    const fillerPool = Array.from({ length: 6 }, (_, idx) => makeSearchCandidate({
+        relativePath: `src/fill-${idx}.ts`,
+        symbolLabel: `function fill${idx}`,
+        ownerSymbolInstanceId: `sym-fill-${idx}`,
+    }));
+    const deepPool = [weakerTop, ...fillerPool, nearRival];
+    const deepRivalDecision = decideAdaptiveTier0Skip({
+        scored: deepPool,
+        zeroInferenceOrder: deepPool,
+        zeroInferenceTop: weakerTop,
+        definitionFusionApplied: false,
+        semanticQuery: query,
+        answerFocus: "implementation",
+        queryPlan: plan,
+        hasPathConstraint: false,
+    });
+    assert.equal(deepRivalDecision.skip, false);
+    assert.equal(deepRivalDecision.reason, "cross_file_tie");
 
     // Native file disagreement vetoes skip when fusion moved away from native top-1's file.
     const nativeOther = makeSearchCandidate({
@@ -359,6 +404,113 @@ test("A3.2/A3.3: strict competitor veto blocks aggressive skips (ais6) and prote
         semanticQuery: query,
         providerMaximumDocuments: 10,
     }), { maxDocuments: 10, tier: "narrow" });
+});
+
+test("Tier-0: same-file equal-coverage rival and query-coverage floor block short-wrapper skips; structural top2 yields to a meaningful rival", () => {
+    // f2 shape: beforeRequest covers 2/2 identifier parts (ratio 1.00) on a
+    // long query, while same-file beforeAppRequest covers the same 2 query
+    // concepts over 3 parts (0.667). Absolute coverage contests ownership.
+    const flaskQuery = "where is flask before request handler invoked before the view function runs";
+    const flaskPlan = buildSearchQueryPlan(flaskQuery, true);
+    const beforeRequest = makeSearchCandidate({
+        relativePath: "src/flask/app.py",
+        symbolLabel: "function beforeRequest",
+        ownerSymbolInstanceId: "sym-before-request",
+    });
+    const beforeAppRequest = makeSearchCandidate({
+        relativePath: "src/flask/app.py",
+        symbolLabel: "function beforeAppRequest",
+        ownerSymbolInstanceId: "sym-before-app-request",
+        startLine: 40,
+    });
+    const preprocessRequest = makeSearchCandidate({
+        relativePath: "src/flask/app.py",
+        symbolLabel: "function preprocessRequest",
+        ownerSymbolInstanceId: "sym-preprocess-request",
+        startLine: 80,
+    });
+    const flaskDecision = decideAdaptiveTier0Skip({
+        scored: [beforeRequest, beforeAppRequest, preprocessRequest],
+        zeroInferenceOrder: [beforeRequest, beforeAppRequest, preprocessRequest],
+        zeroInferenceTop: beforeRequest,
+        definitionFusionApplied: false,
+        semanticQuery: flaskQuery,
+        answerFocus: "implementation",
+        queryPlan: flaskPlan,
+        hasPathConstraint: false,
+    });
+    assert.equal(flaskDecision.skip, false);
+    assert.equal(flaskDecision.reason, "equal_coverage_rival");
+
+    // Without a rival, the same 2-covered top on this long query still must
+    // not skip: identifier-part ratio is 1.00 but query coverage is 2/8.
+    const unrelated = makeSearchCandidate({
+        relativePath: "src/other.ts",
+        symbolLabel: "function unrelatedUtility",
+        ownerSymbolInstanceId: "sym-other",
+    });
+    const longQueryDecision = decideAdaptiveTier0Skip({
+        scored: [beforeRequest, unrelated],
+        zeroInferenceOrder: [beforeRequest, unrelated],
+        zeroInferenceTop: beforeRequest,
+        definitionFusionApplied: false,
+        semanticQuery: flaskQuery,
+        answerFocus: "implementation",
+        queryPlan: flaskPlan,
+        hasPathConstraint: false,
+    });
+    assert.equal(longQueryDecision.skip, false);
+    assert.equal(longQueryDecision.reason, "low_top1_coverage");
+
+    // g5 shape: same-owner top2 whose owner the query barely names must not
+    // structurally skip when a different owner covers the query concepts.
+    const ginQuery = "where is gin route pattern matched for the incoming request path";
+    const ginPlan = buildSearchQueryPlan(ginQuery, true);
+    const fullPathChunkA = makeSearchCandidate({
+        relativePath: "src/gin/path.go",
+        symbolLabel: "method FullPath",
+        symbolKind: "method",
+        ownerSymbolInstanceId: "sym-fullpath",
+    });
+    const fullPathChunkB = makeSearchCandidate({
+        relativePath: "src/gin/path.go",
+        symbolLabel: "method FullPath",
+        symbolKind: "method",
+        ownerSymbolInstanceId: "sym-fullpath",
+        startLine: 30,
+    });
+    const routePattern = makeSearchCandidate({
+        relativePath: "src/gin/tree.go",
+        symbolLabel: "function routePatternForRequest",
+        ownerSymbolInstanceId: "sym-route-pattern",
+    });
+    const ginContested = decideAdaptiveTier0Skip({
+        scored: [fullPathChunkA, fullPathChunkB, routePattern],
+        zeroInferenceOrder: [fullPathChunkA, fullPathChunkB, routePattern],
+        zeroInferenceTop: fullPathChunkA,
+        definitionFusionApplied: false,
+        semanticQuery: ginQuery,
+        answerFocus: "implementation",
+        queryPlan: ginPlan,
+        hasPathConstraint: false,
+    });
+    assert.equal(ginContested.skip, false, "meaningful rival must veto same_owner_top2");
+
+    // The same top2 without a meaningful rival still preserves structurally.
+    const ginUncontested = decideAdaptiveTier0Skip({
+        scored: [fullPathChunkA, fullPathChunkB, unrelated],
+        zeroInferenceOrder: [fullPathChunkA, fullPathChunkB, unrelated],
+        zeroInferenceTop: fullPathChunkA,
+        definitionFusionApplied: false,
+        semanticQuery: ginQuery,
+        answerFocus: "implementation",
+        queryPlan: ginPlan,
+        hasPathConstraint: false,
+    });
+    assert.equal(ginUncontested.skip, true);
+    if (ginUncontested.skip) {
+        assert.equal(ginUncontested.reason, "same_owner_top2");
+    }
 });
 
 test("A3.4: multiline bodyless signatures demote on implementation queries and enclosing owners promote on higher coverage", () => {
@@ -454,41 +606,91 @@ test("A3.4: multiline bodyless signatures demote on implementation queries and e
     assert.equal(equalCoverage[0]?.result.symbolLabel, "function verify");
 });
 
-test("A3.5: confidence-aware RRF blend activates at exact >= 0.25 margin for local LateOn only", () => {
+test("A3.5: confidence-aware RRF blend keeps Stage-1 rank as a prior instead of an equal vote for local LateOn", () => {
+    assert.equal(ADAPTIVE_CONFIDENCE_BLEND_MIN_MARGIN, 0.2);
     const itemsAt = (top1: number, top2: number) => [
         { originalIndex: 2, providerRank: 1, relevanceScore: top1 },
         { originalIndex: 0, providerRank: 2, relevanceScore: top2 },
         { originalIndex: 3, providerRank: 3, relevanceScore: 0.2 },
         { originalIndex: 1, providerRank: 4, relevanceScore: 0.1 },
     ];
-    // Below threshold (0.249) -> equal-rank blend: originalIndex 0 beats originalIndex 2.
-    const below = blendValidatedRerankItems({
-        items: itemsAt(0.749, 0.500),
+    const orderOf = (items: ReadonlyArray<{ originalIndex: number }>) => items.map((item) => item.originalIndex);
+
+    // Strong margin (>= 0.20): the neural provider order wins, slice rank still
+    // separates equal provider ranks.
+    const strong = blendValidatedRerankItems({
+        items: itemsAt(0.90, 0.60),
         useConfidenceAwareLateOnBlend: true,
     });
-    assert.equal(below.mode, "equal_rank");
-    assert.deepEqual(below.items.map((i) => i.originalIndex), [0, 2, 1, 3]);
+    assert.equal(strong.mode, "confidence_rrf");
+    assert.deepEqual(orderOf(strong.items), [2, 0, 3, 1]);
 
-    // At threshold (0.25) -> confidence RRF: originalIndex 2 (providerRank 1) beats originalIndex 0.
-    const atThreshold = blendValidatedRerankItems({
-        items: itemsAt(0.75, 0.75 - ADAPTIVE_CONFIDENCE_BLEND_MIN_MARGIN),
+    // Tight margin (< 0.20): no 50/50 cliff. Both ranks still count, so Stage-1
+    // consensus wins a near-tie without erasing the provider's top pick.
+    const tight = blendValidatedRerankItems({
+        items: itemsAt(0.80, 0.78),
         useConfidenceAwareLateOnBlend: true,
     });
-    assert.equal(atThreshold.mode, "confidence_rrf");
-    assert.deepEqual(atThreshold.items.map((i) => i.originalIndex), [2, 0, 3, 1]);
+    assert.equal(tight.mode, "balanced_rrf");
+    assert.deepEqual(orderOf(tight.items), [0, 2, 1, 3]);
+    const justBelowCliff = blendValidatedRerankItems({
+        items: itemsAt(0.80, 0.62),
+        useConfidenceAwareLateOnBlend: true,
+    });
+    assert.equal(justBelowCliff.mode, "balanced_rrf");
 
-    // Non-finite or equal scores fall back to equal-rank.
+    // Non-finite provider scores carry no margin evidence: balanced, never 50/50.
     const nonFinite = blendValidatedRerankItems({
         items: itemsAt(Number.NaN, 0.1),
         useConfidenceAwareLateOnBlend: true,
     });
-    assert.equal(nonFinite.mode, "equal_rank");
+    assert.equal(nonFinite.mode, "balanced_rrf");
+
+    // Non-LateOn keeps the legacy equal-rank blend exactly.
     const nonLateOn = blendValidatedRerankItems({
         items: itemsAt(0.99, 0.10),
         useConfidenceAwareLateOnBlend: false,
     });
     assert.equal(nonLateOn.mode, "equal_rank");
-    assert.deepEqual(nonLateOn.items.map((i) => i.originalIndex), [0, 2, 1, 3]);
+    assert.deepEqual(orderOf(nonLateOn.items), [0, 2, 1, 3]);
+
+    // A confident LateOn rank-1 body must beat both the Stage-1 rank-1 wrapper
+    // and the provider's own rank-3/4 tail. Items arrive in provider rank order.
+    const wrapperVsBody = (top1: number, top2: number) => [
+        { originalIndex: 3, providerRank: 1, relevanceScore: top1 },
+        { originalIndex: 1, providerRank: 2, relevanceScore: top2 },
+        { originalIndex: 2, providerRank: 3, relevanceScore: 0.35 },
+        { originalIndex: 0, providerRank: 4, relevanceScore: 0.30 },
+    ];
+    const strongBody = blendValidatedRerankItems({
+        items: wrapperVsBody(0.95, 0.40),
+        useConfidenceAwareLateOnBlend: true,
+    });
+    assert.equal(strongBody.mode, "confidence_rrf");
+    assert.equal(strongBody.items[0]!.originalIndex, 3);
+    assert.equal(strongBody.items[3]!.originalIndex, 0);
+
+    const tightBody = blendValidatedRerankItems({
+        items: wrapperVsBody(0.95, 0.90),
+        useConfidenceAwareLateOnBlend: true,
+    });
+    assert.equal(tightBody.mode, "balanced_rrf");
+    assert.equal(tightBody.items[0]!.originalIndex, 3);
+    // Without a provider margin the Stage-1 rank-1 wrapper outranks the
+    // provider's own tail, which is exactly the prior this blend preserves.
+    assert.equal(tightBody.items[2]!.originalIndex, 0);
+
+    // A tied LateOn #1/#2 still lets strong Stage-1 consensus win.
+    const tiedProviders = [
+        { originalIndex: 3, providerRank: 1, relevanceScore: 0.80 },
+        { originalIndex: 0, providerRank: 2, relevanceScore: 0.78 },
+    ];
+    const tied = blendValidatedRerankItems({
+        items: tiedProviders,
+        useConfidenceAwareLateOnBlend: true,
+    });
+    assert.equal(tied.mode, "balanced_rrf");
+    assert.deepEqual(orderOf(tied.items), [0, 3]);
 });
 
 test("A3.6: deferred metadata enrichment skips on Tier 0, runs once on Tier 1/2, and settles cleanly on rejection/abort", async () => {

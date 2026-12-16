@@ -405,6 +405,8 @@ export type ReadFreshnessOptions = Pick<
     EnsureFreshnessOptions,
     'preparedPublication' | 'exactSourceComparisonPaths' | 'fullSourceComparison' | 'onPhaseTiming'
 > & {
+    // Search without a covering Git observation needs the current diff even on a quiet watcher.
+    requireCurrentChangedPaths?: boolean;
     // Receives the paths a full source comparison found different from the publication.
     onSourceChangedPaths?: (paths: readonly string[]) => void;
 };
@@ -1381,7 +1383,7 @@ export class SyncManager {
 
         let fullMatched = false;
         if (options.fullSourceComparison === true) {
-            const currentDifferingComparison = getCurrentDifferingComparison();
+            const currentDifferingComparison = options.requireCurrentChangedPaths ? undefined : getCurrentDifferingComparison();
             if (currentDifferingComparison) {
                 const cachedChangedPaths = currentDifferingComparison.changedPaths;
                 if (cachedChangedPaths) options.onSourceChangedPaths?.(cachedChangedPaths);

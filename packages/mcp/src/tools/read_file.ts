@@ -1,15 +1,14 @@
+import { buildSourceIgnoreMatcher } from "../core/source-ignore.js";
 import { bindNavigationRevision } from "../core/navigation-revision.js";
+import { isUtf8 } from "node:buffer";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
 import {
-    DEFAULT_IGNORE_PATTERNS,
-    createIndexIgnoreMatcher,
     detectLanguageId,
     isLanguageCapabilitySupportedForExtension,
     isLanguageCapabilitySupportedForLanguage,
     isSearchableLanguageSource,
-    observeIndexPolicyInputs,
     pathDeterminedLanguageId,
     recordSourceProcessing,
 } from "@satori-code/core";
@@ -33,7 +32,6 @@ import {
 import { WorkspaceAuthorizationError } from "../core/session-workspace-policy.js";
 import {
     getChangedFilesForCodebase,
-    type ChangedFilesCacheEntry,
 } from "../core/working-tree-state.js";
 import { SEARCH_CHANGED_FILES_CACHE_TTL_MS } from "../core/search-constants.js";
 import type {
@@ -114,6 +112,7 @@ const readTargetRangeSchema = z.tuple([
 
 const readFileTargetSchema = z.strictObject({
     path: z.string().trim().min(1).max(4096),
+    symbols: z.array(z.string().trim().min(1).max(512)).min(1).max(12).optional(),
     ranges: z.array(readTargetRangeSchema).min(1).max(10).optional(),
     start_line: z.number().int().positive().optional(),
     end_line: z.number().int().positive().optional(),
@@ -158,7 +157,11 @@ export const readFileInputSchema = z.object({
                 ctx.addIssue({ code: "custom", path: [field], message: `${field} cannot be combined with targets; put ranges on each target.` });
             }
         }
+        if (input.targets.reduce((n,t) => n + (t.symbols?.length ?? 0), 0) > 12)
+            ctx.addIssue({code:"custom",path:["targets"],message:"At most 12 symbols across a batch."});
         input.targets.forEach((target, index) => {
+            if (target.symbols && (target.ranges || target.start_line || target.end_line))
+                ctx.addIssue({code:"custom",path:["targets",index],message:"Use symbols or line ranges per target."});
             if (target.ranges !== undefined && (target.start_line !== undefined || target.end_line !== undefined)) {
                 ctx.addIssue({ code: "custom", path: ["targets", index, "ranges"], message: "ranges cannot be combined with start_line/end_line on the same target." });
             }
@@ -498,96 +501,28 @@ async function resolvePublishedRelativePaths(codebaseRoot: string, ctx: ToolCont
     );
 }
 
-/**
- * Active ignore matcher for live-path admission, failing closed whenever
- * active session patterns or live disk ignore control files (`.satoriignore`,
- * `.gitignore`, `.git/info/exclude`) cannot be verified.
- */
+// Published roots require active session policy. Unindexed roots may have
+// no session patterns yet. Both require readable on-disk policy and hard denies.
 async function buildReadFileIgnoreMatcher(
     codebaseRoot: string,
     ctx: ToolContext,
+    requireActive = true,
 ): Promise<(relativePath: string) => boolean> {
-    let activePatterns: unknown;
-    try {
-        activePatterns = (ctx.context as { getActiveIgnorePatterns?: (root: string) => string[] } | undefined)
-            ?.getActiveIgnorePatterns?.(codebaseRoot);
-    } catch {
-        return () => true;
-    }
-    if (!Array.isArray(activePatterns) || activePatterns.length === 0) {
-        return () => true;
-    }
-    let observedPatterns: readonly string[];
-    try {
-        observedPatterns = (await observeIndexPolicyInputs(codebaseRoot)).fileBasedIgnorePatterns;
-    } catch {
-        return () => true;
-    }
-    try {
-        const matcher = createIndexIgnoreMatcher([
-            ...DEFAULT_IGNORE_PATTERNS,
-            ...activePatterns.filter((pattern): pattern is string => typeof pattern === "string"),
-            ...observedPatterns,
-        ]);
-        return (relativePath: string) => {
-            const normalized = relativePath.replace(/\\/g, "/");
-            if (!normalized) {
-                return true;
-            }
-            if (matcher.ignores(normalized)) {
-                return true;
-            }
-            const withSlash = normalized.endsWith("/") ? normalized : `${normalized}/`;
-            return matcher.ignores(withSlash);
-        };
-    } catch {
-        return () => true;
-    }
+    return buildSourceIgnoreMatcher(codebaseRoot, () => ctx.context.getActiveIgnorePatterns?.(codebaseRoot), requireActive);
 }
 
-/**
- * Ignore matcher for the authorized unindexed plain-read fallback. Unlike
- * live-path admission (which fails closed without session patterns), the
- * fallback is bounded by workspace authorization and the HARD default
- * patterns (which include `.env*` and credential files) plus repo ignore
- * files observed from disk; session patterns are added when available and
- * any inspection failure fails closed (deny everything).
- */
-async function buildPlainReadIgnoreMatcher(
-    codebaseRoot: string,
-    ctx: ToolContext,
-): Promise<(relativePath: string) => boolean> {
-    let activePatterns: string[] = [];
-    try {
-        const active = (ctx.context as { getActiveIgnorePatterns?: (root: string) => string[] } | undefined)
-            ?.getActiveIgnorePatterns?.(codebaseRoot);
-        if (Array.isArray(active)) {
-            activePatterns = active.filter((pattern): pattern is string => typeof pattern === "string");
-        }
-    } catch {
-        return () => true;
-    }
-    let observedPatterns: readonly string[];
-    try {
-        observedPatterns = (await observeIndexPolicyInputs(codebaseRoot)).fileBasedIgnorePatterns;
-    } catch {
-        return () => true;
-    }
-    try {
-        const matcher = createIndexIgnoreMatcher([
-            ...DEFAULT_IGNORE_PATTERNS,
-            ...activePatterns,
-            ...observedPatterns,
-        ]);
-        return (relativePath: string) => {
-            const normalized = relativePath.replace(/\\/g, "/");
-            if (!normalized) return true;
-            if (matcher.ignores(normalized)) return true;
-            const withSlash = normalized.endsWith("/") ? normalized : `${normalized}/`;
-            return matcher.ignores(withSlash);
+// Check only after the parent has passed workspace and root confinement.
+// Existing literal names (including symlinks) always take precedence.
+async function inlineRange(file: string, requestedPath: string) {
+    const match = /:([1-9]\d{0,8})(?:-([1-9]\d{0,8}))?$/.exec(file);
+    if (!match || +match[1] > +(match[2] ?? match[1])) return;
+    const base = file.slice(0,match.index);
+    if (!base || path.dirname(base) !== path.dirname(file) || [".",".."].includes(path.basename(base))) return;
+    try { await fs.promises.lstat(file); }
+    catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return {
+            path:path.join(path.dirname(requestedPath), path.basename(base)), start_line:+match[1], end_line:+(match[2] ?? match[1]),
         };
-    } catch {
-        return () => true;
     }
 }
 
@@ -687,12 +622,11 @@ async function isLivePathAdmittedForRead(
     codebaseRoot: string,
     relativePath: string,
     ctx: ToolContext,
-    changedFilesCache = new Map<string, ChangedFilesCacheEntry>(),
 ): Promise<boolean> {
     const changed = getChangedFilesForCodebase({
         codebasePath: codebaseRoot,
         nowMs: Date.now(),
-        changedFilesCache,
+        changedFilesCache: new Map(),
         ttlMs: SEARCH_CHANGED_FILES_CACHE_TTL_MS,
     });
     if (!changed.available || !changed.files.has(relativePath)) {
@@ -850,17 +784,30 @@ function resolveIndexingBlockForFile(absolutePath: string, ctx: ToolContext, bou
     return candidates[0];
 }
 
+// Keep recovery in the existing message so text and JSON clients see it
+// without changing the error envelope or running commands on their behalf.
+function plainReadRecovery(code: string): string {
+    switch (code) {
+        case "FILE_TOO_LARGE":
+            return " If shell access is authorized, use rg -n -F -m 10 -- 'literal' FILE or sed -n '1,40p' -- FILE for a focused excerpt.";
+        case "FILE_REPLACED":
+            return " Retry this file once after writes finish. If it keeps changing, continue with other files.";
+        case "FILE_NOT_PUBLISHED":
+        case "NOT_A_REGULAR_FILE":
+            return " Check the path and codebaseRoot.";
+        case "FINAL_SYMLINK_REJECTED":
+            return " Request the regular file directly if it is within the authorized root.";
+        default:
+            return "";
+    }
+}
+
 class PlainSourceDenial extends Error {
     readonly code: string;
-    readonly indexingBlock?: ReadFileIndexingBlock;
-
-    constructor(code: string, message: string, indexingBlock?: ReadFileIndexingBlock) {
-        super(message);
+    constructor(code: string, message: string) {
+        super((code === "FILE_NOT_PUBLISHED" ? "File unavailable for plain UTF-8 reading." : message) + plainReadRecovery(code));
         this.name = "PlainSourceDenial";
         this.code = code;
-        if (indexingBlock) {
-            this.indexingBlock = indexingBlock;
-        }
     }
 }
 
@@ -893,27 +840,9 @@ type PlainReadableSource = {
 };
 
 /**
- * The one owner for plain source acquisition, shared by single reads and
- * batched targets. It resolves the authoritative root for the file, applies
- * the indexing and final-symlink gates, then either reads through the
- * current Publication (manifest membership or live-path admission) or, only
- * when no Publication contains the file, through the authorized unindexed
- * fallback after checking ignore policy at every authoritative ancestor
- * root.
- *
- * Authoritative-root selection: an exact bound Publication wins (the caller
- * explicitly chose among overlapping publications). Otherwise the deepest
- * Publication containing the file governs, even when the caller bound a
- * nested non-publication `codebaseRoot` inside it or an ancestor above it.
- * A nested caller root therefore can never route around the enclosing
- * Publication's manifest/live-admission policy. In the unindexed fallback,
- * ignore rules are evaluated relative to the workspace root, the relative
- * base root, and the bound root, so repository rules stored at the workspace
- * root (for example `src/session-hook.ts` in the root `.gitignore`) still
- * deny the file when the caller binds `codebaseRoot=<root>/src`.
- *
- * Known authorization/read failures are thrown as PlainSourceDenial;
- * unexpected errors propagate unchanged for the caller's generic handling.
+ * Single and batch reads honor an explicit root even during initial indexing.
+ * Without a binding, prefer the deepest Publication. Files outside the selected
+ * manifest must pass ignore policy at every enclosing authoritative root.
  */
 async function acquirePlainReadableSource(input: {
     ctx: ToolContext;
@@ -925,35 +854,15 @@ async function acquirePlainReadableSource(input: {
     maxBytes: number;
     sourceMeasurement?: Parameters<typeof readAuthorizedPublishedSource>[0]["sourceMeasurement"];
     onPublishedAuthorized?: (codebaseRoot: string) => Promise<void> | void;
-    changedFilesCache?: Map<string, ChangedFilesCacheEntry>;
     ignoreMatcherCache?: Map<string, Promise<(relativePath: string) => boolean>>;
 }): Promise<PlainReadableSource> {
     const { ctx } = input;
     ctx.requestSignal?.throwIfAborted();
-    const publishedCandidates = collectCodebaseCandidatesForFile(
-        input.absolutePath,
-        ctx,
-        READ_FILE_CONTENT_ALLOW_STATUSES,
-    );
-    const exactBoundRoot = input.boundRoot
-        ? publishedCandidates.find((candidate) => candidate.path === input.boundRoot)?.path
-        : undefined;
-    // Active-mutation gate: an exact bound Publication is scoped to that
-    // root (overlapping-publication choice); any other binding is scoped to
-    // the deepest indexing root containing the file, so a nested bound root
-    // cannot hide an indexing authoritative root either.
-    const indexingBlock = resolveIndexingBlockForFile(
-        input.absolutePath,
-        ctx,
-        exactBoundRoot ? input.boundRoot : undefined,
-    );
-    if (indexingBlock) {
-        throw new PlainSourceDenial(
-            "INDEXING",
-            `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
-            indexingBlock,
-        );
-    }
+    // Indexing roots still contribute ignore rules, but plain text needs no
+    // completed navigation generation.
+    const candidates = collectCodebaseCandidatesForFile(input.absolutePath, ctx, READ_FILE_DISCOVERY_STATUSES);
+    const publishedCandidates = candidates.filter(candidate => candidate.status === "indexed");
+    const exactBoundRoot = publishedCandidates.find(candidate => candidate.path === input.boundRoot)?.path;
     const finalStat = await fs.promises.lstat(input.absolutePath).catch(() => undefined);
     if (finalStat?.isSymbolicLink()) {
         throw new PlainSourceDenial(
@@ -961,17 +870,15 @@ async function acquirePlainReadableSource(input: {
             `Final path component is a symlink: ${input.resolvedPath}`,
         );
     }
-    const publishedRoot = exactBoundRoot ?? publishedCandidates[0]?.path;
-    if (publishedRoot) {
-        const publishedRelativePaths = await resolvePublishedRelativePaths(publishedRoot, ctx);
-        const rel = normalizeRelativePath(path.relative(publishedRoot, input.absolutePath));
-        if (
-            rel.length > 0
-            && !publishedRelativePaths.has(rel)
-            && await isLivePathAdmittedForRead(publishedRoot, rel, ctx, input.changedFilesCache)
-        ) {
-            publishedRelativePaths.add(rel);
-        }
+    const publishedRoot = input.boundRoot ? exactBoundRoot : publishedCandidates[0]?.path;
+    const publishedRelativePaths = publishedRoot
+        ? await resolvePublishedRelativePaths(publishedRoot, ctx)
+        : undefined;
+    // Keep the publication gate's uniform denial for missing and special files.
+    if (publishedRoot && publishedRelativePaths && (
+        !finalStat?.isFile()
+        || publishedRelativePaths.has(normalizeRelativePath(path.relative(publishedRoot, input.absolutePath)))
+    )) {
         try {
             const sourceRead = await readAuthorizedPublishedSource({
                 workspacePolicy: ctx.workspacePolicy,
@@ -997,7 +904,7 @@ async function acquirePlainReadableSource(input: {
         }
     }
 
-    const fallbackRoot = input.boundRoot ?? input.relativeBaseRoot ?? input.workspaceRoot;
+    const fallbackRoot = input.boundRoot ?? publishedRoot ?? input.relativeBaseRoot ?? input.workspaceRoot;
     if (!fallbackRoot) {
         throw new PlainSourceDenial(
             "OUTSIDE_CODEBASE_ROOT",
@@ -1017,15 +924,17 @@ async function acquirePlainReadableSource(input: {
         );
     }
     const authoritativeRoots = [...new Set(
-        [input.workspaceRoot, input.relativeBaseRoot, input.boundRoot, fallbackRoot]
+        [input.workspaceRoot, input.relativeBaseRoot, input.boundRoot, fallbackRoot, ...candidates.map(candidate => candidate.path)]
             .filter((root): root is string => Boolean(root)),
     )].filter((root) => isPathInsideRoot(input.absolutePath, root));
     for (const root of authoritativeRoots) {
         const rel = normalizeRelativePath(path.relative(root, input.absolutePath));
-        let matcherPromise = input.ignoreMatcherCache?.get(root);
+        const strict = publishedCandidates.some(candidate => candidate.path === root);
+        const key = strict ? `published:${root}` : root;
+        let matcherPromise = input.ignoreMatcherCache?.get(key);
         if (!matcherPromise) {
-            matcherPromise = buildPlainReadIgnoreMatcher(root, ctx);
-            input.ignoreMatcherCache?.set(root, matcherPromise);
+            matcherPromise = buildReadFileIgnoreMatcher(root, ctx, strict);
+            input.ignoreMatcherCache?.set(key, matcherPromise);
         }
         const matcher = await matcherPromise;
         if (matcher(rel)) {
@@ -1040,20 +949,54 @@ async function acquirePlainReadableSource(input: {
             workspacePolicy: ctx.workspacePolicy,
             codebaseRoot: fallbackRoot,
             requestedPath: input.resolvedPath,
+            expectedCanonicalPath: input.absolutePath,
             maxBytes: input.maxBytes,
             signal: ctx.requestSignal,
             ...(input.sourceMeasurement ? { sourceMeasurement: input.sourceMeasurement } : {}),
         });
+        // Validate the same bounded descriptor bytes that will be returned.
+        if (sourceRead.bytes.includes(0) || !isUtf8(sourceRead.bytes)) {
+            throw new PlainSourceDenial("FILE_NOT_PUBLISHED", "File is not available for plain reading.");
+        }
         return {
             bytes: sourceRead.bytes,
             codebaseRoot: fallbackRoot,
             sourceObservation: sourceRead.sourceMeasurementObservation,
         };
     } catch (error) {
+        if (publishedCandidates.length && error instanceof PublishedFileAuthorizationError && error.code === "NOT_A_REGULAR_FILE") {
+            throw new PlainSourceDenial("FILE_NOT_PUBLISHED", error.message);
+        }
         const denial = plainSourceDenialFromError(error);
         if (denial) throw denial;
         throw error;
     }
+}
+
+function navigationRoot(absolutePath: string, ctx: ToolContext, boundRoot?: string) {
+    return boundRoot
+        ? collectCodebaseCandidatesForFile(absolutePath, ctx, READ_FILE_CONTENT_ALLOW_STATUSES)
+            .find((candidate) => candidate.path === boundRoot)?.path
+        : resolveContentAllowedRoot(absolutePath, ctx);
+}
+
+async function batchSymbolSource(ctx: ToolContext, root: string, relativeFile: string, symbol: string) {
+    const request: ExactSymbolOpenRequest = {contractVersion: 2, symbolLabel: symbol, context: {preset: "definition"}};
+    const operation = resolveSymbolContextOperation({mode: "plain", format: "json", request});
+    if (operation.kind === "unsupported_continuation") throw new Error("Unexpected definition continuation");
+    const result = await ctx.toolHandlers.composeSymbolContext(
+        composeSymbolContextRequest({root, relativeFile, request, symbolQuery: symbol, operation}),
+        ctx.requestSignal,
+    );
+    if (result.status !== "ok") {
+        throw {code: result.status.toUpperCase(), message: symbol + " " + (result.status === "ambiguous_symbol"
+            ? result.reason : "Verify with file_outline or use line ranges.")} satisfies BatchFailure;
+    }
+    const source = result.context.source;
+    if (!("excerpts" in source) || !source.excerpts.length) {
+        throw {code:"SYMBOL_UNAVAILABLE", message: symbol + " has no readable source."} satisfies BatchFailure;
+    }
+    return source;
 }
 
 type BatchFailure = { code: string; message: string };
@@ -1081,6 +1024,7 @@ type BatchJsonSlice = {
 };
 
 type BatchGroup = {
+    symbolErrors?: BatchFailure[];
     displayPath: string;
     slices: BatchJsonSlice[];
     error?: BatchFailure;
@@ -1142,6 +1086,9 @@ function batchGroupsToSections(groups: readonly BatchGroup[]): BatchedReadSectio
                 lines: slice.lines,
             });
         }
+        for (const failure of group.symbolErrors ?? []) {
+            sections.push({kind: "error", displayPath: group.displayPath, ...failure});
+        }
     }
     return sections;
 }
@@ -1149,7 +1096,7 @@ function batchGroupsToSections(groups: readonly BatchGroup[]): BatchedReadSectio
 function batchGroupsToJsonTargets(groups: readonly BatchGroup[]): Array<Record<string, unknown>> {
     return groups.map((group) => (group.error
         ? { path: group.displayPath, error: group.error }
-        : { path: group.displayPath, slices: group.slices.map(batchSliceToJson) }));
+        : { path: group.displayPath, slices: group.slices.map(batchSliceToJson), ...(group.symbolErrors?.length ? {symbolErrors: group.symbolErrors} : {}) }));
 }
 
 function renderBatchGroups(input: {
@@ -1204,6 +1151,13 @@ function trimBatchGroupsToBudget(input: {
             break;
         }
         let dropped = false;
+        // Keep successful definitions ahead of diagnostics under a tight budget.
+        for (let i = input.groups.length - 1; i >= 0; i--) {
+            if (input.groups[i].symbolErrors?.pop()) {
+                dropped = truncated = true;
+                break;
+            }
+        }
         for (let gi = input.groups.length - 1; gi >= 0 && !dropped; gi -= 1) {
             const group = input.groups[gi]!;
             if (group.error) continue;
@@ -1321,8 +1275,6 @@ async function executeBatchedTargets(input: {
             "utf8",
         )
         : 0;
-    // Share one Git observation within this batch only. Admission can change between requests.
-    const changedFilesCache = new Map<string, ChangedFilesCacheEntry>();
     const ignoreMatcherCache = new Map<string, Promise<(relativePath: string) => boolean>>();
     const tryCharge = (bytes: number): boolean => {
         if (chargedBytes + bytes > budgetBytes) {
@@ -1379,17 +1331,22 @@ async function executeBatchedTargets(input: {
                 }
                 throw error;
             }
-            const absolutePath = path.join(parentAuth.canonicalPath, path.basename(resolvedPath));
-            displayPath = absolutePath;
+            let absolutePath = path.join(parentAuth.canonicalPath, path.basename(resolvedPath));
+            displayPath = resolvedPath;
             if (boundRoot && !isPathInsideRoot(absolutePath, boundRoot)) {
                 throw { code: "ROOT_BINDING_INVALID", message: "The requested file is outside its originating codebase root." } satisfies BatchFailure;
             }
             if (resolution.relativeBaseRoot && !isPathInsideRoot(absolutePath, resolution.relativeBaseRoot)) {
                 throw { code: "ROOT_BINDING_INVALID", message: "The requested relative path resolves outside its authorized root." } satisfies BatchFailure;
             }
+            const inline = target.ranges || target.symbols || target.start_line || target.end_line ? undefined : await inlineRange(absolutePath, resolvedPath);
+            if (inline) {
+                displayPath = inline.path;
+                absolutePath = path.join(parentAuth.canonicalPath, path.basename(inline.path));
+            }
             const acquired = await acquirePlainReadableSource({
                 ctx,
-                resolvedPath,
+                resolvedPath: inline?.path ?? resolvedPath,
                 absolutePath,
                 ...(boundRoot ? { boundRoot } : {}),
                 ...(resolution.relativeBaseRoot
@@ -1397,7 +1354,6 @@ async function executeBatchedTargets(input: {
                     : {}),
                 workspaceRoot: parentAuth.workspaceRoot,
                 maxBytes,
-                changedFilesCache,
                 ignoreMatcherCache,
             });
             ctx.requestSignal?.throwIfAborted();
@@ -1405,7 +1361,53 @@ async function executeBatchedTargets(input: {
             const totalLines = lines.length;
             const requestedRanges: Array<[number, number]> = target.ranges
                 ? target.ranges.map(([s, e]) => [s, e] as [number, number])
-                : [[target.start_line ?? 1, target.end_line ?? Math.max(totalLines, 1)]];
+                : target.symbols ? [] : [[inline?.start_line ?? target.start_line ?? 1, inline?.end_line ?? target.end_line ?? Math.max(totalLines, 1)]];
+            const symbolErrors: BatchFailure[] = [];
+            if (target.symbols) {
+                const root = navigationRoot(absolutePath, ctx, boundRoot);
+                const unavailable = {code:"NAVIGATION_UNAVAILABLE", message:"Check the index state or use line ranges."};
+                if (!root || root !== acquired.codebaseRoot || resolveIndexingBlockForFile(absolutePath, ctx, boundRoot)) {
+                    throw unavailable;
+                }
+                const relativeFile = normalizeRelativePath(path.relative(root, absolutePath));
+                const execution = await resolveVectorBackedToolContext(ctx, {
+                    tool: "read_file", path: root, file: relativeFile,
+                    messagePrefix: "Exact-symbol navigation authority could not be verified.",
+                });
+                if (!execution.ok) throw unavailable;
+                await touchResolvedCodebaseRoot(absolutePath, execution.context, root);
+                for (const symbol of new Set(target.symbols)) {
+                    ctx.requestSignal?.throwIfAborted();
+                    let source;
+                    try {
+                        source = await batchSymbolSource(execution.context, root, relativeFile, symbol);
+                    } catch (error) {
+                        ctx.requestSignal?.throwIfAborted();
+                        symbolErrors.push(isBatchFailure(error) ? error :
+                            {code:"SYMBOL_UNAVAILABLE", message:symbol + " could not be read. Use line ranges."});
+                        continue;
+                    }
+                    ctx.requestSignal?.throwIfAborted();
+                    // Never apply spans from another file revision to the acquired buffer.
+                    if (!source.excerpts.every(e => {
+                        const current = lines.slice(e.startLine - 1, e.endLine).join("\n");
+                        const excerpt = e.content.replace(/\r\n/g, "\n");
+                        return e.endLine <= lines.length && (excerpt === current || excerpt === current + "\n");
+                    })) {
+                        symbolErrors.push({code:"SOURCE_CHANGED",message:"Check the current file and retry."});
+                        continue;
+                    }
+                    for (const e of source.excerpts) requestedRanges.push([e.startLine,e.endLine]);
+                    if (source.truncated || source.omittedRanges.length) truncated = true;
+                }
+                requestedRanges.sort((a,b)=>a[0]-b[0]);
+                for (let i = requestedRanges.length-1; i > 0; i--) {
+                    if (requestedRanges[i-1][1] >= requestedRanges[i][0]) {
+                        requestedRanges[i-1][1] = Math.max(requestedRanges[i-1][1],requestedRanges[i][1]);
+                        requestedRanges.splice(i,1);
+                    }
+                }
+            }
             for (const [rangeStart, rangeEnd] of requestedRanges) {
                 if (exhausted) {
                     break;
@@ -1415,7 +1417,7 @@ async function executeBatchedTargets(input: {
                 if (totalLines > 0 && rangeStart > totalLines) {
                     const failure: BatchFailure = {
                         code: "RANGE_PAST_END",
-                        message: `Requested range ${rangeStart}-${rangeEnd} is past end of '${absolutePath}' (${totalLines} lines).`,
+                        message: `Requested range ${rangeStart}-${rangeEnd} is past end of '${displayPath}' (${totalLines} lines).`,
                     };
                     const slice: BatchJsonSlice = {
                         range: [rangeStart, rangeEnd],
@@ -1426,23 +1428,23 @@ async function executeBatchedTargets(input: {
                     const cost = isJson
                         ? Buffer.byteLength(JSON.stringify(batchSliceToJson(slice)), "utf8")
                             + (group ? 0 : Buffer.byteLength(
-                                JSON.stringify({ path: absolutePath, slices: [] }),
+                                JSON.stringify({ path: displayPath, slices: [] }),
                                 "utf8",
                             ))
                         : Buffer.byteLength(
-                            `=== ${absolutePath}: error ${failure.code} ===\n${failure.message}`,
+                            `=== ${displayPath}: error ${failure.code} ===\n${failure.message}`,
                             "utf8",
                         ) + (groups.length > 0 ? 2 : 0);
                     if (!tryCharge(cost)) {
                         truncated = true;
                         exhausted = true;
                         if (groups.length === 0) {
-                            groups.push({ displayPath: absolutePath, slices: [slice] });
+                            groups.push({ displayPath, slices: [slice] });
                         }
                         break;
                     }
                     if (!group) {
-                        group = { displayPath: absolutePath, slices: [] };
+                        group = { displayPath, slices: [] };
                         groups.push(group);
                     }
                     group.slices.push(slice);
@@ -1463,12 +1465,12 @@ async function executeBatchedTargets(input: {
                         truncated: true,
                     }), "utf8")
                         + (group ? 0 : Buffer.byteLength(
-                            JSON.stringify({ path: absolutePath, slices: [] }),
+                            JSON.stringify({ path: displayPath, slices: [] }),
                             "utf8",
                         ))
                         + (!group && groups.length > 0 ? 1 : 0)
                     : Buffer.byteLength(
-                        `=== ${absolutePath}:${rangeStart}-${Math.max(rangeStart, clampedEnd)} (of ${totalLines}) ===\n`,
+                        `=== ${displayPath}:${rangeStart}-${Math.max(rangeStart, clampedEnd)} (of ${totalLines}) ===\n`,
                         "utf8",
                     ) + (groups.length > 0 ? 2 : 0);
                 if (!tryCharge(skeletonBytes)) {
@@ -1476,12 +1478,12 @@ async function executeBatchedTargets(input: {
                     truncated = true;
                     exhausted = true;
                     if (groups.length === 0) {
-                        groups.push({ displayPath: absolutePath, slices: [slice] });
+                        groups.push({ displayPath, slices: [slice] });
                     }
                     break;
                 }
                 if (!group) {
-                    group = { displayPath: absolutePath, slices: [] };
+                    group = { displayPath, slices: [] };
                     groups.push(group);
                 }
                 group.slices.push(slice);
@@ -1505,6 +1507,19 @@ async function executeBatchedTargets(input: {
                 if (exhausted) {
                     break;
                 }
+            }
+            if (symbolErrors.length) {
+                if (group) {
+                    const cost = isJson
+                        ? Buffer.byteLength(JSON.stringify({symbolErrors})) - 1
+                        : Buffer.byteLength(renderBatchedTargetsText({
+                            sections: symbolErrors.map(error => ({kind:"error", displayPath, ...error})), truncated:false,
+                        })) + 2;
+                    if (tryCharge(cost)) group.symbolErrors = symbolErrors;
+                    else truncated = exhausted = true;
+                } else if (!requestedRanges.length) recordTargetError(displayPath, {
+                    code: symbolErrors[0].code, message: symbolErrors.map(error => error.message).join(" "),
+                });
             }
         } catch (error) {
             ctx.requestSignal?.throwIfAborted();
@@ -1548,7 +1563,7 @@ async function executeBatchedTargets(input: {
 export const readFileTool: McpTool = {
     name: "read_file",
     description: () =>
-        "Read exact source in a current Publication (plain reads may fall back to authorized unindexed files). open_symbol / symbol_context: bounded symbol source with continuation-aware excerpts. start_line/end_line: exact requested source range; presentation=\"full\" raw multiline source. Batch up to 12 targets: [{path,ranges:[[start,end]]}], max_tokens optional. Relative files use the sole workspace root or explicit codebaseRoot.",
+        "Read authorized UTF-8 text even outside the index. Symbol and annotated reads require a Publication. open_symbol / symbol_context: bounded symbol source with continuation-aware excerpts. start_line/end_line: exact requested source range; presentation=\"full\" raw multiline source. Batch up to 12 targets: [{path,ranges:[[start,end]]}], max_tokens optional. Relative files use the sole workspace root or explicit codebaseRoot.",
     inputSchemaZod: () => readFileInputSchema,
     advertisedInputSchemaZod: () => z.strictObject({
         ...readFileInputSchema.shape,
@@ -1648,6 +1663,10 @@ export const readFileTool: McpTool = {
                 });
             }
 
+            if (parent && !input.start_line && !input.end_line && !input.symbol && !input.open_symbol) {
+                const range = await inlineRange(absolutePath, resolvedPath);
+                if (range) return readFileTool.execute({...input,...range},ctx);
+            }
             let allowedRoot: string | undefined;
             // Plain-read preload: set only by the shared plain acquisition
             // owner below, in which case the publication-bound read further
@@ -1657,8 +1676,8 @@ export const readFileTool: McpTool = {
             const isPlainOrdinaryRead = mode === "plain" && !input.open_symbol && !input.symbol;
             if (isPlainOrdinaryRead) {
                 // Single and batched plain reads share acquirePlainReadableSource
-                // (authoritative-root selection, publication/live admission,
-                // ancestor ignore policy, indexing and symlink gates,
+                // (authoritative-root selection, publication or text admission,
+                // ancestor ignore policy and symlink gates,
                 // descriptor-bound read), so a nested caller codebaseRoot can
                 // never bypass the authoritative workspace/repository rules.
                 const plainMaxBytes = Math.max(1, ctx.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
@@ -1683,37 +1702,6 @@ export const readFileTool: McpTool = {
                     allowedRoot = acquired.codebaseRoot;
                 } catch (error) {
                     if (error instanceof PlainSourceDenial) {
-                        if (error.code === "INDEXING" && error.indexingBlock) {
-                            const indexingBlock = error.indexingBlock;
-                            const payload = {
-                                status: "not_ready",
-                                reason: "indexing",
-                                path: absolutePath,
-                                codebaseRoot: indexingBlock.codebaseRoot,
-                                message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
-                                hints: {
-                                    status: {
-                                        tool: "manage_index",
-                                        args: {
-                                            action: "status",
-                                            path: indexingBlock.codebaseRoot
-                                        }
-                                    },
-                                    debugIndexing: {
-                                        completionProof: "current_publication"
-                                    }
-                                },
-                                indexing: {
-                                    progressPct: indexingBlock.progressPct,
-                                    ...(indexingBlock.lastUpdated !== undefined ? { lastUpdated: indexingBlock.lastUpdated } : {}),
-                                    phase: null
-                                }
-                            };
-                            return {
-                                content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-                                structuredContent: payload,
-                            };
-                        }
                         if (error.code === "OUTSIDE_CODEBASE_ROOT") {
                             return outsideIndexedRootResponse(resolvedPath);
                         }
@@ -1769,10 +1757,7 @@ export const readFileTool: McpTool = {
                         structuredContent: payload,
                     };
                 }
-                allowedRoot = boundRoot
-                    ? collectCodebaseCandidatesForFile(absolutePath, ctx, READ_FILE_CONTENT_ALLOW_STATUSES)
-                        .find((candidate) => candidate.path === boundRoot)?.path
-                    : resolveContentAllowedRoot(absolutePath, ctx);
+                allowedRoot = navigationRoot(absolutePath, ctx, boundRoot);
                 if (!allowedRoot) {
                     if (exactRequest) {
                         return symbolContextErrorResponse({
@@ -1899,7 +1884,7 @@ export const readFileTool: McpTool = {
                         return symbolContextErrorResponse({
                             code: "AMBIGUOUS_SYMBOL",
                             reason: "ambiguous_symbol",
-                            message: "The exact symbol label resolves to more than one current symbol.",
+                            message: result.reason,
                         });
                     case "stale_continuation":
                         return symbolContextErrorResponse({

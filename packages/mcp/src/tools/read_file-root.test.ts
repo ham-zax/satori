@@ -147,12 +147,14 @@ test('recommended plain-range reads retain their bound root across overlapping p
 
     const parentPub = { publication: { canonicalRoot: parent } };
     const childPub = { publication: { canonicalRoot: child } };
+    const touched: string[] = [];
     let publishedRoots = [parent, child];
     let indexingRoot: string | undefined;
 
     const ctx = {
         workspacePolicy: createSessionWorkspacePolicy({ roots: [parent], homeDirectory: '/home/user', stateRoot: '/state' }),
         context: {
+            getActiveIgnorePatterns: (root: string) => root === parent ? ['child/private.csv'] : [],
             listCurrentPublications: () => publishedRoots.map((root) => ({ publication: { canonicalRoot: root } })),
             getCurrentPublication: (codebaseRoot: string) => {
                 if (!publishedRoots.includes(codebaseRoot)) return undefined;
@@ -166,7 +168,7 @@ test('recommended plain-range reads retain their bound root across overlapping p
             listActiveMutations: () => indexingRoot ? [{ action: 'reindex', canonicalRoot: indexingRoot }] : [],
             getOperation: () => undefined,
         },
-        syncManager: { touchWatchedCodebase: async () => undefined },
+        syncManager: { touchWatchedCodebase: async (root: string) => { touched.push(root); } },
     } as unknown as ToolContext;
 
     const oversizedAction = buildSearchGroupRecommendedAction(parent, {
@@ -209,9 +211,12 @@ test('recommended plain-range reads retain their bound root across overlapping p
     const childReindex = await readFileTool.execute(childBoundAction.args, ctx);
     assert.equal(childReindex.content[0].text, 'line 1\nline 2');
 
-    // Without a previous child Publication the indexing response remains scoped to the child.
+    // Plain text remains readable during initial indexing. Annotated reads wait for the child.
     publishedRoots = [parent];
-    const childBlocked = await readFileTool.execute(childBoundAction.args, ctx);
+    touched.length = 0;
+    const childIndexing = await readFileTool.execute(childBoundAction.args, ctx);
+    assert.equal(childIndexing.content[0].text, 'line 1\nline 2');
+    const childBlocked = await readFileTool.execute({ ...childBoundAction.args, mode: 'annotated' }, ctx);
     const childBlockedPayload = JSON.parse(childBlocked.content[0].text);
     assert.equal(childBlockedPayload.status, 'not_ready');
     assert.equal(childBlockedPayload.codebaseRoot, child);
@@ -228,6 +233,13 @@ test('recommended plain-range reads retain their bound root across overlapping p
     assert.notEqual(childUnindexed.isError, true, childUnindexed.content[0].text);
     assert.equal(childUnindexed.content[0].text, 'line 1\nline 2');
 
+    for (const file of ['notes.csv', 'private.csv']) fs.writeFileSync(path.join(child, file), 'a,b');
+    const notes = await readFileTool.execute({ path: 'notes.csv', codebaseRoot: child }, ctx);
+    assert.equal(notes.content[0].text, 'a,b');
+    const denied = await readFileTool.execute({ path: 'private.csv', codebaseRoot: child }, ctx);
+    assert.equal(JSON.parse(denied.content[0].text).code, 'FILE_NOT_PUBLISHED');
+    assert.deepEqual(touched, []);
+
     // The fallback stays plain-only: annotated reads still require a Publication.
     const childAnnotated = await readFileTool.execute({ ...childBoundAction.args, mode: 'annotated' }, ctx);
     assert.equal(childAnnotated.isError, true);
@@ -236,6 +248,7 @@ test('recommended plain-range reads retain their bound root across overlapping p
     // Manual range read without codebaseRoot remains backward-compatible and resolves the indexed parent.
     const manualRead = await readFileTool.execute({ path: filePath, start_line: 2, end_line: 3 }, ctx);
     assert.notEqual(manualRead.isError, true);
+    assert.deepEqual(touched, [parent]);
     assert.equal(manualRead.content[0].text, 'line 2\nline 3');
 });
 

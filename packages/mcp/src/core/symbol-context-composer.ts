@@ -1312,7 +1312,9 @@ export async function composeSymbolContext(
         return { status: "symbol_not_found", reason: "No exact symbol matched the prepared registry." };
     }
     if (exactMatches.length > 1) {
-        return { status: "ambiguous_symbol", reason: "The exact symbol label is ambiguous." };
+        const candidates = exactMatches.slice(0, 3).map(symbol =>
+            "L" + symbol.span.startLine + "-" + symbol.span.endLine + " [" + symbol.symbolInstanceId + "]");
+        return { status: "ambiguous_symbol", reason: "Choose a symbol ID in this file. " + candidates.join(", ") };
     }
 
     const persistedSymbol = exactMatches[0];

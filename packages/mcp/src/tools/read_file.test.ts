@@ -573,7 +573,7 @@ test("annotated read_file checks .cls content so ObjectScript UDL and VB6 return
     assert.deepEqual(outlineCalls, ["src/AccountService.cls"]);
 });
 
-test("live read_file admission rejects dirty VB6 .cls while admitting dirty Apex and ObjectScript UDL .cls", async (t) => {
+test("plain reads accept VB6, Apex and ObjectScript UDL regardless of parser support", async (t) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-read-live-cls-")));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
 
@@ -614,7 +614,11 @@ test("live read_file admission rejects dirty VB6 .cls while admitting dirty Apex
     } as unknown as ToolContext;
 
     const vb6Res = await readFileTool.execute({ path: path.join(root, "src/Customer.cls"), codebaseRoot: root }, ctx);
-    assert.equal(vb6Res.isError, true, "dirty VB6 .cls must be rejected by live read admission");
+    assert.match(vb6Res.content[0].text, /Attribute VB_Name = "Customer"/);
+
+    const vb6Annotated = await readFileTool.execute({ path: path.join(root, "src/Customer.cls"), codebaseRoot: root, mode: "annotated" }, ctx);
+    assert.equal(vb6Annotated.isError, true);
+    assert.equal(JSON.parse(vb6Annotated.content[0].text).code, "FILE_NOT_PUBLISHED");
 
     const udlRes = await readFileTool.execute({ path: path.join(root, "src/Widget.cls"), codebaseRoot: root }, ctx);
     assert.notEqual(udlRes.isError, true, "dirty ObjectScript UDL .cls must be admitted");
@@ -854,6 +858,8 @@ test("read_file nested codebaseRoot cannot bypass authoritative ignore/publicati
         "src/ok.ts": "export const ok = 1;\n",
         "src/session-hook.ts": "export const sessionSecret = 42;\n",
     });
+    // Child-pinned plain reads must consult the parent's active policy as well as .gitignore.
+    ctx.context.getActiveIgnorePatterns = () => ["node_modules/**"];
     // The authoritative publication at the workspace root never published the
     // ignored file; only src/ok.ts is in its manifest.
     (ctx.context as unknown as { getPublicationSourceCheckpoint: () => { fileHashes: string[][] } })
@@ -1106,4 +1112,92 @@ test("read_file targets[] tiny JSON budget does not leak long paths or error mes
     assert.equal(rangePayload.targets[0].path, "");
     assert.equal(rangePayload.targets[0].slices[0].error.code, "RANGE_PAST_END");
     assert.equal(rangePayload.targets[0].slices[0].error.message, "");
+});
+
+test("batch symbol names and IDs share a budget and isolate missing labels", async t => {
+    const {root,absFile,ctx}=createExactReadHarness(t,"export function handleBatch() {\n    return 4;\n}");
+    const args={codebaseRoot:root, targets:[{path:absFile,symbols:["handleBatch","sym_handle_batch","missing"]}]};
+    const response=await readFileTool.execute(args,ctx);
+    const text=response.content[0].text;
+    assert.equal(response.isError,undefined,text);
+    assert.match(text,/2\| .*return 4/);
+    assert.match(text,/SYMBOL_NOT_FOUND/);
+    assert.equal(text.split("return 4").length,2);
+    const json=JSON.parse((await readFileTool.execute({...args,format:"json"},ctx)).content[0].text);
+    assert.equal(json.targets.length, 1);
+    assert.equal(json.targets[0].symbolErrors[0].code, 'SYMBOL_NOT_FOUND');
+    assert.ok(json.targets.some((target:{slices?:{source:string}[]})=>target.slices?.[0].source.includes("return 4")));
+    assert.equal(readFileInputSchema.safeParse({targets:[{path:absFile,symbols:["a"],ranges:[[1,2]]}]}).success,false);
+});
+
+test("inline ranges preserve existing colon filenames and explicit line arguments", async t=>{
+    const {root,absFile,ctx}=createExactReadHarness(t,"one\ntwo\nthree");
+    Object.assign(ctx.context,{getActiveIgnorePatterns:()=>["ignored/"]});
+    const read=async(path:string)=> (await readFileTool.execute({path,codebaseRoot:root},ctx)).content[0].text;
+    assert.equal(await read(absFile+":2-3"),"two\nthree");
+    assert.equal(await read(absFile+":2"),"two");
+    fs.writeFileSync(absFile+":2","literal");
+    assert.equal(await read(absFile+":2"),"literal");
+});
+
+test("inline ranges retain the requested directory alias on denial", async t => {
+    const {root,absFile,ctx} = createExactReadHarness(t,"hello");
+    const alias = path.join(root,"alias");
+    fs.symlinkSync(path.dirname(absFile),alias,"dir");
+    fs.symlinkSync(absFile,path.join(path.dirname(absFile),"denied.ts"));
+    const requested = path.join(alias,"denied.ts");
+    for (const args of [{path:requested+":1"},{targets:[{path:requested+":1"}]}]) {
+        const result = await readFileTool.execute({...args,codebaseRoot:root},ctx);
+        assert.ok(result.content[0].text.includes(requested),result.content[0].text);
+    }
+});
+
+test("batch symbols request only definitions and isolate a thrown lookup", async t => {
+    const {root, absFile, ctx} = createExactReadHarness(t, "export function handleBatch() {}");
+    const compose = ctx.toolHandlers.composeSymbolContext.bind(ctx.toolHandlers);
+    const requests: ComposeSymbolContextInput[] = [];
+    t.mock.method(ctx.toolHandlers, "composeSymbolContext", async (input: ComposeSymbolContextInput) => {
+        requests.push(input);
+        if (input.symbolQuery === "unavailable") throw new Error("lookup failed");
+        return compose(input);
+    });
+    const result = await readFileTool.execute({
+        codebaseRoot: root, format: "json", targets: [{path: absFile, symbols: ["unavailable", "handleBatch"]}],
+    }, ctx);
+    const {targets} = JSON.parse(result.content[0].text);
+    assert.equal(targets.length, 1);
+    assert.equal(targets[0].symbolErrors[0].code, "SYMBOL_UNAVAILABLE");
+    assert.match(targets[0].slices[0].source, /function handleBatch/);
+    assert.equal(requests.length, 2);
+    for (const {include} of requests) {
+        assert.equal(include.source, true);
+        assert.equal(include.callers, false);
+        assert.equal(include.callees, false);
+        assert.equal(include.siblings, false);
+    }
+});
+
+test("mixed inline and explicit batch ranges retain the same directory alias", async t => {
+    const {root,absFile,ctx} = createExactReadHarness(t,"hello");
+    const alias = path.join(root,"alias");
+    fs.symlinkSync(path.dirname(absFile),alias,"dir");
+    const file = path.join(alias,path.basename(absFile));
+    const response = await readFileTool.execute({codebaseRoot:root,format:"json",
+        targets:[{path:file+":1"},{path:file,ranges:[[1,1]]}]},ctx);
+    assert.deepEqual(JSON.parse(response.content[0].text).targets.map((row:{path:string})=>row.path),[file,file]);
+});
+
+test("mixed symbol diagnostics stop acquisition before another target under a tight budget", async t => {
+    const {root,absFile,ctx} = createExactReadHarness(t, "export function handleBatch() {}");
+    const compose = t.mock.method(ctx.toolHandlers, "composeSymbolContext");
+    const result = await readFileTool.execute({
+        codebaseRoot:root, format:"json", max_tokens:80,
+        targets:[{path:absFile,symbols:["handleBatch","missing".repeat(20)]},
+            {path:absFile,symbols:["handleBatch"]}],
+    },ctx);
+    const text = result.content[0].text;
+    assert.ok(Buffer.byteLength(text) <= 320);
+    assert.equal(JSON.parse(text).truncated, true);
+    assert.match(text, /function handleBatch/);
+    assert.equal(compose.mock.callCount(), 2);
 });

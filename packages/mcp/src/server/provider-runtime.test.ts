@@ -1036,3 +1036,39 @@ test("vector-only reads finish while an embedding bootstrap is unresolved", { ti
     }
     assert.equal(runtime.hasReadyToolContext("embedding_vector"), false);
 });
+
+for (const phase of ["stop", "close"] as const) {
+    test(`provider shutdown drains siblings and preserves failures during ${phase}`, async () => {
+        const runtime = createRuntime(baseConfig());
+        const gate = deferred();
+        const entered = deferred();
+        const failure = new Error(phase);
+        const contexts = (runtime as unknown as { activeContexts: ToolContext[] }).activeContexts;
+        let closed = 0;
+        for (const first of [true, false]) {
+            const failOrBlock = async () => {
+                if (first) throw failure;
+                entered.resolve();
+                await gate.promise;
+            };
+            contexts.push({
+                syncManager: { stopAndDrainLifecycle: async () => { if (phase === "stop") await failOrBlock(); } },
+                context: {
+                    getVectorStore: () => ({ close: () => { closed++; } }),
+                    dispose: async () => { if (phase === "close") await failOrBlock(); },
+                },
+            } as unknown as ToolContext);
+        }
+        let settled = false;
+        const result = runtime.shutdown().finally(() => { settled = true; }).catch(error => error);
+        await entered.promise;
+        await new Promise<void>(resolve => setImmediate(resolve));
+        const early = settled;
+        const earlyCloses = closed;
+        gate.resolve();
+        assert.equal(await result, failure);
+        assert.equal(early, false);
+        if (phase === "stop") assert.equal(earlyCloses, 0);
+        assert.equal(closed, 2);
+    });
+}

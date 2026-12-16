@@ -1,3 +1,4 @@
+import { observeGitCheckout, type GitCheckout } from "@satori-code/core/integration";
 import * as path from "path";
 import type { ManageReindexPreflightOutcome } from "./manage-types.js";
 import { execReadOnlyGitTextSync } from "./read-only-git.js";
@@ -117,6 +118,18 @@ export function parseGitStatusChangedPathsZ(
         files.add(normalizedPath);
     }
     return files;
+}
+
+// A watcher can miss a rename or deletion inside the changed-files cache
+// TTL. A commit can even make status clean again before the next request.
+export async function matchesCleanPublicationCheckout(
+    root: string,
+    indexed: GitCheckout | undefined | null,
+    signal?: AbortSignal,
+): Promise<boolean> {
+    if (!indexed?.commit || indexed.dirty) return false;
+    const current = await observeGitCheckout(root, signal);
+    return current?.commit === indexed.commit && !current.dirty;
 }
 
 export function getChangedFilesForCodebase(input: GetChangedFilesForCodebaseInput): ChangedFilesState {

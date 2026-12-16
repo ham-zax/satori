@@ -7,6 +7,7 @@ import { execFileSync } from "node:child_process";
 import {
     evaluateReindexPreflight,
     getChangedFilesForCodebase,
+    matchesCleanPublicationCheckout,
     getWorkingTreeChangedPathsForPreflight,
     parseGitStatusChangedPathsZ,
     type ChangedFilesCacheEntry,
@@ -383,4 +384,30 @@ test("working-tree git probes do not execute repo-local core.fsmonitor or rewrit
     } finally {
         fs.rmSync(repoPath, { recursive: true, force: true });
     }
+});
+
+test("a ready watcher cannot substitute for a clean matching publication when events are missed", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-watch-checkout-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initRepo(root);
+    const file = path.join(root, "receipt.ts");
+    fs.writeFileSync(file, "export const receipt = 1;");
+    runGit(root, ["add", "."]);
+    runGit(root, ["commit", "-qm", "base"]);
+    const indexed = { commit: runGit(root, ["rev-parse", "HEAD"]).trim(), dirty: false };
+    assert.equal(await matchesCleanPublicationCheckout(root, indexed), true);
+    assert.equal(await matchesCleanPublicationCheckout(root, undefined), false);
+    assert.equal(await matchesCleanPublicationCheckout(root, { ...indexed, dirty: true }), false);
+    const input = { codebasePath: root, nowMs: 100, changedFilesCache: new Map(), ttlMs: 5000 };
+    assert.equal(getChangedFilesForCodebase(input).files.size, 0);
+    fs.renameSync(file, path.join(root, "moved.ts"));
+    assert.equal(getChangedFilesForCodebase(input).files.size, 0);
+    assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
+    fs.unlinkSync(path.join(root, "moved.ts"));
+    assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
+    runGit(root, ["commit", "-qam", "deleted"]);
+    assert.equal(runGit(root, ["status", "--porcelain"]), "");
+    assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
+    fs.renameSync(path.join(root, ".git"), path.join(root, "no-git"));
+    assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
 });

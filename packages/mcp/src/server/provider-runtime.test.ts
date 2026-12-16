@@ -1072,3 +1072,92 @@ for (const phase of ["stop", "close"] as const) {
         assert.equal(closed, 2);
     });
 }
+
+for (const failHandoff of [false, true]) {
+    test(`literal-first observation stays root-scoped through provider handoff (failure=${failHandoff})`, async t => {
+        const start = SyncManager.prototype.startWatcherMode;
+        const stop = SyncManager.prototype.stopAndDrainLifecycle;
+        const stopWatcher = SyncManager.prototype.stopWatcherMode;
+        const { runtime, state, startupError } = startupFixture(t);
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-literal-first-"));
+        t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+        const roots = ["one", "two"].map(name => path.join(root, name));
+        for (const directory of roots) fs.mkdirSync(directory);
+        const publications = roots.map(canonicalRoot => ({ publication: { canonicalRoot } }));
+        t.mock.method(Context.prototype, "listCurrentPublications", () => publications as never);
+        t.mock.method(Context.prototype, "getCurrentPublication", (p: string) => publications[roots.indexOf(p)] as never);
+        t.mock.method(Context.prototype, "getActiveIgnorePatterns", () => []);
+        const attached: string[] = [], closed: string[] = [];
+        const watcher = new EventEmitter();
+        t.mock.method(chokidar, "watch", (p: string) => {
+            attached.push(p);
+            return Object.assign(p === roots[0] ? watcher : new EventEmitter(), {
+                close: async () => { closed.push(p); },
+            }) as never;
+        });
+        const background = t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
+        t.mock.method(SyncManager.prototype, "startWatcherMode", start);
+        t.mock.method(SyncManager.prototype, "stopWatcherMode", stopWatcher);
+        t.mock.method(SyncManager.prototype, "stopAndDrainLifecycle", stop);
+        try {
+            const metadata = await runtime.requireToolContext("vector_only");
+            assert.ok("context" in metadata);
+            assert.deepEqual(attached, []);
+            const manager = metadata.syncManager;
+            await manager.touchWatchedCodebase(roots[0]);
+            assert.deepEqual(attached, [], "navigation alone must not start a watcher or force a cold scan");
+            await Promise.all([
+                manager.touchWatchedCodebase(roots[0], { search: true }),
+                manager.touchWatchedCodebase(roots[0], { search: true }),
+            ]);
+            await manager.touchWatchedCodebase(roots[1]);
+            assert.deepEqual(attached, [roots[0]]);
+            assert.equal(manager.getWatcherObservation(roots[0]).coverage, "starting");
+            watcher.emit("ready");
+            watcher.emit("change", path.join(roots[0], "edit.ts"));
+            const before = manager.getWatcherObservation(roots[0]);
+            assert.equal(before.coverage, "ready");
+            assert.equal(before.pending, true);
+            assert.ok(before.observedEventEpoch > 0);
+            assert.equal(background.mock.calls.length, 0);
+            state.failReranker = failHandoff;
+            if (failHandoff) {
+                await assert.rejects(runtime.requireToolContext("embedding_vector"), startupError);
+                assert.equal(background.mock.calls.length, 0);
+                assert.deepEqual(attached, [roots[0]]);
+            } else {
+                const embedding = await runtime.requireToolContext("embedding_vector");
+                assert.ok("context" in embedding);
+                assert.equal(embedding.syncManager, manager);
+                assert.equal(background.mock.calls.length, 1);
+                assert.deepEqual(attached, roots);
+            }
+            assert.deepEqual(manager.getWatcherObservation(roots[0]), before);
+            await manager.unwatchCodebase(roots[0]);
+            assert.deepEqual(closed, [roots[0]]);
+        } finally {
+            await runtime.shutdown();
+        }
+        assert.deepEqual(closed, attached);
+    });
+}
+
+test("shutdown during watcher handoff cannot activate a new sync provider", async t => {
+    const { runtime, events } = startupFixture(t);
+    const metadata = await runtime.requireToolContext("vector_only");
+    assert.ok("context" in metadata);
+    const started = deferred(), release = deferred();
+    const background = t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
+    t.mock.method(metadata.syncManager, "refreshWatchersFromWatchList", async () => {
+        started.resolve();
+        await release.promise;
+    });
+    const handoff = runtime.requireToolContext("embedding_vector");
+    await started.promise;
+    const closing = runtime.shutdown();
+    release.resolve();
+    await closing;
+    await assert.rejects(handoff, /shut down during bootstrap/);
+    assert.equal(background.mock.calls.length, 0);
+    assert.equal(events.filter(event => event === "drain_start").length, 1);
+});

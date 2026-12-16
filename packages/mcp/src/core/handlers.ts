@@ -873,13 +873,13 @@ export class ToolHandlers {
         };
     }
 
-    private async touchWatchedCodebase(codebasePath: string): Promise<void> {
+    private async touchWatchedCodebase(codebasePath: string, request?: { search: true }): Promise<void> {
         const syncManager = this.syncManager as unknown as {
-            touchWatchedCodebase?: (path: string) => Promise<void> | void;
+            touchWatchedCodebase?: (path: string, request?: { search: true }) => Promise<void> | void;
             registerCodebaseWatcher?: (path: string) => Promise<void> | void;
         };
         if (typeof syncManager.touchWatchedCodebase === 'function') {
-            await syncManager.touchWatchedCodebase(codebasePath);
+            await syncManager.touchWatchedCodebase(codebasePath, request);
             return;
         }
         if (typeof syncManager.registerCodebaseWatcher === 'function') {
@@ -906,7 +906,7 @@ export class ToolHandlers {
 
     private async touchWatchedCodebaseBestEffort(codebasePath: string): Promise<void> {
         try {
-            await this.touchWatchedCodebase(codebasePath);
+            await this.touchWatchedCodebase(codebasePath, { search: true });
         } catch (error) {
             console.warn(`[SEARCH] Failed to refresh watcher for '${codebasePath}' after successful search: ${formatUnknownError(error)}`);
         }

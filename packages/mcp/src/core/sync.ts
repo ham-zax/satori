@@ -470,6 +470,7 @@ export class SyncManager {
     private backgroundPendingFirstEventAt: number | null = null;
     private backgroundSyncRetryAfter = new Map<string, number>();
     private watcherModeStarted = false;
+    private searchObservationOnly = false;
     private watchEnabled: boolean;
     private watchedCodebases: Set<string> = new Set();
     private readonly unwatchingCodebases = new Map<string, number>();
@@ -500,7 +501,7 @@ export class SyncManager {
     private readonly activeSourceComparisons = new Map<string, Promise<WholeTreeSourceComparisonResult>>();
     private readonly sourceObservationState: SourceObservationState;
     private readonly now: () => number;
-    private readonly onSyncCompleted?: SyncManagerOptions['onSyncCompleted'];
+    private onSyncCompleted?: SyncManagerOptions['onSyncCompleted'];
     private readonly mutationRuntime: RootMutationRuntime;
     private readonly onLifecycleActivityChanged?: () => void;
     private readonly runSyncInWorker?: SyncManagerOptions['runSyncInWorker'];
@@ -2528,8 +2529,12 @@ export class SyncManager {
 
     public async touchWatchedCodebase(
         codebasePath: string,
-        candidatePolicy?: CandidateWatcherPolicy,
+        request?: CandidateWatcherPolicy | { search: true },
     ): Promise<void> {
+        // A navigation read can use an existing proof. Starting a new watcher
+        // here would force a recursive comparison before opening one symbol.
+        if (this.searchObservationOnly && !request) return;
+        const candidatePolicy = request && 'policyHash' in request ? request : undefined;
         codebasePath = this.canonicalWatcherRoot(codebasePath);
         this.watchedCodebases.add(codebasePath);
         this.ensureWatcherObservation(codebasePath, this.watchEnabled ? 'starting' : 'disabled');
@@ -2919,6 +2924,24 @@ export class SyncManager {
         }
     }
 
+    /** Observe requested roots only. No periodic work or embedding-dependent sync. */
+    public startReadObservation(): void {
+        if (!this.watchEnabled || this.watcherModeStarted) return;
+        this.watchedCodebases.clear();
+        this.searchObservationOnly = true;
+        this.watcherModeStarted = true;
+    }
+
+    /** Both tool contexts share the publication runtime and mutation authority.
+     * Keep the live leases, epochs and outstanding comparisons across promotion.
+     */
+    public promoteReadObservation(context: Context, onSyncCompleted: SyncManagerOptions['onSyncCompleted']): void {
+        this.context = context;
+        this.searchObservationOnly = false;
+        this.onSyncCompleted = onSyncCompleted;
+        this.startBackgroundSync();
+    }
+
     public async startWatcherMode(): Promise<void> {
         if (!this.watchEnabled || this.watcherModeStarted) {
             return;
@@ -2926,6 +2949,11 @@ export class SyncManager {
 
         this.sourceObservationStopped = false;
         this.watcherModeStarted = true;
+        await this.watchCurrentPublications();
+    }
+
+    public async watchCurrentPublications(): Promise<void> {
+        if (!this.watcherModeStarted) return;
         for (const publication of this.context.listCurrentPublications()) {
             this.watchedCodebases.add(this.canonicalWatcherRoot(publication.publication.canonicalRoot));
         }

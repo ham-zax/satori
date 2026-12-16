@@ -1,3 +1,4 @@
+import { matchesCleanPublicationCheckout } from "./working-tree-state.js";
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { bindNavigationRevision, requestedRevision } from "./navigation-revision.js";
 import { buildSearchContinuation } from "./search-continuation-cursor.js";
@@ -1245,7 +1246,11 @@ export class SearchRequestCoordinator {
                             }
                         }
                         const fullSourceComparisonRequired = effectiveWatcherObservation.coverage !== 'ready'
-                            || effectiveWatcherObservation.pending;
+                            || effectiveWatcherObservation.pending
+                            || ((preflight || literalRequest || earlyQueryPlan.retrievalMode === 'lexical')
+                                && !await matchesCleanPublicationCheckout(
+                                    effectiveRoot, preparedRead?.publication?.publication.git, signal,
+                                ));
                         const changedFilesState = this.readiness.getChangedFilesForCodebase(
                             effectiveRoot,
                             { forceRefresh: fullSourceComparisonRequired },

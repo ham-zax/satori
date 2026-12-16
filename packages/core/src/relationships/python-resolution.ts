@@ -1607,10 +1607,8 @@ function resolvePythonFieldOrigins(
     memberName: string,
     stack: ReadonlySet<string>,
 ): PythonValueOrigin[] {
-    const activeReceiverTypeNames = receiverTypeNames.filter(
-        (typeName) => !stack.has(`field:${typeName}:${memberName}`),
-    );
-    if (activeReceiverTypeNames.length === 0) return [];
+    // Guard the assignment being followed, not the entire field. Another
+    // assignment to the same field can still supply a competing origin.
     const origins: PythonValueOrigin[] = [];
     for (const [file, fact] of context.assignmentsByMemberName.get(memberName) ?? []) {
         const member = pythonMemberExpression(fact.targetText);
@@ -1629,23 +1627,19 @@ function resolvePythonFieldOrigins(
             receiverStack,
             fact.contextSpan,
         );
-        const matchedReceiverTypes = activeReceiverTypeNames.filter((typeName) => (
+        const matchesReceiver = receiverTypeNames.some((typeName) => (
             receiverOrigins.some((origin) => (
                 origin.kind === 'instance' && origin.typeNames.includes(typeName)
             ))
         ));
-        if (matchedReceiverTypes.length === 0) continue;
-        const valueStack = new Set(receiverStack);
-        for (const typeName of matchedReceiverTypes) {
-            valueStack.add(`field:${typeName}:${memberName}`);
-        }
+        if (!matchesReceiver) continue;
         const valueOrigins = resolvePythonExpressionOrigins(
             context,
             file,
             assignmentContext,
             fact.valueText,
             fact.span,
-            valueStack,
+            receiverStack,
             fact.contextSpan,
         );
         for (const origin of valueOrigins) {

@@ -26,6 +26,8 @@ export const DEFAULT_AUTO_INDEX_MAX_FILES_FUSE = 50_000;
 
 const DEFAULT_PROBE_DEADLINE_MS = 2_500;
 const MAXIMUM_CONTROL_FILE_BYTES = 1_048_576;
+/** A git pointer file (`gitdir:`, `commondir`) is one short line. */
+const MAXIMUM_GIT_POINTER_BYTES = 4096;
 
 export type AutoIndexTrigger = "session_open" | "tool_demand" | "compatibility_reindex";
 
@@ -120,6 +122,7 @@ function readPolicyControlFileSync(
     filePath: string,
     canonicalRoot: string,
     label: string,
+    maximumBytes: number = MAXIMUM_CONTROL_FILE_BYTES,
 ): string | null {
     const stat = fs.lstatSync(filePath, { throwIfNoEntry: false });
     if (!stat) return null;
@@ -129,8 +132,8 @@ function readPolicyControlFileSync(
     if (!stat.isFile()) {
         throw new Error(`Ignore file '${label}' is not a regular file.`);
     }
-    if (stat.size > MAXIMUM_CONTROL_FILE_BYTES) {
-        throw new Error(`${label} exceeds the ${MAXIMUM_CONTROL_FILE_BYTES}-byte policy limit.`);
+    if (stat.size > maximumBytes) {
+        throw new Error(`${label} exceeds the ${maximumBytes}-byte policy limit.`);
     }
     const resolved = fs.realpathSync(filePath);
     if (!isPathInsideCanonicalRoot(resolved, canonicalRoot)) {
@@ -144,16 +147,112 @@ function readPolicyControlFileSync(
     }
 }
 
-function readGitInfoExcludeSync(canonicalRoot: string): string[] {
-    const dotGit = fs.lstatSync(path.join(canonicalRoot, ".git"), { throwIfNoEntry: false });
-    if (!dotGit || !dotGit.isDirectory()) return [];
-    const infoDir = fs.lstatSync(path.join(canonicalRoot, ".git", "info"), { throwIfNoEntry: false });
-    if (!infoDir || !infoDir.isDirectory()) return [];
-    const content = readPolicyControlFileSync(
-        path.join(canonicalRoot, ".git", "info", "exclude"),
+type PathKind = "absent" | "symlink" | "directory" | "file" | "other";
+
+function observePathKindSync(target: string): PathKind {
+    let stat: fs.Stats;
+    try {
+        stat = fs.lstatSync(target);
+    } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        if (code === "ENOENT" || code === "ENOTDIR") return "absent";
+        throw error;
+    }
+    if (stat.isSymbolicLink()) return "symlink";
+    if (stat.isDirectory()) return "directory";
+    if (stat.isFile()) return "file";
+    return "other";
+}
+
+/**
+ * A directory that is real all the way down: `lstat` says directory (so the
+ * final component is not a symlink) and `realpath` agrees (so no ancestor is
+ * one either). Returns null instead of following symlink indirection.
+ */
+function resolveRealDirectorySync(candidate: string): string | null {
+    if (observePathKindSync(candidate) !== "directory") return null;
+    try {
+        return fs.realpathSync(candidate) === candidate ? candidate : null;
+    } catch {
+        return null;
+    }
+}
+
+/** The first line of a git pointer file, or null when it is not text. */
+function parseGitPointerLine(content: string): string | null {
+    if (content.includes("\0")) return null;
+    const newline = content.indexOf("\n");
+    const line = newline === -1 ? content : content.slice(0, newline);
+    return line.endsWith("\r") ? line.slice(0, -1) : line;
+}
+
+type GitExcludeLocation = Readonly<{
+    /** Directory that owns `info/exclude` and anchors the root-bound read. */
+    commonDir: string;
+    excludePath: string;
+}>;
+
+/**
+ * Locate the repository's `info/exclude` for a root.
+ *
+ * A primary repository keeps git state in the `.git` directory. A linked
+ * worktree or submodule has a `.git` file holding `gitdir: <path>`; the shared
+ * state (including `info/exclude`) lives in that git directory, or in the
+ * directory its `commondir` file names. Every component must be a real
+ * directory or regular file; a symlinked `.git` or `commondir` is treated as
+ * absent rather than followed, matching the indexing pipeline's ignore owner.
+ */
+function resolveGitExcludeLocationSync(canonicalRoot: string): GitExcludeLocation | null {
+    const dotGitPath = path.join(canonicalRoot, ".git");
+    const dotGitKind = observePathKindSync(dotGitPath);
+    if (dotGitKind === "directory") {
+        return { commonDir: dotGitPath, excludePath: path.join(dotGitPath, "info", "exclude") };
+    }
+    if (dotGitKind !== "file") return null;
+
+    const dotGitContent = readPolicyControlFileSync(
+        dotGitPath,
         canonicalRoot,
-        ".git/info/exclude",
+        ".git",
+        MAXIMUM_GIT_POINTER_BYTES,
     );
+    const gitDirTarget = dotGitContent === null
+        ? null
+        : /^gitdir:\s*(.+)$/.exec(parseGitPointerLine(dotGitContent) ?? "")?.[1]?.trim();
+    if (!gitDirTarget) return null;
+    const gitDir = resolveRealDirectorySync(path.resolve(canonicalRoot, gitDirTarget));
+    if (gitDir === null) return null;
+
+    const commondirPath = path.join(gitDir, "commondir");
+    const commondirKind = observePathKindSync(commondirPath);
+    let commonDir = gitDir;
+    if (commondirKind === "file") {
+        const commondirContent = readPolicyControlFileSync(
+            commondirPath,
+            gitDir,
+            ".git/commondir",
+            MAXIMUM_GIT_POINTER_BYTES,
+        );
+        const commondirTarget = (commondirContent === null ? null : parseGitPointerLine(commondirContent))?.trim();
+        if (!commondirTarget) return null;
+        const resolved = resolveRealDirectorySync(path.resolve(gitDir, commondirTarget));
+        if (resolved === null) return null;
+        commonDir = resolved;
+    } else if (commondirKind !== "absent") {
+        return null;
+    }
+
+    return { commonDir, excludePath: path.join(commonDir, "info", "exclude") };
+}
+
+function readGitInfoExcludeSync(canonicalRoot: string): string[] {
+    const location = resolveGitExcludeLocationSync(canonicalRoot);
+    if (location === null) return [];
+    if (observePathKindSync(path.join(location.commonDir, "info")) !== "directory") return [];
+    // A symlinked exclude is not git's own layout; treat it as absent instead
+    // of following it or failing the whole probe.
+    if (observePathKindSync(location.excludePath) !== "file") return [];
+    const content = readPolicyControlFileSync(location.excludePath, location.commonDir, ".git/info/exclude");
     return content === null ? [] : parseIgnorePatterns(content);
 }
 

@@ -45,9 +45,12 @@ async function verifyNavigation(store, input, expectedRelationshipManifestHash, 
   }
   const verified = await store.verifyRelationships({ ...request, expectedRelationshipManifestHash });
   if (verified.status !== 'ok') throw new Error('Authoritative relationship verification failed: ' + input.normalizedRootPath);
-  if (rebuild && (await store.getRelationshipAdjacency(request)).status !== 'ok') {
+  if (!rebuild) return;
+  const adjacency = await store.getRelationshipAdjacency(request);
+  if (adjacency.status !== 'ok') {
     throw new Error('Snapshot adjacency rebuild failed: ' + input.normalizedRootPath);
   }
+  return { registry: manifest, verification: verified, adjacency };
 }
 
 async function inspectRoots({ coreEntry, stateRoot, roots, prepare, corrupt }) {
@@ -102,12 +105,19 @@ async function inspectRoots({ coreEntry, stateRoot, roots, prepare, corrupt }) {
         }
       }
       const store = new JsonNavigationStore({ persistentSnapshots: true });
+      const initialWitness = await snapshot.captureNavigationDirectoryWitness?.(navigationRoot);
+      let payload;
       try {
-        await verifyNavigation(store, input, pub.navigation.relationshipManifestHash, true);
+        payload = await verifyNavigation(store, input, pub.navigation.relationshipManifestHash, true);
       } finally {
         await store.drainPendingSnapshotWrites();
       }
       current = await inspect(file, input, snapshot.readNavigationSnapshot);
+      // Older readers build on demand. Publication-only readers need an explicit write.
+      if (!current.valid && initialWitness && snapshot.writeNavigationSnapshot) {
+        await snapshot.writeNavigationSnapshot({ ...input, initialWitness, ...payload });
+        current = await inspect(file, input, snapshot.readNavigationSnapshot);
+      }
       if (!current.valid) throw new Error('Rebuilt snapshot failed verification: ' + root);
     }
     if (corrupt) {

@@ -59,7 +59,11 @@ import {
 } from '../core/indexing-pipeline';
 import type { RootMutationLease } from './root-mutation-coordinator';
 import { PublicationActivationError } from './publication-store';
-import { stagePublicationNavigation } from '../symbols/sidecar-lifecycle';
+import {
+    recordSnapshotPersistenceFailure,
+    stagePublicationNavigation,
+    writePublicationNavigationSnapshot,
+} from '../symbols/sidecar-lifecycle';
 import type { SatoriRepoConfig } from '../config/repo-config';
 import { validateRepositoryRelativePath, type RepositoryRelativePath } from '../paths/repository-path';
 import type { CustomIndexPolicyUpdate } from './contracts';
@@ -371,8 +375,63 @@ export class IndexGenerationWorkflow {
     private navigationDeltaStateReleaseTimer?: ReturnType<typeof setTimeout>;
     private readonly preparedNavigationDeltaStates =
         new WeakMap<StagedPublicationNavigation, CachedNavigationDeltaState>();
+    /**
+     * Tracked post-GC delta snapshot packs, keyed by canonical root. A sync
+     * starts its delta pack here instead of awaiting a full-repo repack
+     * inline; the promise is awaited at the start of the next sync for the
+     * same root (latest-wins: a newer pack supersedes the map entry, and
+     * superseded packs are idempotent and witness-guarded). Every pack has
+     * an owner, a drain point, and a catch that records failures, so no
+     * background work is orphaned.
+     */
+    private readonly pendingDeltaSnapshots = new Map<string, Promise<void>>();
 
     constructor(private readonly ports: IndexGenerationWorkflowPorts) {}
+
+    private startPendingDeltaSnapshot(
+        canonicalRoot: string,
+        preparedNavigation: StagedPublicationNavigation,
+        state: CachedNavigationDeltaState,
+    ): void {
+        const promise = (async () => {
+            try {
+                await perfSpan('navigation.sync.snapshot', () => writePublicationNavigationSnapshot({
+                    publicationId: preparedNavigation.publicationId,
+                    navigationRoot: preparedNavigation.navigationRoot,
+                    normalizedRootPath: preparedNavigation.normalizedRootPath,
+                    symbolRegistryManifestHash: preparedNavigation.manifestHash,
+                    symbolManifest: preparedNavigation.manifest,
+                    registry: state.registry,
+                    records: state.records,
+                    analysisByFile: state.analysisByFile,
+                    relationshipManifestHash: preparedNavigation.relationshipManifestHash,
+                    relationshipManifest: preparedNavigation.relationshipManifest,
+                }));
+            } catch (snapshotError) {
+                // Strict mode rethrows here and rejects the tracked promise;
+                // the next sync drains it and surfaces the failure. Non-strict
+                // recording never throws, so the pack settles fulfilled.
+                recordSnapshotPersistenceFailure(preparedNavigation.publicationId, 'sync-snapshot', snapshotError);
+            }
+        })();
+        this.pendingDeltaSnapshots.set(canonicalRoot, promise);
+        const cleanup = (): void => {
+            if (this.pendingDeltaSnapshots.get(canonicalRoot) === promise) {
+                this.pendingDeltaSnapshots.delete(canonicalRoot);
+            }
+        };
+        // Handles rejection when no next sync drains this pack (strict mode),
+        // so a never-drained strict failure cannot become an unhandled
+        // rejection; awaiting the promise later still surfaces it.
+        void promise.then(cleanup, cleanup);
+    }
+
+    private async drainPendingDeltaSnapshot(canonicalRoot: string): Promise<void> {
+        const pending = this.pendingDeltaSnapshots.get(canonicalRoot);
+        if (!pending) return;
+        this.pendingDeltaSnapshots.delete(canonicalRoot);
+        await pending;
+    }
 
     private retainNavigationDeltaState(
         state: CachedNavigationDeltaState | undefined,
@@ -1799,6 +1858,21 @@ export class IndexGenerationWorkflow {
                     `[Context] Publication GC after sync activation retained retryable historical state for '${input.canonicalRoot}': ${gcError instanceof Error ? gcError.message : String(gcError)}`,
                 );
             }
+            // Delta staging hard-links unchanged shards from the base
+            // generation, and collecting that generation changes their ctime,
+            // so the packed snapshot is only witnessed after GC. Packing here
+            // (never in staging) keeps the next process from rebuilding it
+            // from every shard on its first read. The pack is deferred to the
+            // tracked workflow-owned promise instead of blocking this sync on
+            // a full-repo repack; it is drained at the next sync for this root.
+            // Concurrent-reader trap: if GC did not actually unlink the
+            // predecessor (an active reader lease, or runtime reader
+            // coordination disabled), this pack binds the shared shards'
+            // nlink=2 ctime, and a later GC unlink invalidates that witness.
+            // That is safe only because packing is witness-guarded and the
+            // read side falls back to the sidecars on any witness mismatch,
+            // so a stale snapshot can never serve wrong data.
+            this.startPendingDeltaSnapshot(input.canonicalRoot, preparedNavigation, preparedNavigationState);
 
             return {
                 added: added.length,
@@ -1858,6 +1932,10 @@ export class IndexGenerationWorkflow {
         perfTrace('index.resource_plan', 0, resourceValues);
         console.log(`[IndexResources] ${resourceStatus.hint}`);
         const canonicalRoot = this.ports.canonicalizeCodebasePath(codebasePath);
+        // Drain the previous sync's deferred delta pack for this root before
+        // doing new work: packing is idempotent, and a strict-mode pack
+        // failure surfaces here instead of being lost in the background.
+        await this.drainPendingDeltaSnapshot(canonicalRoot);
         this.ports.recordIndexingMemoryBudget?.(canonicalRoot, resourcePlan.memoryBudget);
         this.ports.refreshRuntimePolicyAuthority(canonicalRoot);
         const currentPublicationSource = this.ports.getCurrentPublicationSourceCheckpoint(canonicalRoot);

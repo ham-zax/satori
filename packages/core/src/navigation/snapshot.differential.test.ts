@@ -5,7 +5,9 @@ import path from 'node:path';
 import test from 'node:test';
 import { SYMBOL_REGISTRY_SCHEMA_VERSION, type RelationshipRecord, type SymbolRecord } from '../symbols/contracts';
 import { buildSymbolRegistry } from '../symbols/registry';
-import { stagePublicationNavigation } from '../symbols/sidecar-lifecycle';
+import { stagePublicationNavigation, writePublicationNavigationSnapshot } from '../symbols/sidecar-lifecycle';
+import type { SymbolRegistry } from '../symbols/registry';
+import type { RelationshipAnalysisEvidence } from '../relationships';
 import type { ResolutionClaim } from '../relationships/resolution';
 import { JsonNavigationStore } from './store';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
@@ -117,6 +119,9 @@ type Fixture = {
     files: string[];
     symbols: SymbolRecord[];
     byId: Map<string, SymbolRecord>;
+    registry: SymbolRegistry;
+    records: RelationshipRecord[];
+    analysisByFile: Map<string, RelationshipAnalysisEvidence>;
 };
 
 async function buildPublication(t: { after(fn: () => void): void }): Promise<Fixture> {
@@ -232,19 +237,17 @@ async function buildPublication(t: { after(fn: () => void): void }): Promise<Fix
         files,
         symbols,
         byId,
+        registry,
+        records,
+        analysisByFile,
     };
 }
 
-/** Build and verify the packed snapshot on disk through the writer store. */
-async function buildPackedSnapshot(fx: Fixture): Promise<void> {
-    const writer = new JsonNavigationStore({ persistentSnapshots: true });
-    assert.equal((await writer.getManifest(fx.baseInput)).status, 'ok');
-    assert.equal((await writer.verifyRelationships({
-        ...fx.input,
-        expectedRelationshipManifestHash: fx.relationshipManifestHash,
-    })).status, 'ok');
-    assert.equal((await writer.getRelationshipAdjacency(fx.input)).status, 'ok');
-    await writer.drainPendingSnapshotWrites();
+/**
+ * Publication staging already packed the snapshot (stores are read-only and
+ * never write snapshots), so this only verifies the packed file on disk.
+ */
+async function assertPackedSnapshot(fx: Fixture): Promise<void> {
     assert.equal(fs.existsSync(fx.snapshotPath), true, 'packed snapshot must exist on disk');
     assert.equal(path.basename(fx.snapshotPath), NAVIGATION_SNAPSHOT_FILE_NAME);
     assert.ok(await readNavigationSnapshot(fx.baseInput), 'packed snapshot must verify on disk');
@@ -357,7 +360,7 @@ function assertSameResults(label: string, actual: unknown[], expected: unknown[]
 
 test('differential snapshot: reopened packed snapshot deep-equals the raw sidecar oracle on every surface', async (t) => {
     const fx = await buildPublication(t);
-    await buildPackedSnapshot(fx);
+    await assertPackedSnapshot(fx);
 
     const oracle = new JsonNavigationStore({ persistentSnapshots: false });
     const expected = await collectAll(fx, oracle);
@@ -368,9 +371,64 @@ test('differential snapshot: reopened packed snapshot deep-equals the raw sideca
     await packed.drainPendingSnapshotWrites();
 });
 
+test('differential snapshot: delta-staged publication packs via the post-GC path and deep-equals the sidecar oracle', async (t) => {
+    const fx = await buildPublication(t);
+    const deltaPublicationId = 'pub-snap-diff-delta';
+    const deltaNavigationRoot = path.join(fx.tempRoot, 'state', 'generations', deltaPublicationId, 'navigation');
+    const stagedDelta = await stagePublicationNavigation({
+        publicationId: deltaPublicationId,
+        navigationRoot: deltaNavigationRoot,
+        registry: fx.registry,
+        records: fx.records,
+        analysisByFile: fx.analysisByFile,
+        deltaReuse: {
+            basePublicationId: fx.publicationId,
+            baseNavigationRoot: fx.navigationRoot,
+            symbolFilesToRewrite: [],
+            relationshipFilesToRewrite: [],
+        },
+    });
+    const deltaSnapshotPath = resolveNavigationSnapshotPath(deltaNavigationRoot, deltaPublicationId);
+    assert.ok(deltaSnapshotPath);
+    assert.equal(fs.existsSync(deltaSnapshotPath), false, 'delta staging must not pack; the caller packs after GC');
+    // The workflow's deferred post-GC pack path (now a tracked promise there).
+    await writePublicationNavigationSnapshot({
+        publicationId: deltaPublicationId,
+        navigationRoot: deltaNavigationRoot,
+        normalizedRootPath: fx.repoRoot,
+        symbolRegistryManifestHash: stagedDelta.manifestHash,
+        symbolManifest: stagedDelta.manifest,
+        registry: fx.registry,
+        records: fx.records,
+        analysisByFile: fx.analysisByFile,
+        relationshipManifestHash: stagedDelta.relationshipManifestHash,
+        relationshipManifest: stagedDelta.relationshipManifest,
+    });
+    assert.equal(fs.existsSync(deltaSnapshotPath), true, 'packed delta snapshot must exist on disk');
+    const deltaFx: Fixture = {
+        ...fx,
+        publicationId: deltaPublicationId,
+        navigationRoot: deltaNavigationRoot,
+        baseInput: { normalizedRootPath: fx.repoRoot, publicationId: deltaPublicationId, navigationRoot: deltaNavigationRoot },
+        input: {
+            normalizedRootPath: fx.repoRoot,
+            publicationId: deltaPublicationId,
+            navigationRoot: deltaNavigationRoot,
+            expectedSymbolRegistryManifestHash: stagedDelta.manifestHash,
+        },
+        relationshipManifestHash: stagedDelta.relationshipManifestHash,
+        snapshotPath: deltaSnapshotPath,
+    };
+    const oracle = new JsonNavigationStore({ persistentSnapshots: false });
+    const expected = await collectAll(deltaFx, oracle);
+    const packed = new JsonNavigationStore({ persistentSnapshots: true });
+    assertSameResults('delta packed vs oracle', await collectAll(deltaFx, packed), expected);
+    await packed.drainPendingSnapshotWrites();
+});
+
 test('chaos: flipped snapshot payload byte and truncated snapshot fall back to identical raw results', async (t) => {
     const fx = await buildPublication(t);
-    await buildPackedSnapshot(fx);
+    await assertPackedSnapshot(fx);
     const oracle = new JsonNavigationStore({ persistentSnapshots: false });
     const expected = await collectAll(fx, oracle);
     const validBytes = fs.readFileSync(fx.snapshotPath);
@@ -395,7 +453,7 @@ test('chaos: flipped snapshot payload byte and truncated snapshot fall back to i
 
 test('chaos: corrupting a relationship shard after the snapshot exists fails closed, never stale-packed', async (t) => {
     const fx = await buildPublication(t);
-    await buildPackedSnapshot(fx);
+    await assertPackedSnapshot(fx);
     const relByFile = path.join(fx.navigationRoot, 'relationships', 'by-file');
     const shardName = fs.readdirSync(relByFile).sort()[0]!;
     const shardPath = path.join(relByFile, shardName);

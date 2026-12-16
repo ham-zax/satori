@@ -484,27 +484,19 @@ test("detect_changes surfaces direct and indirect TypeScript tests derived from 
     if (relRead.status !== "ok") throw new Error("Missing relationships");
     assert.equal(relRead.records.filter((record) => record.type === "TESTS").length, 2);
 
-    // Prepared traversal differential on the real published store: persist a
-    // snapshot with a reopened writer, then require the indexed gate from a
-    // fresh reader to project the same traversals as the full-records gate
-    // for `leaf` (called by wrapper and testLeaf before the edit below) and
-    // for `wrapper`, whose callers (testWrapper) and callees (leaf) are both
-    // nonempty, including one-sided requests where the opposite direction
-    // must not be prepared.
-    const snapshotWriter = new JsonNavigationStore({ persistentSnapshots: true });
+    // Prepared traversal differential on the real published store: the
+    // snapshot was packed at publication time (stores never write
+    // snapshots), so require the indexed gate from a fresh reader to project
+    // the same traversals as the full-records gate for `leaf` (called by
+    // wrapper and testLeaf before the edit below) and for `wrapper`, whose
+    // callers (testWrapper) and callees (leaf) are both nonempty, including
+    // one-sided requests where the opposite direction must not be prepared.
     const publicationInput = {
         normalizedRootPath: root,
         publicationId: navAddress.publicationId,
         navigationRoot: navAddress.navigationRoot,
         expectedSymbolRegistryManifestHash: registryRead.manifestHash,
     };
-    assert.equal((await snapshotWriter.getManifest(publicationInput)).status, "ok");
-    assert.equal((await snapshotWriter.verifyRelationships({
-        ...publicationInput,
-        expectedRelationshipManifestHash: relRead.manifestHash,
-    })).status, "ok");
-    assert.equal((await snapshotWriter.getRelationshipAdjacency(publicationInput)).status, "ok");
-    await snapshotWriter.drainPendingSnapshotWrites();
 
     const reopenedReader = new JsonNavigationStore({ persistentSnapshots: true });
     const indexedGate = await reopenedReader.getIndexedAdjacency(publicationInput);

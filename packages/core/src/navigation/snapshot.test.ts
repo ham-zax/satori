@@ -1,10 +1,9 @@
-import { encodeShard, packSnapshot } from './snapshot-writer';
+import { encodeShard, packSnapshot, stripUndefinedValuedKeys } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
 import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import { traceRelationshipPath } from './trace-path';
 import assert from 'node:assert/strict';
-import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import v8 from 'node:v8';
 import os from 'node:os';
@@ -17,13 +16,16 @@ import { writeRelationshipSidecar, writeSymbolRegistrySidecar } from '../symbols
 import {
     NAVIGATION_SNAPSHOT_FILE_NAME,
     captureNavigationDirectoryWitness,
-    generateNavigationSnapshotPayloadInWorker,
-    runSnapshotPayloadWorker,
     readNavigationSnapshot,
-    type SnapshotPayloadWorkerLike,
     resolveNavigationSnapshotPath,
     writeNavigationSnapshot,
 } from './snapshot';
+import {
+    discardPublicationNavigation,
+    recordSnapshotPersistenceFailure,
+    stagePublicationNavigation,
+    writePublicationNavigationSnapshot,
+} from '../symbols/sidecar-lifecycle';
 import { JsonNavigationStore } from './store';
 import {
     clearBackgroundDiagnostics,
@@ -121,7 +123,24 @@ async function writePublicationFixture(
         files: registry.manifest.files,
         records, analysisByFile,
     });
+    // Publications pack their snapshot when they are created (see
+    // stagePublicationNavigation); the fixture mirrors that so read tests
+    // reopen a packed snapshot instead of relying on a read-side build.
+    const packSnapshotNow = () => writePublicationNavigationSnapshot({
+        publicationId,
+        navigationRoot,
+        normalizedRootPath: repoRoot,
+        symbolRegistryManifestHash: symbolResult.manifestHash,
+        symbolManifest: symbolResult.manifest,
+        registry,
+        records,
+        analysisByFile: analysisByFile ?? {},
+        relationshipManifestHash: relationshipResult.manifestHash,
+        relationshipManifest: relationshipResult.manifest,
+    });
+    await packSnapshotNow();
     return {
+        repackSnapshot: packSnapshotNow,
         repoRoot,
         generationDir,
         navigationRoot,
@@ -142,32 +161,15 @@ test('persistent navigation snapshot matches slow sidecar path identically and a
     t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
     const fx = await createPublicationFixture(tempRoot, 'pub-001');
 
-    const activityCounts: number[] = [];
-    const writerStore = new JsonNavigationStore({
-        persistentSnapshots: true,
-        onSnapshotActivityChanged: () => activityCounts.push(writerStore.getPendingSnapshotWriteCount()),
-    });
     const slowStore = new JsonNavigationStore({ persistentSnapshots: false });
 
-    const coldReg = await writerStore.getManifest(fx.baseInput);
-    assert.equal(coldReg.status, 'ok');
-    const coldVer = await writerStore.verifyRelationships({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-        expectedRelationshipManifestHash: fx.relationshipManifestHash,
-    });
-    assert.equal(coldVer.status, 'ok');
-    const coldAdj = await writerStore.getRelationshipAdjacency({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-    });
-    assert.equal(coldAdj.status, 'ok');
-
+    // The snapshot is packed when the publication is created, before any
+    // reader opens it; reads never start a background write.
+    assert.equal(fs.existsSync(fx.snapshotPath), true);
+    const writerStore = new JsonNavigationStore({ persistentSnapshots: true });
+    assert.equal((await writerStore.getManifest(fx.baseInput)).status, 'ok');
     await writerStore.drainPendingSnapshotWrites();
     assert.equal(writerStore.getPendingSnapshotWriteCount(), 0);
-    assert.ok(activityCounts.includes(1), 'activity callback must fire while snapshot write is in flight');
-    assert.equal(activityCounts[activityCounts.length - 1], 0);
-    assert.equal(fs.existsSync(fx.snapshotPath), true);
     assert.equal(path.basename(fx.snapshotPath), NAVIGATION_SNAPSHOT_FILE_NAME);
     assert.equal(fs.readdirSync(fx.generationDir).filter((name) => name.endsWith('.tmp')).length, 0);
 
@@ -264,20 +266,11 @@ test('snapshot invalidates on shard tamper, mtime restoration, extra files, dele
     assert.equal(tamperVer.status, 'incompatible');
     assert.equal(tamperVer.sourceStatus, 'corrupt');
 
-    // Restore original shard and rebuild fresh snapshot for remaining checks.
+    // Restore original shard bytes. Restoring changes ctime again, so the
+    // packed witness no longer matches: only a fresh publication-time pack
+    // (never a read) can rebind the snapshot for the remaining checks.
     fs.writeFileSync(shardPath, originalBytes);
-    const rebuild = new JsonNavigationStore({ persistentSnapshots: true });
-    await rebuild.getManifest(fx.baseInput);
-    await rebuild.verifyRelationships({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-        expectedRelationshipManifestHash: fx.relationshipManifestHash,
-    });
-    await rebuild.getRelationshipAdjacency({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-    });
-    await rebuild.drainPendingSnapshotWrites();
+    assert.equal(await fx.repackSnapshot(), true);
     assert.ok(await readNavigationSnapshot(fx.baseInput));
 
     // 3. Extra file inside navigation/ invalidates witness.
@@ -287,26 +280,20 @@ test('snapshot invalidates on shard tamper, mtime restoration, extra files, dele
     fs.unlinkSync(extraPath);
     assert.ok(await readNavigationSnapshot(fx.baseInput));
 
-    // 4. Corrupting snapshot bytes falls back cleanly and self-heals on full cold read.
+    // 4. Corrupting snapshot bytes falls back cleanly on reads; a fresh
+    // publication-time pack replaces the corrupt bytes.
     const validSnapshotBytes = fs.readFileSync(fx.snapshotPath);
     const brokenSnapshot = Buffer.from(validSnapshotBytes);
     brokenSnapshot[brokenSnapshot.length - 1] = brokenSnapshot[brokenSnapshot.length - 1]! ^ 0xff;
     fs.writeFileSync(fx.snapshotPath, brokenSnapshot);
     assert.equal(await readNavigationSnapshot(fx.baseInput), null);
 
+    // Reads fall back to the sidecars and never rewrite the snapshot.
     const healStore = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal((await healStore.getManifest(fx.baseInput)).status, 'ok');
-    assert.equal((await healStore.verifyRelationships({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-        expectedRelationshipManifestHash: fx.relationshipManifestHash,
-    })).status, 'ok');
-    assert.equal((await healStore.getRelationshipAdjacency({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-    })).status, 'ok');
-    await healStore.drainPendingSnapshotWrites();
-    assert.ok(await readNavigationSnapshot(fx.baseInput), 'corrupted snapshot must self-heal after valid cold read');
+    assert.equal(await readNavigationSnapshot(fx.baseInput), null, 'corrupt snapshot must not verify after a read');
+    assert.equal(await fx.repackSnapshot(), true);
+    assert.ok(await readNavigationSnapshot(fx.baseInput), 'repacked snapshot must verify');
 
     // 5. V8 version mismatch in header rejects snapshot cleanly.
     const healedBytes = fs.readFileSync(fx.snapshotPath);
@@ -375,6 +362,7 @@ test('snapshot refuses to persist when navigation changes mid-read and isolates 
     assert.equal(ver.status, 'ok');
     assert.equal(adj.status, 'ok');
 
+    fs.unlinkSync(pub1.snapshotPath);
     const stray = path.join(pub1.navigationRoot, 'mid-read-change.txt');
     fs.writeFileSync(stray, 'drift');
     const wrote = await writeNavigationSnapshot({
@@ -387,6 +375,8 @@ test('snapshot refuses to persist when navigation changes mid-read and isolates 
     assert.equal(wrote, false);
     assert.equal(fs.existsSync(pub1.snapshotPath), false);
     fs.unlinkSync(stray);
+    // Repack at publication time so the generation checks below reopen it.
+    assert.equal(await pub1.repackSnapshot(), true);
 
     // Separate generations get independent snapshots and never cross-serve.
     const store1 = new JsonNavigationStore({ persistentSnapshots: true });
@@ -880,23 +870,6 @@ test('indexed lookups and metadata ranking match shards without requesting bulk 
     assert.equal(rank.mock.callCount(), 8);
 });
 
-test('retiring shared shards during a cold read rebuilds from a fresh witness', async t => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-retire-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-retire');
-    const folder = path.join(fx.navigationRoot, 'symbols', 'by-file');
-    const shared = path.join(root, 'previous-shard');
-    fs.linkSync(path.join(folder, fs.readdirSync(folder)[0]!), shared);
-    const store = new JsonNavigationStore({ persistentSnapshots: true });
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-    await store.getManifest(input);
-    fs.unlinkSync(shared);
-    await store.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
-    await store.getRelationshipAdjacency(input);
-    await store.drainPendingSnapshotWrites();
-    assert(await readNavigationSnapshot(input));
-});
-
 test('overlapping snapshot buckets decode each ordinal once per table and publication', async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-overlap-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -964,12 +937,16 @@ test('packed symbols preserve shard fields, key order and exceptional values acr
         new Map([['src/a.ts', encodeShard(relationships.records)]]));
     const [opened] = openSnapshotIndex(packed as PackedSnapshot);
     const view = registryLookupView(opened.registry);
-    for (const row of records) {
+    // Packed symbols must match JSON-roundtripped shards: explicit
+    // undefined-valued keys (the fifth record's parentKey) are stripped,
+    // while other exceptional values (-0, own __proto__, unicode) survive.
+    const expectedRecords = records.map((row) => stripUndefinedValuedKeys(row));
+    for (const row of expectedRecords) {
         const actual = view.symbolsByInstanceId.get(row.symbolInstanceId)!;
         assert.deepEqual(actual, row);
         assert.deepEqual(Object.keys(actual), Object.keys(row));
     }
-    assert.deepEqual(view.symbols, records);
+    assert.deepEqual(view.symbols, expectedRecords);
     assert.equal(view.symbols[1], view.symbolsByInstanceId.get('second'));
 });
 
@@ -1574,57 +1551,6 @@ test('multi-root eviction and mixed handoffs: validation stays with its own publ
     assert.equal((await getGraphNeighbors({ ...queryFor(evictInputB, 'eb'), navigationStore: reopened })).status, 'ok');
     assert.equal(await reopened.getIndexedAdjacency(evictInputA), undefined);
 });
-test('full relationship load completes the cold snapshot build for later indexed reads', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-fullload-snapshot-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-fullload-snapshot');
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-
-    // A fresh persistent reader whose only relationship access is the full
-    // load (the navigation fallback when no snapshot exists) must still
-    // complete the cold-build trio so a snapshot is persisted for later
-    // fresh processes; otherwise every cold traversal re-reads all shards.
-    const reader = new JsonNavigationStore({ persistentSnapshots: true });
-    assert.equal((await reader.getManifest(fx.baseInput)).status, 'ok');
-    const full = await reader.getRelationships(input);
-    assert.equal(full.status, 'ok');
-    await reader.drainPendingSnapshotWrites();
-    assert.equal(fs.existsSync(fx.snapshotPath), true, 'full load must persist a snapshot');
-    assert.ok(await readNavigationSnapshot(fx.baseInput));
-
-    const indexedReader = new JsonNavigationStore({ persistentSnapshots: true });
-    const indexed = await indexedReader.getIndexedAdjacency(input);
-    assert.equal(indexed?.status, 'ok');
-    assert.equal(indexed?.manifestHash, fx.relationshipManifestHash);
-    if (full.status === 'ok' && indexed?.status === 'ok') {
-        const byJson = (records: readonly RelationshipRecord[]) => [...records].sort((a, b) => {
-            const x = JSON.stringify(a); const y = JSON.stringify(b);
-            return x < y ? -1 : x > y ? 1 : 0;
-        });
-        assert.deepEqual(
-            byJson(selectSnapshotEdges(indexed.adjacency, 'inst-alpha-a') ?? []),
-            byJson(full.records.filter((r) => r.sourceInstanceId === 'inst-alpha-a')));
-        assert.deepEqual(
-            byJson(selectSnapshotEdges(indexed.adjacency, undefined, 'inst-alpha-b') ?? []),
-            byJson(full.records.filter((r) => r.targetInstanceId === 'inst-alpha-b')));
-    }
-    const query = { ...input, symbolInstanceId: 'inst-alpha-a', direction: 'both' as const, depth: 1, allowedTypes: ['CALLS'] as RelationshipType[] };
-    assert.deepEqual(
-        await getGraphNeighbors({ ...query, navigationStore: indexedReader }),
-        await getGraphNeighbors({ ...query, navigationStore: new JsonNavigationStore({ persistentSnapshots: false }) }));
-
-    // Mutation: a timestamp-only shard change breaks the persisted witness,
-    // so a fresh gate abstains while the full fallback stays healthy.
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardPath = path.join(shardDir, fs.readdirSync(shardDir)[0]!);
-    const touched = new Date(Date.now() + 60_000);
-    fs.utimesSync(shardPath, touched, touched);
-    const damaged = new JsonNavigationStore({ persistentSnapshots: true });
-    assert.equal(await damaged.getIndexedAdjacency(input), undefined);
-    assert.equal((await damaged.getRelationships(input)).status, 'ok');
-    await damaged.drainPendingSnapshotWrites();
-});
-
 test('witness mutation without content change: gate abstains and full fallback stays healthy', async t => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-witness-mutation-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -1660,25 +1586,6 @@ test('witness mutation without content change: gate abstains and full fallback s
     // The successful fallback loaded the full records, so traversal now
     // serves that resident full state identically to the healthy reader.
     assert.deepEqual(await getGraphNeighbors({ ...query, navigationStore: reader }), healthyNeighbors);
-});
-
-test('drain wakes a deferred cold completion immediately instead of sleeping out the deferral', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-drain-wake-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-drain-wake');
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-    const store = new JsonNavigationStore({ persistentSnapshots: true });
-    // A relationships-only load schedules the deferred completion; the
-    // registry load completes the trio it publishes on wake.
-    assert.equal((await store.getRelationships(input)).status, 'ok');
-    assert.equal(store.getPendingSnapshotWriteCount(), 1, 'deferred completion must be tracked');
-    assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
-    const startedAt = performance.now();
-    await store.drainPendingSnapshotWrites();
-    const elapsedMs = performance.now() - startedAt;
-    assert.ok(elapsedMs < 750, `drain must wake the completion well below the 1s deferral, took ${elapsedMs.toFixed(0)}ms`);
-    assert.equal(store.getPendingSnapshotWriteCount(), 0);
-    assert.equal(fs.existsSync(fx.snapshotPath), true, 'woken completion must finish the snapshot write during drain');
 });
 
 test('chunked packSnapshot keeps the event loop responsive on a large synthetic registry', async (t) => {
@@ -1728,97 +1635,7 @@ test('chunked packSnapshot keeps the event loop responsive on a large synthetic 
     assert.ok(maxGapMs < 250, `event-loop gap during pack must stay bounded, saw ${maxGapMs.toFixed(1)}ms`);
 });
 
-test('worker payload generation matches chunked main-thread packing', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-worker-equiv-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-worker-equiv');
-    const store = new JsonNavigationStore({ persistentSnapshots: false });
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-    const reg = await store.getManifest(input);
-    const verification = await store.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
-    const adjacency = await store.getRelationshipAdjacency(input);
-    const relationships = await store.getRelationships(input);
-    assert.equal(reg.status, 'ok');
-    assert.equal(verification.status, 'ok');
-    assert.equal(adjacency.status, 'ok');
-    assert.equal(relationships.status, 'ok');
-    if (reg.status !== 'ok' || verification.status !== 'ok' || adjacency.status !== 'ok' || relationships.status !== 'ok') return;
-    const mainBytes = v8.serialize(await packSnapshot(reg, verification, adjacency,
-        new Map([['src/a.ts', encodeShard(relationships.records)]])));
-    const workerBytes = await generateNavigationSnapshotPayloadInWorker({
-        ...fx.baseInput,
-        symbolRegistryManifestHash: fx.symbolManifestHash,
-        relationshipManifestHash: fx.relationshipManifestHash,
-        packed: true,
-    });
-    // Byte equality is not the contract: v8.serialize encodes small
-    // integers as SMI or double depending on the producing process's
-    // object-shape history. The reader-visible contents must match.
-    const workerPacked = v8.deserialize(workerBytes) as Awaited<ReturnType<typeof packSnapshot>>;
-    const mainPacked = v8.deserialize(mainBytes) as Awaited<ReturnType<typeof packSnapshot>>;
-    assert.deepEqual(workerPacked.registry, mainPacked.registry);
-    assert.deepEqual(workerPacked.verification, mainPacked.verification);
-    assert.deepEqual(workerPacked.adjacency, mainPacked.adjacency);
-    assert.deepEqual(workerPacked.importersByFile, mainPacked.importersByFile);
-    assert.equal(workerPacked.symbols.bytes.equals(mainPacked.symbols.bytes), true);
-    assert.deepEqual(workerPacked.symbols.offsets, mainPacked.symbols.offsets);
-    assert.equal(workerPacked.claims.equals(mainPacked.claims), true);
-    assert.equal(workerPacked.directory.equals(mainPacked.directory), true);
-    const decodeEdges = (packed: typeof workerPacked) => {
-        const edges: unknown[] = [];
-        for (let i = 0; i + 1 < packed.edges.offsets.length; i++) {
-            edges.push(v8.deserialize(packed.edges.bytes.subarray(packed.edges.offsets[i], packed.edges.offsets[i + 1])));
-        }
-        return edges;
-    };
-    assert.deepEqual(decodeEdges(workerPacked), decodeEdges(mainPacked));
-});
-
-test('eviction and reload of relationships dedups to one deferred completion and one write', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-dedup-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fxA = await createPublicationFixture(root, 'pub-dedup-a', 'alpha');
-    const fxB = await createPublicationFixture(root, 'pub-dedup-b', 'beta');
-    const store = new JsonNavigationStore({ persistentSnapshots: true });
-    const inputA = { ...fxA.baseInput, expectedSymbolRegistryManifestHash: fxA.symbolManifestHash };
-    const inputB = { ...fxB.baseInput, expectedSymbolRegistryManifestHash: fxB.symbolManifestHash };
-    assert.equal((await store.getRelationships(inputA)).status, 'ok');
-    assert.equal(store.getPendingSnapshotWriteCount(), 1);
-    // Loading the other publication for the same root evicts A; reloading
-    // A runs the relationships loader again inside the deferral window.
-    assert.equal((await store.getRelationships(inputB)).status, 'ok');
-    assert.equal(store.getPendingSnapshotWriteCount(), 2);
-    assert.equal((await store.getRelationships(inputA)).status, 'ok');
-    assert.equal(store.getPendingSnapshotWriteCount(), 2, 'reload must dedup against the still-sleeping A completion');
-    assert.equal((await store.getManifest(fxA.baseInput)).status, 'ok');
-    await store.drainPendingSnapshotWrites();
-    assert.equal(store.getPendingSnapshotWriteCount(), 0);
-    assert.equal(fs.existsSync(fxA.snapshotPath), true, 'the single deduped completion writes A once');
-    assert.equal(fs.existsSync(fxB.snapshotPath), false, 'superseded B completion aborts on currency');
-});
-
-test('superseding a publication cancels its in-flight completion without writing', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-supersede-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fxA = await createPublicationFixture(root, 'pub-supersede-a', 'alpha');
-    const fxB = await createPublicationFixture(root, 'pub-supersede-b', 'beta');
-    const store = new JsonNavigationStore({ persistentSnapshots: true });
-    const inputA = { ...fxA.baseInput, expectedSymbolRegistryManifestHash: fxA.symbolManifestHash };
-    const inputB = { ...fxB.baseInput, expectedSymbolRegistryManifestHash: fxB.symbolManifestHash };
-    assert.equal((await store.getRelationships(inputA)).status, 'ok');
-    assert.equal((await store.getManifest(fxA.baseInput)).status, 'ok');
-    // Supersede A before its deferred completion wakes.
-    assert.equal((await store.getRelationships(inputB)).status, 'ok');
-    await store.drainPendingSnapshotWrites();
-    assert.equal(store.getPendingSnapshotWriteCount(), 0);
-    assert.equal(fs.existsSync(fxA.snapshotPath), false, 'superseded completion must never write a snapshot');
-    const { coldSnapshotBuilds } = store as unknown as { coldSnapshotBuilds: Map<string, { adjacency?: unknown }> };
-    for (const entry of coldSnapshotBuilds.values()) {
-        assert.equal(entry.adjacency, undefined, 'cancelled completion must not publish partial cold state');
-    }
-});
-
-test('injected pack failure rejects and leaves no snapshot or partial cold state', async (t) => {
+test('packSnapshot rejects incomplete adjacency without publishing a snapshot', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-pack-fail-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const fx = await createPublicationFixture(root, 'pub-pack-fail');
@@ -1841,48 +1658,20 @@ test('injected pack failure rejects and leaves no snapshot or partial cold state
         packSnapshot(reg, verification, brokenAdjacency, new Map([['src/a.ts', encodeShard(relationships.records)]])),
         /Incomplete navigation snapshot/,
     );
-    // Store level: corrupt a shard after the completion is scheduled but
-    // before it wakes; the write must publish nothing and leave no temp
-    // files or partial cold trio behind.
-    const writer = new JsonNavigationStore({ persistentSnapshots: true });
-    assert.equal((await writer.getRelationships(input)).status, 'ok');
-    assert.equal((await writer.getManifest(fx.baseInput)).status, 'ok');
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardPath = path.join(shardDir, fs.readdirSync(shardDir)[0]!);
-    const bytes = fs.readFileSync(shardPath);
-    bytes[10] = bytes[10] === 65 ? 66 : 65;
-    fs.writeFileSync(shardPath, bytes);
-    await writer.drainPendingSnapshotWrites();
-    assert.equal(writer.getPendingSnapshotWriteCount(), 0);
-    assert.equal(fs.existsSync(fx.snapshotPath), false);
-    assert.equal(fs.readdirSync(fx.generationDir).filter((name) => name.endsWith('.tmp')).length, 0);
-    const { coldSnapshotBuilds } = writer as unknown as { coldSnapshotBuilds: Map<string, { adjacency?: unknown; verification?: unknown } > };
-    for (const entry of coldSnapshotBuilds.values()) {
-        assert.equal(entry.adjacency, undefined);
-        assert.equal(entry.verification, undefined);
-    }
+    // Through the publication writer the same mismatch fails closed instead
+    // of publishing, and (outside strict background mode) returns false
+    // rather than throwing into publication activation.
+    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
+    assert.ok(witness);
+    assert.equal(await writeNavigationSnapshot({
+        ...fx.baseInput,
+        initialWitness: witness,
+        registry: reg,
+        verification,
+        adjacency: brokenAdjacency,
+        edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
+    }), false);
 });
-
-async function loadSnapshotWriteTrio(fx: Awaited<ReturnType<typeof createPublicationFixture>>) {
-    const store = new JsonNavigationStore({ persistentSnapshots: false });
-    const registry = await store.getManifest(fx.baseInput);
-    const verification = await store.verifyRelationships({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-        expectedRelationshipManifestHash: fx.relationshipManifestHash,
-    });
-    const adjacency = await store.getRelationshipAdjacency({
-        ...fx.baseInput,
-        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
-    });
-    assert.equal(registry.status, 'ok');
-    assert.equal(verification.status, 'ok');
-    assert.equal(adjacency.status, 'ok');
-    if (registry.status !== 'ok' || verification.status !== 'ok' || adjacency.status !== 'ok') {
-        throw new Error('fixture trio failed to load');
-    }
-    return { registry, verification, adjacency };
-}
 
 function assertNoSnapshotTempFiles(generationDir: string): void {
     assert.deepEqual(
@@ -1890,347 +1679,6 @@ function assertNoSnapshotTempFiles(generationDir: string): void {
         [],
         'cancelled write must leave no temp files behind',
     );
-}
-
-test('writeNavigationSnapshot aborted during sync publishes nothing and leaves no temp file', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-cancel-sync-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-cancel-sync');
-    const trio = await loadSnapshotWriteTrio(fx);
-    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
-    assert.ok(witness);
-    assert.equal(fs.existsSync(fx.snapshotPath), false);
-    const controller = new AbortController();
-    const open = fs.promises.open;
-    t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
-        const handle = await open(...args);
-        if (String(args[0]).endsWith('.tmp')) {
-            const originalSync = handle.sync.bind(handle);
-            handle.sync = async () => {
-                controller.abort();
-                await originalSync();
-            };
-        }
-        return handle;
-    });
-    let wrote: boolean;
-    try {
-        wrote = await writeNavigationSnapshot({
-            ...fx.baseInput,
-            initialWitness: witness,
-            ...trio,
-            skipWorker: true,
-            signal: controller.signal,
-        });
-    } finally {
-        t.mock.restoreAll();
-    }
-    assert.equal(wrote, false, 'abort during sync must not publish');
-    assert.equal(fs.existsSync(fx.snapshotPath), false, 'snapshot must not exist after abort during sync');
-    assertNoSnapshotTempFiles(fx.generationDir);
-});
-
-test('writeNavigationSnapshot with isCurrent flipping during close publishes nothing and leaves no temp file', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-not-current-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-not-current');
-    const trio = await loadSnapshotWriteTrio(fx);
-    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
-    assert.ok(witness);
-    assert.equal(fs.existsSync(fx.snapshotPath), false);
-    let current = true;
-    const open = fs.promises.open;
-    t.mock.method(fs.promises, 'open', async (...args: Parameters<typeof open>) => {
-        const handle = await open(...args);
-        if (String(args[0]).endsWith('.tmp')) {
-            const originalClose = handle.close.bind(handle);
-            handle.close = async () => {
-                current = false;
-                await originalClose();
-            };
-        }
-        return handle;
-    });
-    let wrote: boolean;
-    try {
-        wrote = await writeNavigationSnapshot({
-            ...fx.baseInput,
-            initialWitness: witness,
-            ...trio,
-            skipWorker: true,
-            isCurrent: () => current,
-        });
-    } finally {
-        t.mock.restoreAll();
-    }
-    assert.equal(wrote, false, 'losing currency before rename must not publish');
-    assert.equal(fs.existsSync(fx.snapshotPath), false, 'snapshot must not exist after currency loss before rename');
-    assertNoSnapshotTempFiles(fx.generationDir);
-});
-
-class FakeSnapshotPayloadWorker extends EventEmitter {
-    public readonly posted: unknown[] = [];
-    public terminateCalls = 0;
-    public terminateImpl: () => Promise<number> = () => Promise.resolve(0);
-    public postImpl: (() => void) | undefined;
-
-    public postMessage(message: unknown): void {
-        this.posted.push(message);
-        this.postImpl?.();
-    }
-
-    public terminate(): Promise<number> {
-        this.terminateCalls += 1;
-        return this.terminateImpl();
-    }
-}
-
-function deferredValue<T>() {
-    let resolve!: (value: T) => void;
-    const promise = new Promise<T>((res) => { resolve = res; });
-    return { promise, resolve };
-}
-
-async function flushTurns(turns = 3): Promise<void> {
-    for (let i = 0; i < turns; i++) await new Promise<void>((resolve) => setImmediate(resolve));
-}
-
-async function expectPending(promise: Promise<unknown>): Promise<void> {
-    const settled = promise.then(() => 'settled', () => 'settled');
-    const winner = await Promise.race([
-        settled,
-        new Promise<string>((resolve) => setImmediate(() => resolve('pending'))),
-    ]);
-    assert.equal(winner, 'pending');
-}
-
-const payloadWorkerRequest = {
-    normalizedRootPath: '/repo',
-    publicationId: 'pub-worker-lifecycle',
-    navigationRoot: '/state/generations/pub-worker-lifecycle/navigation',
-    symbolRegistryManifestHash: 'a'.repeat(64),
-    relationshipManifestHash: 'b'.repeat(64),
-    packed: true,
-};
-
-function asPayloadWorker(worker: FakeSnapshotPayloadWorker): SnapshotPayloadWorkerLike {
-    return worker as unknown as SnapshotPayloadWorkerLike;
-}
-
-test('payload worker clean exit without a response settles instead of hanging', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    const rejection = assert.rejects(promise, /exited with code 0 before responding/);
-    assert.deepEqual(worker.posted, [payloadWorkerRequest]);
-    await expectPending(promise);
-    worker.emit('exit', 0);
-    await rejection;
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker success joins delayed termination before resolving', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const termination = deferredValue<number>();
-    worker.terminateImpl = () => termination.promise;
-    const payload = Uint8Array.from([104, 105]).buffer;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    worker.emit('message', { ok: true, payload });
-    await flushTurns();
-    await expectPending(promise);
-    // The exit caused by termination must not settle the outcome early
-    // or double-settle it.
-    worker.emit('exit', 0);
-    await flushTurns();
-    await expectPending(promise);
-    termination.resolve(0);
-    assert.deepEqual(await promise, Buffer.from(payload));
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker error joins termination before rejecting', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const termination = deferredValue<number>();
-    worker.terminateImpl = () => termination.promise;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    const rejection = assert.rejects(promise, /worker boom/);
-    worker.emit('error', new Error('worker boom'));
-    await flushTurns();
-    await expectPending(promise);
-    termination.resolve(1);
-    await rejection;
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker postMessage failure joins termination before rejecting', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const termination = deferredValue<number>();
-    worker.terminateImpl = () => termination.promise;
-    worker.postImpl = () => { throw new Error('post failed'); };
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    const rejection = assert.rejects(promise, /post failed/);
-    await flushTurns();
-    await expectPending(promise);
-    termination.resolve(0);
-    await rejection;
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker invalid response and termination failure preserve the recorded outcome', async () => {
-    const invalidWorker = new FakeSnapshotPayloadWorker();
-    invalidWorker.terminateImpl = () => Promise.reject(new Error('terminate failed'));
-    const invalidPromise = runSnapshotPayloadWorker(asPayloadWorker(invalidWorker), payloadWorkerRequest);
-    const invalidRejection = assert.rejects(invalidPromise, /invalid response/);
-    invalidWorker.emit('message', { ok: false, error: 'worker said no' });
-    await invalidRejection;
-    assert.equal(invalidWorker.terminateCalls, 1);
-
-    const successWorker = new FakeSnapshotPayloadWorker();
-    successWorker.terminateImpl = () => Promise.reject(new Error('terminate failed'));
-    const payload = Uint8Array.from([111, 107]).buffer;
-    const successPromise = runSnapshotPayloadWorker(asPayloadWorker(successWorker), payloadWorkerRequest);
-    successWorker.emit('message', { ok: true, payload });
-    assert.deepEqual(await successPromise, Buffer.from(payload));
-    assert.equal(successWorker.terminateCalls, 1);
-});
-
-test('payload worker absorbs a second error emitted during termination', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const termination = deferredValue<number>();
-    worker.terminateImpl = () => termination.promise;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    worker.emit('error', new Error('first worker error'));
-    const rejection = assert.rejects(promise, /first worker error/);
-    await flushTurns();
-    // A second 'error' while terminate() is still pending must be
-    // absorbed by the persistent listener, not thrown unhandled.
-    worker.emit('error', new Error('second worker error during termination'));
-    termination.resolve(1);
-    await rejection;
-    assert.equal(worker.terminateCalls, 1);
-    assert.equal(worker.listenerCount('error'), 0);
-});
-
-test('already-aborted payload worker signal rejects without posting', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const controller = new AbortController();
-    controller.abort();
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { signal: controller.signal });
-    await assert.rejects(promise, (error: unknown) => (error as { cause?: unknown }).cause === 'aborted');
-    assert.equal(worker.posted.length, 0);
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker abort terminates the worker and skips the main-thread fallback', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const termination = deferredValue<number>();
-    worker.terminateImpl = () => termination.promise;
-    let fallbackRan = false;
-    const controller = new AbortController();
-    const promise = (async () => {
-        try {
-            return await runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { signal: controller.signal });
-        } catch (error) {
-            if ((error as { cause?: unknown }).cause === 'aborted') return null;
-            fallbackRan = true;
-            return null;
-        }
-    })();
-    await flushTurns();
-    controller.abort();
-    await flushTurns();
-    await expectPending(promise);
-    termination.resolve(0);
-    assert.equal(await promise, null);
-    assert.equal(fallbackRan, false);
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker does not post when the signal is already aborted', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const controller = new AbortController();
-    controller.abort();
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { signal: controller.signal });
-    await assert.rejects(promise, (error: unknown) => (error as { cause?: unknown }).cause === 'aborted');
-    assert.equal(worker.posted.length, 0);
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker termination join is bounded when terminate never settles', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    worker.terminateImpl = () => new Promise<number>(() => undefined);
-    const payload = Uint8Array.from([116, 111]).buffer;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { terminateTimeoutMs: 25 });
-    worker.emit('message', { ok: true, payload });
-    assert.deepEqual(await promise, Buffer.from(payload));
-    assert.equal(worker.terminateCalls, 1);
-});
-
-test('payload worker termination timeout keeps absorbing late errors until exit', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    worker.terminateImpl = () => new Promise<number>(() => undefined);
-    const payload = Uint8Array.from([116, 111]).buffer;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { terminateTimeoutMs: 25 });
-    worker.emit('message', { ok: true, payload });
-    assert.deepEqual(await promise, Buffer.from(payload), 'runner settles on termination timeout');
-    assert.equal(worker.terminateCalls, 1);
-    // The stuck worker is still running after the timeout: a late 'error'
-    // must be absorbed by the retained listener, not crash the process as
-    // an unhandled ERR_UNHANDLED_ERROR.
-    worker.emit('error', new Error('late worker error after terminate timeout'));
-    assert.equal(worker.listenerCount('error'), 1, 'error listener stays attached until the worker exits');
-    worker.emit('exit', 1);
-    assert.equal(worker.listenerCount('error'), 0, 'error listener detaches on exit');
-});
-
-test('payload worker execution timeout rejects and joins termination when the worker never responds', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest, { executionTimeoutMs: 25 });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const pending = new Promise<string>((resolve) => {
-        timer = setTimeout(() => resolve('pending'), 500);
-        timer.unref?.();
-    });
-    let outcome: unknown;
-    try {
-        outcome = await Promise.race([
-            promise.then(() => 'resolved', (error: unknown) => error),
-            pending,
-        ]);
-    } finally {
-        if (timer) clearTimeout(timer);
-    }
-    assert.match(
-        outcome instanceof Error ? outcome.message : String(outcome),
-        /timed out before responding/,
-        'runner must reject with the execution timeout error',
-    );
-    assert.equal(worker.terminateCalls, 1, 'runner must call and join terminate() after the timeout');
-});
-
-test('payload worker terminate rejection preserves the outcome and keeps absorbing late errors until exit', async () => {
-    const worker = new FakeSnapshotPayloadWorker();
-    worker.terminateImpl = () => Promise.reject(new Error('terminate failed'));
-    const payload = Uint8Array.from([111, 107]).buffer;
-    const promise = runSnapshotPayloadWorker(asPayloadWorker(worker), payloadWorkerRequest);
-    worker.emit('message', { ok: true, payload });
-    assert.deepEqual(await promise, Buffer.from(payload), 'terminate rejection must not mask the recorded outcome');
-    assert.equal(worker.terminateCalls, 1);
-    assert.equal(worker.listenerCount('error'), 1, 'error listener stays attached after a terminate rejection until exit');
-    // A late error while termination failed must be absorbed by the
-    // retained listener, not thrown as an unhandled ERR_UNHANDLED_ERROR.
-    worker.emit('error', new Error('late worker error after terminate rejection'));
-    assert.equal(worker.listenerCount('error'), 1, 'error listener remains attached until the worker exits');
-    worker.emit('exit', 1);
-    assert.equal(worker.listenerCount('error'), 0, 'error listener detaches on exit');
-});
-
-async function waitForSnapshotWritesToSettle(store: JsonNavigationStore): Promise<void> {
-    // Poll the tracked count: interactive completions and their writes are
-    // all in pendingSnapshotWrites, so zero means the timer path finished.
-    for (let attempt = 0; attempt < 400 && store.getPendingSnapshotWriteCount() > 0; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal(store.getPendingSnapshotWriteCount(), 0, 'snapshot writes must settle');
 }
 
 function assertPackedSnapshotFile(snapshotPath: string): void {
@@ -2241,114 +1689,7 @@ function assertPackedSnapshotFile(snapshotPath: string): void {
     assert.ok(openSnapshotIndex(payload as never), 'packed payload must open as an index');
 }
 
-test('interactive timer path writes a packed snapshot without drain (Test A)', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-interactive-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-interactive');
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-    // Short deferral so the real timer path runs fast; drain is deliberately
-    // NOT called first, so the completion wakes on its own timer while
-    // wokenByDrain is still false.
-    const store = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
-    assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
-    assert.equal((await store.getRelationships(input)).status, 'ok');
-    await waitForSnapshotWritesToSettle(store);
-    assert.equal(fs.existsSync(fx.snapshotPath), true, 'interactive path must persist a snapshot');
-    assertPackedSnapshotFile(fx.snapshotPath);
-    const snap = await readNavigationSnapshot(fx.baseInput);
-    assert.ok(snap, 'snapshot must verify');
-    assert.equal(snap.registry.manifestHash, fx.symbolManifestHash);
-    assert.equal(snap.adjacency.manifestHash, fx.relationshipManifestHash);
-    await store.drainPendingSnapshotWrites();
-});
-
-test('completed relationships-sourced snapshot write cleans up its write controller while the state stays resident', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-controller-cleanup-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-controller-cleanup');
-    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
-    const store = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
-    assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
-    assert.equal((await store.getRelationships(input)).status, 'ok');
-    await waitForSnapshotWritesToSettle(store);
-    assert.equal(fs.existsSync(fx.snapshotPath), true, 'relationships-sourced write must persist a snapshot');
-    const internals = store as unknown as {
-        relationships: {
-            getRetained(root: string, identity: string): unknown;
-            getRetainedIdentity(root: string): string | undefined;
-        };
-        relationshipsStateWriteControllers: WeakMap<object, Set<AbortController>>;
-    };
-    const retainedIdentity = internals.relationships.getRetainedIdentity(fx.baseInput.normalizedRootPath);
-    assert.ok(retainedIdentity, 'relationships state must still be resident after the write');
-    const retained = internals.relationships.getRetained(fx.baseInput.normalizedRootPath, retainedIdentity);
-    assert.ok(retained, 'retained relationships state must be resolvable after the write');
-    const controllers = internals.relationshipsStateWriteControllers.get(retained as object);
-    assert.equal(controllers?.size ?? 0, 0, 'completed write must remove its controller from the retained state set');
-    assert.equal(
-        internals.relationships.getRetained(fx.baseInput.normalizedRootPath, retainedIdentity),
-        retained,
-        'relationships state stays resident after controller cleanup',
-    );
-});
-
-test('real payload worker failure falls back to lazyTrio and persists a packed snapshot (Test B)', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-lazy-fallback-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-lazy-fallback');
-    const store = new JsonNavigationStore();
-    const registry = await store.getManifest(fx.baseInput);
-    assert.equal(registry.status, 'ok');
-    if (registry.status !== 'ok') return;
-    const relationships = await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
-    assert.equal(relationships.status, 'ok');
-    if (relationships.status !== 'ok') return;
-    const adjacencyState = await store.getRelationshipAdjacency({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
-    assert.equal(adjacencyState.status, 'ok');
-    if (adjacencyState.status !== 'ok') return;
-    const verification = {
-        status: 'ok' as const,
-        rootPath: relationships.rootPath,
-        manifestHash: relationships.manifestHash,
-        manifest: relationships.manifest,
-    };
-    // Remove a relationship shard after the trio is resident in memory:
-    // the real payload worker re-reads sidecars by path/hash and fails,
-    // so writeNavigationSnapshot must catch that failure and run the
-    // lazyTrio fallback on the main thread. The witness is captured
-    // after removal so it brackets the write unchanged.
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    fs.unlinkSync(path.join(shardDir, fs.readdirSync(shardDir)[0]!));
-    const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
-    assert.ok(witness);
-    let lazyCalls = 0;
-    const wrote = await writeNavigationSnapshot({
-        ...fx.baseInput,
-        initialWitness: witness,
-        registry,
-        verification,
-        adjacency: undefined,
-        packed: true,
-        lazyTrio: async () => {
-            lazyCalls += 1;
-            return {
-                registry,
-                verification,
-                adjacency: adjacencyState,
-                edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
-            };
-        },
-    });
-    assert.equal(wrote, true, 'worker-failure fallback must persist a snapshot');
-    assert.equal(lazyCalls, 1, 'lazy trio must run exactly once, after the real worker failed');
-    assertPackedSnapshotFile(fx.snapshotPath);
-    const snap = await readNavigationSnapshot(fx.baseInput);
-    assert.ok(snap, 'fallback snapshot must verify');
-    assert.equal(snap.registry.manifestHash, fx.symbolManifestHash);
-    assert.equal(snap.adjacency.manifestHash, fx.relationshipManifestHash);
-});
-
-test('snapshot payload fallback warns once per publication on unexpected lazy trio failure', async (t) => {
+test('snapshot pack failure warns once per publication and fails closed', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-warn-once-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const fx = await createPublicationFixture(root, 'pub-warn-once');
@@ -2359,6 +1700,9 @@ test('snapshot payload fallback warns once per publication on unexpected lazy tr
     const relationships = await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
     assert.equal(relationships.status, 'ok');
     if (relationships.status !== 'ok') return;
+    const adjacencyState = await store.getRelationshipAdjacency({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
+    assert.equal(adjacencyState.status, 'ok');
+    if (adjacencyState.status !== 'ok') return;
     const verification = {
         status: 'ok' as const,
         rootPath: relationships.rootPath,
@@ -2367,39 +1711,38 @@ test('snapshot payload fallback warns once per publication on unexpected lazy tr
     };
     const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
     assert.ok(witness);
+    // An adjacency whose validated count disagrees with its shards makes
+    // packSnapshot throw; the writer records it once per publication.
+    const brokenAdjacency = {
+        ...adjacencyState,
+        adjacency: { ...adjacencyState.adjacency, validatedRecordCount: adjacencyState.adjacency.validatedRecordCount + 1 },
+    };
     const warnings: string[] = [];
     t.mock.method(console, 'warn', ((...args: unknown[]) => {
         warnings.push(args.map((arg) => String(arg)).join(' '));
     }) as unknown as typeof console.warn);
     try {
-        const writeWithLazy = (lazyTrio: () => Promise<never>) => writeNavigationSnapshot({
+        const writeBroken = () => writeNavigationSnapshot({
             ...fx.baseInput,
             initialWitness: witness,
             registry,
             verification,
-            adjacency: undefined,
-            packed: true,
-            skipWorker: true,
-            lazyTrio,
+            adjacency: brokenAdjacency,
+            edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
         });
-        assert.equal(await writeWithLazy(async () => { throw new Error('lazy trio boom'); }), false);
-        assert.equal(await writeWithLazy(async () => { throw new Error('lazy trio boom again'); }), false);
-        assert.equal(warnings.length, 1, 'unexpected payload failure warns once per publication');
+        assert.equal(await writeBroken(), false);
+        assert.equal(await writeBroken(), false);
+        assert.equal(warnings.length, 1, 'unexpected pack failure warns once per publication');
         assert.match(warnings[0]!, /pub-warn-once/);
-        // Intentional aborts and missing files never warn.
-        assert.equal(await writeWithLazy(async () => { throw new Error('superseded', { cause: 'aborted' }); }), false);
-        const enoent = Object.assign(new Error('missing shard'), { code: 'ENOENT' });
-        assert.equal(await writeWithLazy(async () => { throw enoent; }), false);
-        assert.equal(warnings.length, 1, 'aborted/ENOENT failures must not warn');
     } finally {
         t.mock.restoreAll();
     }
 });
 
-test('writeNavigationSnapshot lazyTrio without adjacency packs and persists (Test B unit)', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-lazy-unit-'));
+test('writeNavigationSnapshot with adjacency and edge shards packs and persists', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-direct-write-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fx = await createPublicationFixture(root, 'pub-lazy-unit');
+    const fx = await createPublicationFixture(root, 'pub-direct-write');
     const store = new JsonNavigationStore({ persistentSnapshots: true });
     const registry = await store.getManifest(fx.baseInput);
     assert.equal(registry.status, 'ok');
@@ -2410,9 +1753,8 @@ test('writeNavigationSnapshot lazyTrio without adjacency packs and persists (Tes
     const adjacencyState = await store.getRelationshipAdjacency({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
     assert.equal(adjacencyState.status, 'ok');
     if (adjacencyState.status !== 'ok') return;
-    // Let the store's own completion write settle (and remove its file),
-    // then capture a fresh witness for the direct lazy write under test.
-    await store.drainPendingSnapshotWrites();
+    // Replace the publication-packed file so this direct write is the one
+    // that publishes, then witness the unchanged directory.
     fs.rmSync(fx.snapshotPath, { force: true });
     const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
     assert.ok(witness);
@@ -2422,116 +1764,17 @@ test('writeNavigationSnapshot lazyTrio without adjacency packs and persists (Tes
         manifestHash: relationships.manifestHash,
         manifest: relationships.manifest,
     };
-    let lazyCalls = 0;
     const wrote = await writeNavigationSnapshot({
         ...fx.baseInput,
         initialWitness: witness,
         registry,
         verification,
-        adjacency: undefined,
-        packed: true,
-        skipWorker: true,
-        lazyTrio: async () => {
-            lazyCalls += 1;
-            return {
-                registry,
-                verification,
-                adjacency: adjacencyState,
-                edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
-            };
-        },
+        adjacency: adjacencyState,
+        edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
     });
-    assert.equal(wrote, true, 'lazy write with no adjacency must persist');
-    assert.equal(lazyCalls, 1, 'lazy trio must be invoked exactly once');
+    assert.equal(wrote, true, 'direct write with adjacency and shards must persist');
     assertPackedSnapshotFile(fx.snapshotPath);
-    assert.ok(await readNavigationSnapshot(fx.baseInput), 'lazy-unit snapshot must verify');
-});
-
-test('eviction of relationships aborts an in-flight snapshot write (Test C)', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-evict-abort-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const fxA = await createPublicationFixture(path.join(root, 'a'), 'pub-evict-a', 'ea');
-    const fxB = await createPublicationFixture(path.join(root, 'b'), 'pub-evict-b', 'eb');
-    const inputA = { ...fxA.baseInput, expectedSymbolRegistryManifestHash: fxA.symbolManifestHash };
-    const inputB = { ...fxB.baseInput, expectedSymbolRegistryManifestHash: fxB.symbolManifestHash };
-    // One resident relationships root: priming B evicts A. A's write (if it
-    // started) must be aborted; no A snapshot may be published afterwards.
-    const store = new JsonNavigationStore({
-        persistentSnapshots: true,
-        coldCompletionDelayMs: 10,
-        maxRelationshipRoots: 1,
-    });
-    assert.equal((await store.getManifest(fxA.baseInput)).status, 'ok');
-    assert.equal((await store.getRelationships(inputA)).status, 'ok');
-    // Do not let A's completion finish before priming B: its 10ms deferral
-    // plus build races B's load, evicting A mid-flight.
-    assert.equal((await store.getManifest(fxB.baseInput)).status, 'ok');
-    assert.equal((await store.getRelationships(inputB)).status, 'ok');
-    await waitForSnapshotWritesToSettle(store);
-    await store.drainPendingSnapshotWrites();
-    assert.equal(fs.existsSync(fxA.snapshotPath), false, 'evicted publication must not publish a snapshot');
-    assert.equal(fs.existsSync(fxB.snapshotPath), true, 'surviving publication must publish');
-});
-
-test('evicting publication A relationships does not abort publication B adjacency-sourced write for the same root (P1-1)', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-p1-same-root-'));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    // Same rootDir => same normalizedRootPath for all three publications.
-    const fxA = await createPublicationFixture(root, 'pub-p1-a', 'pa');
-    const fxB = await createPublicationFixture(root, 'pub-p1-b', 'pb');
-    const fxC = await createPublicationFixture(root, 'pub-p1-c', 'pc');
-    assert.equal(fxA.baseInput.normalizedRootPath, fxB.baseInput.normalizedRootPath);
-    assert.equal(fxB.baseInput.normalizedRootPath, fxC.baseInput.normalizedRootPath);
-    const inputA = { ...fxA.baseInput, expectedSymbolRegistryManifestHash: fxA.symbolManifestHash };
-    const inputB = { ...fxB.baseInput, expectedSymbolRegistryManifestHash: fxB.symbolManifestHash };
-    const inputC = { ...fxC.baseInput, expectedSymbolRegistryManifestHash: fxC.symbolManifestHash };
-    // Long deferral keeps A/C relationships-triggered completions asleep;
-    // B's adjacency-sourced write is scheduled immediately by its loader.
-    const store = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 60_000 });
-    // Retain publication A in the relationships cache.
-    assert.equal((await store.getRelationships(inputA)).status, 'ok');
-    // Prime B's cold registry+verification so its adjacency load schedules a write.
-    assert.equal((await store.getManifest(fxB.baseInput)).status, 'ok');
-    assert.equal((await store.verifyRelationships({
-        ...inputB,
-        expectedRelationshipManifestHash: fxB.relationshipManifestHash,
-    })).status, 'ok');
-    // Hold B's write deterministically in flight: its first witness
-    // capture is the first exact-root readdir after scheduling (the
-    // loader reads only by-file subdirectories / hashed paths).
-    const origReaddir = fs.promises.readdir;
-    let markWriteEntered!: () => void;
-    const writeEntered = new Promise<void>((resolve) => { markWriteEntered = resolve; });
-    let releaseWrite!: () => void;
-    const writeGate = new Promise<void>((resolve) => { releaseWrite = resolve; });
-    t.mock.method(fs.promises, 'readdir', (async (...args: unknown[]) => {
-        if (String(args[0]) === fxB.navigationRoot) {
-            markWriteEntered();
-            await writeGate;
-        }
-        return (origReaddir as (...a: unknown[]) => Promise<unknown>)(...args);
-    }) as typeof fs.promises.readdir);
-    try {
-        assert.equal((await store.getRelationshipAdjacency(inputB)).status, 'ok');
-        await writeEntered;
-        // Loading C relationships for the same root releases A. That
-        // release must abort A's own writes only, never B's in-flight
-        // adjacency-sourced write.
-        assert.equal((await store.getRelationships(inputC)).status, 'ok');
-        releaseWrite();
-    } finally {
-        t.mock.restoreAll();
-    }
-    for (let attempt = 0; attempt < 400 && !fs.existsSync(fxB.snapshotPath); attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 25));
-    }
-    assert.equal(fs.existsSync(fxB.snapshotPath), true, 'B snapshot must persist cleanly after A eviction');
-    assertPackedSnapshotFile(fxB.snapshotPath);
-    const snap = await readNavigationSnapshot(fxB.baseInput);
-    assert.ok(snap, 'B snapshot must verify');
-    assert.equal(snap.registry.manifestHash, fxB.symbolManifestHash);
-    assert.equal(snap.adjacency.manifestHash, fxB.relationshipManifestHash);
-    await store.drainPendingSnapshotWrites();
+    assert.ok(await readNavigationSnapshot(fx.baseInput), 'direct-write snapshot must verify');
 });
 
 test('transient witness capture failure fails closed once without poisoning indexed adjacency (P2-4)', async (t) => {
@@ -2572,7 +1815,7 @@ test('transient witness capture failure fails closed once without poisoning inde
     assert.equal((await reader.getIndexedAdjacency(input))?.status, 'ok');
 });
 
-test('strict background mode throws an unexpected TypeError from snapshot persistence instead of swallowing it', async (t) => {
+test('strict background mode surfaces an unexpected pack failure instead of swallowing it', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-strict-background-'));
     const previousStrict = process.env[SATORI_STRICT_BACKGROUND_ENV];
     t.after(() => {
@@ -2589,6 +1832,9 @@ test('strict background mode throws an unexpected TypeError from snapshot persis
     const relationships = await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
     assert.equal(relationships.status, 'ok');
     if (relationships.status !== 'ok') return;
+    const adjacencyState = await store.getRelationshipAdjacency({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash });
+    assert.equal(adjacencyState.status, 'ok');
+    if (adjacencyState.status !== 'ok') return;
     const verification = {
         status: 'ok' as const,
         rootPath: relationships.rootPath,
@@ -2597,59 +1843,41 @@ test('strict background mode throws an unexpected TypeError from snapshot persis
     };
     const witness = await captureNavigationDirectoryWitness(fx.navigationRoot);
     assert.ok(witness);
+    const brokenAdjacency = {
+        ...adjacencyState,
+        adjacency: { ...adjacencyState.adjacency, validatedRecordCount: adjacencyState.adjacency.validatedRecordCount + 1 },
+    };
+    const writeBroken = () => writeNavigationSnapshot({
+        ...fx.baseInput,
+        initialWitness: witness,
+        registry,
+        verification,
+        adjacency: brokenAdjacency,
+        edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
+    });
     t.mock.method(console, 'warn', (() => undefined) as unknown as typeof console.warn);
     clearBackgroundDiagnostics();
     process.env[SATORI_STRICT_BACKGROUND_ENV] = '1';
     try {
-        const writeWithLazy = (lazyTrio: () => Promise<never>) => writeNavigationSnapshot({
-            ...fx.baseInput,
-            initialWitness: witness,
-            registry,
-            verification,
-            adjacency: undefined,
-            packed: true,
-            skipWorker: true,
-            lazyTrio,
-        });
-        // An unexpected TypeError in the background payload build must throw
-        // under strict mode, not be swallowed as a silent `false`.
-        await assert.rejects(
-            writeWithLazy(async () => { throw new TypeError('strict lazy trio boom'); }),
-            TypeError,
-            'strict mode must surface the unexpected TypeError',
-        );
+        // The unexpected pack failure is recorded and then thrown in strict
+        // mode, instead of being swallowed as a silent `false`.
+        await assert.rejects(writeBroken(), /Incomplete navigation snapshot/, 'strict mode must surface the pack failure');
         const recorded = getBackgroundDiagnostics();
         assert.equal(recorded.length, 1, 'the strict failure is recorded before throwing');
         assert.equal(recorded[0]!.source, 'navigation.snapshot');
         assert.equal(recorded[0]!.key, 'pub-strict-background:payload');
-        assert.ok(recorded[0]!.error instanceof TypeError);
-        // Intentional aborts stay fail-closed and silent even under strict mode.
-        assert.equal(
-            await writeWithLazy(async () => { throw new Error('superseded', { cause: 'aborted' }); }),
-            false,
-            'expected aborts must not throw under strict mode',
-        );
-        assert.equal(getBackgroundDiagnostics().length, 1, 'expected aborts never record');
+        assert.match(recorded[0]!.error instanceof Error ? recorded[0]!.error.message : String(recorded[0]!.error), /Incomplete navigation snapshot/);
     } finally {
         delete process.env[SATORI_STRICT_BACKGROUND_ENV];
         clearBackgroundDiagnostics();
         t.mock.restoreAll();
     }
-    // Without strict mode the same unexpected failure fails closed to `false`.
-    assert.equal(await writeNavigationSnapshot({
-        ...fx.baseInput,
-        initialWitness: witness,
-        registry,
-        verification,
-        adjacency: undefined,
-        packed: true,
-        skipWorker: true,
-        lazyTrio: async () => { throw new TypeError('non-strict lazy trio boom'); },
-    }), false, 'non-strict mode preserves the graceful fail-closed behavior');
+    // Without strict mode the same failure fails closed to `false`.
+    assert.equal(await writeBroken(), false, 'non-strict mode preserves the graceful fail-closed behavior');
 });
 
-test('strict background errors captured from detached snapshot tasks rethrow deterministically at drain', async (t) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-strict-drain-'));
+test('publication snapshot persistence failure throws in strict mode and is swallowed in non-strict mode', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-strict-record-'));
     const previousStrict = process.env[SATORI_STRICT_BACKGROUND_ENV];
     t.after(() => {
         fs.rmSync(root, { recursive: true, force: true });
@@ -2657,32 +1885,27 @@ test('strict background errors captured from detached snapshot tasks rethrow det
         if (previousStrict === undefined) delete process.env[SATORI_STRICT_BACKGROUND_ENV];
         else process.env[SATORI_STRICT_BACKGROUND_ENV] = previousStrict;
     });
-    const fx = await createPublicationFixture(root, 'pub-strict-drain');
-    const store = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
-    assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
-    assert.equal((await store.getRelationships({ ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash })).status, 'ok');
-    await waitForSnapshotWritesToSettle(store);
-    // Drive the detached-task capture boundary directly (same internals-cast
-    // pattern as the write-controller cleanup test above): in strict mode the
-    // recorder throws, the capture helper stores it instead of leaking an
-    // unhandled rejection, and drain rethrows it exactly once.
-    const internals = store as unknown as {
-        recordSnapshotBackgroundError(publicationId: string, phase: string, error: unknown): void;
-    };
+    // Publication paths call this after a snapshot write throws: the failure
+    // must reach the background sink and throw there in strict mode (never
+    // swallowed, or strict mode is a no-op), while non-strict production
+    // recording stays best-effort and never throws to the publication path.
     const sinkEntries: string[] = [];
     const restoreSink = setBackgroundErrorSink((entry) => { sinkEntries.push(`${entry.source}:${entry.key}`); });
     t.mock.method(console, 'warn', (() => undefined) as unknown as typeof console.warn);
+    clearBackgroundDiagnostics();
     try {
         process.env[SATORI_STRICT_BACKGROUND_ENV] = '1';
-        internals.recordSnapshotBackgroundError('pub-strict-drain', 'cold-completion', new TypeError('detached boom'));
-        assert.deepEqual(sinkEntries, ['navigation.snapshot:pub-strict-drain:cold-completion']);
-        await assert.rejects(store.drainPendingSnapshotWrites(), TypeError, 'strict drain must rethrow the captured background error');
-        // The captured error is consumed by the rethrow: a second drain is clean.
-        await store.drainPendingSnapshotWrites();
-        // Without strict mode, capture never engages and drain stays graceful.
+        assert.throws(() => recordSnapshotPersistenceFailure(
+            'pub-strict-record', 'stage-snapshot', new TypeError('pack boom'),
+        ), /pack boom/, 'strict mode must surface the recorded snapshot failure');
+        assert.deepEqual(sinkEntries, ['navigation.snapshot:pub-strict-record:stage-snapshot']);
+        const recorded = getBackgroundDiagnostics();
+        assert.equal(recorded.length, 1);
+        assert.ok(recorded[0]!.error instanceof TypeError);
         delete process.env[SATORI_STRICT_BACKGROUND_ENV];
-        internals.recordSnapshotBackgroundError('pub-strict-drain', 'cold-completion', new TypeError('detached boom again'));
-        await store.drainPendingSnapshotWrites();
+        assert.doesNotThrow(() => recordSnapshotPersistenceFailure(
+            'pub-strict-record-2', 'sync-snapshot', new TypeError('pack boom again'),
+        ));
     } finally {
         restoreSink();
         delete process.env[SATORI_STRICT_BACKGROUND_ENV];
@@ -2691,44 +1914,257 @@ test('strict background errors captured from detached snapshot tasks rethrow det
     }
 });
 
-test('no active background timers remain after drain on interactive and drain paths', async (t) => {
+test('no active background timers remain after drain', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-timer-leak-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    // Interactive path: the cold-completion timer fires on its own (short
-    // deferral) and the payload worker timers join and clear.
-    const interactiveFx = await createPublicationFixture(path.join(root, 'interactive'), 'pub-timer-interactive', 'ti');
-    const interactiveInput = { ...interactiveFx.baseInput, expectedSymbolRegistryManifestHash: interactiveFx.symbolManifestHash };
-    const interactiveStore = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 10 });
-    assert.equal((await interactiveStore.getManifest(interactiveFx.baseInput)).status, 'ok');
-    assert.equal((await interactiveStore.getRelationships(interactiveInput)).status, 'ok');
-    await waitForSnapshotWritesToSettle(interactiveStore);
-    assert.equal(fs.existsSync(interactiveFx.snapshotPath), true, 'interactive path must persist a snapshot');
-    assertNoLeakedTimersForThisTest();
-    await interactiveStore.drainPendingSnapshotWrites();
-    assertNoLeakedTimersForThisTest();
-    // Drain path: the completion sleeps on a long deferral; drain wakes it,
-    // clears its timer, and completes the write without the worker.
-    const drainFx = await createPublicationFixture(path.join(root, 'drain'), 'pub-timer-drain', 'td');
-    const drainInput = { ...drainFx.baseInput, expectedSymbolRegistryManifestHash: drainFx.symbolManifestHash };
-    const drainStore = new JsonNavigationStore({ persistentSnapshots: true, coldCompletionDelayMs: 60_000 });
-    assert.equal((await drainStore.getManifest(drainFx.baseInput)).status, 'ok');
-    assert.equal((await drainStore.getRelationships(drainInput)).status, 'ok');
-    await drainStore.drainPendingSnapshotWrites();
-    assert.equal(fs.existsSync(drainFx.snapshotPath), true, 'drain path must persist a snapshot');
-    assertNoLeakedTimersForThisTest();
+    // Reads never start tracked timers anymore; drain must leave nothing.
+    const fxA = await createPublicationFixture(path.join(root, 'a'), 'pub-timer-a', 'ta');
+    const fxB = await createPublicationFixture(path.join(root, 'b'), 'pub-timer-b', 'tb');
+    for (const fx of [fxA, fxB]) {
+        const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+        const store = new JsonNavigationStore({ persistentSnapshots: true });
+        assert.equal((await store.getManifest(fx.baseInput)).status, 'ok');
+        assert.equal((await store.getRelationships(input)).status, 'ok');
+        assert.equal(store.getPendingSnapshotWriteCount(), 0, 'reads must not start snapshot writes');
+        await store.drainPendingSnapshotWrites();
+        assertNoLeakedTimersForThisTest();
+    }
 });
 
 /**
  * The timer registry is process-wide, and earlier tests in this file
- * intentionally abandon undrained stores whose cold-build TTL timers
- * self-expire at their TTL. The drain guarantee proved here is scoped to
+ * intentionally abandon undrained stores. The drain guarantee proved here is scoped to
  * this test's own stores: no tracked timer labeled with either fixture
  * publication may remain active. (The guard itself is exercised globally
  * in background-diagnostics.test.ts.)
  */
 function assertNoLeakedTimersForThisTest(): void {
     const leaked = getActiveBackgroundTimers().filter(
-        (timer) => timer.label.includes('pub-timer-interactive') || timer.label.includes('pub-timer-drain'),
+        (timer) => timer.label.includes('pub-timer-a') || timer.label.includes('pub-timer-b'),
     );
     assert.deepEqual(leaked, [], `no background timer from this test's stores may leak: ${JSON.stringify(leaked)}`);
 }
+
+/**
+ * Stages a real publication through `stagePublicationNavigation` (the same
+ * entry point full creation and delta sync use), so the snapshot on disk is
+ * the one publication creation packed — not one a reader built.
+ */
+async function stagePublicationFixture(
+    rootDir: string,
+    publicationId: string,
+    label = 'alpha',
+    deltaReuse?: Parameters<typeof stagePublicationNavigation>[0]['deltaReuse'],
+) {
+    const repoRoot = path.join(rootDir, 'repo');
+    fs.mkdirSync(repoRoot, { recursive: true });
+    const generationDir = path.join(rootDir, 'state', 'generations', publicationId);
+    const navigationRoot = path.join(generationDir, 'navigation');
+    const symA = makeSymbol('src/a.ts', `${label}A`, `inst-${label}-a`, `ha-${label}`);
+    const symB = makeSymbol('src/b.ts', `${label}B`, `inst-${label}-b`, `hb-${label}`);
+    const symbols = [symA, symB];
+    const records = [
+        makeEdge(symA.file, symA.symbolInstanceId, symA.symbolKey, symB.symbolInstanceId, symB.symbolKey),
+    ];
+    const files = new Map<string, SymbolRegistryManifest['files'][number]>();
+    for (const { file, fileHash, language } of symbols) {
+        const entry = files.get(file);
+        if (entry) entry.symbolCount += 1;
+        else files.set(file, { path: file, hash: fileHash, language, symbolCount: 1, definitionStatus: 'definitions_present' });
+    }
+    const registry = buildSymbolRegistry({
+        manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
+            normalizedRootPath: repoRoot,
+            rootFingerprint: `fp-${label}`,
+            indexPolicyHash: 'a'.repeat(64),
+            languageRouterVersion: 'router-v1',
+            extractorVersion: 'extractor-v1',
+            relationshipVersion: 'rel-v1',
+            builtAt: new Date(0).toISOString(),
+            files: [...files.values()],
+        },
+        symbols,
+    });
+    const analysisByFile = new Map(
+        registry.manifest.files.map((file) => [file.path, { moduleBindings: [], callSites: [] }]),
+    );
+    const candidate = await stagePublicationNavigation({
+        publicationId,
+        navigationRoot,
+        registry,
+        records,
+        analysisByFile,
+        deltaReuse,
+    });
+    return {
+        repoRoot,
+        generationDir,
+        navigationRoot,
+        publicationId,
+        candidate,
+        registry,
+        records,
+        analysisByFile,
+        symbolManifestHash: candidate.manifestHash,
+        relationshipManifestHash: candidate.relationshipManifestHash,
+        snapshotPath: resolveNavigationSnapshotPath(navigationRoot, publicationId)!,
+        baseInput: {
+            normalizedRootPath: repoRoot,
+            publicationId,
+            navigationRoot,
+        },
+    };
+}
+
+test('publication staging persists a packed snapshot that hits on first cold read with zero shard reads', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-stage-hit-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await stagePublicationFixture(root, 'pub-stage-hit');
+    assert.equal(fs.existsSync(fx.snapshotPath), true, 'full staging must pack the snapshot immediately');
+    assertPackedSnapshotFile(fx.snapshotPath);
+
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    const origReadFile = fs.promises.readFile;
+    const sidecarReads: string[] = [];
+    t.mock.method(fs.promises, 'readFile', (...args: Parameters<typeof fs.promises.readFile>) => {
+        const target = String(args[0]);
+        if (target.startsWith(fx.navigationRoot)) sidecarReads.push(target);
+        return origReadFile(...args);
+    });
+    try {
+        assert.equal((await reader.getManifest(fx.baseInput)).status, 'ok');
+        assert.equal((await reader.verifyRelationships({
+            ...fx.baseInput,
+            expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+            expectedRelationshipManifestHash: fx.relationshipManifestHash,
+        })).status, 'ok');
+        assert.equal((await reader.getRelationshipAdjacency({
+            ...fx.baseInput,
+            expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        })).status, 'ok');
+        assert.equal((await reader.getIndexedAdjacency({
+            ...fx.baseInput,
+            expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        }))?.status, 'ok');
+    } finally {
+        t.mock.restoreAll();
+    }
+    assert.deepEqual(sidecarReads, [], 'first cold read must be served by the publication snapshot, not the shards');
+    assert.equal(reader.getPendingSnapshotWriteCount(), 0);
+    assert.ok(await readNavigationSnapshot(fx.baseInput));
+});
+
+test('delta staging does not pack; the post-GC publication snapshot validates on a fresh store', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-delta-gc-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = await stagePublicationFixture(root, 'pub-delta-base');
+    const next = await stagePublicationFixture(root, 'pub-delta-next', 'alpha', {
+        basePublicationId: base.publicationId,
+        baseNavigationRoot: base.navigationRoot,
+        symbolFilesToRewrite: [],
+        relationshipFilesToRewrite: [],
+    });
+    assert.equal(fs.existsSync(next.snapshotPath), false, 'delta reuse must never pack synchronously during staging');
+
+    // A witness captured before garbage collection cannot bind the packed
+    // snapshot: collecting the base generation unlinks its hard-linked
+    // shards, which changes their ctime.
+    const staleWitness = await captureNavigationDirectoryWitness(next.navigationRoot);
+    assert.ok(staleWitness);
+    fs.rmSync(base.generationDir, { recursive: true, force: true });
+
+    const slow = new JsonNavigationStore({ persistentSnapshots: false });
+    const registry = await slow.getManifest(next.baseInput);
+    const verification = await slow.verifyRelationships({
+        ...next.baseInput,
+        expectedSymbolRegistryManifestHash: next.symbolManifestHash,
+        expectedRelationshipManifestHash: next.relationshipManifestHash,
+    });
+    const adjacency = await slow.getRelationshipAdjacency({
+        ...next.baseInput,
+        expectedSymbolRegistryManifestHash: next.symbolManifestHash,
+    });
+    assert.equal(registry.status, 'ok');
+    assert.equal(verification.status, 'ok');
+    assert.equal(adjacency.status, 'ok');
+    if (registry.status !== 'ok' || verification.status !== 'ok' || adjacency.status !== 'ok') return;
+    assert.equal(await writeNavigationSnapshot({
+        ...next.baseInput,
+        initialWitness: staleWitness,
+        registry,
+        verification,
+        adjacency,
+        edgeShards: new Map([['src/a.ts', encodeShard(next.records)]]),
+    }), false, 'pre-GC witness must not publish after the base generation is collected');
+    assert.equal(fs.existsSync(next.snapshotPath), false);
+
+    // The sync path packs after GC from resident data; capture happens after
+    // collection, so the witness matches the live directory.
+    assert.equal(await writePublicationNavigationSnapshot({
+        publicationId: next.publicationId,
+        navigationRoot: next.navigationRoot,
+        normalizedRootPath: next.candidate.normalizedRootPath,
+        symbolRegistryManifestHash: next.candidate.manifestHash,
+        symbolManifest: next.candidate.manifest,
+        registry: next.registry,
+        records: next.records,
+        analysisByFile: next.analysisByFile,
+        relationshipManifestHash: next.candidate.relationshipManifestHash,
+        relationshipManifest: next.candidate.relationshipManifest,
+    }), true);
+    assert.ok(await readNavigationSnapshot(next.baseInput));
+
+    const reader = new JsonNavigationStore({ persistentSnapshots: true });
+    const indexed = await reader.getIndexedAdjacency({
+        ...next.baseInput,
+        expectedSymbolRegistryManifestHash: next.symbolManifestHash,
+    });
+    assert.equal(indexed?.status, 'ok');
+    assert.equal(indexed?.manifestHash, next.relationshipManifestHash);
+});
+
+test('snapshot persistence failure during staging never fails the publication', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-stage-best-effort-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const origOpen = fs.promises.open;
+    t.mock.method(fs.promises, 'open', (async (...args: unknown[]) => {
+        if (String(args[0]).includes(NAVIGATION_SNAPSHOT_FILE_NAME)) {
+            throw Object.assign(new Error('injected snapshot temp open failure'), { code: 'EACCES' });
+        }
+        return (origOpen as (...a: unknown[]) => Promise<unknown>)(...args);
+    }) as typeof fs.promises.open);
+    let fx: Awaited<ReturnType<typeof stagePublicationFixture>>;
+    try {
+        fx = await stagePublicationFixture(root, 'pub-stage-best-effort');
+    } finally {
+        t.mock.restoreAll();
+    }
+    assert.equal(fx.candidate.publicationId, 'pub-stage-best-effort');
+    assert.equal(fs.existsSync(fx.snapshotPath), false, 'failed pack must leave no snapshot');
+    assertNoSnapshotTempFiles(fx.generationDir);
+    // The sidecars are authoritative and intact: a cold reader without
+    // snapshots serves the publication normally.
+    const slow = new JsonNavigationStore({ persistentSnapshots: false });
+    assert.equal((await slow.getManifest(fx.baseInput)).status, 'ok');
+    assert.equal((await slow.verifyRelationships({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+        expectedRelationshipManifestHash: fx.relationshipManifestHash,
+    })).status, 'ok');
+    assert.equal((await slow.getRelationshipAdjacency({
+        ...fx.baseInput,
+        expectedSymbolRegistryManifestHash: fx.symbolManifestHash,
+    })).status, 'ok');
+});
+
+test('discarding a staged publication removes its navigation directory and snapshot', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-discard-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const fx = await stagePublicationFixture(root, 'pub-discard');
+    assert.equal(fs.existsSync(fx.navigationRoot), true);
+    assert.equal(fs.existsSync(fx.snapshotPath), true, 'staged publication must carry its packed snapshot');
+    await discardPublicationNavigation(fx.candidate);
+    assert.equal(fs.existsSync(fx.navigationRoot), false);
+    assert.equal(fs.existsSync(fx.snapshotPath), false, 'discard must retire the sibling snapshot too');
+});

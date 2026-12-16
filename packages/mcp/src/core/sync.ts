@@ -2927,6 +2927,7 @@ export class SyncManager {
     /** Observe requested roots only. No periodic work or embedding-dependent sync. */
     public startReadObservation(): void {
         if (!this.watchEnabled || this.watcherModeStarted) return;
+        this.sourceObservationStopped = false;
         this.watchedCodebases.clear();
         this.searchObservationOnly = true;
         this.watcherModeStarted = true;
@@ -2963,6 +2964,7 @@ export class SyncManager {
 
     public async stopWatcherMode(): Promise<void> {
         this.sourceObservationStopped = true;
+        this.searchObservationOnly = false;
         this.sourceObservationLifecycle += 1;
         this.pendingSourceObservationCheckpoints.clear();
         this.watcherModeStarted = false;

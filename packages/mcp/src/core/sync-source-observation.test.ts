@@ -270,6 +270,23 @@ test("validated lazy source observations survive another export and apply once a
     assert.deepEqual(closed.manager.exportSourceObservations(), []);
 });
 
+test("restarting read-only observation admits checkpoints again and does not constrain a later full watcher", async t => {
+    const { manager, context } = createFixture(t);
+    await manager.startWatcherMode();
+    const saved = manager.exportSourceObservations();
+    assert.equal(saved.length, 1);
+    await manager.stopWatcherMode();
+    manager.startReadObservation();
+    await manager.restoreSourceObservations(saved);
+    assert.deepEqual(manager.exportSourceObservations(), saved);
+
+    await manager.stopWatcherMode();
+    context.listCurrentPublications = () => [];
+    await manager.startWatcherMode();
+    await manager.touchWatchedCodebase(root);
+    assert.equal(manager.getWatcherObservation(root).coverage, "ready");
+});
+
 test("restore queued immediately before stop cannot recreate a handoff barrier", async t => {
     const original = createFixture(t);
     await original.manager.startWatcherMode();

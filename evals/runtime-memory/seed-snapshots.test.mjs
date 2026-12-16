@@ -20,7 +20,7 @@ const {
   writeRelationshipSidecar,
   writeSymbolRegistrySidecar,
 } = require(path.join(CORE_DIST, 'symbols', 'index.js'));
-const { readNavigationSnapshot } = require(path.join(CORE_DIST, 'navigation', 'snapshot.js'));
+const { readNavigationSnapshot, captureNavigationDirectoryWitness, writeNavigationSnapshot } = require(path.join(CORE_DIST, 'navigation', 'snapshot.js'));
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -180,6 +180,7 @@ async function createSeedRoot(stateRoot, repoRoot, {
   const navInput = { normalizedRootPath: repoRoot, publicationId, navigationRoot };
 
   if (prepareSnapshot) {
+    const initialWitness = await captureNavigationDirectoryWitness(navigationRoot);
     const store = new JsonNavigationStore({ persistentSnapshots: true });
     const reg = await store.getManifest(navInput);
     assert.equal(reg.status, 'ok');
@@ -194,7 +195,9 @@ async function createSeedRoot(stateRoot, repoRoot, {
       expectedSymbolRegistryManifestHash: reg.manifestHash,
     });
     assert.equal(adj.status, 'ok');
-    await store.drainPendingSnapshotWrites();
+    assert.ok(await writeNavigationSnapshot({
+      ...navInput, initialWitness, registry: reg, verification: ver, adjacency: adj,
+    }));
     assert.ok(await readNavigationSnapshot(navInput));
   }
 

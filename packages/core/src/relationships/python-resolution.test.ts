@@ -1363,3 +1363,84 @@ test('resolvePythonRelationships keeps the class target when custom __new__ or m
         [6, 'Plain.__init__', 'method'],
     ]);
 });
+
+test('resolvePythonRelationships breaks cyclic field-origin flows without losing valid origins', async () => {
+    const { registry, analysisByFile } = await buildAnalyzedPythonRegistry({
+        'pkg/cyclic_fields.py': [
+            'class Worker:',
+            '    def execute(self):',
+            '        return 1',
+            'class Node:',
+            '    def __init__(self):',
+            '        self.handler = Worker()',
+            '    def rebind_via_local(self):',
+            '        prev = self.handler',
+            '        self.handler = prev',
+            '    def rebind_direct(self):',
+            '        self.handler = self.handler',
+            '    def mutual_a(self):',
+            '        self.a = self.b',
+            '    def mutual_b(self):',
+            '        self.b = self.a',
+            '    def nested_receiver_cycle(self):',
+            '        self.loop = self',
+            '        self.loop.loop = self.loop',
+            '    def run(self):',
+            '        self.handler.execute()',
+            '        self.a.missing()',
+            '        self.loop.missing()',
+        ].join('\n'),
+    });
+    const result = resolvePythonRelationships({ registry, analysisByFile });
+    const symbolsById = registry.symbolsByInstanceId;
+    const callsFromRun = result.records
+        .filter((record) => (
+            record.type === 'CALLS'
+            && symbolsById.get(record.sourceInstanceId ?? '')?.qualifiedName === 'Node.run'
+        ))
+        .map((record) => symbolsById.get(record.targetInstanceId ?? '')?.qualifiedName);
+    assert.deepEqual(callsFromRun, ['Worker.execute']);
+});
+
+test('resolvePythonRelationships preserves independent field origins across multiple receiver types', async () => {
+    const { registry, analysisByFile } = await buildAnalyzedPythonRegistry({
+        'pkg/multi_receiver_fields.py': [
+            'class WorkerB:',
+            '    def execute(self):',
+            '        return 2',
+            'class Base:',
+            '    def run(self):',
+            '        self.handler.execute()',
+            'class ChildA(Base):',
+            '    def __init__(self, peer: "ChildB"):',
+            '        self.handler = peer.handler',
+            '    def cyclic(self):',
+            '        prev = self.handler',
+            '        self.handler = prev',
+            'class ChildB(Base):',
+            '    def __init__(self):',
+            '        self.handler = WorkerB()',
+            'def run_child_a(a: ChildA):',
+            '    a.handler.execute()',
+            'def run_base(b: Base):',
+            '    b.handler.execute()',
+        ].join('\n'),
+    });
+    const result = resolvePythonRelationships({ registry, analysisByFile });
+    const symbolsById = registry.symbolsByInstanceId;
+    const callsBySource = (sourceName: string) => result.records
+        .filter((record) => (
+            record.type === 'CALLS'
+            && symbolsById.get(record.sourceInstanceId ?? '')?.qualifiedName === sourceName
+        ))
+        .map((record) => symbolsById.get(record.targetInstanceId ?? '')?.qualifiedName)
+        .sort();
+    assert.deepEqual(callsBySource('run_child_a'), ['WorkerB.execute']);
+    assert.deepEqual(callsBySource('Base.run'), ['WorkerB.execute']);
+    // ChildA's assignment flows through ChildB.handler -> WorkerB even when Base's polymorphic receiver includes both ChildA and ChildB
+    const childAClaim = [...(result.claimsByFile.get('pkg/multi_receiver_fields.py') ?? [])].find((claim) => (
+        symbolsById.get(claim.sourceInstanceId ?? '')?.qualifiedName === 'run_child_a'
+    ));
+    assert.equal(childAClaim?.decision, 'resolved');
+    assert.equal(childAClaim?.targetSymbol, 'WorkerB.execute');
+});

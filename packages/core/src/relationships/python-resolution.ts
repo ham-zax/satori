@@ -1607,10 +1607,18 @@ function resolvePythonFieldOrigins(
     memberName: string,
     stack: ReadonlySet<string>,
 ): PythonValueOrigin[] {
+    const activeReceiverTypeNames = receiverTypeNames.filter(
+        (typeName) => !stack.has(`field:${typeName}:${memberName}`),
+    );
+    if (activeReceiverTypeNames.length === 0) return [];
     const origins: PythonValueOrigin[] = [];
     for (const [file, fact] of context.assignmentsByMemberName.get(memberName) ?? []) {
         const member = pythonMemberExpression(fact.targetText);
         if (!member) continue;
+        const factKey = `field_fact:${file}:${fact.span.startByte}:${fact.span.endByte}`;
+        if (stack.has(factKey)) continue;
+        const receiverStack = new Set(stack);
+        receiverStack.add(factKey);
         const assignmentContext = callableForContext(context.registry, file, fact.contextSpan);
         const receiverOrigins = resolvePythonExpressionOrigins(
             context,
@@ -1618,20 +1626,26 @@ function resolvePythonFieldOrigins(
             assignmentContext,
             member.receiver,
             fact.span,
-            stack,
+            receiverStack,
             fact.contextSpan,
         );
-        if (!receiverOrigins.some((origin) => (
-            origin.kind === 'instance'
-            && origin.typeNames.some((typeName) => receiverTypeNames.includes(typeName))
-        ))) continue;
+        const matchedReceiverTypes = activeReceiverTypeNames.filter((typeName) => (
+            receiverOrigins.some((origin) => (
+                origin.kind === 'instance' && origin.typeNames.includes(typeName)
+            ))
+        ));
+        if (matchedReceiverTypes.length === 0) continue;
+        const valueStack = new Set(receiverStack);
+        for (const typeName of matchedReceiverTypes) {
+            valueStack.add(`field:${typeName}:${memberName}`);
+        }
         const valueOrigins = resolvePythonExpressionOrigins(
             context,
             file,
             assignmentContext,
             fact.valueText,
             fact.span,
-            stack,
+            valueStack,
             fact.contextSpan,
         );
         for (const origin of valueOrigins) {

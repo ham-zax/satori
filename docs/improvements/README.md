@@ -18,6 +18,8 @@ bridge is now the default-on `behavior_alt_terms` flag in `9abe9006`; on the
 
 | Proposal | Status | Summary |
 |---|---|---|
+| [Astra execution handoff, 16 December 2026](satori-astra-handoff-2026-12-16.md) | Ready to start | Coordinate the qualified baseline, live recovery, matched measurements and release checks. |
+| [Satori retrieval, reliability and release plan, 16 December 2026](satori-retrieval-release-plan-2026-12-16.md) | Baseline committed | Freeze measurements before repairing snapshot shutdown and watcher continuity. Gate subsequent ranking work separately. |
 | [Whole-file identifier postings on MCP, 14 December 2026](identifier-postings-mcp-2026-12-14.md) | Release-qualified (GO for release on `681825fa`) | Stage 5 + post-repair benchmarks, 26/26 normalized output parity, packed dependency graph, Native upgrade compatibility, and legacy LanceDB migration verified. |
 | [Batch 5 — Product readiness and lifecycle management, 14 December 2026](batch-5-product-readiness-2026-12-14.md) | In progress | Start with 5D, then storage, CLI, migration, reliability, platforms and release acceptance. |
 | [Batch 5D — CBM upstream integration, 14 December 2026](batch-5-cbm-2026-12-14.md) | In progress | Upstream change replay, grammar and extractor builds, evidence checks and comparison design. |

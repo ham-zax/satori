@@ -103,8 +103,27 @@ export function planSharedLateOnExecution(logicalCpus: number) {
     });
 }
 
-/** A configured local model uses the shared Rust session unless explicitly disabled. */
-export function useNativeLateOnWorker(env: NodeJS.ProcessEnv): boolean {
-    return env.SATORI_LATEON_NATIVE_WORKER === "1"
-        || (env.SATORI_LATEON_NATIVE_WORKER === undefined && !!env.SATORI_LATEON_MODEL_PATH?.trim());
+export function isNativeLateOnPlatformSupported(platform: NodeJS.Platform, arch: string): arch is "x64" | "arm64" {
+    return platform === "linux" && (arch === "x64" || arch === "arm64");
+}
+
+export function useNativeLateOnWorker(
+    env: NodeJS.ProcessEnv,
+    platform = process.platform,
+    arch: string = process.arch,
+): boolean {
+    // Explicit native requests must reach asset validation and fail closed.
+    if (env.SATORI_LATEON_NATIVE_WORKER !== undefined) return env.SATORI_LATEON_NATIVE_WORKER === "1";
+    return !!env.SATORI_LATEON_MODEL_PATH?.trim() && isNativeLateOnPlatformSupported(platform, arch);
+}
+
+export function resolveSingleSessionLateOnExecutionPlan(
+    env: NodeJS.ProcessEnv,
+    logicalCpus: number,
+    platform = process.platform,
+    arch: string = process.arch,
+): LateOnExecutionPlan {
+    return useNativeLateOnWorker(env, platform, arch)
+        ? planSharedLateOnExecution(logicalCpus)
+        : planNativeLateOnExecution(logicalCpus);
 }

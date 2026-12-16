@@ -3,11 +3,12 @@ import fs from "node:fs";
 import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { isNativeLateOnPlatformSupported } from "./lateon-execution-plan.js";
 import { NATIVE_LATEON_ASSET_SHA256 } from "./native-runtime-assets.js";
 
 export function resolveNativeLateOnAssets(): { executable: string; library: string } {
     const { platform, arch } = process;
-    if (platform !== "linux" || (arch !== "x64" && arch !== "arm64")) {
+    if (!isNativeLateOnPlatformSupported(platform, arch)) {
         throw new Error("Native LateOn is available on Linux x64 and arm64.");
     }
     const pinned = NATIVE_LATEON_ASSET_SHA256[arch];

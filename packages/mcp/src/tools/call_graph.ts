@@ -126,7 +126,7 @@ function formatWorkspaceAuthorizationError(
 
 export const callGraphTool: McpTool = {
     name: 'call_graph',
-    description: () => 'Use { file, symbolLabel } directly as symbolRef, or pass a grouped result target with navigation.graph="ready". Set path to the codebase root or a confining subdirectory. Traverses callers/callees in the current Publication where canonical language capability supports it; evidence={kind,limit,cursor?} discloses details. CALLS is bounded and advisory: heuristic name-based and qualified direct-call edges, no receiver/type-aware dispatch. Not a compiler-grade call graph or authoritative blast-radius proof — check gaps/impact with find_references, read_file, or tests.',
+    description: () => 'Use { file, symbolLabel } directly as symbolRef, or pass a grouped result target with navigation.graph="ready". Omit path for the sole workspace root or set it to confine scope. Traverses callers/callees in the current Publication where canonical language capability supports it; evidence={kind,limit,cursor?} discloses details. CALLS is bounded and advisory: heuristic name-based and qualified direct-call edges, no receiver/type-aware dispatch. Not a compiler-grade call graph or authoritative blast-radius proof — check gaps/impact with find_references, read_file, or tests.',
     inputSchemaZod: () => callGraphInputSchema,
     // Evidence disclosure is diagnostic; accepted server-side, unadvertised.
     advertisedInputSchemaZod: () => z.strictObject(callGraphInputSchema.shape)

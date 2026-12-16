@@ -48,16 +48,46 @@ function resolveCapabilityCacheWitness(ctx: ToolContext): Readonly<CapabilityMat
     return Object.isFrozen(witness) ? witness : undefined;
 }
 
+// Only repository navigation tools take this default. read_file.path names a
+// file and index mutations always need an explicit target. The catalog is
+// shared across sessions, so resolve the root at dispatch, never at schema build.
+function workspaceNavigation(tool: McpTool): McpTool {
+    const optionalRoot = (build: McpTool["inputSchemaZod"]) => (ctx: ToolContext) => {
+        const schema = build(ctx);
+        if (!(schema instanceof z.ZodObject)) throw new Error("Expected a navigation input object");
+        const field = schema.shape.path;
+        return schema.safeExtend({
+            path: field.optional().describe(`${field.description} Omit for the sole workspace root.`),
+        });
+    };
+    return revisionAware({
+        ...tool,
+        inputSchemaZod: optionalRoot(tool.inputSchemaZod),
+        advertisedInputSchemaZod: optionalRoot(tool.advertisedInputSchemaZod ?? tool.inputSchemaZod),
+        async execute(args, ctx) {
+            if (args && typeof args === "object" && !Array.isArray(args) && !("path" in args)) {
+                const roots = ctx.workspacePolicy?.roots;
+                if (roots?.length !== 1) {
+                    return { isError: true, content: [{ type: "text", text:
+                        "Supply an absolute repository path when there is no single workspace root." }] };
+                }
+                args = { ...args, path: roots[0] };
+            }
+            return tool.execute(args, ctx);
+        },
+    });
+}
+
 export const toolList: McpTool[] = [
     manageIndexTool,
     revisionAware(searchCodebaseTool),
-    revisionAware(architectureOverviewTool),
+    workspaceNavigation(architectureOverviewTool),
     revisionAware(continueSearchTool),
-    revisionAware(callGraphTool),
-    revisionAware(tracePathTool),
-    revisionAware(findReferencesTool),
-    revisionAware(detectChangesTool),
-    revisionAware(fileOutlineTool),
+    workspaceNavigation(callGraphTool),
+    workspaceNavigation(tracePathTool),
+    workspaceNavigation(findReferencesTool),
+    workspaceNavigation(detectChangesTool),
+    workspaceNavigation(fileOutlineTool),
     revisionAware(readFileTool),
     listCodebasesTool,
     runScriptTool,

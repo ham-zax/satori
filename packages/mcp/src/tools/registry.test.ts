@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { CapabilityResolver } from '../core/capabilities.js';
-import { createSessionWorkspacePolicy } from '../core/session-workspace-policy.js';
+import { createSessionWorkspacePolicy, WorkspaceAuthorizationError } from '../core/session-workspace-policy.js';
 import { ContextMcpConfig } from '../config.js';
 import { buildMcpToolList, getMcpToolList, toolRegistry } from './registry.js';
 import { normalizeToolArgumentsForTool } from './input-normalization.js';
@@ -314,7 +314,7 @@ test('file_outline schema exposes path/file and line window controls', () => {
     assert.equal(properties.resolveMode.default, 'outline');
 
     const required = fileOutlineTool!.inputSchema.required as string[];
-    assert.deepEqual(required, ['path', 'file']);
+    assert.deepEqual(required, ['file']);
 });
 
 test('call_graph schema exposes symbolRef, direction, depth, and limit controls', () => {
@@ -419,5 +419,45 @@ test("advertised catalog avoids unsupported integer-bound and const keywords acr
     for (const mode of [{ enabled: true, compact: false }, { enabled: true, compact: true }, { enabled: false, compact: false }]) {
         const ctx = { ...buildContext(), codeMode: mode } as ToolContext;
         for (const tool of getMcpToolList(ctx)) visit(tool.inputSchema);
+    }
+});
+
+test('navigation defaults only to the single session root and still checks authorization', async () => {
+    const ctx = buildContext();
+    const root = ctx.workspacePolicy.roots[0]!;
+    const other = path.join(os.tmpdir(), 'other-workspace');
+    const symbolRef = { file: 'src/index.ts', symbolId: 'id' };
+    const inputs = {
+        architecture_overview: {},
+        call_graph: { symbolRef },
+        trace_path: { sourceSymbolId: 'a', targetSymbolId: 'b' },
+        find_references: { symbolRef },
+        detect_changes: {},
+        file_outline: { file: symbolRef.file },
+    };
+    const calls: string[] = [];
+    const deny = (requested: string): never => {
+        calls.push(requested);
+        throw new WorkspaceAuthorizationError('ROOT_NOT_AUTHORIZED', 'blocked for test');
+    };
+    for (const [name, args] of Object.entries(inputs)) {
+        const tool = toolRegistry[name]!;
+        const advertised = getMcpToolList(ctx).find(t => t.name === name)!;
+        assert.ok(!advertised.inputSchema.required?.includes('path'), name);
+        assert.ok(tool.inputSchemaZod(ctx).safeParse(args).success, name);
+        const run = (roots: string[], input: unknown) => tool.execute(input, {
+            ...ctx, workspacePolicy: { ...ctx.workspacePolicy, roots, authorizePath: deny, authorizeRoot: deny },
+        });
+        const implicit = await run([root], args);
+        assert.equal(implicit.isError, true, name);
+        assert.deepEqual(implicit, await run([root], { ...args, path: root }), name);
+        for (const roots of [[], [root, other]]) {
+            const result = await run(roots, args);
+            assert.equal(result.isError, true, name);
+            assert.match(result.content[0]!.text, /absolute.*path/i);
+        }
+        assert.equal((await run([root], { ...args, path: '' })).isError, true);
+        await run([root, other], { ...args, path: other });
+        assert.deepEqual(calls.splice(0), [root, root, other], name);
     }
 });

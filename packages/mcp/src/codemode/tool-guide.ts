@@ -1,18 +1,18 @@
 export const SCRIPT_TOOL_GUIDE: ReadonlyMap<string, string> = new Map([
-    ["architecture_overview", "({path}) for repository boundaries and hotspots"],
-    ["detect_changes", "({path, baseRef?, includeIndirectTests?}) for Git diff impact"],
-    ["find_references", "({path, symbolRef: {file, symbolId}}) for exact occurrences"],
+    ["architecture_overview", "({path?}) for repository boundaries and hotspots"],
+    ["detect_changes", "({path?, baseRef?, includeIndirectTests?}) for Git diff impact"],
+    ["find_references", "({path?, symbolRef: {file, symbolId}}) for exact occurrences"],
     ["list_codebases", "({}) for indexed repositories and readiness; use search_codebase directly for a known path"],
-    ["trace_path", "({path, sourceSymbolId, targetSymbolId}) for a path between exact symbols"],
+    ["trace_path", "({path?, sourceSymbolId, targetSymbolId}) for a path between exact symbols"],
 ]);
 
 export const SCRIPT_ALL_TOOL_GUIDES: ReadonlyMap<string, string> = new Map([
     ...SCRIPT_TOOL_GUIDE,
-    ["search_codebase", "({path, query, scope?, resultMode?, groupBy?, limit?}) for semantic, exact, and quoted literal search"],
+    ["search_codebase", "({query, path?, format?, scope?, resultMode?, groupBy?, limit?}) use format='text' for compact hits, 'json' for structured actions"],
     ["continue_search", "({handle, cursor?}) to fetch the next page of a search continuation"],
-    ["read_file", "({path, start_line?, end_line?, symbol?, open_symbol?, format?}) to read source ranges or symbol context"],
-    ["call_graph", "({path, symbolRef: {file, symbolId}, direction?, depth?, limit?}) for callers/callees"],
-    ["file_outline", "({path, file, start_line?, limitSymbols?}) for file symbols and spans"],
+    ["read_file", "({targets:[{path,ranges:[[start,end]]}], max_tokens?, codebaseRoot?}) or ({path, start_line?, end_line?, symbol?, open_symbol?, format?, codebaseRoot?}). Relative files need codebaseRoot unless one workspace root is bound"],
+    ["call_graph", "({path?, symbolRef: {file, symbolId}, direction?, depth?, limit?}) for callers/callees"],
+    ["file_outline", "({path?, file, start_line?, limitSymbols?}) for file symbols and spans"],
     ["manage_index", "({action: 'status', path, detail?}) for index readiness and diagnostics (status only here)"],
 ]);
 

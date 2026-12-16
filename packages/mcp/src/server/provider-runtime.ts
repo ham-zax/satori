@@ -134,7 +134,7 @@ export async function startProviderSyncLifecycle(
     },
 ): Promise<void> {
     // Incremental synchronization may embed changed files, so the
-    // metadata-only vector runtime must never own periodic or watcher work.
+    // metadata-only vector runtime must never schedule synchronization.
     if (!options.enabled || !options.embeddingCapable) return;
 
     syncManager.startBackgroundSync();
@@ -303,6 +303,7 @@ export class ProviderRuntime {
     private searchContinuationCoordinator?: SearchContinuationCoordinator;
     private readonly onLifecycleActivityChanged?: () => void;
     private readonly indexMaintenanceCoordinator: IndexMaintenanceCoordinator;
+    private toolLifecycleSetup?: Promise<void>;
     private embeddingRuntimeReady: ToolContext | null = null;
     private embeddingRuntimePromise: Promise<ToolContext> | null = null;
     private vectorRuntimePromise: Promise<ToolContext> | null = null;
@@ -482,7 +483,10 @@ export class ProviderRuntime {
 
     public exportNativeSourceObservations(): NativeProviderSourceObservations {
         const state: NativeProviderSourceObservations = { ...this.restoredSourceObservations };
+        const exported = new Set<SyncManager>();
         for (const context of this.activeContexts) {
+            if (exported.has(context.syncManager)) continue;
+            exported.add(context.syncManager);
             const role = "toolHandlers" in context ? this.getToolContextRole(context) : "sync";
             state[role] = context.syncManager.exportSourceObservations();
         }
@@ -592,6 +596,8 @@ export class ProviderRuntime {
         let syncManager: SyncManager | null = null;
         let reranker: Reranker | null = null;
         let toolHandlers: ToolHandlers | null = null;
+        let releaseSetup: (() => void) | undefined;
+        let sharingLifecycle = false;
         try {
             if (this.shutdownStarted) {
                 throw new Error("ProviderRuntime shut down during bootstrap.");
@@ -642,6 +648,19 @@ export class ProviderRuntime {
                     );
                 }
                 const { ToolHandlers, SearchContinuationCoordinator } = await import("../core/handlers.js");
+                if (this.startSyncLifecycle && this.watchSyncEnabled) {
+                    // Serialize only the final attachment. Provider construction and
+                    // model initialization must not block metadata-only requests.
+                    while (this.toolLifecycleSetup) await this.toolLifecycleSetup;
+                    this.toolLifecycleSetup = new Promise(resolve => { releaseSetup = resolve; });
+                    const owner = this.activeContexts.find(candidate => "toolHandlers" in candidate);
+                    if (owner) {
+                        syncManager = owner.syncManager;
+                        sharingLifecycle = true;
+                    } else if (!bootstrap.embeddingCapable) {
+                        syncManager.startReadObservation();
+                    }
+                }
                 this.searchContinuationCoordinator ??= new SearchContinuationCoordinator();
                 toolHandlers = new ToolHandlers(
                     context,
@@ -669,7 +688,7 @@ export class ProviderRuntime {
             }
 
             await perfSpan("provider.sync_lifecycle", () => startProviderSyncLifecycle(syncManager!, {
-                enabled: this.startSyncLifecycle,
+                enabled: this.startSyncLifecycle && !sharingLifecycle,
                 embeddingCapable: bootstrap.embeddingCapable,
                 watcherEnabled: this.watchSyncEnabled,
             }));
@@ -679,10 +698,16 @@ export class ProviderRuntime {
                 await syncManager.restoreSourceObservations(restoredObservations);
                 delete this.restoredSourceObservations[observationRole];
             }
+            if (sharingLifecycle && bootstrap.embeddingCapable) {
+                await syncManager.watchCurrentPublications();
+            }
             if (this.shutdownStarted) {
                 throw new Error("ProviderRuntime shut down during bootstrap.");
             }
 
+            if (sharingLifecycle && bootstrap.embeddingCapable) {
+                syncManager.promoteReadObservation(context, this.createSyncCompletionHook(context));
+            }
             const toolContext = toolHandlers ? {
                 context,
                 mutationRuntime: this.mutationRuntime,
@@ -722,7 +747,7 @@ export class ProviderRuntime {
                     // Every acquired resource must still get its cleanup attempt.
                 }
             };
-            await cleanup(() => syncManager?.stopAndDrainLifecycle());
+            if (!sharingLifecycle) await cleanup(() => syncManager?.stopAndDrainLifecycle());
             await cleanup(() => toolHandlers?.releaseSearchContinuationOwnership());
             if (vectorDatabase) {
                 let remainingInFlight = this.inFlightVectorBackendConsumers.get(vectorDatabase) ?? 0;
@@ -741,6 +766,11 @@ export class ProviderRuntime {
             await cleanup(() => reranker?.close?.());
             await cleanup(() => embedding.close());
             throw error;
+        } finally {
+            if (releaseSetup) {
+                this.toolLifecycleSetup = undefined;
+                releaseSetup();
+            }
         }
     }
 
@@ -917,10 +947,14 @@ export class ProviderRuntime {
         }
     }
 
+    private activeSyncManagers(): SyncManager[] {
+        return [...new Set(this.activeContexts.map(context => context.syncManager))];
+    }
+
     public getPreparedReadObservation(codebasePath: string): PreparedReadObservationResult | undefined {
         let firstUnavailable: PreparedReadObservationResult | undefined;
-        for (const toolContext of this.activeContexts) {
-            const result = toolContext.syncManager.getPreparedReadObservation(codebasePath);
+        for (const manager of this.activeSyncManagers()) {
+            const result = manager.getPreparedReadObservation(codebasePath);
             if (result.available) return result;
             firstUnavailable ??= result;
         }
@@ -929,8 +963,8 @@ export class ProviderRuntime {
 
     public captureExternalSyncFlight(codebasePath: string): ExternalSyncFlight | undefined {
         if (this.activeContexts.length === 0) return undefined;
-        const flights = this.activeContexts.map((toolContext) => (
-            toolContext.syncManager.captureExternalSyncFlight(codebasePath)
+        const flights = this.activeSyncManagers().map((manager) => (
+            manager.captureExternalSyncFlight(codebasePath)
         ));
         return {
             complete: async () => {
@@ -942,8 +976,8 @@ export class ProviderRuntime {
     public getActiveLifecycleOperationCount(): number {
         return this.detachedMutationCompletions.size
             + this.navigationStore.getPendingSnapshotWriteCount()
-            + this.activeContexts.reduce(
-                (count, toolContext) => count + toolContext.syncManager.getActiveLifecycleOperationCount(),
+            + this.activeSyncManagers().reduce(
+                (count, manager) => count + manager.getActiveLifecycleOperationCount(),
                 0,
             );
     }
@@ -987,13 +1021,8 @@ export class ProviderRuntime {
         await drain([() => this.navigationStore.drainPendingSnapshotWrites()]);
         // A failed sibling must not allow shared providers to close while a
         // sync still uses them, or skip the later context snapshot drains.
-        await drain(this.activeContexts.map(toolContext => async () => {
-            try {
-                toolContext.toolHandlers?.releaseSearchContinuationOwnership();
-            } finally {
-                await toolContext.syncManager.stopAndDrainLifecycle();
-            }
-        }));
+        await drain(this.activeContexts.map(toolContext => () => toolContext.toolHandlers?.releaseSearchContinuationOwnership()));
+        await drain(this.activeSyncManagers().map(manager => () => manager.stopAndDrainLifecycle()));
         const vectorBackends = new Set<VectorDatabase>(this.activeVectorBackends);
         for (const toolContext of this.activeContexts) {
             vectorBackends.add(toolContext.context.getVectorStore());

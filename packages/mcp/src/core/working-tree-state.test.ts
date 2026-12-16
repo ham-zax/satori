@@ -4,6 +4,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { SearchRequestCoordinator } from "./search-request-coordinator.js";
+import { SearchQuerySupport } from "./search-query-support.js";
 import {
     evaluateReindexPreflight,
     getChangedFilesForCodebase,
@@ -410,4 +412,44 @@ test("a ready watcher cannot substitute for a clean matching publication when ev
     assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
     fs.renameSync(path.join(root, ".git"), path.join(root, "no-git"));
     assert.equal(await matchesCleanPublicationCheckout(root, indexed), false);
+});
+
+test("semantic search sees a deletion inside the Git cache lifetime even if the watcher misses it", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-search-delete-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initRepo(root);
+    commitFile(root, "receipt.ts", "export const receipt = 1;");
+    const git = { commit: runGit(root, ["rev-parse", "HEAD"]).trim(), dirty: false };
+    const input = { codebasePath: root, nowMs: 100, changedFilesCache: new Map(), ttlMs: 5000 };
+    assert.equal(getChangedFilesForCodebase(input).files.size, 0);
+    fs.unlinkSync(path.join(root, "receipt.ts"));
+
+    const stop = new AbortController();
+    let compared: readonly string[] | undefined;
+    const coordinator = new SearchRequestCoordinator({
+        environment: { getCapabilities: () => ({ getMaxSearchResultTotal: () => 10, getMaxSearchPageSize: () => 10 }) },
+        preparedRead: { getCachedPreparedRead: async () => ({
+            status: "hit",
+            state: {
+                state: "ready", root: { path: root, info: { status: "indexed" } },
+                publication: { publication: { git } },
+            },
+        }) },
+        readiness: {
+            getTrackedRootReadiness: () => ({}),
+            getIndexingOperationForReadiness: () => undefined,
+            getWatcherObservation: () => ({ coverage: "ready", pending: false }),
+            getChangedFilesForCodebase: (_: string, options: { forceRefresh?: boolean }) =>
+                getChangedFilesForCodebase({ ...input, ...options }),
+            assessReadFreshness: async (_: string, _threshold: number, options: { exactSourceComparisonPaths?: string[] }) => {
+                compared = options.exactSourceComparisonPaths;
+                stop.abort();
+                throw stop.signal.reason;
+            },
+        },
+    } as never, new SearchQuerySupport({ runtimeFingerprint: { schemaVersion: "hybrid" } } as never), null);
+    t.after(() => coordinator.releaseContinuationOwnership());
+    const args = { path: root, query: "where is the receipt total returned", limit: 5 };
+    await assert.rejects(coordinator.attempt(args, 0, stop.signal), { name: "AbortError" });
+    assert.deepEqual(compared, ["receipt.ts"]);
 });

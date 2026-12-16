@@ -36,6 +36,9 @@ function fixture(t: TestContext, strict = true) {
         } };
     });
     const workflow = new IndexGenerationWorkflow({
+        embedding: {},
+        vectorDatabase: {},
+        getIsHybrid: () => { throw new Error('entered full rebuild'); },
         canonicalizeCodebasePath: (path: string) => path,
         refreshRuntimePolicyAuthority: () => { throw new Error('entered new sync'); },
     } as unknown as IndexGenerationWorkflowPorts);
@@ -69,6 +72,34 @@ for (const when of ['before', 'during']) {
         await sync;
         assert.equal(pending.size, 0);
         await assert.rejects(workflow.reindexByChange('/repo'), /entered new sync/);
+    });
+}
+
+for (const when of ['before', 'during'] as const) {
+    test(`full rebuild observes strict delta failure ${when} rebuild and leaves other roots alone`, async t => {
+        const { start, workflow, pending } = fixture(t);
+        const barrier = gate(), other = gate();
+        const failure = new Error('strict pack failed');
+        start('/other', other.waiting);
+        start('/repo', barrier.waiting.then(() => { throw failure; }));
+        if (when === 'before') {
+            barrier.release();
+            await turn();
+        }
+        const rebuild = () => workflow.indexCodebase('/repo', undefined, {
+            rootMutationLease: { canonicalRoot: '/repo', operationId: 'next' } as never,
+        });
+        const result = rebuild().catch(error => error);
+        await turn();
+        barrier.release();
+        try {
+            assert.equal(await result, failure);
+            assert.deepEqual([...pending.keys()], ['/other']);
+            await assert.rejects(rebuild(), /entered full rebuild/);
+        } finally {
+            other.release();
+            await workflow.drainPendingDeltaSnapshots();
+        }
     });
 }
 

@@ -120,6 +120,7 @@ type AuthorizedSourceOpenInput = {
  * rejection, and the descriptor-bound identity open.
  */
 async function openAuthorizedUnindexedFile(input: {
+    expectedCanonicalPath?: string;
     workspacePolicy: SessionWorkspacePolicy;
     codebaseRoot: string;
     requestedPath: string;
@@ -131,6 +132,13 @@ async function openAuthorizedUnindexedFile(input: {
     const logicalPath = path.resolve(input.requestedPath);
     const parent = input.workspacePolicy.authorizePath(path.dirname(logicalPath)).canonicalPath;
     const canonicalPath = path.join(parent, path.basename(logicalPath));
+    // An ancestor alias may have changed since the caller evaluated ignore rules.
+    if (input.expectedCanonicalPath && input.expectedCanonicalPath !== canonicalPath) {
+        throw new PublishedFileAuthorizationError(
+            "OUTSIDE_CODEBASE_ROOT",
+            `Requested path changed during authorization: ${input.requestedPath}`,
+        );
+    }
     if (!(canonicalPath === canonicalRoot || canonicalPath.startsWith(`${canonicalRoot}${path.sep}`))) {
         throw new PublishedFileAuthorizationError(
             "OUTSIDE_CODEBASE_ROOT",
@@ -304,9 +312,10 @@ export async function readAuthorizedPublishedSource(input: AuthorizedSourceOpenI
  * enforcement before invoking this reader.
  */
 export async function readAuthorizedUnindexedSource(
-    input: AuthorizedSourceOpenInput,
+    input: AuthorizedSourceOpenInput & { expectedCanonicalPath?: string },
 ): Promise<AuthorizedSourceRead> {
     return readAuthorizedSourceWithOpener(input, () => openAuthorizedUnindexedFile({
+        expectedCanonicalPath: input.expectedCanonicalPath,
         workspacePolicy: input.workspacePolicy,
         codebaseRoot: input.codebaseRoot,
         requestedPath: input.requestedPath,

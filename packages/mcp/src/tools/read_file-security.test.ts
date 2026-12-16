@@ -97,7 +97,20 @@ test("read_file gives identical FILE_NOT_PUBLISHED denial for missing, directory
     const dirRes = await readFileTool.execute({ path: path.join(root, "secret-dir") }, ctx);
     const envRes = await readFileTool.execute({ path: path.join(root, ".env") }, ctx);
 
+    const binary = path.join(root, "binary.csv");
+    fs.writeFileSync(binary, Buffer.from([0, 1]));
+    const race = path.join(root, "race.md");
+    fs.writeFileSync(race, "text");
+    const changing = makeToolContext(root, ["published.ts"], {
+        getActiveIgnorePatterns: () => {
+            fs.rmSync(race);
+            fs.mkdirSync(race);
+            return [...DEFAULT_IGNORE_PATTERNS];
+        },
+    });
     for (const [label, res] of [
+        ["binary", await readFileTool.execute({ path: binary }, ctx)],
+        ["changed to directory", await readFileTool.execute({ path: race }, changing)],
         ["missing", missingRes],
         ["directory", dirRes],
         ["unpublished .env", envRes],
@@ -105,6 +118,8 @@ test("read_file gives identical FILE_NOT_PUBLISHED denial for missing, directory
         assert.equal(res.isError, true, `${label} must error`);
         const payload = JSON.parse(res.content[0].text) as { code?: string; reason?: string };
         assert.equal(payload.code, "FILE_NOT_PUBLISHED", `${label} must return FILE_NOT_PUBLISHED without existence/type oracle`);
+        assert.equal(JSON.parse(res.content[0].text).message, JSON.parse(missingRes.content[0].text).message);
+        assert.doesNotMatch(res.content[0].text, /rg -n|readable targets/);
         assert.equal(payload.reason, "file_not_published", `${label} must return file_not_published`);
     }
 });
@@ -311,7 +326,7 @@ test("read_file live-path admission fails closed when ignore patterns are missin
     }
 });
 
-test("live-path admission refreshes between single and batched reads", async t => {
+test("plain text stays readable after commit while annotated reads require admission", async t => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-rf-live-")));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     initGitRepo(root);
@@ -323,13 +338,18 @@ test("live-path admission refreshes between single and batched reads", async t =
     fs.writeFileSync(first, "export const first = 1;\n");
     const single = await readFileTool.execute({ path: first }, ctx);
     assert.match(single.content[0].text, /export const first = 1;/);
+    const live = await readFileTool.execute({ path: first, mode: "annotated" }, ctx);
+    assert.notEqual(live.isError, true, live.content[0].text);
+    assert.match(live.content[0].text, /export const first = 1;/);
     fs.writeFileSync(second, "export const second = 2;\n");
     const batch = await readFileTool.execute({ format: "json", targets: [{ path: first }, { path: second }] }, ctx);
     const targets = JSON.parse(batch.content[0].text).targets;
     assert.match(targets[1].slices?.[0].source ?? "", /export const second = 2;/);
     execFileSync("git", ["add", "first.ts"], { cwd: root });
     execFileSync("git", ["commit", "-qm", "no longer untracked"], { cwd: root });
-    const denied = await readFileTool.execute({ path: first }, ctx);
+    const committed = await readFileTool.execute({ path: first }, ctx);
+    assert.match(committed.content[0].text, /export const first = 1;/);
+    const denied = await readFileTool.execute({ path: first, mode: "annotated" }, ctx);
     assert.equal(JSON.parse(denied.content[0].text).code, "FILE_NOT_PUBLISHED");
 });
 
@@ -360,4 +380,96 @@ test("read_file live-path admission respects newly added .satoriignore rules imm
     assert.equal(ignoredRes.isError, true);
     const payload = JSON.parse(ignoredRes.content[0].text) as { code?: string };
     assert.equal(payload.code, "FILE_NOT_PUBLISHED");
+});
+
+test("plain reads in a published root accept clean unindexed UTF-8 text and reject binary content", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-plain-text-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initGitRepo(root);
+    const files = ["inventory.csv", "notes.md", "CUSTOM", "nul.csv", "invalid.md", "private.csv"];
+    for (const file of files) fs.writeFileSync(path.join(root, file), "name,東京\n");
+    fs.writeFileSync(path.join(root, "nul.csv"), Buffer.from([65, 0, 66]));
+    fs.writeFileSync(path.join(root, "invalid.md"), Buffer.from([65, 255]));
+    execFileSync("git", ["add", "."], { cwd: root });
+    execFileSync("git", ["commit", "-qm", "inventory"], { cwd: root });
+    fs.writeFileSync(path.join(root, ".satoriignore"), "private.csv\n");
+    const ctx = makeToolContext(root, []);
+    const single = await readFileTool.execute({ path: path.join(root, files[0]) }, ctx);
+    assert.match(single.content[0].text, /name,東京/);
+    const batch = await readFileTool.execute({
+        format: "json", codebaseRoot: root, targets: files.map(file => ({ path: file })),
+    }, ctx);
+    const { targets } = JSON.parse(batch.content[0].text);
+    for (const target of targets.slice(0, 3)) assert.equal(target.slices[0].source, "name,東京");
+    for (const target of targets.slice(3)) assert.equal(target.error.code, "FILE_NOT_PUBLISHED");
+});
+
+test("plain extensionless text needs neither Git nor a completed index", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-no-git-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const file = path.join(root, "inventory");
+    fs.writeFileSync(file, "one item\n");
+    const ctx = makeToolContext(root, [], { unindexed: true, omitIgnorePatterns: true });
+    const indexing = {
+        ...ctx,
+        mutationRuntime: {
+            ...ctx.mutationRuntime,
+            listActiveMutations: () => [{ canonicalRoot: root, action: "create" }],
+        },
+    } as unknown as ToolContext;
+    for (const context of [ctx, indexing]) {
+        const result = await readFileTool.execute({ path: file }, context);
+        assert.match(result.content[0].text, /one item/);
+    }
+});
+
+test("mixed plain reads keep non-indexed text and suggest focused shell recovery only for size limits", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-read-recovery-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const files = ["notes.md", "data.csv", "data.tsv", "fix.diff", "fix.patch", "icon.svg", "fr.po", "fr.pot", "events.jsonl"];
+    for (const file of files) fs.writeFileSync(path.join(root, file), `header\n${file} ✓\n`);
+    const large = path.join(root, "large.csv");
+    fs.writeFileSync(large, "row,123\n".repeat(100));
+    fs.writeFileSync(path.join(root, ".env"), "SECRET=hidden\n");
+    const ctx = { ...makeToolContext(root, []), readFileMaxBytes: 64 };
+    const single = await readFileTool.execute({ path: large }, ctx);
+    const error = JSON.parse(single.content[0].text);
+    assert.equal(error.code, "FILE_TOO_LARGE");
+    assert.match(error.message, /rg -n/);
+    const targets = ["large.csv", ".env", ...files].map(file => ({ path: file, ranges: [[2, 2]] }));
+    const batch = await readFileTool.execute({ codebaseRoot: root, targets, format: "json" }, ctx);
+    const results = JSON.parse(batch.content[0].text).targets;
+    assert.match(results[0].error.message, /rg -n/);
+    assert.equal(results[1].error.code, "FILE_NOT_PUBLISHED");
+    assert.doesNotMatch(results[1].error.message, /shell|rg -n/);
+    assert.doesNotMatch(batch.content[0].text, /SECRET=hidden/);
+    files.forEach((file, i) => assert.equal(results[i + 2].slices[0].source, `${file} ✓`));
+    const text = await readFileTool.execute({ codebaseRoot: root, targets }, ctx);
+    assert.match(text.content[0].text, /rg -n/);
+    assert.match(text.content[0].text, /events.jsonl ✓/);
+});
+
+test("plain reads retain alias spelling and reject a parent retargeted after ignore checks", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-rf-alias-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const name of ["allowed", "private"]) {
+        fs.mkdirSync(path.join(root, name));
+        fs.writeFileSync(path.join(root, name, "data.csv"), name + "-contents");
+    }
+    const alias = path.join(root, "alias");
+    fs.symlinkSync("allowed", alias);
+    const ctx = makeToolContext(root, [], { unindexed: true });
+    const missing = path.join(alias, "missing.md");
+    const denied = await readFileTool.execute({ path: missing }, ctx);
+    assert.ok(JSON.parse(denied.content[0].text).message.includes(missing), denied.content[0].text);
+    const changing = makeToolContext(root, [], {
+        getActiveIgnorePatterns: () => {
+            fs.unlinkSync(alias);
+            fs.symlinkSync("private", alias);
+            return ["private/**"];
+        },
+    });
+    const read = await readFileTool.execute({ path: path.join(alias, "data.csv") }, changing);
+    assert.equal(read.isError, true, read.content[0].text);
+    assert.doesNotMatch(read.content[0].text, /private-contents/);
 });

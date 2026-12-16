@@ -1,6 +1,6 @@
 # Satori retrieval, reliability and release plan
 
-16 December 2026 · Matched quality passed at `21af284f` · Versions updated at `5b45bc9b` · Post-bump qualification unverified
+16 December 2026 · Matched quality reconfirmed at `852a7582` · Versions updated at `5b45bc9b` · Verify the final commit against its release receipt
 
 **Release track.** Recover the live index (§1), freeze the matched quality and performance baseline (§2), repair snapshot shutdown (§3), and prove literal-first watcher continuity (§4). Reprofile before retaining further optimizations. Go directly to §6 for packed qualification. Keep H5 and the current ranking defaults.
 
@@ -256,6 +256,18 @@ Record at least three comparable runs per condition before and after each isolat
 
 **Decision at `5b45bc9b`.** Complete §6 first. Then run local CPU Phase 0. Retain Potion-code-16M-v2, LateOn-Code-edge and the current defaults. The first deliverable is a reproducible explanation of where eligible owners are lost and which intervention recovers them. A measured decision to keep the incumbent is a successful outcome. No custom training, GPU spend, new serving runtime or index migration is part of Phase 0.
 
+### Phase 0 findings on 16 December
+
+**Keep Potion and LateOn.** The evaluation-only scorer and stage capture landed in `d920d257` and `4c0a029f`. Ordered control replay matched all 75 frozen and 40 sealed cases. Of the 75 frozen cases, 68 ran the provider, 64 windows contained a standard answer and 63 contained a strict answer. Five skips had forced experiment packets. Two configuration requests had no packets. Counting an answerable window as a provider invocation understates the latter by four.
+
+On the 68 live windows LateOn FP32 won 40 first positions and Ettin-17M FP32 with the reranking query won 36. With policy replay on all 75 the paired outcomes were 46 both correct, six LateOn only, three Ettin only and 20 neither. The separate semantic-query comparison was 42/10/2/21. LateOn truncated none of 1,090 packets. Ettin truncated 155 at 512 tokens. Compact 512 reached 51/75 with four losses and three gains. Removing all truncation at 1,024 still yielded 49/75. A four-finalist cascade gained three and lost 15. No tested gate justified a second resident model or training.
+
+**Retain ranking defaults.** Forcing aligned declaration skips hurt two first positions without recovering `g5`. Equal-rank blending alone dropped two net first positions. The declaration cue recovered `f12` at rank four. The grouping guard recovered the file for `th13` without finding its strict owner. The structural selector promoted `ts2`. Each first-position improvement was on tuning, widening the tuning–validation gap. Combined they reached 54/75 and 70/75 at five. The sealed control scored 17/40 at one (15 strict), 26/40 at five (25 strict) and 0.5131 MRR. No locked intervention improved it. The original grouping firing counter omitted grouping events, so use paired outcomes for promotion. Keep this corpus out of further tuning. Investigate window admission separately, accounting for skips and configuration routes before attributing losses to retrieval or inference.
+
+**Indexing.** SQLGlot exposed a recursive Python field assignment. The first guard in `56617fa2` prevented the overflow but suppressed a competing origin through a parameter. `b7787efe` tracks the active assignment and permits other assignments to the same field. Both the pre-guard resolver and the corrected resolver report ambiguity in that case. The earlier resolver overflowed on the sibling fixture. SQLGlot indexed all 307 files and 11,170 chunks after the correction. Preserve the existing provider identity for prior successful releases. Discard experimental publications built with the intermediate guard when comparing results. No installed publication was migrated.
+
+Evidence on the evaluation host lives under `/tmp/satori-phase0/` in `capture/`, `stage4/`, `sealed-eval-v2/locked-eval-output.txt`, `guard-tests.log` and `guard-index.log`. These files are transient. Preserve the original frozen labels and keep exploratory scores separate from live qualification.
+
 ### Matched evidence and limits
 
 The ranking implementation is unchanged between `21af284f` and `5b45bc9b` (five commits). The intervening changes cover documentation, evaluation snapshot preparation and package versions. The scores below belong to the matched candidate, not a new HEAD run. Read `/tmp/satori-release-xIrR25p5/candidate/{tuning,validation}/results.json`, arm `offline-lateon`, field `qualityCases`. See §2 for identities and matched timing.
@@ -345,7 +357,29 @@ Compare against the matched qualified baseline in §2. Use raw values before rou
 
 For the current release, skip §5 and qualify the reliability and watcher work. Keep only demonstrated follow-up wins from §4B. If a gate fails, isolate the responsible change, repair or exclude it, then rerun invalidated checks. Never change the frozen oracle to pass.
 
-**Current checkpoint at `5b45bc9b`.** Core 0.19.0, MCP 0.20.0 and CLI 0.16.2 supersede the versions in the failed registry comparison. Verify a matching post-bump receipt or run `pnpm run release:check` serially before §5. Record the actual commit, versions, exit status, registry graph and packed results. A bump alone does not establish qualification. Do not change versions again, publish, push or replace the installed runtime.
+### Standalone inference at `852a7582`
+
+The managed Linux engine already selected a single session. Standalone MCP, CLI, postflight and the Node socket host inherited a pool sized from free memory, replicating ONNX state. They now share the engine's selection policy. A local model on Linux x64 or arm64 uses one Rust session with up to four callers. An explicit `SATORI_LATEON_NATIVE_WORKER=0` selects one Node session. Explicit native requests still reach asset integrity checks. The change preserves injected plans and the direct adaptive planner. We exercised all four host constructors with unset, forced and disabled worker selection, rejected a corrupt executable in a temporary fixture and ran the real-model lifecycle suite on Linux x64.
+
+**Measurement correction.** The v3 concurrent and sequential clean requests disagreed in all three runs. The v4 trace captured `sync_in_progress` and `SOURCE_CHANGES_PENDING` on all three concurrent queries in every run and none on their sequential comparisons. Those runs mixed freshness states. The v5 harness left the watcher on, waited 8.5 seconds after explicit sync and checked readiness again. It rejects overlapping sync, surviving children, missing worker attribution, burst differences and digest drift. This establishes parity under settled conditions only. An immediate post-search sample precedes idle eviction.
+
+Three fresh sessions per arm used TruffleHog `bcfcf73a`, 25 ms process-tree sampling, receipt PIDs, 15 queries and a separate debug pass. All nine reproduced the 234 provider scores and ordered debug results. All concurrent clean results matched sequential clean results. No sampled child survived shutdown. Numbers are medians of per-session observations. Warm p95 is the largest of eleven novel requests per session.
+
+| Standalone arm | Peak tree PSS / RSS MiB | Peak worker RSS MiB | Cold ms | Warm p50 / p95 ms | Three-query burst ms | Median starting load |
+|---|---:|---:|---:|---:|---:|---:|
+| Before, Node 3 sessions | 975.2 / 1070.5 | 648.9 | 1109.7 | 384.2 / 581.8 | 999.5 | 4.84 |
+| Rust, shared session | 643.8 / 670.6 | 233.5 | 918.7 | 384.3 / 557.2 | 1170.7 | 3.94 |
+| Node, single session | 632.6 / 712.0 | 297.7 | 1032.4 | 432.9 / 680.6 | 1474.7 | 4.28 |
+
+The default saved 399.9 MiB peak tree RSS at the cost of 171.2 ms on the three-query burst. Both workers exited after 120.1 seconds idle in their last run. Tree RSS then measured 247.7 MiB on Rust and 242.3 MiB on Node. Run `node /tmp/satori-phase0/bench-v5.mjs before5 unset 3` against the original build and use `rust5 unset 3 --verify-idle-eviction` and `node5 0 3 --verify-idle-eviction` against the candidate. Preserve the original receipts before rerunning.
+
+**Fresh matched check.** The §2 harness ran at `852a7582` against all five pinned checkouts with the watcher enabled. No standard or strict rank changed on any of the 75 queries. Tuning retained 34/45 at one, 42/45 at five and MRR 0.815556. Validation retained 18/30, 26/30 and 0.688333. Neither gap changed. No stale or unknown freshness reads, reranker failures, timeouts or remaining sampled processes were recorded.
+
+The smaller session count trades document parallelism for memory. Across three clean timing passes tuning p50/p95 rose from 114.6/156.3 to 131.4/180.4 ms. Validation fell from 67.8/100.3 to 58.9/93.0 ms. Peak LateOn RSS fell from 790 to 240 MiB on tuning and 633 to 248 MiB on validation. Including indexing, peak whole-tree RSS was roughly flat on tuning (2,099 to 2,108 MiB) and fell on validation (1,003 to 942 MiB). Use both worker executable names when aggregating the saved PID observations. The original observer summary counts Node alone.
+
+Use `/tmp/satori-release-xIrR25p5/single-852a7582/` for original observations and `/tmp/satori-phase0/final/paired-both.log` for the paired comparison. The previous release receipt predates the adapter, navigation, compact tools, capture and Python changes. Require a separate final SHA and packed receipt even when matched ranks agree.
+
+**Historical checkpoint at `5b45bc9b`.** Core 0.19.0, MCP 0.20.0 and CLI 0.16.2 supersede the versions in the failed registry comparison. Verify a matching post-bump receipt or run `pnpm run release:check` serially before §5. Record the actual commit, versions, exit status, registry graph and packed results. A bump alone does not establish qualification. Do not change versions again, publish, push or replace the installed runtime.
 
 **Historical checkpoint at `0cade6e1`.** The installed 0.19.1 runtime remained unchanged. Registry version conflicts blocked qualification.
 

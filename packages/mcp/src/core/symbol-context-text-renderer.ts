@@ -286,6 +286,59 @@ export function renderSymbolContextText(input: {
     return sections.map((section) => section.join("\n")).join("\n\n");
 }
 
+export type BatchedReadSection =
+    | {
+        kind: "slice";
+        displayPath: string;
+        startLine: number;
+        endLine: number;
+        totalLines: number;
+        lines: readonly string[];
+    }
+    | {
+        kind: "error";
+        displayPath: string;
+        code: string;
+        message: string;
+    };
+
+/**
+ * Compact batched-read rendering: one `=== path:start-end (of total) ===`
+ * header per slice followed by `<line>| <code>` rows, interleaved with
+ * per-target error sections so partial failures never hide successes.
+ */
+export function renderBatchedTargetsText(input: {
+    sections: readonly BatchedReadSection[];
+    truncated?: boolean;
+}): string {
+    const blocks: string[] = [];
+    for (const section of input.sections) {
+        const displayPath = sanitizeHeaderText(section.displayPath);
+        if (section.kind === "error") {
+            blocks.push([
+                `=== ${displayPath}: error ${sanitizeHeaderText(section.code)} ===`,
+                section.message.replace(/\r$/, ""),
+            ].join("\n"));
+            continue;
+        }
+        if (section.lines.length === 0) {
+            // Empty slice (e.g. an empty file): never render an invalid
+            // numeric range such as `1-0`.
+            blocks.push(`=== ${displayPath}: empty (of ${section.totalLines}) ===`);
+            continue;
+        }
+        const lines = [
+            `=== ${displayPath}:${section.startLine}-${section.endLine} (of ${section.totalLines}) ===`,
+            ...section.lines.map((line, index) => `${section.startLine + index}| ${line.replace(/\r$/, "")}`),
+        ];
+        blocks.push(lines.join("\n"));
+    }
+    if (input.truncated) {
+        blocks.push("(Batch truncated: max_tokens budget reached; narrow ranges or raise max_tokens.)");
+    }
+    return blocks.join("\n\n");
+}
+
 export function renderOrdinaryRangeText(input: {
     absolutePath: string;
     codebaseRoot?: string;

@@ -28,6 +28,7 @@ import {
     AuthorizedSourceReadError,
     READ_FILE_MAX_BYTES_DEFAULT,
     readAuthorizedPublishedSource,
+    readAuthorizedUnindexedSource,
 } from "../core/published-source-reader.js";
 import { WorkspaceAuthorizationError } from "../core/session-workspace-policy.js";
 import {
@@ -47,7 +48,6 @@ import {
     SYMBOL_CONTEXT_LIMITS,
     composePublicSymbolContextEnvelope,
     exactSymbolOpenRequestSchema,
-    openSymbolAdvertisedSchema,
     openSymbolRequestSchema,
     resolveSymbolContextOperation,
     type ExactSymbolOpenRequest,
@@ -55,27 +55,118 @@ import {
 } from "../core/symbol-context-public-contract.js";
 import type { ComposedSymbolContext } from "../core/symbol-context-composer.js";
 import {
+    renderBatchedTargetsText,
     renderOrdinaryRangeText,
     renderSymbolContextText,
+    type BatchedReadSection,
 } from "../core/symbol-context-text-renderer.js";
 
-const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts ({contractVersion:2, symbolId}); context defaults to definition. Context/continuation mutually exclusive. Direct spans: startLine/endLine.";
+const openSymbolDescription = "Read bounded symbol source with continuation-aware excerpts.";
+
+/**
+ * Lean advertised `open_symbol` shape: field names/types are discoverable,
+ * but nested `include`/`budgets` detail is left to the strict runtime
+ * schema to keep the serialized tools/list entry small.
+ */
+const leanOpenSymbolAdvertisedSchema = z.strictObject({
+    contractVersion: z.literal(2).optional(),
+    symbolId: z.string().min(1).max(512).optional(),
+    symbolLabel: z.string().min(1).max(512).optional(),
+    context: z.strictObject({
+        preset: z.enum(["definition", "implementation", "call_context"]),
+        query: z.string().optional(),
+        include: z.strictObject({
+            source: z.boolean().optional(),
+            lexicalContext: z.boolean().optional(),
+            callers: z.boolean().optional(),
+            callees: z.boolean().optional(),
+            followDelegator: z.boolean().optional(),
+        }).optional(),
+        budgets: z.strictObject({
+            sourceBytes: z.number().int().optional(),
+            sourceLines: z.number().int().optional(),
+            excerpts: z.number().int().optional(),
+            siblings: z.number().int().optional(),
+            edgesPerDirection: z.number().int().optional(),
+            totalResponseBytes: z.number().int().optional(),
+        }).optional(),
+    }).optional(),
+    continuation: z.strictObject({
+        kind: z.enum(["source_range", "caller_page", "callee_page"]),
+        fingerprint: z.string(),
+        startLine: z.number().int().optional(),
+        endLine: z.number().int().optional(),
+        domains: z.array(z.string()).optional(),
+        terminal: z.boolean().optional(),
+        cursor: z.string().optional(),
+        pageSize: z.number().int().optional(),
+    }).optional(),
+    startLine: z.number().int().optional(),
+    endLine: z.number().int().positive().optional(),
+});
+
+const readTargetRangeSchema = z.tuple([
+    z.number().int().positive(),
+    z.number().int().positive(),
+]).refine(([start, end]) => start <= end, {
+    message: "range start must not exceed range end.",
+});
+
+const readFileTargetSchema = z.strictObject({
+    path: z.string().trim().min(1).max(4096),
+    ranges: z.array(readTargetRangeSchema).min(1).max(10).optional(),
+    start_line: z.number().int().positive().optional(),
+    end_line: z.number().int().positive().optional(),
+});
+
+export type ReadFileTarget = z.infer<typeof readFileTargetSchema>;
+
+/** Default batched-read budget: ~4 bytes per token across the whole batch. */
+const READ_FILE_BATCH_MAX_TOKENS_DEFAULT = 4000;
+const READ_FILE_BATCH_BYTES_PER_TOKEN = 4;
 
 export const readFileInputSchema = z.object({
-    path: absoluteFilesystemPathSchema(
-        "ABSOLUTE path to the file under an indexed/searchable codebase root (relative paths are rejected).",
-    ),
+    path: z.string().trim().min(1).max(4096).optional().describe("Absolute or root-relative path."),
     codebaseRoot: absoluteFilesystemPathSchema(
-        "Optional originating indexed root for open_symbol or start_line/end_line range reads. Preserve it when continuing an exact-symbol read.",
+        "Optional root binding.",
     ).optional(),
-    start_line: z.number().int().positive().optional().describe("Optional start line (1-based, inclusive)."),
-    end_line: z.number().int().positive().optional().describe("Optional end line (1-based, inclusive); past file end, reads to the last line."),
-    mode: z.enum(["plain", "annotated"]).optional().describe("Output mode. Defaults to plain, including exact-symbol requests."),
-    format: z.enum(["json", "text"]).optional().describe("Response format; defaults to json. Text: compact line-numbered source and metadata in one text block."),
-    presentation: z.enum(["compact", "full"]).optional().describe("Ordinary-read presentation. Omit/full: raw multiline source; compact wraps in a one-line JSON envelope."),
-    symbol: z.string().trim().min(1).max(512).optional().describe("Symbol name or ID shorthand (call_context)."),
-    open_symbol: openSymbolRequestSchema.optional().describe(openSymbolDescription)
+    start_line: z.number().int().positive().optional().describe("Start line (1-based)."),
+    end_line: z.number().int().positive().optional().describe("End line (1-based, inclusive)."),
+    mode: z.enum(["plain", "annotated"]).optional().describe("plain|annotated (default plain)."),
+    format: z.enum(["json", "text"]).optional().describe("json|text (default json; targets[] default text)."),
+    presentation: z.enum(["compact", "full"]).optional().describe("compact|full (ordinary reads)."),
+    symbol: z.string().trim().min(1).max(512).optional().describe("Symbol name/ID shorthand."),
+    open_symbol: openSymbolRequestSchema.optional().describe(openSymbolDescription),
+    targets: z.array(readFileTargetSchema).min(1).max(12).optional().describe("Batch: up to 12 files, ranges each. Exclusive with path."),
+    max_tokens: z.number().int().min(1).max(16000).optional().describe("Batch budget (~tokens x4 bytes). Default 4000."),
 }).strict().superRefine((input, ctx) => {
+    if (input.path !== undefined && input.targets !== undefined) {
+        ctx.addIssue({ code: "custom", path: ["targets"], message: "targets is mutually exclusive with path; pass one or the other." });
+    }
+    if (input.path === undefined && input.targets === undefined) {
+        ctx.addIssue({ code: "custom", path: ["path"], message: "path is required when targets is not provided." });
+    }
+    if (input.max_tokens !== undefined && input.targets === undefined) {
+        ctx.addIssue({ code: "custom", path: ["max_tokens"], message: "max_tokens applies only to targets batch reads." });
+    }
+    if (input.targets !== undefined) {
+        if (input.mode === "annotated") {
+            ctx.addIssue({ code: "custom", path: ["mode"], message: "mode=annotated cannot be combined with targets." });
+        }
+        for (const field of ["start_line", "end_line", "symbol", "open_symbol", "presentation"] as const) {
+            if (input[field] !== undefined) {
+                ctx.addIssue({ code: "custom", path: [field], message: `${field} cannot be combined with targets; put ranges on each target.` });
+            }
+        }
+        input.targets.forEach((target, index) => {
+            if (target.ranges !== undefined && (target.start_line !== undefined || target.end_line !== undefined)) {
+                ctx.addIssue({ code: "custom", path: ["targets", index, "ranges"], message: "ranges cannot be combined with start_line/end_line on the same target." });
+            }
+            if (target.start_line !== undefined && target.end_line !== undefined && target.start_line > target.end_line) {
+                ctx.addIssue({ code: "custom", path: ["targets", index, "end_line"], message: `start_line (${target.start_line}) must not exceed end_line (${target.end_line}).` });
+            }
+        });
+    }
     if (input.start_line !== undefined && input.end_line !== undefined && input.start_line > input.end_line) {
         ctx.addIssue({
             code: "custom",
@@ -461,6 +552,120 @@ async function buildReadFileIgnoreMatcher(
     }
 }
 
+/**
+ * Ignore matcher for the authorized unindexed plain-read fallback. Unlike
+ * live-path admission (which fails closed without session patterns), the
+ * fallback is bounded by workspace authorization and the HARD default
+ * patterns (which include `.env*` and credential files) plus repo ignore
+ * files observed from disk; session patterns are added when available and
+ * any inspection failure fails closed (deny everything).
+ */
+async function buildPlainReadIgnoreMatcher(
+    codebaseRoot: string,
+    ctx: ToolContext,
+): Promise<(relativePath: string) => boolean> {
+    let activePatterns: string[] = [];
+    try {
+        const active = (ctx.context as { getActiveIgnorePatterns?: (root: string) => string[] } | undefined)
+            ?.getActiveIgnorePatterns?.(codebaseRoot);
+        if (Array.isArray(active)) {
+            activePatterns = active.filter((pattern): pattern is string => typeof pattern === "string");
+        }
+    } catch {
+        return () => true;
+    }
+    let observedPatterns: readonly string[];
+    try {
+        observedPatterns = (await observeIndexPolicyInputs(codebaseRoot)).fileBasedIgnorePatterns;
+    } catch {
+        return () => true;
+    }
+    try {
+        const matcher = createIndexIgnoreMatcher([
+            ...DEFAULT_IGNORE_PATTERNS,
+            ...activePatterns,
+            ...observedPatterns,
+        ]);
+        return (relativePath: string) => {
+            const normalized = relativePath.replace(/\\/g, "/");
+            if (!normalized) return true;
+            if (matcher.ignores(normalized)) return true;
+            const withSlash = normalized.endsWith("/") ? normalized : `${normalized}/`;
+            return matcher.ignores(withSlash);
+        };
+    } catch {
+        return () => true;
+    }
+}
+
+type ResolvedRequestPath =
+    | { resolvedPath: string; relativeBaseRoot?: string }
+    | { relativeRejected: true };
+
+/**
+ * Resolve a requested path for one read. Absolute paths resolve lexically;
+ * relative paths resolve only against an explicitly bound codebaseRoot or
+ * the session's single authorized workspace root. Anything else (no root,
+ * or several roots with no codebaseRoot) fails closed as relative-rejected;
+ * containment inside the chosen base is verified by the caller after
+ * workspace authorization canonicalizes the parent directory.
+ */
+function resolveRawRequestPath(
+    rawPath: string,
+    boundRoot: string | undefined,
+    ctx: ToolContext,
+): ResolvedRequestPath {
+    if (path.isAbsolute(rawPath)) {
+        return { resolvedPath: path.resolve(rawPath) };
+    }
+    if (boundRoot) {
+        return { resolvedPath: path.resolve(boundRoot, rawPath), relativeBaseRoot: boundRoot };
+    }
+    const roots = ctx.workspacePolicy.roots;
+    if (roots.length !== 1) {
+        return { relativeRejected: true };
+    }
+    let base: string;
+    try {
+        base = ctx.workspacePolicy.authorizeRoot(roots[0]!).canonicalPath;
+    } catch {
+        return { relativeRejected: true };
+    }
+    return { resolvedPath: path.resolve(base, rawPath), relativeBaseRoot: base };
+}
+
+function mapSourceReadError(error: unknown, requestedPath: string, maxBytes: number): ToolTextResponse | undefined {
+    if (error instanceof PublishedFileAuthorizationError) {
+        return publishedFileAuthorizationDenial(error, requestedPath);
+    }
+    if (error instanceof WorkspaceAuthorizationError) {
+        return readFileAuthorizationDenial({
+            reason: error.code === "WORKSPACE_POLICY_NOT_BOUND" ? "workspace_policy_not_bound" : "root_not_authorized",
+            code: error.code === "WORKSPACE_POLICY_NOT_BOUND" ? "WORKSPACE_POLICY_NOT_BOUND" : "ROOT_NOT_AUTHORIZED",
+            path: requestedPath,
+            message: error.message,
+        });
+    }
+    if (error instanceof AuthorizedSourceReadError) {
+        if (error.code === "FILE_TOO_LARGE") {
+            return readFileAuthorizationDenial({
+                reason: "file_too_large",
+                code: "FILE_TOO_LARGE",
+                path: requestedPath,
+                maxBytes,
+                message: error.message,
+            });
+        }
+        return readFileAuthorizationDenial({
+            reason: "file_replaced",
+            code: "FILE_REPLACED",
+            path: requestedPath,
+            message: error.message,
+        });
+    }
+    return undefined;
+}
+
 function readBoundedLanguageProbe(absoluteFile: string, maxBytes: number = 4096): string | undefined {
     const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
     let fd: number | undefined;
@@ -651,28 +856,720 @@ function resolveIndexingBlockForFile(absolutePath: string, ctx: ToolContext, bou
     return candidates[0];
 }
 
+class PlainSourceDenial extends Error {
+    readonly code: string;
+    readonly indexingBlock?: ReadFileIndexingBlock;
+
+    constructor(code: string, message: string, indexingBlock?: ReadFileIndexingBlock) {
+        super(message);
+        this.name = "PlainSourceDenial";
+        this.code = code;
+        if (indexingBlock) {
+            this.indexingBlock = indexingBlock;
+        }
+    }
+}
+
+function plainDenialReason(code: string): string {
+    switch (code) {
+        case "FILE_NOT_PUBLISHED": return "file_not_published";
+        case "FINAL_SYMLINK_REJECTED": return "symlink_rejected";
+        case "NOT_A_REGULAR_FILE": return "not_a_regular_file";
+        case "FILE_TOO_LARGE": return "file_too_large";
+        case "FILE_REPLACED": return "file_replaced";
+        case "ROOT_BINDING_INVALID": return "root_binding_invalid";
+        case "ROOT_NOT_AUTHORIZED": return "root_not_authorized";
+        case "WORKSPACE_POLICY_NOT_BOUND": return "workspace_policy_not_bound";
+        default: return code.toLowerCase();
+    }
+}
+
+function plainSourceDenialFromError(error: unknown): PlainSourceDenial | undefined {
+    if (error instanceof PlainSourceDenial) return error;
+    if (error instanceof PublishedFileAuthorizationError) return new PlainSourceDenial(error.code, error.message);
+    if (error instanceof WorkspaceAuthorizationError) return new PlainSourceDenial(error.code, error.message);
+    if (error instanceof AuthorizedSourceReadError) return new PlainSourceDenial(error.code, error.message);
+    return undefined;
+}
+
+type PlainReadableSource = {
+    bytes: Buffer;
+    codebaseRoot: string;
+    sourceObservation?: Awaited<ReturnType<typeof readAuthorizedPublishedSource>>["sourceMeasurementObservation"];
+};
+
+/**
+ * The one owner for plain source acquisition, shared by single reads and
+ * batched targets. It resolves the authoritative root for the file, applies
+ * the indexing and final-symlink gates, then either reads through the
+ * current Publication (manifest membership or live-path admission) or, only
+ * when no Publication contains the file, through the authorized unindexed
+ * fallback after checking ignore policy at every authoritative ancestor
+ * root.
+ *
+ * Authoritative-root selection: an exact bound Publication wins (the caller
+ * explicitly chose among overlapping publications). Otherwise the deepest
+ * Publication containing the file governs, even when the caller bound a
+ * nested non-publication `codebaseRoot` inside it or an ancestor above it.
+ * A nested caller root therefore can never route around the enclosing
+ * Publication's manifest/live-admission policy. In the unindexed fallback,
+ * ignore rules are evaluated relative to the workspace root, the relative
+ * base root, and the bound root, so repository rules stored at the workspace
+ * root (for example `src/session-hook.ts` in the root `.gitignore`) still
+ * deny the file when the caller binds `codebaseRoot=<root>/src`.
+ *
+ * Known authorization/read failures are thrown as PlainSourceDenial;
+ * unexpected errors propagate unchanged for the caller's generic handling.
+ */
+async function acquirePlainReadableSource(input: {
+    ctx: ToolContext;
+    resolvedPath: string;
+    absolutePath: string;
+    boundRoot?: string;
+    relativeBaseRoot?: string;
+    workspaceRoot?: string;
+    maxBytes: number;
+    sourceMeasurement?: Parameters<typeof readAuthorizedPublishedSource>[0]["sourceMeasurement"];
+    onPublishedAuthorized?: (codebaseRoot: string) => Promise<void> | void;
+    ignoreMatcherCache?: Map<string, Promise<(relativePath: string) => boolean>>;
+}): Promise<PlainReadableSource> {
+    const { ctx } = input;
+    ctx.requestSignal?.throwIfAborted();
+    const publishedCandidates = collectCodebaseCandidatesForFile(
+        input.absolutePath,
+        ctx,
+        READ_FILE_CONTENT_ALLOW_STATUSES,
+    );
+    const exactBoundRoot = input.boundRoot
+        ? publishedCandidates.find((candidate) => candidate.path === input.boundRoot)?.path
+        : undefined;
+    // Active-mutation gate: an exact bound Publication is scoped to that
+    // root (overlapping-publication choice); any other binding is scoped to
+    // the deepest indexing root containing the file, so a nested bound root
+    // cannot hide an indexing authoritative root either.
+    const indexingBlock = resolveIndexingBlockForFile(
+        input.absolutePath,
+        ctx,
+        exactBoundRoot ? input.boundRoot : undefined,
+    );
+    if (indexingBlock) {
+        throw new PlainSourceDenial(
+            "INDEXING",
+            `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
+            indexingBlock,
+        );
+    }
+    const finalStat = await fs.promises.lstat(input.absolutePath).catch(() => undefined);
+    if (finalStat?.isSymbolicLink()) {
+        throw new PlainSourceDenial(
+            "FINAL_SYMLINK_REJECTED",
+            `Final path component is a symlink: ${input.resolvedPath}`,
+        );
+    }
+    const publishedRoot = exactBoundRoot ?? publishedCandidates[0]?.path;
+    if (publishedRoot) {
+        const publishedRelativePaths = await resolvePublishedRelativePaths(publishedRoot, ctx);
+        const rel = normalizeRelativePath(path.relative(publishedRoot, input.absolutePath));
+        if (
+            rel.length > 0
+            && !publishedRelativePaths.has(rel)
+            && await isLivePathAdmittedForRead(publishedRoot, rel, ctx)
+        ) {
+            publishedRelativePaths.add(rel);
+        }
+        try {
+            const sourceRead = await readAuthorizedPublishedSource({
+                workspacePolicy: ctx.workspacePolicy,
+                codebaseRoot: publishedRoot,
+                requestedPath: input.resolvedPath,
+                publishedRelativePaths,
+                maxBytes: input.maxBytes,
+                signal: ctx.requestSignal,
+                ...(input.sourceMeasurement ? { sourceMeasurement: input.sourceMeasurement } : {}),
+                ...(input.onPublishedAuthorized
+                    ? { onAuthorized: () => input.onPublishedAuthorized!(publishedRoot) }
+                    : {}),
+            });
+            return {
+                bytes: sourceRead.bytes,
+                codebaseRoot: publishedRoot,
+                sourceObservation: sourceRead.sourceMeasurementObservation,
+            };
+        } catch (error) {
+            const denial = plainSourceDenialFromError(error);
+            if (denial) throw denial;
+            throw error;
+        }
+    }
+
+    const fallbackRoot = input.boundRoot ?? input.relativeBaseRoot ?? input.workspaceRoot;
+    if (!fallbackRoot) {
+        throw new PlainSourceDenial(
+            "OUTSIDE_CODEBASE_ROOT",
+            `Requested path resolves outside the codebase root: ${input.resolvedPath}`,
+        );
+    }
+    const fallbackRelative = normalizeRelativePath(path.relative(fallbackRoot, input.absolutePath));
+    if (
+        !fallbackRelative
+        || fallbackRelative === ".."
+        || fallbackRelative.startsWith("../")
+        || path.isAbsolute(fallbackRelative)
+    ) {
+        throw new PlainSourceDenial(
+            "ROOT_BINDING_INVALID",
+            "The requested file is outside its authorized root.",
+        );
+    }
+    const authoritativeRoots = [...new Set(
+        [input.workspaceRoot, input.relativeBaseRoot, input.boundRoot, fallbackRoot]
+            .filter((root): root is string => Boolean(root)),
+    )].filter((root) => isPathInsideRoot(input.absolutePath, root));
+    for (const root of authoritativeRoots) {
+        const rel = normalizeRelativePath(path.relative(root, input.absolutePath));
+        let matcherPromise = input.ignoreMatcherCache?.get(root);
+        if (!matcherPromise) {
+            matcherPromise = buildPlainReadIgnoreMatcher(root, ctx);
+            input.ignoreMatcherCache?.set(root, matcherPromise);
+        }
+        const matcher = await matcherPromise;
+        if (matcher(rel)) {
+            throw new PlainSourceDenial(
+                "FILE_NOT_PUBLISHED",
+                `File is not available for plain reading: ${input.resolvedPath}`,
+            );
+        }
+    }
+    try {
+        const sourceRead = await readAuthorizedUnindexedSource({
+            workspacePolicy: ctx.workspacePolicy,
+            codebaseRoot: fallbackRoot,
+            requestedPath: input.resolvedPath,
+            maxBytes: input.maxBytes,
+            signal: ctx.requestSignal,
+            ...(input.sourceMeasurement ? { sourceMeasurement: input.sourceMeasurement } : {}),
+        });
+        return {
+            bytes: sourceRead.bytes,
+            codebaseRoot: fallbackRoot,
+            sourceObservation: sourceRead.sourceMeasurementObservation,
+        };
+    } catch (error) {
+        const denial = plainSourceDenialFromError(error);
+        if (denial) throw denial;
+        throw error;
+    }
+}
+
+type BatchFailure = { code: string; message: string };
+
+function isBatchFailure(error: unknown): error is BatchFailure {
+    return typeof error === "object" && error !== null
+        && "code" in error && "message" in error
+        && typeof (error as BatchFailure).code === "string"
+        && !(error instanceof Error);
+}
+
+function batchFailureFromError(error: unknown): BatchFailure {
+    if (error instanceof PublishedFileAuthorizationError) return { code: error.code, message: error.message };
+    if (error instanceof WorkspaceAuthorizationError) return { code: error.code, message: error.message };
+    if (error instanceof AuthorizedSourceReadError) return { code: error.code, message: error.message };
+    return { code: "READ_ERROR", message: errorMessage(error) };
+}
+
+type BatchJsonSlice = {
+    range: [number, number];
+    totalLines: number;
+    lines: string[];
+    truncated?: boolean;
+    error?: BatchFailure;
+};
+
+type BatchGroup = {
+    displayPath: string;
+    slices: BatchJsonSlice[];
+    error?: BatchFailure;
+};
+
+function batchSliceToJson(slice: BatchJsonSlice): Record<string, unknown> {
+    const out: Record<string, unknown> = { range: [slice.range[0], slice.range[1]] };
+    // Slices with no included lines (empty files, range errors, and the
+    // single budget placeholder) omit start/end entirely: an end before the
+    // start would be an invalid range.
+    if (slice.lines.length > 0) {
+        out.startLine = slice.range[0];
+        out.endLine = slice.range[0] + slice.lines.length - 1;
+    }
+    out.totalLines = slice.totalLines;
+    out.source = slice.lines.join("\n");
+    if (slice.truncated) {
+        out.truncated = true;
+    }
+    if (slice.error) {
+        out.error = slice.error;
+    }
+    return out;
+}
+
+function batchGroupsToSections(groups: readonly BatchGroup[]): BatchedReadSection[] {
+    const sections: BatchedReadSection[] = [];
+    for (const group of groups) {
+        if (group.error) {
+            sections.push({
+                kind: "error",
+                displayPath: group.displayPath,
+                code: group.error.code,
+                message: group.error.message,
+            });
+            continue;
+        }
+        for (const slice of group.slices) {
+            if (slice.error) {
+                sections.push({
+                    kind: "error",
+                    displayPath: group.displayPath,
+                    code: slice.error.code,
+                    message: slice.error.message,
+                });
+                continue;
+            }
+            if (slice.lines.length === 0 && slice.totalLines > 0) {
+                // Budget placeholder with no included lines: never render an
+                // empty text section (that is the `path:1-0` spam shape).
+                continue;
+            }
+            sections.push({
+                kind: "slice",
+                displayPath: group.displayPath,
+                startLine: slice.lines.length > 0 ? slice.range[0] : 1,
+                endLine: slice.lines.length > 0 ? slice.range[0] + slice.lines.length - 1 : 1,
+                totalLines: slice.totalLines,
+                lines: slice.lines,
+            });
+        }
+    }
+    return sections;
+}
+
+function batchGroupsToJsonTargets(groups: readonly BatchGroup[]): Array<Record<string, unknown>> {
+    return groups.map((group) => (group.error
+        ? { path: group.displayPath, error: group.error }
+        : { path: group.displayPath, slices: group.slices.map(batchSliceToJson) }));
+}
+
+function renderBatchGroups(input: {
+    groups: readonly BatchGroup[];
+    format: "json" | "text";
+    truncated: boolean;
+    maxTokens: number;
+}): string {
+    if (input.format === "json") {
+        return JSON.stringify({
+            targets: batchGroupsToJsonTargets(input.groups),
+            truncated: input.truncated,
+            maxTokens: input.maxTokens,
+        });
+    }
+    return renderBatchedTargetsText({
+        sections: batchGroupsToSections(input.groups),
+        truncated: input.truncated,
+    });
+}
+
+/**
+ * Exact final budget enforcement: measure the actually rendered output
+ * (headers, errors, truncation footer, and JSON escaping included) and drop
+ * trailing lines/items until it fits `budgetBytes`. The only permitted
+ * overrun is a bounded constant minimal envelope that cannot be represented
+ * any smaller: the text truncation footer alone, or — for JSON — the single
+ * first target/slice/error entry with its variable-length path and error
+ * message replaced by empty strings (codes, ranges, and line counts are
+ * short bounded fields, so the envelope size no longer varies with the
+ * filename or error text). Acquisition has already stopped by this point,
+ * so trimming never reads more source.
+ */
+function trimBatchGroupsToBudget(input: {
+    groups: BatchGroup[];
+    format: "json" | "text";
+    truncated: boolean;
+    maxTokens: number;
+    budgetBytes: number;
+}): boolean {
+    let truncated = input.truncated;
+    let rendered = renderBatchGroups({
+        groups: input.groups,
+        format: input.format,
+        truncated,
+        maxTokens: input.maxTokens,
+    });
+    let sanitizedToMinimalEnvelope = false;
+    let guard = 0;
+    while (Buffer.byteLength(rendered, "utf8") > input.budgetBytes) {
+        if (++guard > 10000) {
+            break;
+        }
+        let dropped = false;
+        for (let gi = input.groups.length - 1; gi >= 0 && !dropped; gi -= 1) {
+            const group = input.groups[gi]!;
+            if (group.error) continue;
+            for (let si = group.slices.length - 1; si >= 0; si -= 1) {
+                const slice = group.slices[si]!;
+                if (slice.lines.length === 0) continue;
+                const excess = Buffer.byteLength(rendered, "utf8") - input.budgetBytes;
+                let freed = 0;
+                let drop = 0;
+                for (let li = slice.lines.length - 1; li >= 0 && freed < excess; li -= 1) {
+                    freed += input.format === "json"
+                        ? Buffer.byteLength(JSON.stringify(slice.lines[li]), "utf8")
+                        : Buffer.byteLength(`${slice.range[0] + li}| ${slice.lines[li]}\n`, "utf8");
+                    drop += 1;
+                }
+                if (drop === 0) drop = 1;
+                slice.lines.length -= drop;
+                slice.truncated = true;
+                truncated = true;
+                dropped = true;
+                break;
+            }
+        }
+        if (!dropped) {
+            if (input.groups.length === 0) {
+                break;
+            }
+            if (input.format === "json") {
+                if (input.groups.length > 1) {
+                    input.groups.pop();
+                    truncated = true;
+                } else {
+                    const only = input.groups[0]!;
+                    if (!only.error && only.slices.length > 1) {
+                        only.slices.pop();
+                        truncated = true;
+                    } else if (!sanitizedToMinimalEnvelope) {
+                        // Nothing left to drop, yet the single remaining
+                        // entry still exceeds the budget (e.g. max_tokens=1
+                        // against a long path or a long error message that
+                        // embeds it). Replace the two unbounded fields with
+                        // empty strings so the emitted envelope is bounded
+                        // and constant for a given code/range/totalLines
+                        // instead of growing with the filename or error.
+                        sanitizedToMinimalEnvelope = true;
+                        truncated = true;
+                        only.displayPath = "";
+                        if (only.error) {
+                            only.slices = [];
+                            only.error = { code: only.error.code, message: "" };
+                        } else if (only.slices.length > 0) {
+                            const slice = only.slices[0]!;
+                            slice.lines = [];
+                            slice.truncated = true;
+                            if (slice.error) {
+                                slice.error = { code: slice.error.code, message: "" };
+                            }
+                            only.slices = [slice];
+                        } else {
+                            only.slices = [{ range: [1, 1], totalLines: 0, lines: [], truncated: true }];
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                input.groups.pop();
+                truncated = true;
+            }
+        }
+        rendered = renderBatchGroups({
+            groups: input.groups,
+            format: input.format,
+            truncated,
+            maxTokens: input.maxTokens,
+        });
+    }
+    return truncated;
+}
+
+async function executeBatchedTargets(input: {
+    targets: ReadFileTarget[];
+    maxTokens?: number;
+    format?: "json" | "text";
+    codebaseRoot?: string;
+}, ctx: ToolContext): Promise<ToolTextResponse> {
+    let boundRoot: string | undefined;
+    try {
+        boundRoot = input.codebaseRoot
+            ? ctx.workspacePolicy.authorizeRoot(input.codebaseRoot).canonicalPath
+            : undefined;
+    } catch (error) {
+        if (error instanceof WorkspaceAuthorizationError) {
+            return readFileAuthorizationDenial({
+                reason: "root_not_authorized",
+                code: error.code,
+                path: input.codebaseRoot ?? "",
+                message: error.message,
+            });
+        }
+        throw error;
+    }
+    const effectiveMaxTokens = input.maxTokens ?? READ_FILE_BATCH_MAX_TOKENS_DEFAULT;
+    const budgetBytes = effectiveMaxTokens * READ_FILE_BATCH_BYTES_PER_TOKEN;
+    const isJson = input.format === "json";
+    const maxBytes = Math.max(1, ctx.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+    const groups: BatchGroup[] = [];
+    let truncated = false;
+    let exhausted = false;
+    // Approximate format-aware charging stops acquisition early; the exact
+    // rendered-byte trim after the loop is the hard guarantee.
+    let chargedBytes = isJson
+        ? Buffer.byteLength(
+            JSON.stringify({ targets: [], truncated: true, maxTokens: effectiveMaxTokens }),
+            "utf8",
+        )
+        : 0;
+    const ignoreMatcherCache = new Map<string, Promise<(relativePath: string) => boolean>>();
+    const tryCharge = (bytes: number): boolean => {
+        if (chargedBytes + bytes > budgetBytes) {
+            return false;
+        }
+        chargedBytes += bytes;
+        return true;
+    };
+    const recordTargetError = (displayPath: string, failure: BatchFailure): void => {
+        const cost = isJson
+            ? Buffer.byteLength(JSON.stringify({ path: displayPath, error: failure }), "utf8")
+                + (groups.length > 0 ? 1 : 0)
+            : Buffer.byteLength(
+                `=== ${displayPath}: error ${failure.code} ===\n${failure.message}`,
+                "utf8",
+            ) + (groups.length > 0 ? 2 : 0);
+        if (!tryCharge(cost)) {
+            truncated = true;
+            exhausted = true;
+            if (groups.length === 0) {
+                groups.push({ displayPath, slices: [], error: failure });
+            }
+            return;
+        }
+        groups.push({ displayPath, slices: [], error: failure });
+    };
+
+    for (const target of input.targets) {
+        if (exhausted) {
+            break;
+        }
+        ctx.requestSignal?.throwIfAborted();
+        if (groups.length > 0 && chargedBytes >= budgetBytes) {
+            truncated = true;
+            break;
+        }
+        let displayPath = target.path;
+        let group: BatchGroup | undefined;
+        try {
+            const resolution = resolveRawRequestPath(target.path, boundRoot, ctx);
+            if ("relativeRejected" in resolution) {
+                throw {
+                    code: "RELATIVE_PATH_NOT_ALLOWED",
+                    message: `Error: path '${target.path}' must be absolute, or pass codebaseRoot, or use a session with a single workspace root.`,
+                } satisfies BatchFailure;
+            }
+            const resolvedPath = resolution.resolvedPath;
+            let parentAuth: ReturnType<ToolContext["workspacePolicy"]["authorizePath"]>;
+            try {
+                parentAuth = ctx.workspacePolicy.authorizePath(path.dirname(resolvedPath));
+            } catch (error) {
+                if (boundRoot && error instanceof WorkspaceAuthorizationError) {
+                    throw { code: "ROOT_BINDING_INVALID", message: "The requested file is outside its originating codebase root." } satisfies BatchFailure;
+                }
+                throw error;
+            }
+            const absolutePath = path.join(parentAuth.canonicalPath, path.basename(resolvedPath));
+            displayPath = absolutePath;
+            if (boundRoot && !isPathInsideRoot(absolutePath, boundRoot)) {
+                throw { code: "ROOT_BINDING_INVALID", message: "The requested file is outside its originating codebase root." } satisfies BatchFailure;
+            }
+            if (resolution.relativeBaseRoot && !isPathInsideRoot(absolutePath, resolution.relativeBaseRoot)) {
+                throw { code: "ROOT_BINDING_INVALID", message: "The requested relative path resolves outside its authorized root." } satisfies BatchFailure;
+            }
+            const acquired = await acquirePlainReadableSource({
+                ctx,
+                resolvedPath,
+                absolutePath,
+                ...(boundRoot ? { boundRoot } : {}),
+                ...(resolution.relativeBaseRoot
+                    ? { relativeBaseRoot: resolution.relativeBaseRoot }
+                    : {}),
+                workspaceRoot: parentAuth.workspaceRoot,
+                maxBytes,
+                ignoreMatcherCache,
+            });
+            ctx.requestSignal?.throwIfAborted();
+            const lines = splitIntoLines(acquired.bytes.toString("utf8"));
+            const totalLines = lines.length;
+            const requestedRanges: Array<[number, number]> = target.ranges
+                ? target.ranges.map(([s, e]) => [s, e] as [number, number])
+                : [[target.start_line ?? 1, target.end_line ?? Math.max(totalLines, 1)]];
+            for (const [rangeStart, rangeEnd] of requestedRanges) {
+                if (exhausted) {
+                    break;
+                }
+                ctx.requestSignal?.throwIfAborted();
+                const clampedEnd = Math.min(rangeEnd, totalLines);
+                if (totalLines > 0 && rangeStart > totalLines) {
+                    const failure: BatchFailure = {
+                        code: "RANGE_PAST_END",
+                        message: `Requested range ${rangeStart}-${rangeEnd} is past end of '${absolutePath}' (${totalLines} lines).`,
+                    };
+                    const slice: BatchJsonSlice = {
+                        range: [rangeStart, rangeEnd],
+                        totalLines,
+                        lines: [],
+                        error: failure,
+                    };
+                    const cost = isJson
+                        ? Buffer.byteLength(JSON.stringify(batchSliceToJson(slice)), "utf8")
+                            + (group ? 0 : Buffer.byteLength(
+                                JSON.stringify({ path: absolutePath, slices: [] }),
+                                "utf8",
+                            ))
+                        : Buffer.byteLength(
+                            `=== ${absolutePath}: error ${failure.code} ===\n${failure.message}`,
+                            "utf8",
+                        ) + (groups.length > 0 ? 2 : 0);
+                    if (!tryCharge(cost)) {
+                        truncated = true;
+                        exhausted = true;
+                        if (groups.length === 0) {
+                            groups.push({ displayPath: absolutePath, slices: [slice] });
+                        }
+                        break;
+                    }
+                    if (!group) {
+                        group = { displayPath: absolutePath, slices: [] };
+                        groups.push(group);
+                    }
+                    group.slices.push(slice);
+                    continue;
+                }
+                const slice: BatchJsonSlice = {
+                    range: [rangeStart, rangeEnd],
+                    totalLines,
+                    lines: [],
+                };
+                const skeletonBytes = isJson
+                    ? Buffer.byteLength(JSON.stringify({
+                        range: [rangeStart, rangeEnd],
+                        startLine: rangeStart,
+                        endLine: Math.max(rangeStart, clampedEnd),
+                        totalLines,
+                        source: "",
+                        truncated: true,
+                    }), "utf8")
+                        + (group ? 0 : Buffer.byteLength(
+                            JSON.stringify({ path: absolutePath, slices: [] }),
+                            "utf8",
+                        ))
+                        + (!group && groups.length > 0 ? 1 : 0)
+                    : Buffer.byteLength(
+                        `=== ${absolutePath}:${rangeStart}-${Math.max(rangeStart, clampedEnd)} (of ${totalLines}) ===\n`,
+                        "utf8",
+                    ) + (groups.length > 0 ? 2 : 0);
+                if (!tryCharge(skeletonBytes)) {
+                    slice.truncated = true;
+                    truncated = true;
+                    exhausted = true;
+                    if (groups.length === 0) {
+                        groups.push({ displayPath: absolutePath, slices: [slice] });
+                    }
+                    break;
+                }
+                if (!group) {
+                    group = { displayPath: absolutePath, slices: [] };
+                    groups.push(group);
+                }
+                group.slices.push(slice);
+                for (let lineNo = rangeStart; lineNo <= clampedEnd; lineNo += 1) {
+                    const line = lines[lineNo - 1]!.replace(/\r$/, "");
+                    // JSON cost is the escaped source cost, not the raw line:
+                    // quotes, backslashes and control characters expand.
+                    const cost = isJson
+                        ? Buffer.byteLength(JSON.stringify(line), "utf8") - 2
+                            + (slice.lines.length > 0 ? 2 : 0)
+                        : Buffer.byteLength(`${lineNo}| ${line}\n`, "utf8");
+                    if (cost > budgetBytes - chargedBytes) {
+                        slice.truncated = true;
+                        truncated = true;
+                        exhausted = true;
+                        break;
+                    }
+                    chargedBytes += cost;
+                    slice.lines.push(line);
+                }
+                if (exhausted) {
+                    break;
+                }
+            }
+        } catch (error) {
+            ctx.requestSignal?.throwIfAborted();
+            const failure: BatchFailure = error instanceof PlainSourceDenial
+                ? { code: error.code, message: error.message }
+                : isBatchFailure(error)
+                    ? error
+                    : batchFailureFromError(error);
+            recordTargetError(displayPath, failure);
+        }
+    }
+
+    truncated = trimBatchGroupsToBudget({
+        groups,
+        format: isJson ? "json" : "text",
+        truncated,
+        maxTokens: effectiveMaxTokens,
+        budgetBytes,
+    });
+    const successfulSlices = groups.reduce(
+        (count, group) => (group.error
+            ? count
+            : count + group.slices.filter(
+                (slice) => !slice.error && (slice.lines.length > 0 || slice.totalLines === 0),
+            ).length),
+        0,
+    );
+    const allFailed = successfulSlices === 0;
+    const text = renderBatchGroups({
+        groups,
+        format: isJson ? "json" : "text",
+        truncated,
+        maxTokens: effectiveMaxTokens,
+    });
+    return {
+        content: [{ type: "text", text }],
+        ...(allFailed ? { isError: true } : {}),
+    };
+}
+
 export const readFileTool: McpTool = {
     name: "read_file",
     description: () =>
-        "Read exact source within a current Satori Publication. Skip if search_codebase already returned complete inline source; otherwise prefer its recommendedNextAction. open_symbol / symbol_context returns bounded symbol source with continuation-aware excerpts and relationships. Explicit start_line/end_line reads return the exact requested source range; presentation=\"full\" returns raw multiline source. Restricted to published or searchable git-changed files.",
+        "Read exact source in a current Publication (plain reads may fall back to authorized unindexed files). open_symbol / symbol_context: bounded symbol source with continuation-aware excerpts. start_line/end_line: exact requested source range; presentation=\"full\" raw multiline source. targets[] batches up to 12 files/ranges.",
     inputSchemaZod: () => readFileInputSchema,
     advertisedInputSchemaZod: () => z.strictObject({
         ...readFileInputSchema.shape,
-        open_symbol: openSymbolAdvertisedSchema.optional().describe(openSymbolDescription),
+        // Lean advertised variants of the simple fields: no descriptions or
+        // bound annotations on the wire; the strict runtime schema above
+        // remains the validation authority.
+        start_line: z.number().int().positive().optional(),
+        end_line: z.number().int().positive().optional(),
+        mode: z.enum(["plain", "annotated"]).optional(),
+        format: z.enum(["json", "text"]).optional(),
+        presentation: z.enum(["compact", "full"]).optional(),
+        symbol: z.string().trim().min(1).max(512).optional(),
+        open_symbol: leanOpenSymbolAdvertisedSchema.optional().describe(openSymbolDescription),
     }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = readFileInputSchema.safeParse(args || {});
         if (!parsed.success) {
-            // Preserve structured relative-path rejection for agent recovery when path is the failure.
             const rawArgs = args && typeof args === "object" ? args as Record<string, unknown> : {};
             const rawPath = typeof rawArgs.path === "string" ? rawArgs.path : "";
-            const pathFailedAbsolute = parsed.error.issues.some((issue) => (
-                issue.path[0] === "path"
-                && !path.isAbsolute(rawPath)
-            ));
-            if (rawPath.length > 0 && pathFailedAbsolute) {
-                return relativePathRejectedResponse(rawPath);
-            }
             return {
                 content: [{
                     type: "text",
@@ -698,21 +1595,45 @@ export const readFileTool: McpTool = {
                 ? input.open_symbol
                 : undefined;
 
+        if (input.targets !== undefined) {
+            return executeBatchedTargets({
+                targets: input.targets,
+                ...(input.max_tokens !== undefined ? { maxTokens: input.max_tokens } : {}),
+                ...(input.format !== undefined ? { format: input.format } : {}),
+                ...(input.codebaseRoot !== undefined ? { codebaseRoot: input.codebaseRoot } : {}),
+            }, ctx);
+        }
+
         try {
             ctx.requestSignal?.throwIfAborted();
-            const resolvedPath = path.resolve(input.path);
             const boundRoot = input.codebaseRoot
                 ? ctx.workspacePolicy.authorizeRoot(input.codebaseRoot).canonicalPath
                 : undefined;
+            const resolution = resolveRawRequestPath(input.path!, boundRoot, ctx);
+            if ("relativeRejected" in resolution) {
+                return relativePathRejectedResponse(input.path!);
+            }
+            const resolvedPath = resolution.resolvedPath;
+            const relativeBaseRoot = resolution.relativeBaseRoot;
             // Authorize the directory without resolving the final component. A link's
             // destination must never determine the public denial for a file read.
             let parent: string | undefined;
+            let parentAuth: ReturnType<ToolContext["workspacePolicy"]["authorizePath"]> | undefined;
             try {
-                parent = ctx.workspacePolicy.authorizePath(path.dirname(resolvedPath)).canonicalPath;
+                parentAuth = ctx.workspacePolicy.authorizePath(path.dirname(resolvedPath));
+                parent = parentAuth.canonicalPath;
             } catch (error) {
                 if (!boundRoot || !(error instanceof WorkspaceAuthorizationError)) throw error;
             }
             const absolutePath = parent ? path.join(parent, path.basename(resolvedPath)) : resolvedPath;
+            if (relativeBaseRoot && !boundRoot && (!parent || !isPathInsideRoot(absolutePath, relativeBaseRoot))) {
+                return readFileAuthorizationDenial({
+                    reason: "root_binding_invalid",
+                    code: "ROOT_BINDING_INVALID",
+                    path: resolvedPath,
+                    message: "The requested relative path resolves outside its authorized root.",
+                });
+            }
             if (boundRoot && (!parent || !isPathInsideRoot(absolutePath, boundRoot))) {
                 if (exactRequest) {
                     return symbolContextErrorResponse({
@@ -729,60 +1650,141 @@ export const readFileTool: McpTool = {
                 });
             }
 
-            // Fail closed: deny content access outside searchable roots before any content read.
-            // Indexing roots are handled next with not_ready (still no content).
-            const indexingBlock = resolveIndexingBlockForFile(absolutePath, ctx, boundRoot);
-            if (indexingBlock) {
-                if (exactRequest) {
-                    return symbolContextErrorResponse({
-                        code: "NAVIGATION_UNAVAILABLE",
-                        reason: "navigation_unavailable",
-                        message: "Current navigation authority is unavailable; wait for indexing to complete and retry.",
+            let allowedRoot: string | undefined;
+            // Plain-read preload: set only by the shared plain acquisition
+            // owner below, in which case the publication-bound read further
+            // down is skipped entirely.
+            let preloadedBytes: Buffer | undefined;
+            let preloadedObservation: import("@satori-code/core").SourceMeasurementObservation | undefined;
+            const isPlainOrdinaryRead = mode === "plain" && !input.open_symbol && !input.symbol;
+            if (isPlainOrdinaryRead) {
+                // Single and batched plain reads share acquirePlainReadableSource
+                // (authoritative-root selection, publication/live admission,
+                // ancestor ignore policy, indexing and symlink gates,
+                // descriptor-bound read), so a nested caller codebaseRoot can
+                // never bypass the authoritative workspace/repository rules.
+                const plainMaxBytes = Math.max(1, ctx.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+                try {
+                    const acquired = await acquirePlainReadableSource({
+                        ctx,
+                        resolvedPath,
+                        absolutePath,
+                        ...(boundRoot ? { boundRoot } : {}),
+                        ...(relativeBaseRoot ? { relativeBaseRoot } : {}),
+                        ...(parentAuth ? { workspaceRoot: parentAuth.workspaceRoot } : {}),
+                        maxBytes: plainMaxBytes,
+                        sourceMeasurement: {
+                            owner: "validation",
+                            filePath: absolutePath,
+                            scanKind: "complete",
+                        },
+                        onPublishedAuthorized: (root) => touchResolvedCodebaseRoot(absolutePath, ctx, root),
                     });
+                    preloadedBytes = acquired.bytes;
+                    preloadedObservation = acquired.sourceObservation;
+                    allowedRoot = acquired.codebaseRoot;
+                } catch (error) {
+                    if (error instanceof PlainSourceDenial) {
+                        if (error.code === "INDEXING" && error.indexingBlock) {
+                            const indexingBlock = error.indexingBlock;
+                            const payload = {
+                                status: "not_ready",
+                                reason: "indexing",
+                                path: absolutePath,
+                                codebaseRoot: indexingBlock.codebaseRoot,
+                                message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
+                                hints: {
+                                    status: {
+                                        tool: "manage_index",
+                                        args: {
+                                            action: "status",
+                                            path: indexingBlock.codebaseRoot
+                                        }
+                                    },
+                                    debugIndexing: {
+                                        completionProof: "current_publication"
+                                    }
+                                },
+                                indexing: {
+                                    progressPct: indexingBlock.progressPct,
+                                    ...(indexingBlock.lastUpdated !== undefined ? { lastUpdated: indexingBlock.lastUpdated } : {}),
+                                    phase: null
+                                }
+                            };
+                            return {
+                                content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+                                structuredContent: payload,
+                            };
+                        }
+                        if (error.code === "OUTSIDE_CODEBASE_ROOT") {
+                            return outsideIndexedRootResponse(resolvedPath);
+                        }
+                        return readFileAuthorizationDenial({
+                            reason: plainDenialReason(error.code),
+                            code: error.code,
+                            path: resolvedPath,
+                            ...(error.code === "FILE_TOO_LARGE" ? { maxBytes: plainMaxBytes } : {}),
+                            message: error.message,
+                        });
+                    }
+                    throw error;
                 }
-                const payload = {
-                    status: "not_ready",
-                    reason: "indexing",
-                    path: absolutePath,
-                    codebaseRoot: indexingBlock.codebaseRoot,
-                    message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
-                    hints: {
-                        status: {
-                            tool: "manage_index",
-                            args: {
-                                action: "status",
-                                path: indexingBlock.codebaseRoot
+            } else {
+                // Symbol, annotated, and direct-span reads stay
+                // Publication-bound with their existing indexing gate and
+                // exact-bound root resolution.
+                const indexingBlock = resolveIndexingBlockForFile(absolutePath, ctx, boundRoot);
+                if (indexingBlock) {
+                    if (exactRequest) {
+                        return symbolContextErrorResponse({
+                            code: "NAVIGATION_UNAVAILABLE",
+                            reason: "navigation_unavailable",
+                            message: "Current navigation authority is unavailable; wait for indexing to complete and retry.",
+                        });
+                    }
+                    const payload = {
+                        status: "not_ready",
+                        reason: "indexing",
+                        path: absolutePath,
+                        codebaseRoot: indexingBlock.codebaseRoot,
+                        message: `Codebase '${indexingBlock.codebaseRoot}' is currently indexing. Wait for indexing to complete, then retry.`,
+                        hints: {
+                            status: {
+                                tool: "manage_index",
+                                args: {
+                                    action: "status",
+                                    path: indexingBlock.codebaseRoot
+                                }
+                            },
+                            debugIndexing: {
+                                completionProof: "current_publication"
                             }
                         },
-                        debugIndexing: {
-                            completionProof: "current_publication"
+                        indexing: {
+                            progressPct: indexingBlock.progressPct,
+                            ...(indexingBlock.lastUpdated !== undefined ? { lastUpdated: indexingBlock.lastUpdated } : {}),
+                            phase: null
                         }
-                    },
-                    indexing: {
-                        progressPct: indexingBlock.progressPct,
-                        ...(indexingBlock.lastUpdated !== undefined ? { lastUpdated: indexingBlock.lastUpdated } : {}),
-                        phase: null
-                    }
-                };
-                return {
-                    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-                    structuredContent: payload,
-                };
-            }
-
-            const allowedRoot = boundRoot
-                ? collectCodebaseCandidatesForFile(absolutePath, ctx, READ_FILE_CONTENT_ALLOW_STATUSES)
-                    .find((candidate) => candidate.path === boundRoot)?.path
-                : resolveContentAllowedRoot(absolutePath, ctx);
-            if (!allowedRoot) {
-                if (exactRequest) {
-                    return symbolContextErrorResponse({
-                        code: "NAVIGATION_UNAVAILABLE",
-                        reason: "navigation_unavailable",
-                        message: "Current navigation authority is unavailable; refresh the indexed root state and retry.",
-                    });
+                    };
+                    return {
+                        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+                        structuredContent: payload,
+                    };
                 }
-                return outsideIndexedRootResponse(resolvedPath);
+                allowedRoot = boundRoot
+                    ? collectCodebaseCandidatesForFile(absolutePath, ctx, READ_FILE_CONTENT_ALLOW_STATUSES)
+                        .find((candidate) => candidate.path === boundRoot)?.path
+                    : resolveContentAllowedRoot(absolutePath, ctx);
+                if (!allowedRoot) {
+                    if (exactRequest) {
+                        return symbolContextErrorResponse({
+                            code: "NAVIGATION_UNAVAILABLE",
+                            reason: "navigation_unavailable",
+                            message: "Current navigation authority is unavailable; refresh the indexed root state and retry.",
+                        });
+                    }
+                    return outsideIndexedRootResponse(resolvedPath);
+                }
             }
 
             // This check provides a stable diagnostic. The descriptor opener enforces
@@ -943,6 +1945,13 @@ export const readFileTool: McpTool = {
                 }
             }
 
+            const maxBytes = Math.max(1, ctx.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
+            let sourceBytes: Buffer;
+            let sourceObservation: import("@satori-code/core").SourceMeasurementObservation | undefined;
+            if (preloadedBytes !== undefined) {
+                sourceBytes = preloadedBytes;
+                sourceObservation = preloadedObservation;
+            } else {
             // Publication-bound authorization: the file must be in the current
             // published searchable-file manifest OR admitted by the live-path
             // source policy (changed/untracked, in-scope, non-ignored). Both
@@ -960,9 +1969,6 @@ export const readFileTool: McpTool = {
                 publishedRelativePaths.add(requestedRelativePath);
             }
 
-            const maxBytes = Math.max(1, ctx.readFileMaxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
-            let sourceBytes: Buffer;
-            let sourceObservation: import("@satori-code/core").SourceMeasurementObservation | undefined;
             try {
                 // Publication-bound read through the shared bounded reader: the
                 // same open, byte-ceiling, descriptor read, and stability
@@ -992,39 +1998,10 @@ export const readFileTool: McpTool = {
                 sourceBytes = sourceRead.bytes;
                 sourceObservation = sourceRead.sourceMeasurementObservation;
             } catch (error) {
-                if (error instanceof PublishedFileAuthorizationError) {
-                    return publishedFileAuthorizationDenial(error, resolvedPath);
-                }
-                if (error instanceof WorkspaceAuthorizationError) {
-                    return readFileAuthorizationDenial({
-                        reason: error.code === "WORKSPACE_POLICY_NOT_BOUND"
-                            ? "workspace_policy_not_bound"
-                            : "root_not_authorized",
-                        code: error.code === "WORKSPACE_POLICY_NOT_BOUND"
-                            ? "WORKSPACE_POLICY_NOT_BOUND"
-                            : "ROOT_NOT_AUTHORIZED",
-                        path: resolvedPath,
-                        message: error.message,
-                    });
-                }
-                if (error instanceof AuthorizedSourceReadError) {
-                    if (error.code === "FILE_TOO_LARGE") {
-                        return readFileAuthorizationDenial({
-                            reason: "file_too_large",
-                            code: "FILE_TOO_LARGE",
-                            path: resolvedPath,
-                            maxBytes,
-                            message: error.message,
-                        });
-                    }
-                    return readFileAuthorizationDenial({
-                        reason: "file_replaced",
-                        code: "FILE_REPLACED",
-                        path: resolvedPath,
-                        message: error.message,
-                    });
-                }
+                const mapped = mapSourceReadError(error, resolvedPath, maxBytes);
+                if (mapped) return mapped;
                 throw error;
+            }
             }
 
             {
@@ -1235,7 +2212,7 @@ export const readFileTool: McpTool = {
                 return readFileAuthorizationDenial({
                     reason: error.code.toLowerCase(),
                     code: error.code,
-                    path: input.path,
+                    path: input.path ?? "",
                     message: error.message,
                 });
             }

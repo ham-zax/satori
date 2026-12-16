@@ -11,6 +11,7 @@ import {
     READ_FILE_MAX_BYTES_DEFAULT,
     createAuthorizedPublishedSourceReader,
     readAuthorizedPublishedSource,
+    readAuthorizedUnindexedSource,
 } from './published-source-reader.js';
 import { PublishedFileAuthorizationError } from './published-file-authorization.js';
 import {
@@ -72,6 +73,54 @@ test('readAuthorizedPublishedSource returns bytes plus stable identity evidence'
         assert.equal(typeof result.identity.stableIdentity, 'string');
         assert.equal(result.identity.canonicalRelativePath, 'src/runtime.ts');
         assert.equal(result.sourceMeasurementObservation, undefined);
+    });
+});
+
+test('readAuthorizedUnindexedSource reads a regular file without a publication manifest', async () => {
+    await withTempRepo(async (repoPath) => {
+        const filePath = path.join(repoPath, 'src', 'plain.ts');
+        fs.writeFileSync(filePath, 'export const plain = 1;\n', 'utf8');
+        const result = await readAuthorizedUnindexedSource({
+            workspacePolicy: buildWorkspacePolicy(repoPath),
+            codebaseRoot: repoPath,
+            requestedPath: filePath,
+        });
+        assert.equal(result.bytes.toString('utf8'), 'export const plain = 1;\n');
+        assert.equal(result.relativePath, 'src/plain.ts');
+    });
+});
+
+test('readAuthorizedUnindexedSource rejects final symlinks, outside-root paths, and oversized files', async () => {
+    await withTempRepo(async (repoPath) => {
+        const target = path.join(repoPath, 'src', 'runtime.ts');
+        fs.writeFileSync(target, 'export const runtime = 1;\n', 'utf8');
+        const link = path.join(repoPath, 'src', 'link.ts');
+        fs.symlinkSync(target, link);
+        const policy = buildWorkspacePolicy(repoPath);
+        await assert.rejects(
+            () => readAuthorizedUnindexedSource({ workspacePolicy: policy, codebaseRoot: repoPath, requestedPath: link }),
+            (error: unknown) => error instanceof PublishedFileAuthorizationError && error.code === 'FINAL_SYMLINK_REJECTED',
+        );
+        const outside = path.join(path.dirname(repoPath), 'outside.ts');
+        fs.writeFileSync(outside, 'export const outside = 1;\n', 'utf8');
+        try {
+            await assert.rejects(() => readAuthorizedUnindexedSource({
+                workspacePolicy: policy,
+                codebaseRoot: repoPath,
+                requestedPath: outside,
+            }));
+        } finally {
+            fs.rmSync(outside, { force: true });
+        }
+        await assert.rejects(
+            () => readAuthorizedUnindexedSource({
+                workspacePolicy: policy,
+                codebaseRoot: repoPath,
+                requestedPath: target,
+                maxBytes: 4,
+            }),
+            (error: unknown) => error instanceof AuthorizedSourceReadError && error.code === 'FILE_TOO_LARGE',
+        );
     });
 });
 

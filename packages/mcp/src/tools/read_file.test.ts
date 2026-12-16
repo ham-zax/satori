@@ -671,3 +671,439 @@ test("read_file symbol shorthand resolves by bare name or symbolId into call_con
         assert.equal(body.effectiveRequest.include.callees, true);
     }
 });
+
+function createPlainReadHarness(
+    t: test.TestContext,
+    files: Record<string, string>,
+    options: { indexed?: boolean; extraRoots?: string[] } = {},
+) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-read-plain-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    for (const [rel, body] of Object.entries(files)) {
+        const abs = path.join(root, rel);
+        fs.mkdirSync(path.dirname(abs), { recursive: true });
+        fs.writeFileSync(abs, body, "utf8");
+    }
+    const indexed = options.indexed ?? true;
+    const publication = { publication: { canonicalRoot: root } };
+    const ctx = {
+        readFileMaxLines: 200,
+        workspacePolicy: createSessionWorkspacePolicy({
+            roots: [root, ...(options.extraRoots ?? [])],
+            homeDirectory: "/home/user",
+            stateRoot: "/state",
+        }),
+        context: {
+            listCurrentPublications: () => indexed ? [publication] : [],
+            getCurrentPublication: (codebaseRoot: string) => indexed && codebaseRoot === root ? publication : undefined,
+            getPublicationSourceCheckpoint: () => ({
+                fileHashes: Object.keys(files).map((rel) => [rel, "hash"]),
+            }),
+        },
+        mutationRuntime: { listActiveMutations: () => [], getOperation: () => undefined },
+        syncManager: { touchWatchedCodebase: async () => undefined },
+    } as unknown as ToolContext;
+    return { root, ctx };
+}
+
+test("readFileInputSchema enforces targets exclusivity and bounds", () => {
+    assert.equal(readFileInputSchema.safeParse({ path: "/repo/a.ts" }).success, true);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts" }] }).success, true);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts", ranges: [[1, 3], [5, 5]] }] }).success, true);
+    assert.equal(readFileInputSchema.safeParse({ path: "/repo/a.ts", targets: [{ path: "b.ts" }] }).success, false);
+    assert.equal(readFileInputSchema.safeParse({}).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [] }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts", ranges: [[3, 2]] }] }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts", ranges: [[1, 2]], start_line: 1 }] }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts" }], symbol: "x" }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts" }], mode: "annotated" }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: Array.from({ length: 13 }, () => ({ path: "a.ts" })) }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts", ranges: Array.from({ length: 11 }, () => [1, 1] as [number, number]) }] }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ path: "/repo/a.ts", max_tokens: 10 }).success, false);
+    assert.equal(readFileInputSchema.safeParse({ targets: [{ path: "a.ts" }], max_tokens: 10 }).success, true);
+});
+
+test("read_file targets[] renders compact multi-file multi-range text by default", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, {
+        "src/a.ts": "a1\na2\na3\na4\n",
+        "src/b.ts": "b1\nb2\nb3\n",
+    });
+    const response = await readFileTool.execute({
+        targets: [
+            { path: path.join(root, "src/a.ts"), ranges: [[2, 3], [1, 1]] },
+            { path: path.join(root, "src/b.ts"), start_line: 2, end_line: 2 },
+        ],
+    }, ctx);
+    assert.equal(response.isError, undefined, response.content[0].text);
+    assert.equal("structuredContent" in response, false);
+    const text = response.content[0].text;
+    assert.match(text, new RegExp(`=== ${path.join(root, "src/a.ts").replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:2-3 \\(of 4\\) ===`));
+    assert.match(text, /\n2\| a2\n3\| a3\n/);
+    assert.match(text, /:1-1 \(of 4\) ===\n1\| a1/);
+    assert.match(text, /src\/b\.ts:2-2 \(of 3\) ===\n2\| b2/);
+
+    const relative = await readFileTool.execute({
+        codebaseRoot: root,
+        targets: [{ path: "src/a.ts", ranges: [[4, 4]] }],
+    }, ctx);
+    assert.equal(relative.isError, undefined, relative.content[0].text);
+    assert.match(relative.content[0].text, /\n4\| a4/);
+});
+
+test("read_file targets[] json keeps successful slices beside per-target errors", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, { "src/a.ts": "a1\na2\n" });
+    const response = await readFileTool.execute({
+        format: "json",
+        targets: [
+            { path: path.join(root, "src/a.ts"), ranges: [[1, 2]] },
+            { path: path.join(root, "src/missing.ts") },
+        ],
+    }, ctx);
+    assert.equal(response.isError, undefined, response.content[0].text);
+    assert.equal("structuredContent" in response, false);
+    const payload = JSON.parse(response.content[0].text);
+    assert.equal(payload.truncated, false);
+    assert.equal(payload.targets[0].slices[0].source, "a1\na2");
+    assert.equal(payload.targets[0].slices[0].totalLines, 2);
+    assert.equal(payload.targets[1].error.code, "FILE_NOT_PUBLISHED");
+
+    const allFailed = await readFileTool.execute({
+        format: "json",
+        targets: [{ path: path.join(root, "src/missing.ts") }],
+    }, ctx);
+    assert.equal(allFailed.isError, true);
+});
+
+test("read_file targets[] honors the shared max_tokens budget with a truncation signal", async (t) => {
+    const lines = Array.from({ length: 20 }, (_, i) => `const row_${i + 1} = "${"x".repeat(40)}";`);
+    const { root, ctx } = createPlainReadHarness(t, { "src/long.ts": `${lines.join("\n")}\n` });
+    const file = path.join(root, "src/long.ts");
+    const json = await readFileTool.execute({
+        format: "json",
+        max_tokens: 5,
+        targets: [{ path: file, ranges: [[1, 20]] }],
+    }, ctx);
+    const payload = JSON.parse(json.content[0].text);
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.targets[0].slices[0].truncated, true);
+    assert.ok(payload.targets[0].slices[0].source.length < 80, payload.targets[0].slices[0].source);
+
+    const text = await readFileTool.execute({
+        max_tokens: 5,
+        targets: [{ path: file, ranges: [[1, 20]] }],
+    }, ctx);
+    assert.match(text.content[0].text, /Batch truncated: max_tokens budget reached/);
+});
+
+test("read_file resolves relative paths against codebaseRoot or the single workspace root and rejects escapes", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, { "src/service.ts": "line one\nline two\n" });
+    const withBase = await readFileTool.execute({ path: "src/service.ts", codebaseRoot: root, start_line: 2, end_line: 2 }, ctx);
+    assert.equal(withBase.isError, undefined, withBase.content[0].text);
+    assert.equal(withBase.content[0].text, "line two");
+
+    const singleRoot = await readFileTool.execute({ path: "src/service.ts", start_line: 1, end_line: 1 }, ctx);
+    assert.equal(singleRoot.isError, undefined, singleRoot.content[0].text);
+    assert.equal(singleRoot.content[0].text, "line one");
+
+    const escape = await readFileTool.execute({ path: "../outside.ts", codebaseRoot: root }, ctx);
+    assert.equal(escape.isError, true);
+    assert.equal(JSON.parse(escape.content[0].text).code, "ROOT_BINDING_INVALID");
+    assert.doesNotMatch(escape.content[0].text, /line one/);
+
+    const other = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-read-other-root-")));
+    t.after(() => fs.rmSync(other, { recursive: true, force: true }));
+    const ambiguousHarness = createPlainReadHarness(t, { "src/service.ts": "line one\n" }, { extraRoots: [other] });
+    const ambiguous = await readFileTool.execute({ path: "src/service.ts" }, ambiguousHarness.ctx);
+    assert.equal(ambiguous.isError, true);
+    const payload = JSON.parse(ambiguous.content[0].text);
+    assert.equal(payload.reason, "relative_path_not_allowed");
+    assert.equal(payload.status, "outside_indexed_root");
+});
+
+test("read_file plain fallback serves authorized unindexed files but keeps annotated/open_symbol Publication-bound", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, {
+        "src/a.ts": "alpha\nbeta\ngamma\n",
+    }, { indexed: false });
+    const absFile = path.join(root, "src/a.ts");
+
+    const plain = await readFileTool.execute({ path: absFile, start_line: 1, end_line: 2 }, ctx);
+    assert.equal(plain.isError, undefined, plain.content[0].text);
+    assert.equal(plain.content[0].text, "alpha\nbeta");
+
+    const relative = await readFileTool.execute({ path: "src/a.ts", start_line: 3, end_line: 3 }, ctx);
+    assert.equal(relative.content[0].text, "gamma");
+
+    const annotated = await readFileTool.execute({ path: absFile, mode: "annotated" }, ctx);
+    assert.equal(annotated.isError, true);
+    assert.equal(JSON.parse(annotated.content[0].text).status, "outside_indexed_root");
+
+    const directSpan = await readFileTool.execute({ path: absFile, open_symbol: { startLine: 1, endLine: 1 } }, ctx);
+    assert.equal(directSpan.isError, true);
+    assert.equal(JSON.parse(directSpan.content[0].text).status, "outside_indexed_root");
+
+    const batched = await readFileTool.execute({
+        targets: [{ path: "src/a.ts", ranges: [[2, 3]] }],
+    }, ctx);
+    assert.equal(batched.isError, undefined, batched.content[0].text);
+    assert.match(batched.content[0].text, /2\| beta\n3\| gamma/);
+});
+
+test("read_file nested codebaseRoot cannot bypass authoritative ignore/publication policy (single and batched)", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, {
+        ".gitignore": "src/session-hook.ts\n",
+        "src/ok.ts": "export const ok = 1;\n",
+        "src/session-hook.ts": "export const sessionSecret = 42;\n",
+    });
+    // The authoritative publication at the workspace root never published the
+    // ignored file; only src/ok.ts is in its manifest.
+    (ctx.context as unknown as { getPublicationSourceCheckpoint: () => { fileHashes: string[][] } })
+        .getPublicationSourceCheckpoint = () => ({ fileHashes: [["src/ok.ts", "hash"]] });
+    const nestedRoot = path.join(root, "src");
+    const ignoredAbs = path.join(root, "src", "session-hook.ts");
+    const okAbs = path.join(root, "src", "ok.ts");
+
+    const fromRoot = await readFileTool.execute({ path: ignoredAbs }, ctx);
+    assert.equal(fromRoot.isError, true);
+    assert.equal(JSON.parse(fromRoot.content[0].text).code, "FILE_NOT_PUBLISHED");
+    assert.doesNotMatch(fromRoot.content[0].text, /sessionSecret/);
+
+    for (const args of [
+        { path: ignoredAbs, codebaseRoot: nestedRoot },
+        { path: "session-hook.ts", codebaseRoot: nestedRoot },
+    ]) {
+        const res = await readFileTool.execute(args, ctx);
+        assert.equal(res.isError, true, JSON.stringify(args));
+        assert.equal(JSON.parse(res.content[0].text).code, "FILE_NOT_PUBLISHED", JSON.stringify(args));
+        assert.doesNotMatch(res.content[0].text, /sessionSecret/);
+    }
+
+    const batchedJson = await readFileTool.execute({
+        format: "json",
+        codebaseRoot: nestedRoot,
+        targets: [{ path: ignoredAbs }, { path: okAbs }],
+    }, ctx);
+    assert.equal(batchedJson.isError, undefined, batchedJson.content[0].text);
+    const batchedPayload = JSON.parse(batchedJson.content[0].text);
+    assert.equal(batchedPayload.targets[0].error.code, "FILE_NOT_PUBLISHED");
+    assert.match(batchedPayload.targets[1].slices[0].source, /export const ok = 1;/);
+    assert.doesNotMatch(batchedJson.content[0].text, /sessionSecret/);
+
+    const batchedText = await readFileTool.execute({
+        codebaseRoot: nestedRoot,
+        targets: [{ path: "session-hook.ts" }],
+    }, ctx);
+    assert.equal(batchedText.isError, true);
+    assert.match(batchedText.content[0].text, /error FILE_NOT_PUBLISHED/);
+    assert.doesNotMatch(batchedText.content[0].text, /sessionSecret/);
+
+    const okNested = await readFileTool.execute({ path: okAbs, codebaseRoot: nestedRoot }, ctx);
+    assert.equal(okNested.isError, undefined, okNested.content[0].text);
+    assert.match(okNested.content[0].text, /export const ok = 1;/);
+});
+
+test("read_file unindexed fallback under a nested codebaseRoot still honors workspace-root ignore rules", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, {
+        ".satoriignore": "src/session-hook.ts\n",
+        "src/ok.ts": "export const ok = 1;\n",
+        "src/session-hook.ts": "export const sessionSecret = 42;\n",
+    }, { indexed: false });
+    const nestedRoot = path.join(root, "src");
+    const ignoredAbs = path.join(root, "src", "session-hook.ts");
+
+    const fromRoot = await readFileTool.execute({ path: ignoredAbs }, ctx);
+    assert.equal(fromRoot.isError, true);
+    assert.equal(JSON.parse(fromRoot.content[0].text).code, "FILE_NOT_PUBLISHED");
+
+    for (const args of [
+        { path: ignoredAbs, codebaseRoot: nestedRoot },
+        { path: "session-hook.ts", codebaseRoot: nestedRoot },
+    ]) {
+        const res = await readFileTool.execute(args, ctx);
+        assert.equal(res.isError, true, JSON.stringify(args));
+        assert.equal(JSON.parse(res.content[0].text).code, "FILE_NOT_PUBLISHED", JSON.stringify(args));
+        assert.doesNotMatch(res.content[0].text, /sessionSecret/);
+    }
+
+    const batched = await readFileTool.execute({
+        format: "json",
+        codebaseRoot: nestedRoot,
+        targets: [{ path: "session-hook.ts" }, { path: "ok.ts" }],
+    }, ctx);
+    assert.equal(batched.isError, undefined, batched.content[0].text);
+    const payload = JSON.parse(batched.content[0].text);
+    assert.equal(payload.targets[0].error.code, "FILE_NOT_PUBLISHED");
+    assert.match(payload.targets[1].slices[0].source, /export const ok = 1;/);
+    assert.doesNotMatch(batched.content[0].text, /sessionSecret/);
+
+    const okNested = await readFileTool.execute({ path: path.join(nestedRoot, "ok.ts"), codebaseRoot: nestedRoot }, ctx);
+    assert.equal(okNested.isError, undefined, okNested.content[0].text);
+    assert.match(okNested.content[0].text, /export const ok = 1;/);
+});
+
+test("read_file targets[] max_tokens=1 over 12x10 ranges emits only the minimal skeleton with no invalid ranges", async (t) => {
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 12; i += 1) {
+        files[`src/f${i}.ts`] = Array.from({ length: 10 }, (_, j) => `const v${i}_${j} = ${j};`).join("\n") + "\n";
+    }
+    const { root, ctx } = createPlainReadHarness(t, files);
+    const targets = Array.from({ length: 12 }, (_, i) => ({
+        path: path.join(root, "src", `f${i}.ts`),
+        ranges: Array.from({ length: 10 }, () => [1, 10] as [number, number]),
+    }));
+
+    const text = await readFileTool.execute({ targets, max_tokens: 1 }, ctx);
+    assert.equal(text.isError, true);
+    assert.ok(Buffer.byteLength(text.content[0].text, "utf8") <= 128, text.content[0].text);
+    assert.match(text.content[0].text, /Batch truncated: max_tokens budget reached/);
+    assert.equal(text.content[0].text.includes("==="), false);
+    assert.doesNotMatch(text.content[0].text, /:1-0|:0-0/);
+
+    const json = await readFileTool.execute({ targets, max_tokens: 1, format: "json" }, ctx);
+    const jsonText = json.content[0].text;
+    assert.ok(Buffer.byteLength(jsonText, "utf8") <= 512, jsonText);
+    const payload = JSON.parse(jsonText);
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.maxTokens, 1);
+    assert.equal(payload.targets.length, 1);
+    assert.equal(payload.targets[0].slices.length, 1);
+    assert.equal(payload.targets[0].slices[0].truncated, true);
+    assert.equal(payload.targets[0].slices[0].source, "");
+    for (const slice of payload.targets[0].slices) {
+        assert.ok(slice.startLine === undefined || slice.startLine <= slice.endLine, JSON.stringify(slice));
+    }
+});
+
+test("read_file targets[] budget counts JSON escaping and metadata exactly in both formats", async (t) => {
+    const lines = Array.from({ length: 60 }, (_, i) => `const s${i} = "${"\\\"".repeat(30)}";`);
+    const { root, ctx } = createPlainReadHarness(t, { "src/esc.ts": `${lines.join("\n")}\n` });
+    const file = path.join(root, "src", "esc.ts");
+    const budgetBytes = 250 * 4;
+
+    const json = await readFileTool.execute({
+        format: "json",
+        max_tokens: 250,
+        targets: [{ path: file, ranges: [[1, 60]] }],
+    }, ctx);
+    assert.ok(Buffer.byteLength(json.content[0].text, "utf8") <= budgetBytes, json.content[0].text);
+    const payload = JSON.parse(json.content[0].text);
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.targets[0].slices[0].truncated, true);
+    assert.ok(payload.targets[0].slices[0].source.length > 0);
+    assert.ok(payload.targets[0].slices[0].source.split("\n").length < 60);
+    assert.ok(payload.targets[0].slices[0].startLine <= payload.targets[0].slices[0].endLine);
+
+    const text = await readFileTool.execute({
+        max_tokens: 250,
+        targets: [{ path: file, ranges: [[1, 60]] }],
+    }, ctx);
+    assert.ok(Buffer.byteLength(text.content[0].text, "utf8") <= budgetBytes, text.content[0].text);
+    assert.match(text.content[0].text, /Batch truncated: max_tokens budget reached/);
+    assert.doesNotMatch(text.content[0].text, /:1-0|:0-0/);
+});
+
+test("read_file targets[] budget includes per-target errors", async (t) => {
+    const { root, ctx } = createPlainReadHarness(t, { "src/ok.ts": "export const ok = 1;\n" });
+    const targets = Array.from({ length: 12 }, (_, i) => ({ path: path.join(root, "src", `missing${i}.ts`) }));
+
+    const json = await readFileTool.execute({ targets, max_tokens: 10, format: "json" }, ctx);
+    assert.ok(Buffer.byteLength(json.content[0].text, "utf8") <= 512, json.content[0].text);
+    const payload = JSON.parse(json.content[0].text);
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.targets.length, 1);
+    assert.equal(payload.targets[0].error.code, "FILE_NOT_PUBLISHED");
+
+    const text = await readFileTool.execute({ targets, max_tokens: 10 }, ctx);
+    assert.ok(Buffer.byteLength(text.content[0].text, "utf8") <= 128, text.content[0].text);
+    assert.match(text.content[0].text, /Batch truncated: max_tokens budget reached/);
+    assert.equal(text.content[0].text.includes("==="), false);
+});
+
+test("read_file targets[] tiny JSON budget uses a bounded constant envelope for long paths", async (t) => {
+    const body = Array.from({ length: 10 }, (_, i) => `const row_${i + 1} = ${i + 1};`).join("\n") + "\n";
+    const longSegment = "a".repeat(80);
+    const longRel = `${longSegment}/${"b".repeat(80)}/${"c".repeat(80)}/deep.ts`;
+    const { root, ctx } = createPlainReadHarness(t, {
+        "src/a.ts": body,
+        [longRel]: body,
+    });
+
+    const readTiny = async (file: string) => {
+        const response = await readFileTool.execute({
+            format: "json",
+            max_tokens: 1,
+            targets: [{ path: file, ranges: [[1, 10]] }],
+        }, ctx);
+        return response.content[0]!.text;
+    };
+    const shortText = await readTiny(path.join(root, "src/a.ts"));
+    const longText = await readTiny(path.join(root, longRel));
+
+    // The one-token budget cannot fit any path/metadata, so the output must
+    // be the same bounded constant envelope regardless of filename length.
+    assert.equal(longText, shortText);
+    assert.ok(Buffer.byteLength(longText, "utf8") <= 192, longText);
+    assert.doesNotMatch(longText, /a{20}/);
+    const payload = JSON.parse(longText);
+    assert.equal(payload.truncated, true);
+    assert.equal(payload.maxTokens, 1);
+    assert.equal(payload.targets.length, 1);
+    assert.equal(payload.targets[0].path, "");
+    assert.equal(payload.targets[0].slices.length, 1);
+    assert.equal(payload.targets[0].slices[0].source, "");
+    assert.equal(payload.targets[0].slices[0].truncated, true);
+});
+
+test("read_file targets[] tiny JSON budget does not leak long paths or error messages", async (t) => {
+    const longSegment = "e".repeat(80);
+    const { root, ctx } = createPlainReadHarness(t, { "src/a.ts": "const a = 1;\nconst b = 2;\nconst c = 3;\n" });
+
+    const readTinyMissing = async (file: string) => {
+        const response = await readFileTool.execute({
+            format: "json",
+            max_tokens: 1,
+            targets: [{ path: file }],
+        }, ctx);
+        return response.content[0]!.text;
+    };
+    const shortMissing = await readTinyMissing(path.join(root, "src/missing.ts"));
+    const longMissing = await readTinyMissing(path.join(root, longSegment, "f".repeat(80), "missing.ts"));
+    assert.equal(longMissing, shortMissing);
+    assert.ok(Buffer.byteLength(longMissing, "utf8") <= 192, longMissing);
+    assert.doesNotMatch(longMissing, /e{20}/);
+    const missingPayload = JSON.parse(longMissing);
+    assert.equal(missingPayload.truncated, true);
+    assert.equal(missingPayload.targets[0].path, "");
+    assert.equal(missingPayload.targets[0].error.code, "FILE_NOT_PUBLISHED");
+    assert.equal(missingPayload.targets[0].error.message, "");
+
+    const readTinyRangeError = async (file: string) => {
+        const response = await readFileTool.execute({
+            format: "json",
+            max_tokens: 1,
+            targets: [{ path: file, ranges: [[99, 100]] }],
+        }, ctx);
+        return response.content[0]!.text;
+    };
+    const longExisting = path.join(root, longSegment, "g".repeat(80), "deep.ts");
+    // The long range-error target must exist on disk for its slice error to
+    // be produced; create it inside the harness root after harness setup.
+    fs.mkdirSync(path.dirname(longExisting), { recursive: true });
+    fs.writeFileSync(longExisting, "const a = 1;\nconst b = 2;\nconst c = 3;\n", "utf8");
+    (ctx.context as unknown as { getPublicationSourceCheckpoint: () => { fileHashes: string[][] } })
+        .getPublicationSourceCheckpoint = () => ({
+            fileHashes: [
+                ["src/a.ts", "hash"],
+                [`${longSegment}/${"g".repeat(80)}/deep.ts`, "hash"],
+            ],
+        });
+    const shortRangeError = await readTinyRangeError(path.join(root, "src/a.ts"));
+    const longRangeError = await readTinyRangeError(longExisting);
+    assert.equal(longRangeError, shortRangeError);
+    assert.ok(Buffer.byteLength(longRangeError, "utf8") <= 192, longRangeError);
+    assert.doesNotMatch(longRangeError, /e{20}/);
+    const rangePayload = JSON.parse(longRangeError);
+    assert.equal(rangePayload.truncated, true);
+    assert.equal(rangePayload.targets[0].path, "");
+    assert.equal(rangePayload.targets[0].slices[0].error.code, "RANGE_PAST_END");
+    assert.equal(rangePayload.targets[0].slices[0].error.message, "");
+});

@@ -21,9 +21,11 @@ function makeToolContext(
     options: {
         getActiveIgnorePatterns?: (codebasePath?: string) => string[];
         omitIgnorePatterns?: boolean;
+        unindexed?: boolean;
     } = {},
 ): ToolContext {
     const publication = { publication: { canonicalRoot: root } };
+    const unindexed = options.unindexed ?? false;
     return {
         readFileMaxLines: 200,
         workspacePolicy: createSessionWorkspacePolicy({
@@ -32,10 +34,10 @@ function makeToolContext(
             stateRoot: path.join(os.tmpdir(), "satori-read-file-sec-state"),
         }),
         context: {
-            listCurrentPublications: () => [publication],
-            getCurrentPublication: (codebaseRoot: string) => (codebaseRoot === root ? publication : undefined),
+            listCurrentPublications: () => unindexed ? [] : [publication],
+            getCurrentPublication: (codebaseRoot: string) => (!unindexed && codebaseRoot === root ? publication : undefined),
             getPublicationSourceCheckpoint: () => ({
-                fileHashes: publishedFiles.map((file) => [file, "hash"]),
+                fileHashes: unindexed ? [] : publishedFiles.map((file) => [file, "hash"]),
             }),
             ...(options.omitIgnorePatterns
                 ? {}
@@ -234,6 +236,57 @@ test("read_file rejects in-root final symlink pointing outside boundRoot with FI
     };
     assert.equal(missingPayload.code, "FILE_NOT_PUBLISHED");
     assert.equal(missingPayload.reason, "file_not_published");
+});
+
+test("read_file unindexed plain fallback serves regular files but never ignored, secret, symlinked, or outside-root paths", async (t) => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-rf-unindexed-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.mkdirSync(path.join(root, "src"), { recursive: true });
+    fs.writeFileSync(path.join(root, "src", "ok.ts"), "export const ok = 1;\n", "utf8");
+    fs.writeFileSync(path.join(root, "src", "secret.ts"), "export const hidden = 2;\n", "utf8");
+    fs.writeFileSync(path.join(root, ".satoriignore"), "src/secret.ts\n", "utf8");
+    fs.writeFileSync(path.join(root, ".env"), "SECRET_KEY=topsecret\n", "utf8");
+    fs.symlinkSync(path.join(root, "src", "ok.ts"), path.join(root, "src", "link.ts"));
+    const ctx = makeToolContext(root, [], { unindexed: true });
+
+    const ok = await readFileTool.execute({ path: path.join(root, "src", "ok.ts") }, ctx);
+    assert.equal(ok.isError, undefined, ok.content[0].text);
+    assert.match(ok.content[0].text, /export const ok = 1;/);
+
+    for (const [label, targetPath, forbidden] of [
+        ["ignored", path.join(root, "src", "secret.ts"), "hidden = 2"],
+        [".env", path.join(root, ".env"), "topsecret"],
+    ] as const) {
+        const res = await readFileTool.execute({ path: targetPath }, ctx);
+        assert.equal(res.isError, true, `${label} must be denied by the unindexed fallback`);
+        assert.equal(JSON.parse(res.content[0].text).code, "FILE_NOT_PUBLISHED", label);
+        assert.equal(res.content[0].text.includes(forbidden), false, `${label} content must not leak`);
+    }
+
+    const linkRes = await readFileTool.execute({ path: path.join(root, "src", "link.ts") }, ctx);
+    assert.equal(linkRes.isError, true);
+    assert.equal(JSON.parse(linkRes.content[0].text).code, "FINAL_SYMLINK_REJECTED");
+    assert.doesNotMatch(linkRes.content[0].text, /export const ok/);
+
+    const outsideFile = path.join(os.tmpdir(), `satori-rf-outside-${process.pid}.ts`);
+    fs.writeFileSync(outsideFile, "export const outside = 3;\n", "utf8");
+    t.after(() => fs.rmSync(outsideFile, { force: true }));
+    const outsideRes = await readFileTool.execute({ path: outsideFile }, ctx);
+    assert.equal(outsideRes.isError, true);
+    assert.doesNotMatch(outsideRes.content[0].text, /outside = 3/);
+
+    const batched = await readFileTool.execute({
+        format: "json",
+        targets: [
+            { path: path.join(root, "src", "ok.ts") },
+            { path: path.join(root, ".env") },
+        ],
+    }, ctx);
+    assert.equal(batched.isError, undefined, batched.content[0].text);
+    const payload = JSON.parse(batched.content[0].text);
+    assert.match(payload.targets[0].slices[0].source, /export const ok = 1;/);
+    assert.equal(payload.targets[1].error.code, "FILE_NOT_PUBLISHED");
+    assert.doesNotMatch(batched.content[0].text, /topsecret/);
 });
 
 test("read_file live-path admission fails closed when ignore patterns are missing or empty (P1-3)", async (t) => {

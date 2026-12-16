@@ -1247,14 +1247,14 @@ export class SearchRequestCoordinator {
                         }
                         const fullSourceComparisonRequired = effectiveWatcherObservation.coverage !== 'ready'
                             || effectiveWatcherObservation.pending
-                            || ((preflight || literalRequest || earlyQueryPlan.retrievalMode === 'lexical')
-                                && !await matchesCleanPublicationCheckout(
-                                    effectiveRoot, preparedRead?.publication?.publication.git, signal,
-                                ));
-                        const changedFilesState = this.readiness.getChangedFilesForCodebase(
-                            effectiveRoot,
-                            { forceRefresh: fullSourceComparisonRequired },
-                        );
+                            || !await matchesCleanPublicationCheckout(
+                                effectiveRoot, preparedRead?.publication?.publication.git, signal,
+                            );
+                        // A matching clean checkout already proves an empty change set.
+                        // A cached list can predate a missed deletion or a subsequent revert.
+                        const changedFilesState = fullSourceComparisonRequired
+                            ? this.readiness.getChangedFilesForCodebase(effectiveRoot, { forceRefresh: true })
+                            : { available: true, files: new Set<string>() };
                         observedChangedFilesForSearch = changedFilesState;
                         const exactSourceComparisonRequired = changedFilesState.available
                             && changedFilesState.files.size > 0;
@@ -1486,7 +1486,7 @@ export class SearchRequestCoordinator {
                 // The working tree is read in stale mode too, so the dirty overlay
                 // can answer for files saved after the served publication.
                 const initialObservedChangedFilesState = observedChangedFilesForSearch
-                    ?? this.readiness.getChangedFilesForCodebase(effectiveRoot);
+                    ?? this.readiness.getChangedFilesForCodebase(effectiveRoot, { forceRefresh: true });
                 const initialChangedFilesState = initialObservedChangedFilesState;
                 const initialDebugChangedFilesState = debugMode === 'freshness' || debugMode === 'full'
                     ? initialObservedChangedFilesState

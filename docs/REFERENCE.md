@@ -197,19 +197,21 @@ A pin requires a clean publication and clean checkout at the same full commit ID
 
 Send `run_script` a `code` string containing a JavaScript function body. Use `return` for a value and `text()` to emit text. Scripts can call all ten Satori read and discovery tools and `tools.manage_index({ action: "status", path })` under the originating session's workspace policy. Use a direct `manage_index` call for index mutations. Nested calls return structured content, decoded Satori JSON, or plain text. Tool errors reject the promise and can be caught inside the script. Set `SATORI_CODEMODE=0` in the Satori server environment to disable CodeMode.
 
-To opt into the compact profile, set `SATORI_TOOL_PROFILE=compact` in the Satori MCP server environment and reconnect. It exposes seven direct tools (`search_codebase`, `read_file`, `file_outline`, `continue_search`, `call_graph`, `manage_index`, and `run_script`). Invoke `architecture_overview`, `detect_changes`, `find_references`, `list_codebases`, and `trace_path` inside `run_script` using the signatures in its description. For example, send `{"code":"return await tools.list_codebases({});"}`. Unset `SATORI_TOOL_PROFILE` for all twelve direct tools. With `SATORI_CODEMODE=0`, all eleven base tools are available directly regardless of the profile setting.
+Compact is the default. It exposes eight direct tools (`search_codebase`, `read_file`, `file_outline`, `find_references`, `continue_search`, `call_graph`, `manage_index`, and `run_script`). It omits field descriptions from the advertised input schemas while preserving validation. Invoke `architecture_overview`, `detect_changes`, `list_codebases`, and `trace_path` inside `run_script` using the signatures in its description. For example, send `{"code":"return await tools.list_codebases({});"}`.
+
+For clients that call those four tools directly or need detailed field descriptions, set `SATORI_TOOL_PROFILE=full` and reconnect. Unset the variable or set it to `compact` to restore the default. With `SATORI_CODEMODE=0`, all eleven base tools are available directly regardless of profile.
 
 For a persistent client setting, add an `env` object to the existing `satori` server entry in Claude Code's `~/.claude.json` or VS Code's `~/.config/Code/User/mcp.json`, keeping its existing command and arguments:
 
 ```json
-"env": { "SATORI_TOOL_PROFILE": "compact" }
+"env": { "SATORI_TOOL_PROFILE": "full" }
 ```
 
-Codex uses `[mcp_servers.satori.env]` with `SATORI_TOOL_PROFILE = "compact"`; OpenCode uses `environment` on `mcp.satori`. Reconnect the client. For the terminal CLI, set the environment on the command itself:
+Codex uses `[mcp_servers.satori.env]` with `SATORI_TOOL_PROFILE = "full"`; OpenCode uses `environment` on `mcp.satori`. Reconnect the client. For the terminal CLI, set the environment on the command itself:
 
 ```bash
-SATORI_TOOL_PROFILE=compact satori tools list --format text
-SATORI_TOOL_PROFILE=compact satori tool call run_script --args-json '{"code":"return await tools.list_codebases({});"}'
+SATORI_TOOL_PROFILE=full satori tools list --format text
+satori tool call run_script --args-json '{"code":"return await tools.list_codebases({});"}'
 ```
 
 The terminal inherits its own environment, independently of client-specific settings. `satori doctor` estimates client settings using the doctor's inherited environment and reports the terminal selection separately; it does not validate downstream configuration or launch a server. `install --profile` controls index coverage only; `~/.satori/.env` does not load the tool profile. Remove a client or terminal `SATORI_CODEMODE=0` setting to use `run_script`.

@@ -58,6 +58,10 @@ const EXPECTED_TOOLS = [
     "run_script",
 ];
 
+const COMPACT_TOOLS = [
+    "call_graph", "continue_search", "file_outline", "find_references", "manage_index", "read_file", "run_script", "search_codebase",
+];
+
 const PROVIDER_ENV_KEYS = [
     "EMBEDDING_PROVIDER",
     "OPENAI_API_KEY",
@@ -302,12 +306,12 @@ function toolNames(response: JsonRpcResponse): string[] {
     return (response.result?.tools || []).map((tool) => tool.name).sort();
 }
 
-test("empty provider env still handshakes and lists exactly the twelve MCP tools", async () => {
+test("empty provider env defaults to eight direct tools", async () => {
     await withEmptyEnvSession(async (session) => {
         const response = await session.request("tools/list");
         assert.equal(response.error, undefined);
         const names = toolNames(response);
-        assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
+        assert.deepEqual(names, COMPACT_TOOLS);
     });
 });
 
@@ -333,20 +337,28 @@ test("direct stdio executes JavaScript by default and honors the originating rea
     }, "mcp");
 });
 
-test("direct stdio advertises seven compact tools and routes specialists through run_script", async () => {
-    const specialistNames = ["architecture_overview", "detect_changes", "find_references", "list_codebases", "trace_path"];
+test("explicit full profile exposes all twelve direct tools", async () => {
+    await withProviderEnvSession({ SATORI_TOOL_PROFILE: "full" }, async ({ session }) => {
+        assert.deepEqual(toolNames(await session.request("tools/list")), [...EXPECTED_TOOLS].sort());
+    }, "mcp");
+});
+
+test("direct stdio advertises eight compact tools and routes specialists through run_script", async () => {
+    const specialistNames = ["architecture_overview", "detect_changes", "list_codebases", "trace_path"];
     await withProviderEnvSession({ SATORI_TOOL_PROFILE: "compact" }, async ({ session }) => {
         const listed = await session.request("tools/list");
-        assert.deepEqual(toolNames(listed), [
-            "call_graph", "continue_search", "file_outline", "manage_index", "read_file", "run_script", "search_codebase",
-        ]);
+        assert.deepEqual(toolNames(listed), COMPACT_TOOLS);
         assert.match(session.instructions ?? "", /run_script.*chain related tool calls/);
         const description = listed.result?.tools?.find((tool) => tool.name === "run_script")?.description ?? "";
+        assert.match(session.instructions ?? "", /SATORI_TOOL_PROFILE=full.*reconnect/);
+        assert.match(description, /SATORI_TOOL_PROFILE=full.*reconnect/);
         for (const name of specialistNames) {
+            assert.ok(session.instructions?.includes(name));
             assert.ok(description.includes(`tools.${name}(`));
             const direct = await session.request("tools/call", { name, arguments: {} });
             assert.equal(direct.result?.isError, true);
             assert.match(direct.result?.content?.[0]?.text ?? "", /within run_script/);
+            assert.match(direct.result?.content?.[0]?.text ?? "", /SATORI_TOOL_PROFILE=full/);
         }
 
         const nested = await session.request("tools/call", {
@@ -386,7 +398,7 @@ test("configured provider env does not instantiate Potion or Native vector backe
         const response = await session.request("tools/list");
         assert.equal(response.error, undefined);
         const names = toolNames(response);
-        assert.deepEqual(names, [...EXPECTED_TOOLS].sort());
+        assert.deepEqual(names, COMPACT_TOOLS);
 
         const joinedLogs = logs.join("\n");
         assert.doesNotMatch(joinedLogs, /\[EMBEDDING\] Creating/);
@@ -447,8 +459,8 @@ test("production local tools receive the same runtime owner gate", async () => {
             fs.mkdirSync(repoDir);
 
             await session.request("tools/call", {
-                name: "list_codebases",
-                arguments: {},
+                name: "run_script",
+                arguments: { code: "return await tools.list_codebases({});" },
             });
             await session.request("tools/call", {
                 name: "manage_index",
@@ -487,7 +499,7 @@ test("manage_index create returns MISSING_PROVIDER_CONFIG with empty provider en
         assert.deepEqual(payload.hints?.setup?.missingEnv, ["POTION_HELPER_PATH", "POTION_MODEL_PATH"]);
 
         const toolsAfterError = await session.request("tools/list");
-        assert.deepEqual(toolNames(toolsAfterError), [...EXPECTED_TOOLS].sort());
+        assert.deepEqual(toolNames(toolsAfterError), COMPACT_TOOLS);
     });
 });
 

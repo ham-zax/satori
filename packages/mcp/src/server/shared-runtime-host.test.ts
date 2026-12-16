@@ -457,13 +457,12 @@ test("private socket host keeps MCP sessions independent and shares one runtime 
     });
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 0, operations: 0 });
 
-    const first = await createBridge(runtimeEntry, runtimeEnv);
+    const first = await createBridge(runtimeEntry, { ...runtimeEnv, SATORI_TOOL_PROFILE: "full" });
     const alternateRuntimeDirectory = path.join(root, "alternate-xdg");
     fs.mkdirSync(alternateRuntimeDirectory, { mode: 0o700 });
     const second = await createBridge(runtimeEntry, {
         ...runtimeEnv,
         XDG_RUNTIME_DIR: alternateRuntimeDirectory,
-        SATORI_TOOL_PROFILE: "compact",
     });
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 2, operations: 0 });
 
@@ -472,7 +471,7 @@ test("private socket host keeps MCP sessions independent and shares one runtime 
         second.request("tools/list"),
     ]);
     assert.equal(firstTools.result?.tools?.length, Object.keys(toolRegistry).length);
-    assert.equal(secondTools.result?.tools?.length, 7);
+    assert.equal(secondTools.result?.tools?.length, 8);
     const direct = await second.request("tools/call", { name: "list_codebases", arguments: {} });
     assert.equal(direct.result?.isError, true);
     assert.match(direct.result?.content?.[0]?.text ?? "", /within run_script/);
@@ -486,7 +485,7 @@ test("private socket host keeps MCP sessions independent and shares one runtime 
 
     await first.close();
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 1, operations: 0 });
-    assert.equal((await second.request("tools/list")).result?.tools?.length, 7);
+    assert.equal((await second.request("tools/list")).result?.tools?.length, 8);
     await second.close();
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 0, operations: 0 });
 
@@ -867,7 +866,7 @@ test("a new session cancels idle shutdown before listener closure", async (t) =>
     });
 
     await new Promise((resolve) => setTimeout(resolve, 50));
-    client = await createBridge(runtimeEntry, runtimeEnv);
+    client = await createBridge(runtimeEntry, { ...runtimeEnv, SATORI_TOOL_PROFILE: "full" });
     await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal((await client.request("tools/list")).result?.tools?.length, Object.keys(toolRegistry).length);
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 1, operations: 0 });
@@ -1082,7 +1081,7 @@ test("idle shutdown waits for a held lifecycle lock and preserves an attached se
     const lifecycleLock = await acquireLifecycleLock(paths.lockPath);
     held = lifecycleLock;
     const idle = socketHost.shutdown({ onlyIfIdle: true });
-    const attached = await createBridge(runtimeEntry, runtimeEnv);
+    const attached = await createBridge(runtimeEntry, { ...runtimeEnv, SATORI_TOOL_PROFILE: "full" });
     bridge = attached;
     assert.deepEqual(runtimeHost.getActivity(), { sessions: 1, operations: 0 });
 

@@ -97,14 +97,14 @@ function toolSettings(env: NodeJS.ProcessEnv): DoctorToolSettings {
     const unresolved = (value: string | undefined) => value !== undefined
         && /^(?:\{env:[A-Z][A-Z0-9_]*\}|\$\{[A-Z][A-Z0-9_]*(?::-)?\})$/.test(value);
     const mode = env.SATORI_CODEMODE;
-    const profile = env.SATORI_TOOL_PROFILE;
+    const profile = env.SATORI_TOOL_PROFILE?.trim() || "compact";
     const downstream = env.SATORI_CODEMODE_MCP_CONFIG;
     if (unresolved(mode)) return { codeMode: "unknown", profile: "unknown", downstream: "unknown" };
     if (mode?.trim() === "0") return { codeMode: "disabled", profile: "full", downstream: "disabled" };
     return {
         codeMode: "enabled",
-        profile: unresolved(profile) ? "unknown" : profile?.trim() === "compact" ? "compact"
-            : !profile?.trim() ? "full" : "full (unrecognized setting)",
+        profile: unresolved(profile) ? "unknown" : profile === "compact" || profile === "full"
+            ? profile : "full (unrecognized setting)",
         downstream: unresolved(downstream) ? "unknown" : downstream ? "configured (not validated)" : "not configured",
     };
 }

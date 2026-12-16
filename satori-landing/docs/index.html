@@ -1481,9 +1481,9 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
       <section class="section" id="tools">
         <h2>MCP tools</h2>
         <p class="lede">
-          The default registry exposes eleven repository tools and <code>run_script</code> for
-          chaining calls. The optional compact profile exposes seven direct tools and routes
-          specialists through <code>run_script</code>. See the <a href="https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md">reference</a> for setup.
+          The default compact profile exposes eight direct tools including <code>find_references</code>
+          and <code>run_script</code>. Use <code>run_script</code> for architecture, change impact,
+          repository listing and path tracing, or set <code>SATORI_TOOL_PROFILE=full</code> for all twelve direct tools. See the <a href="https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md">reference</a> for setup.
           Together they cover repository discovery,
           lifecycle, natural-language + lexical search and pagination, architecture, structural and
           relationship navigation, exact references, bounded source reads, and change orientation

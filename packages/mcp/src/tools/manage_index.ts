@@ -61,7 +61,7 @@ const manageIndexInputSchema = z.object({
 export const manageIndexTool: McpTool = {
     name: "manage_index",
     description: () =>
-        "Manage Publication index lifecycle: create, reindex, sync, status, cancel, or clear. Managed offline runtimes automatically start or join rebuild-safe background reindex maintenance; explicit reindex is the operator recovery override. cancel requires the exact live supervised create/reindex/sync operationId. status (detail=summary|capabilities|diagnostics|full) reports process-lifetime diagnostic state, not persistent history.",
+        "Manage Publication index lifecycle at an absolute path: create, reindex, sync, status, cancel, or clear. Managed offline runtimes automatically start or join rebuild-safe background reindex maintenance; explicit reindex is the operator recovery override. cancel requires the exact live supervised create/reindex/sync operationId. status (detail=summary|capabilities|diagnostics|full) reports process-lifetime diagnostic state, not persistent history.",
     inputSchemaZod: () => manageIndexInputSchema,
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = manageIndexInputSchema.safeParse(args || {});

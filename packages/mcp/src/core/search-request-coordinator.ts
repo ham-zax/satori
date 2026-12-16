@@ -1,4 +1,4 @@
-import { matchesCleanPublicationCheckout } from "./working-tree-state.js";
+import { matchesCleanPublicationCheckout, type SearchWorkingTree } from "./working-tree-state.js";
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { bindNavigationRevision, requestedRevision } from "./navigation-revision.js";
 import { buildSearchContinuation } from "./search-continuation-cursor.js";
@@ -484,8 +484,8 @@ export interface SearchReadinessCollaborator {
 
     getChangedFilesForCodebase(
         codebasePath: string,
-        options?: { forceRefresh?: boolean },
-    ): { available: boolean; files: Set<string> };
+        options?: { forceRefresh?: boolean; signal?: AbortSignal },
+    ): SearchWorkingTree | Promise<SearchWorkingTree>;
 
     getTrackedRootReadiness(): TrackedRootReadiness;
 
@@ -694,6 +694,7 @@ export class SearchRequestCoordinator {
     private readonly preparedRead: SearchPreparedReadCollaborator;
     private readonly freshness: SearchFreshnessCollaborator;
     private readonly environment: SearchEnvironmentCollaborator;
+    private readonly matchedDirtyPaths = new Map<string, { publicationId: string; paths: readonly string[] }>();
     private readonly verifiedRerankSourceCache = new VerifiedRerankSourceCache();
     private readonly literalUtf8Witnesses = new LiteralUtf8WitnessStore();
     // Lazy NativeLiteralClient (Lever 3): one serialized native worker
@@ -738,6 +739,7 @@ export class SearchRequestCoordinator {
         this.nativeLiteralClient = undefined;
         this.verifiedRerankSourceCache.dispose();
         this.literalUtf8Witnesses.clear();
+        this.matchedDirtyPaths.clear();
         this.continuationCoordinator.unregisterOwner(this);
     }
 
@@ -1245,21 +1247,29 @@ export class SearchRequestCoordinator {
                                 }
                             }
                         }
+                        const publication = preparedRead?.publication?.publication;
+                        const indexed = publication?.git;
+                        const changedFilesState = await this.readiness.getChangedFilesForCodebase(
+                            effectiveRoot, { forceRefresh: true, signal },
+                        );
+                        observedChangedFilesForSearch = changedFilesState;
+                        const sameCommit = !!indexed?.commit && indexed.commit === changedFilesState.checkout?.commit;
+                        // Git stops naming a reverted path. A dirty publication needs a previous
+                        // whole-tree match and continued coverage of every path dirty at that match.
+                        const matched = this.matchedDirtyPaths.get(effectiveRoot);
+                        const publicationId = preparedRead?.publication?.id;
+                        const covered = changedFilesState.files.size === 0
+                            ? await matchesCleanPublicationCheckout(effectiveRoot, indexed, changedFilesState.checkout ?? null)
+                            : sameCommit && (!indexed?.dirty || (!!matched && matched.publicationId === publicationId
+                                && matched.paths.every(file => changedFilesState.files.has(file))));
                         const fullSourceComparisonRequired = effectiveWatcherObservation.coverage !== 'ready'
                             || effectiveWatcherObservation.pending
-                            || !await matchesCleanPublicationCheckout(
-                                effectiveRoot, preparedRead?.publication?.publication.git, signal,
-                            );
-                        // A matching clean checkout already proves an empty change set.
-                        // A cached list can predate a missed deletion or a subsequent revert.
-                        const changedFilesState = fullSourceComparisonRequired
-                            ? this.readiness.getChangedFilesForCodebase(effectiveRoot, { forceRefresh: true })
-                            : { available: true, files: new Set<string>() };
-                        observedChangedFilesForSearch = changedFilesState;
+                            || sourceDriftRetryCount > 0
+                            || !covered;
                         const exactSourceComparisonRequired = changedFilesState.available
-                            && changedFilesState.files.size > 0;
-                        const exactSourceComparisonPaths = sourceDriftRetryCount === 0
-                            && exactSourceComparisonRequired
+                            && changedFilesState.files.size > 0
+                            && (covered || changedFilesState.checkout === undefined);
+                        const exactSourceComparisonPaths = sourceDriftRetryCount === 0 && exactSourceComparisonRequired
                             ? Array.from(changedFilesState.files).sort()
                             : undefined;
                         let sourceChangedPaths: readonly string[] | undefined;
@@ -1278,6 +1288,7 @@ export class SearchRequestCoordinator {
                                 ...(fullSourceComparisonRequired
                                     ? {
                                         fullSourceComparison: true,
+                                        requireCurrentChangedPaths: !covered,
                                         onSourceChangedPaths: (paths: readonly string[]) => {
                                             sourceChangedPaths = paths;
                                         },
@@ -1333,6 +1344,14 @@ export class SearchRequestCoordinator {
                                     : {}),
                             },
                         );
+                        if (publicationId && sameCommit && indexed?.dirty
+                            && decision.sourceFreshness?.state === 'verified'
+                            && decision.sourceFreshness.reason === 'full_source_comparison') {
+                            this.matchedDirtyPaths.set(effectiveRoot, { publicationId, paths: [...changedFilesState.files] });
+                            if (this.matchedDirtyPaths.size > 32) {
+                                this.matchedDirtyPaths.delete(this.matchedDirtyPaths.keys().next().value!);
+                            }
+                        }
                         // A full comparison also names edits after a commit or outside Git.
                         // Preserve Git availability separately for diagnostics.
                         if (sourceChangedPaths) {
@@ -1486,7 +1505,7 @@ export class SearchRequestCoordinator {
                 // The working tree is read in stale mode too, so the dirty overlay
                 // can answer for files saved after the served publication.
                 const initialObservedChangedFilesState = observedChangedFilesForSearch
-                    ?? this.readiness.getChangedFilesForCodebase(effectiveRoot, { forceRefresh: true });
+                    ?? await this.readiness.getChangedFilesForCodebase(effectiveRoot, { forceRefresh: true, signal });
                 const initialChangedFilesState = initialObservedChangedFilesState;
                 const initialDebugChangedFilesState = debugMode === 'freshness' || debugMode === 'full'
                     ? initialObservedChangedFilesState

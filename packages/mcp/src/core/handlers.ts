@@ -25,7 +25,6 @@ import {
     summarizeIndexFingerprint,
 } from "../config.js";
 import {
-    SEARCH_CHANGED_FILES_CACHE_TTL_MS,
     SEARCH_GITIGNORE_FORCE_RELOAD_EVERY_N,
     PathCategory,
     SearchScope
@@ -132,10 +131,9 @@ import {
 } from "./prepared-read-cache-owner.js";
 import {
     evaluateReindexPreflight as evaluateReindexPreflightHelper,
-    getChangedFilesForCodebase as getChangedFilesForCodebaseHelper,
+    observeSearchWorkingTree,
     getWorkingTreeChangedPathsForPreflight as getWorkingTreeChangedPathsForPreflightHelper,
     parseGitStatusChangedPaths as parseGitStatusChangedPathsHelper,
-    type ChangedFilesCacheEntry,
     type ReindexPreflightResult,
 } from "./working-tree-state.js";
 import type {
@@ -337,7 +335,6 @@ export class ToolHandlers {
     private readonly now: () => number;
     private readonly reranker: Reranker | null;
     private readonly navigationStore: JsonNavigationStore;
-    private readonly changedFilesCache = new Map<string, ChangedFilesCacheEntry>();
     private readonly preparedReadCacheOwner: PreparedReadCacheOwner;
 
     private readonly gitignoreForceReloadEveryN: number;
@@ -649,9 +646,7 @@ export class ToolHandlers {
                     this.loadRegistryValidatedRelationshipNavigation(input)
                 ),
                 getWatcherObservation: (codebasePath) => this.getWatcherObservation(codebasePath),
-                getChangedFilesForCodebase: (codebasePath, options) => (
-                    this.getChangedFilesForCodebase(codebasePath, options)
-                ),
+                getChangedFilesForCodebase: (codebasePath, options) => observeSearchWorkingTree(codebasePath, options?.signal),
                 getTrackedRootReadiness: () => this.trackedRootReadiness,
                 isPartialIndexNavigationUnavailable: (info) => (
                     this.isPartialIndexNavigationUnavailable(info)
@@ -1713,19 +1708,6 @@ export class ToolHandlers {
         options: { includeUntracked?: boolean } = {}
     ): Set<string> {
         return parseGitStatusChangedPathsHelper(stdout, options);
-    }
-
-    private getChangedFilesForCodebase(
-        codebasePath: string,
-        options: { forceRefresh?: boolean } = {},
-    ): { available: boolean; files: Set<string> } {
-        return getChangedFilesForCodebaseHelper({
-            codebasePath,
-            nowMs: this.now(),
-            changedFilesCache: this.changedFilesCache,
-            ttlMs: SEARCH_CHANGED_FILES_CACHE_TTL_MS,
-            forceRefresh: options.forceRefresh,
-        });
     }
 
     private getWorkingTreeChangedPathsForPreflight(codebasePath: string): { available: boolean; probeFailed: boolean; files: Set<string> } {

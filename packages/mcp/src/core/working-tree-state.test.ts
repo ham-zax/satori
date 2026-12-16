@@ -1,3 +1,4 @@
+import { observeGitCheckout } from "@satori-code/core/integration";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -10,6 +11,7 @@ import {
     evaluateReindexPreflight,
     getChangedFilesForCodebase,
     matchesCleanPublicationCheckout,
+    observeSearchWorkingTree,
     getWorkingTreeChangedPathsForPreflight,
     parseGitStatusChangedPathsZ,
     type ChangedFilesCacheEntry,
@@ -460,4 +462,74 @@ test("forced Git refresh never revives a previous result after probe failure", t
     const changedFilesCache = new Map([[root, { available: true, files: new Set(["old.ts"]), expiresAtMs: 5000 }]]);
     const result = getChangedFilesForCodebase({ codebasePath: root, nowMs: 10, ttlMs: 5000, changedFilesCache, forceRefresh: true });
     assert.deepEqual(result, { available: false, files: new Set() });
+});
+
+test("one checkout observation covers both sides of staged renames and nested untracked files", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-status-paths-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initRepo(root);
+    commitFile(root, "old name.ts", "export const receipt = 1;");
+    const commit = runGit(root, ["rev-parse", "HEAD"]).trim();
+    runGit(root, ["mv", "old name.ts", "new name.ts"]);
+    fs.mkdirSync(path.join(root, "nested"));
+    fs.writeFileSync(path.join(root, "nested", " line\nbreak.ts"), "export const a = 1;");
+    const paths = new Set<string>();
+    assert.deepEqual(await observeGitCheckout(root, undefined, paths), { commit, dirty: true });
+    assert.deepEqual(paths, new Set(["old name.ts", "new name.ts", "nested/ line\nbreak.ts"]));
+});
+
+test("dirty checkout coverage requires the same publication and every previously dirty path", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-dirty-publication-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initRepo(root);
+    commitFile(root, "receipt.ts", "export const receipt = 1;");
+    const git = { commit: runGit(root, ["rev-parse", "HEAD"]).trim(), dirty: true };
+    fs.writeFileSync(path.join(root, "receipt.ts"), "export const receipt = 2;");
+    let id = "one";
+    const observations: Array<[boolean, readonly string[] | undefined]> = [];
+    let stop = new AbortController();
+    const coordinator = new SearchRequestCoordinator({
+        hints: { getToolResponseBuilders: () => { throw stop.signal.reason; } },
+        environment: { getCapabilities: () => ({ getMaxSearchResultTotal: () => 10, getMaxSearchPageSize: () => 10 }) },
+        preparedRead: { getCachedPreparedRead: async () => ({
+            status: "hit",
+            state: {
+                state: "ready", root: { path: root, info: { status: "indexed" } },
+                publication: { id, publication: { git } },
+            },
+        }) },
+        readiness: {
+            getTrackedRootReadiness: () => ({}),
+            getIndexingOperationForReadiness: () => undefined,
+            getWatcherObservation: () => ({ coverage: "ready", pending: false }),
+            getChangedFilesForCodebase: () => observeSearchWorkingTree(root),
+            assessReadFreshness: async (_: string, _threshold: number, options: {
+                fullSourceComparison?: boolean;
+                exactSourceComparisonPaths?: string[];
+            }) => {
+                observations.push([!!options.fullSourceComparison, options.exactSourceComparisonPaths]);
+                stop.abort();
+                return { mode: "skipped_source_unchanged", sourceFreshness: {
+                    state: "verified", reason: options.fullSourceComparison ? "full_source_comparison" : "exact_source_comparison",
+                } };
+            },
+        },
+    } as never, new SearchQuerySupport({ runtimeFingerprint: { schemaVersion: "hybrid" } } as never), null);
+    t.after(() => coordinator.releaseContinuationOwnership());
+    const probe = async () => {
+        stop = new AbortController();
+        await assert.rejects(coordinator.attempt({ path: root, query: "getReceipt", limit: 5 }, 0, stop.signal), { name: "AbortError" });
+    };
+    await probe();
+    await probe();
+    id = "two";
+    await probe();
+    fs.writeFileSync(path.join(root, "other.ts"), "export const other = 2;");
+    await probe();
+    runGit(root, ["restore", "receipt.ts"]);
+    await probe();
+    assert.deepEqual(observations, [
+        [true, undefined], [false, ["receipt.ts"]], [true, undefined],
+        [false, ["other.ts", "receipt.ts"]], [true, undefined],
+    ]);
 });

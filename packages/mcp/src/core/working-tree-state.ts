@@ -9,6 +9,14 @@ export type ChangedFilesState = {
     files: Set<string>;
 };
 
+export type SearchWorkingTree = ChangedFilesState & { checkout?: GitCheckout | null };
+
+export async function observeSearchWorkingTree(root: string, signal?: AbortSignal): Promise<SearchWorkingTree> {
+    const files = new Set<string>();
+    const checkout = await observeGitCheckout(root, signal, files);
+    return { available: checkout !== null, checkout, files };
+}
+
 export type ChangedFilesCacheEntry = ChangedFilesState & {
     expiresAtMs: number;
 };
@@ -125,10 +133,10 @@ export function parseGitStatusChangedPathsZ(
 export async function matchesCleanPublicationCheckout(
     root: string,
     indexed: GitCheckout | undefined | null,
-    signal?: AbortSignal,
+    current?: GitCheckout | null,
 ): Promise<boolean> {
     if (!indexed?.commit || indexed.dirty) return false;
-    const current = await observeGitCheckout(root, signal);
+    if (current === undefined) current = await observeGitCheckout(root);
     return current?.commit === indexed.commit && !current.dirty;
 }
 

@@ -873,9 +873,9 @@ export class ToolHandlers {
         };
     }
 
-    private async touchWatchedCodebase(codebasePath: string, request?: { search: true }): Promise<void> {
+    private async touchWatchedCodebase(codebasePath: string, request?: Parameters<SyncManager['touchWatchedCodebase']>[1]): Promise<void> {
         const syncManager = this.syncManager as unknown as {
-            touchWatchedCodebase?: (path: string, request?: { search: true }) => Promise<void> | void;
+            touchWatchedCodebase?: SyncManager['touchWatchedCodebase'];
             registerCodebaseWatcher?: (path: string) => Promise<void> | void;
         };
         if (typeof syncManager.touchWatchedCodebase === 'function') {

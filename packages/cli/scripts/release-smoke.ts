@@ -852,6 +852,7 @@ async function assertOfflineJourneySearch(
     const searchHttp = async (query: string) => {
         const search = readToolJson(await session.callTool("search_codebase", {
             path: fixtureRepo,
+            format: "json",
             query,
             scope: "runtime",
             resultMode: "grouped",
@@ -955,7 +956,8 @@ export async function runPackedOfflineJourney(options: {
                 + `expected ${options.expectedProvider}.`,
             );
         }
-        const effectiveEnv = { ...journeyEnv, ...installed.runtimeEnvironment };
+        // The managed agent launcher supplies the text default before choosing a shared host.
+        const effectiveEnv = { SATORI_SEARCH_DEFAULT_FORMAT: "text", ...journeyEnv, ...installed.runtimeEnvironment };
         if (!options.packedSharedIdentity.isSharedOfflineRuntimeEligible(effectiveEnv)) {
             throw new Error(`Packed offline ${options.expectedProvider} runtime is not eligible for its shared host.`);
         }

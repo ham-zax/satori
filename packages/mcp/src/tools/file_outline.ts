@@ -15,15 +15,15 @@ import {
 } from '../core/session-workspace-policy.js';
 
 const fileOutlineInputSchema = z.object({
-    path: absoluteFilesystemPathSchema('ABSOLUTE filesystem path to the indexed codebase root (relative paths are rejected).'),
-    file: navigationBoundaryFilePathSchema('Repo-relative file path inside the codebase root, or an absolute file path inside that root.'),
-    start_line: z.number().int().positive().optional().describe('Optional start line filter (1-based, inclusive).'),
-    end_line: z.number().int().positive().optional().describe('Optional end line filter (1-based, inclusive).'),
+    path: absoluteFilesystemPathSchema('Absolute path to the indexed codebase root.'),
+    file: navigationBoundaryFilePathSchema('Repo-relative file path inside the codebase root, or an absolute file path inside it.'),
+    start_line: z.number().int().positive().optional().describe('Start line (1-based, inclusive).'),
+    end_line: z.number().int().positive().optional().describe('End line (1-based, inclusive).'),
     symbolOffset: z.number().int().nonnegative().optional().describe('Continuation offset within start_line. Use the value from hints.nextPage.args.'),
-    limitSymbols: z.number().int().positive().optional().meta({ default: 500 }).describe('Maximum number of returned symbols that start inside the line window; enclosing symbols that start before start_line repeat on every page and are not counted.'),
-    resolveMode: z.enum(['outline', 'exact']).optional().meta({ default: 'outline' }).describe('Outline mode returns all symbols (windowed/limited). Exact mode resolves deterministic symbol matches in this file.'),
-    symbolIdExact: z.string().min(1).optional().describe('Used with resolveMode=\"exact\": exact symbol identifier match in the target file. On symbol-owned flows, pass the symbol\'s symbolInstanceId.'),
-    symbolLabelExact: z.string().min(1).optional().describe('Used with resolveMode=\"exact\": exact symbol label match in the target file.'),
+    limitSymbols: z.number().int().positive().optional().meta({ default: 500 }).describe('Max symbols starting in the window; enclosing symbols repeat per page, uncounted.'),
+    resolveMode: z.enum(['outline', 'exact']).optional().meta({ default: 'outline' }).describe('outline: all symbols in the window; exact: deterministic symbol match in this file.'),
+    symbolIdExact: z.string().min(1).optional().describe('With resolveMode=\"exact\": exact symbolId (symbolInstanceId on symbol-owned flows).'),
+    symbolLabelExact: z.string().min(1).optional().describe('With resolveMode=\"exact\": exact symbol label in the target file.'),
     detail: z.enum(['summary', 'analysis', 'relationships', 'relationship_coverage']).optional().meta({ default: 'summary' }).describe('Summary returns the outline. Analysis adds Python/Go structural-v1 metrics. Relationships adds direct metadata for one exact symbol. relationship_coverage adds file-wide observed ResolutionClaim construct calibration and does not require a symbol.'),
 }).superRefine((input, ctx) => {
     if (input.resolveMode === 'exact') {
@@ -89,8 +89,11 @@ function formatWorkspaceAuthorizationError(
 
 export const fileOutlineTool: McpTool = {
     name: 'file_outline',
-    description: () => 'Return indexed symbols for one published file with call_graph jump handles when available. Edited files keep published IDs/spans with source-drift warnings (plus currentSpan when proven). Use detail="summary" (default), detail="analysis" (Python or Go structural metrics; requires exact symbol, refuses stale source), detail="relationships" (exact symbol metadata), or detail="relationship_coverage" (file-wide call-construct calibration).',
+    description: () => 'Indexed symbols for one published file, with call_graph jump handles when available. Edited files keep published IDs/spans plus source-drift warnings (currentSpan when proven). detail="summary" (default); "analysis" = Python or Go structural metrics (exact symbol only, refuses stale); "relationships" = exact symbol metadata; "relationship_coverage" = file-wide call-construct calibration.',
     inputSchemaZod: () => fileOutlineInputSchema,
+    // Continuation/diagnostic params stay accepted server-side but unadvertised.
+    advertisedInputSchemaZod: () => z.strictObject(fileOutlineInputSchema.shape)
+        .omit({ symbolOffset: true, detail: true }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = fileOutlineInputSchema.safeParse(args || {});
         if (!parsed.success) {

@@ -218,6 +218,285 @@ test('search_codebase rejects relative path without CWD resolve', async () => {
     assert.doesNotMatch(response.content[0].text, /handler must not run/);
 });
 
+function groupedAuthEnvelope(path: string, resultCount = 1) {
+    return JSON.stringify({
+        formatVersion: 3,
+        status: 'ok',
+        path,
+        codebaseRoot: path,
+        query: 'auth',
+        scope: 'runtime',
+        groupBy: 'symbol',
+        resultMode: 'grouped',
+        limit: 10,
+        results: Array.from({ length: resultCount }, (_, index) => ({
+            target: {
+                file: `src/auth${index}.ts`,
+                span: { startLine: 1, endLine: 3 },
+                symbolId: `sym_auth_${index}`,
+            },
+            displayLabel: 'function login',
+            language: 'typescript',
+            quality: { owner: 'high', semantic: 'high' },
+            preview: 'export function login() {}',
+            navigation: { graph: 'ready', inbound: 'verify' },
+        })),
+    });
+}
+
+test('search_codebase format=text renders compact results-first text without structuredContent', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    const calls: Array<Record<string, unknown>> = [];
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        toolHandlers: {
+            handleSearchCode: async (args: Record<string, unknown>) => {
+                calls.push(args);
+                return {
+                    content: [{ type: 'text' as const, text: groupedAuthEnvelope(String(args.path)) }],
+                    structuredContent: { results: ['must not leak into text mode'] },
+                };
+            },
+        },
+    } as unknown as ToolContext;
+
+    const response = await searchCodebaseTool.execute(
+        { path: '/repo', query: 'auth', format: 'text' },
+        ctx,
+    );
+
+    assert.equal(response.isError, undefined);
+    const text = response.content[0].text;
+    assert.ok(text.startsWith('1. src/auth0.ts:1-3 [function login] (sym_auth_0)\n'), text);
+    assert.ok(text.includes('  export function login() {}'));
+    assert.doesNotMatch(text, /^\{/);
+    assert.equal(response.structuredContent, undefined);
+    // format is transport-only: the pipeline never receives it.
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0] ?? {}, 'format'), false);
+    assert.equal(calls[0]?.path, '/repo');
+});
+
+test('search_codebase format=text renders blocked envelopes as status-first text', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        toolHandlers: {
+            handleSearchCode: async () => ({
+                content: [{
+                    type: 'text' as const,
+                    text: JSON.stringify({
+                        formatVersion: 3,
+                        status: 'not_ready',
+                        reason: 'indexing',
+                        path: '/repo',
+                        codebaseRoot: '/repo',
+                        query: 'auth',
+                        scope: 'runtime',
+                        groupBy: 'symbol',
+                        limit: 10,
+                        resultMode: 'grouped',
+                        message: 'Indexing in progress; retry shortly.',
+                        results: [],
+                    }),
+                }],
+            }),
+        },
+    } as unknown as ToolContext;
+
+    const response = await searchCodebaseTool.execute(
+        { path: '/repo', query: 'auth', format: 'text' },
+        ctx,
+    );
+    assert.ok(response.content[0].text.startsWith('status=not_ready reason=indexing\n'));
+    assert.ok(response.content[0].text.includes('Indexing in progress'));
+});
+
+test('search_codebase text mode keeps telemetry results_returned from the JSON envelope', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        reranker: null,
+        toolHandlers: {
+            handleSearchCode: async (args: Record<string, unknown>) => ({
+                content: [{ type: 'text' as const, text: groupedAuthEnvelope(String(args.path), 2) }],
+                meta: {
+                    searchDiagnostics: {
+                        resultsBeforeFilter: 9,
+                        resultsAfterFilter: 5,
+                        excludedByIgnore: 4,
+                    },
+                },
+            }),
+        },
+    } as unknown as ToolContext;
+
+    let response: Awaited<ReturnType<typeof searchCodebaseTool.execute>> | undefined;
+    const telemetry = await captureTelemetry(async () => {
+        response = await searchCodebaseTool.execute(
+            { path: '/repo', query: 'auth', format: 'text' },
+            ctx,
+        );
+    });
+
+    assert.equal(telemetry.length, 1);
+    const payload = JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, ''));
+    // Returned page size (2), not resultsAfterFilter (5): captured pre-render.
+    assert.equal(payload.results_returned, 2);
+    assert.equal(payload.results_after_filter, 5);
+    assert.equal(payload.response_bytes, Buffer.byteLength(response!.content[0].text, 'utf8'));
+});
+
+test('search_codebase honors SATORI_SEARCH_DEFAULT_FORMAT=text unless format=json is explicit', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        toolHandlers: {
+            handleSearchCode: async (args: Record<string, unknown>) => ({
+                content: [{ type: 'text' as const, text: groupedAuthEnvelope(String(args.path)) }],
+            }),
+        },
+    } as unknown as ToolContext;
+
+    const previous = process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+    try {
+        process.env.SATORI_SEARCH_DEFAULT_FORMAT = 'text';
+        const envText = await searchCodebaseTool.execute({ path: '/repo', query: 'auth' }, ctx);
+        assert.ok(envText.content[0].text.startsWith('1. src/auth0.ts'));
+
+        const explicitJson = await searchCodebaseTool.execute(
+            { path: '/repo', query: 'auth', format: 'json' },
+            ctx,
+        );
+        assert.equal(JSON.parse(explicitJson.content[0].text).status, 'ok');
+    } finally {
+        if (previous === undefined) delete process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+        else process.env.SATORI_SEARCH_DEFAULT_FORMAT = previous;
+    }
+});
+
+test('search_codebase resolves omitted, dot, and relative paths against the single workspace root', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    const seenPaths: unknown[] = [];
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        toolHandlers: {
+            handleSearchCode: async (args: Record<string, unknown>) => {
+                seenPaths.push(args.path);
+                return { content: [{ type: 'text' as const, text: groupedAuthEnvelope(String(args.path)) }] };
+            },
+        },
+    } as unknown as ToolContext;
+
+    for (const [inputPath, expected] of [
+        [undefined, '/repo'],
+        ['.', '/repo'],
+        ['./src', '/repo/src'],
+        ['src/sub', '/repo/src/sub'],
+    ] as const) {
+        const args: Record<string, unknown> = { query: 'auth' };
+        if (inputPath !== undefined) args.path = inputPath;
+        const response = await searchCodebaseTool.execute(args, ctx);
+        assert.equal(response.isError, undefined, JSON.stringify(response.content[0].text));
+        assert.equal(seenPaths.at(-1), expected);
+    }
+});
+
+test('search_codebase fails closed for relative paths without exactly one workspace root', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    let handlerCalls = 0;
+    const toolHandlers = {
+        handleSearchCode: async () => {
+            handlerCalls += 1;
+            return { content: [{ type: 'text' as const, text: '{}' }] };
+        },
+    };
+
+    const multiRoot = {
+        capabilities,
+        workspacePolicy: buildWorkspacePolicy(['/repo', '/other']),
+        toolHandlers,
+    } as unknown as ToolContext;
+    const multiRootResponse = await searchCodebaseTool.execute({ path: 'src', query: 'auth' }, multiRoot);
+    assert.equal(multiRootResponse.isError, true);
+    assert.match(multiRootResponse.content[0].text, /absolute filesystem path/);
+
+    const unbound = { capabilities, toolHandlers } as unknown as ToolContext;
+    const unboundResponse = await searchCodebaseTool.execute({ query: 'auth' }, unbound);
+    assert.equal(unboundResponse.isError, true);
+    assert.match(unboundResponse.content[0].text, /absolute filesystem path/);
+
+    assert.equal(handlerCalls, 0);
+});
+
+test('search_codebase still denies relative paths that escape the single workspace root', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    let handlerCalls = 0;
+    const ctx = {
+        capabilities,
+        workspacePolicy: REPO_WORKSPACE_POLICY,
+        toolHandlers: {
+            handleSearchCode: async () => {
+                handlerCalls += 1;
+                return { content: [{ type: 'text' as const, text: '{}' }] };
+            },
+        },
+    } as unknown as ToolContext;
+
+    const response = await searchCodebaseTool.execute({ path: '../outside', query: 'auth' }, ctx);
+    assert.equal(response.isError, true);
+    assert.match(response.content[0].text, /ROOT_NOT_AUTHORIZED/);
+    assert.equal(handlerCalls, 0);
+});
+
+test('search_codebase relative path cannot escape the bound root into an authorized sibling repo', async () => {
+    const capabilities = new CapabilityResolver(buildConfig());
+    let handlerCalls = 0;
+    // A Git project under $HOME whose subdirectory is the single session
+    // root: session authorization would admit the parent repo via automatic
+    // discovery, but a relative path must stay bound to the root itself.
+    const base = fs.mkdtempSync(path.join(os.homedir(), '.satori-search-containment-'));
+    try {
+        const repoRoot = path.join(base, 'repo');
+        const boundRoot = path.join(repoRoot, 'packages', 'mcp');
+        fs.mkdirSync(path.join(repoRoot, '.git'), { recursive: true });
+        fs.mkdirSync(boundRoot, { recursive: true });
+        const workspacePolicy = createSessionWorkspacePolicy({
+            roots: [boundRoot],
+            homeDirectory: os.homedir(),
+            stateRoot: path.join(base, 'state'),
+            allowImplicitBroadContainerRoot: true,
+        });
+        const ctx = {
+            capabilities,
+            workspacePolicy,
+            toolHandlers: {
+                handleSearchCode: async () => {
+                    handlerCalls += 1;
+                    return { content: [{ type: 'text' as const, text: '{}' }] };
+                },
+            },
+        } as unknown as ToolContext;
+
+        const response = await searchCodebaseTool.execute({ path: '../..', query: 'auth' }, ctx);
+        assert.equal(response.isError, true);
+        assert.match(response.content[0].text, /escapes the session workspace root/);
+        assert.equal(handlerCalls, 0);
+
+        // An absolute path to the same parent repo remains the explicit
+        // repository-switching form and is still session-authorized.
+        const absolute = await searchCodebaseTool.execute({ path: repoRoot, query: 'auth' }, ctx);
+        assert.equal(absolute.isError, undefined, JSON.stringify(absolute.content[0].text));
+        assert.equal(handlerCalls, 1);
+    } finally {
+        fs.rmSync(base, { recursive: true, force: true });
+    }
+});
+
 test('search_codebase rejects operator-only queries without a positive retrieval term', async () => {
     const capabilities = new CapabilityResolver(buildConfig());
     const ctx = {

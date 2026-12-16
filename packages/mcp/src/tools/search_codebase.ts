@@ -1,3 +1,5 @@
+import fs from "node:fs";
+import path from "node:path";
 import { z } from "zod";
 import { requireAbsoluteFilesystemPath } from "../utils.js";
 import {
@@ -5,7 +7,6 @@ import {
     MissingProviderConfigIssue,
     ToolContext,
     ToolResponse,
-    absoluteFilesystemPathSchema,
     formatZodError,
 } from "./types.js";
 import { resolveSearchFlags } from "../core/search-flags.js";
@@ -13,6 +14,7 @@ import { resolveLiteralRequest } from "../core/search-literal-occurrences.js";
 import { canResolveRegistryQuery } from "../core/search/exact-registry.js";
 import { emitSearchTelemetry } from "../telemetry/search.js";
 import { boundSerializedRawSearchResponse } from "../core/search-response-envelopes.js";
+import { renderSearchResponseText } from "../core/search-text-renderer.js";
 import {
     classifyVectorBackendError,
     formatSearchProviderConfigError,
@@ -105,6 +107,40 @@ function getReturnedResultCount(response: ToolResponse): number | null {
     } catch {
         return null;
     }
+}
+
+type SearchResponseFormat = "json" | "text";
+
+/** Explicit `format` wins; otherwise SATORI_SEARCH_DEFAULT_FORMAT=text opts in. */
+function resolveSearchResponseFormat(explicit: string | undefined): SearchResponseFormat {
+    if (explicit === "json" || explicit === "text") {
+        return explicit;
+    }
+    return process.env.SATORI_SEARCH_DEFAULT_FORMAT?.trim().toLowerCase() === "text" ? "text" : "json";
+}
+
+/**
+ * Replace a JSON envelope payload with its compact text rendering. Parses
+ * defensively: non-JSON payloads pass through untouched, and no
+ * `structuredContent` is carried into the text response.
+ */
+function renderResponseAsText(response: ToolResponse): ToolResponse {
+    const first = response.content?.[0];
+    if (!first || typeof first.text !== "string") {
+        return response;
+    }
+    let rendered: string;
+    try {
+        rendered = renderSearchResponseText(JSON.parse(first.text) as unknown);
+    } catch {
+        return response;
+    }
+    const copy: ToolResponse = { ...response };
+    delete copy.structuredContent;
+    return {
+        ...copy,
+        content: [{ ...first, text: rendered }, ...response.content.slice(1)],
+    };
 }
 
 function extractDiagnostics(response: ToolResponse): SearchDiagnostics {
@@ -265,21 +301,38 @@ function formatWorkspaceAuthorizationError(
     };
 }
 
+/**
+ * Separator-boundary containment of a canonical path inside a root,
+ * canonicalizing the root best-effort (session roots are already canonical;
+ * synthetic/non-existent roots fall back to lexical resolution).
+ */
+function isPathInsideCanonicalRoot(canonicalPath: string, root: string): boolean {
+    let canonicalRoot: string;
+    try {
+        canonicalRoot = fs.realpathSync.native(root);
+    } catch {
+        canonicalRoot = path.resolve(root);
+    }
+    if (canonicalRoot === path.sep) return canonicalPath.startsWith(path.sep);
+    return canonicalPath === canonicalRoot || canonicalPath.startsWith(`${canonicalRoot}${path.sep}`);
+}
+
 const buildSearchSchema = (ctx: ToolContext) => z.object({
-    path: absoluteFilesystemPathSchema("Absolute path to a repository or subdirectory. Eligible unindexed Git repositories can auto-index on demand."),
-    query: z.string().min(1).describe("Plain English or identifier for behavior/ownership, OR \"quoted exact text\" / pasted error message for exact substring lookup. Supports lang:, path:, -path:, must:, exclude: prefixes."),
-    scope: z.enum(["runtime", "mixed", "docs"]).optional().meta({ default: "runtime" }).describe("Search scope policy. runtime includes source/runtime code and tests while excluding docs/generated/artifacts/landing/fixtures; docs returns documentation paths only (not tests); mixed includes all. Docs scope skips reranker by policy in the current tool surface."),
-    resultMode: z.enum(["grouped", "raw"]).optional().meta({ default: "grouped" }).describe("Output mode. grouped returns merged search groups, raw returns chunk hits."),
-    groupBy: z.enum(["symbol", "file"]).optional().meta({ default: "symbol" }).describe("Grouping strategy in grouped mode."),
-    rankingMode: z.enum(["default", "auto_changed_first"]).optional().meta({ default: "auto_changed_first" }).describe("Both modes currently use neutral ranking for changed files. The auto_changed_first value is retained for compatibility."),
-    limit: z.number().int().positive().max(ctx.capabilities.getMaxSearchResultTotal()).optional().meta({ default: ctx.capabilities.getDefaultSearchLimit() }).describe(`Grouped mode: total frozen result-set bound across continuation pages, default ${ctx.capabilities.getDefaultSearchLimit()}. Raw mode: maximum returned chunk count, default ${ctx.capabilities.getDefaultSearchLimit("raw")}. It is not the initial grouped page size.`),
-    disclosureLimit: z.number().int().positive().max(ctx.capabilities.getMaxSearchPageSize()).optional().describe(`Initial grouped-result page size only, default ${SEARCH_DEFAULT_DISCLOSURE_LIMIT}, bounded by limit. For example, limit=100 and disclosureLimit=20 returns up to 20 initially and freezes up to 100 total for continuation. Customize later pages with continue_search.limit. Retrieval depth and reranker admission are independent.`),
+    path: z.string().min(1).optional().describe("Absolute path to a repository or subdirectory, or a path relative to the single session workspace root (omit to use that root). Eligible unindexed Git repositories can auto-index on demand."),
+    query: z.string().min(1).describe("Plain English or identifier for behavior/ownership, or \"quoted exact text\" / pasted error for exact substring lookup. Prefixes: lang:, path:, -path:, must:, exclude:."),
+    scope: z.enum(["runtime", "mixed", "docs"]).optional().meta({ default: "runtime" }).describe("runtime (default): source/tests, excl. docs/generated/artifacts/fixtures; docs: documentation only (no tests); mixed: all. Docs skips the reranker."),
+    resultMode: z.enum(["grouped", "raw"]).optional().meta({ default: "grouped" }).describe("grouped (default): merged groups; raw: chunk hits."),
+    groupBy: z.enum(["symbol", "file"]).optional().meta({ default: "symbol" }).describe("Grouping strategy (grouped mode)."),
+    rankingMode: z.enum(["default", "auto_changed_first"]).optional().meta({ default: "auto_changed_first" }).describe("Retained for compatibility; both values currently rank changed files neutrally."),
+    limit: z.number().int().positive().max(ctx.capabilities.getMaxSearchResultTotal()).optional().meta({ default: ctx.capabilities.getDefaultSearchLimit() }).describe(`Grouped mode: total frozen result-set bound across continuation pages, default ${ctx.capabilities.getDefaultSearchLimit()}. Raw mode: maximum returned chunk count, default ${ctx.capabilities.getDefaultSearchLimit("raw")}.`),
+    disclosureLimit: z.number().int().positive().max(ctx.capabilities.getMaxSearchPageSize()).optional().describe(`Initial grouped page size only, default ${SEARCH_DEFAULT_DISCLOSURE_LIMIT}, bounded by limit (e.g. limit=100 and disclosureLimit=20 returns up to 20 initially and freezes up to 100 total). Later pages: continue_search.limit.`),
     includeResultIndex: z.boolean().optional().describe("Optional grouped-mode compact index over the frozen ranked results. Defaults to false when omitted."),
-    hydrateExact: z.boolean().optional().describe("Inline verified top-owner source (sourceExcerpt / hydratedExactSource) in grouped mode (default true; set false to omit inline source)."),
+    hydrateExact: z.boolean().optional().describe("Inline verified top-owner source in grouped mode (default true; false omits it)."),
     debugMode: z.enum(["summary", "ranking", "freshness", "full"]).optional().describe("Bounded diagnostic projection."),
     debugCandidateLimit: z.number().int().positive().max(SEARCH_MAX_DIAGNOSTIC_CANDIDATES).optional().describe("Diagnostic-only retrieval depth. Valid only with full diagnostics; it does not change the visible result limit or reranker ceilings."),
     flags: z.record(z.string(), z.boolean()).optional().describe("Experimental search flags for candidate expansion or retrieval ablation. Set repo_vocab=true to try source-grounded repository vocabulary expansion."),
-    alt_terms: z.array(z.string().max(SEARCH_ALT_TERMS_TERM_MAX_CHARS)).max(SEARCH_ALT_TERMS_MAX).or(z.string().max(SEARCH_ALT_TERMS_STRING_MAX_CHARS)).optional().describe(`Optional likely code identifiers for plain-English queries (e.g. ['destroy', 'unmount'] for cleanup); omit for quoted exact literals. At most ${SEARCH_ALT_TERMS_MAX} terms (${SEARCH_ALT_TERMS_TERM_MAX_CHARS} chars max each; string input splits on commas/whitespace, excess reported as termsDropped). Unrelated terms can rank worse than none.`),
+    alt_terms: z.array(z.string().max(SEARCH_ALT_TERMS_TERM_MAX_CHARS)).max(SEARCH_ALT_TERMS_MAX).or(z.string().max(SEARCH_ALT_TERMS_STRING_MAX_CHARS)).optional().describe(`Likely code identifiers for plain-English queries (e.g. ['destroy', 'unmount']); omit for quoted literals. At most ${SEARCH_ALT_TERMS_MAX} terms (${SEARCH_ALT_TERMS_TERM_MAX_CHARS} chars each; string form splits on commas/whitespace).`),
+    format: z.enum(["json", "text"]).optional().describe("Output format: \"json\" (default, unless env SATORI_SEARCH_DEFAULT_FORMAT=text) or compact \"text\" with results first and a minimal footer."),
     reservation_policy: z.enum(["cap55", "cap64", "off"]).optional().describe("Primary-slot reservation policy for the caller-expansion pass. cap55 reserves up to 55 primary slots (default, current behavior); cap64 reserves up to 64; off disables the reservation so the pool keeps fused-score order."),
 }).strict().superRefine((value, refinementContext) => {
     if (value.debugCandidateLimit !== undefined && value.debugMode !== "full") {
@@ -324,10 +377,14 @@ const buildSearchSchema = (ctx: ToolContext) => z.object({
 export const searchCodebaseTool: McpTool = {
     name: "search_codebase",
     description: () =>
-        `First-stop search (runtime-first scope=\"runtime\"). Switch repositories by passing the new absolute path. Eligible Git repos auto-index on demand. Use plain language (+ up to ${SEARCH_ALT_TERMS_MAX} alt_terms), or quote text/paste diagnostics for exact substring lookup (hints.literalCoverage). Filters: lang:, path:, -path:, must:, exclude:. Grouped hits can include sourceExcerpt / hydratedExactSource, graph state, hints, and recommendedNextAction. If inline source suffices, stop without calling read_file. Page via continue_search(cursor). Use .satoriignore + manage_index sync for noise. debugMode=summary|ranking|freshness|full.`,
+        `First-stop search (runtime-first, scope="runtime"). Switch repositories by passing the new absolute path; eligible Git repos auto-index. Omit path or pass a path relative to the single session workspace root to search it. Plain language (+ up to ${SEARCH_ALT_TERMS_MAX} alt_terms), or "quoted text"/pasted diagnostics for exact substring lookup (hints.literalCoverage). Filters: lang:, path:, -path:, must:, exclude:. Grouped hits may include sourceExcerpt/hydratedExactSource and hints; if inline source suffices, stop without calling read_file. format="text" gives compact results-first output. Page via continue_search(cursor); noise via .satoriignore + manage_index sync. debugMode=summary|ranking|freshness|full.`,
     inputSchemaZod: (ctx: ToolContext) => buildSearchSchema(ctx),
+    // The advertised schema mirrors the executable one for `path` (optional;
+    // absolute, or relative to the single bound workspace root) so agents
+    // discover the relative form from tools/list. Rare/diagnostic params
+    // stay accepted server-side but unadvertised to hold the size budget.
     advertisedInputSchemaZod: (ctx) => z.strictObject(buildSearchSchema(ctx).shape)
-        .omit({ reservation_policy: true, flags: true, debugCandidateLimit: true }),
+        .omit({ reservation_policy: true, flags: true, debugCandidateLimit: true, includeResultIndex: true }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const schema = buildSearchSchema(ctx);
         const parsed = schema.safeParse(args || {});
@@ -341,15 +398,39 @@ export const searchCodebaseTool: McpTool = {
             };
         }
 
-        const absolutePathResult = requireAbsoluteFilesystemPath(parsed.data.path, "path");
-        if (!absolutePathResult.ok) {
-            return {
-                content: [{
-                    type: "text",
-                    text: absolutePathResult.message,
-                }],
-                isError: true,
-            };
+        const responseFormat = resolveSearchResponseFormat(parsed.data.format);
+        // Workspace-relative resolution: an omitted/relative path resolves
+        // against the single session workspace root only, and the resolved
+        // candidate still goes through authorizePath below, so `../`
+        // escapes and unbound/multi-root sessions fail closed.
+        let requestedAbsolutePath: string;
+        let relativeToBoundRoot: string | undefined;
+        const rawPath = parsed.data.path;
+        if (rawPath !== undefined && path.isAbsolute(rawPath)) {
+            const absolutePathResult = requireAbsoluteFilesystemPath(rawPath, "path");
+            if (!absolutePathResult.ok) {
+                return {
+                    content: [{
+                        type: "text",
+                        text: absolutePathResult.message,
+                    }],
+                    isError: true,
+                };
+            }
+            requestedAbsolutePath = absolutePathResult.absolutePath;
+        } else {
+            const roots = ctx.workspacePolicy?.roots ?? [];
+            if (roots.length !== 1) {
+                return {
+                    content: [{
+                        type: "text",
+                        text: `Error: 'path' must be an absolute filesystem path, or be omitted/relative with exactly one session workspace root bound (got ${roots.length} roots). Relative paths are not resolved against the MCP process CWD.`,
+                    }],
+                    isError: true,
+                };
+            }
+            requestedAbsolutePath = path.resolve(roots[0], rawPath ?? ".");
+            relativeToBoundRoot = roots[0];
         }
 
         // Session workspace gate: the requested path must be authorized before
@@ -359,27 +440,44 @@ export const searchCodebaseTool: McpTool = {
         // path that reaches the downstream request.
         const workspacePolicy = ctx.workspacePolicy;
         if (!workspacePolicy) {
-            return formatWorkspaceAuthorizationError(
+            const denied = formatWorkspaceAuthorizationError(
                 "search_codebase",
-                absolutePathResult.absolutePath,
+                requestedAbsolutePath,
                 new WorkspaceAuthorizationError(
                     "WORKSPACE_POLICY_NOT_BOUND",
                     "Tool context has not been bound to an MCP session workspace policy.",
                 ),
             );
+            return responseFormat === "text" ? renderResponseAsText(denied) : denied;
         }
         let authorized: AuthorizedWorkspacePath;
         try {
-            authorized = workspacePolicy.authorizePath(absolutePathResult.absolutePath);
+            authorized = workspacePolicy.authorizePath(requestedAbsolutePath);
         } catch (error) {
             if (error instanceof WorkspaceAuthorizationError) {
-                return formatWorkspaceAuthorizationError(
+                const denied = formatWorkspaceAuthorizationError(
                     "search_codebase",
-                    absolutePathResult.absolutePath,
+                    requestedAbsolutePath,
                     error,
                 );
+                return responseFormat === "text" ? renderResponseAsText(denied) : denied;
             }
             throw error;
+        }
+        // A relative/omitted path is bound to the one session workspace
+        // root: authorizePath alone would also admit sibling Git
+        // repositories via automatic discovery, silently escaping the
+        // bound root (e.g. `../..` from a subdirectory root). Absolute
+        // paths keep the broader session authorization for repo switching.
+        if (relativeToBoundRoot !== undefined && !isPathInsideCanonicalRoot(authorized.canonicalPath, relativeToBoundRoot)) {
+            const denied = {
+                content: [{
+                    type: "text" as const,
+                    text: `Error: relative 'path' escapes the session workspace root. Pass a path inside the bound root, or switch repositories with a new absolute path.`,
+                }],
+                isError: true,
+            };
+            return responseFormat === "text" ? renderResponseAsText(denied) : denied;
         }
 
         const normalizedInput = parsed.data;
@@ -393,6 +491,9 @@ export const searchCodebaseTool: McpTool = {
             rankingMode: normalizedInput.rankingMode ?? "auto_changed_first",
             debugMode: normalizedDebugMode,
         };
+        // `format` is a transport-only rendering choice; never pass it to
+        // the search pipeline or envelope builders.
+        delete input.format;
         const startedAt = Date.now();
         const limit = input.limit ?? ctx.capabilities.getDefaultSearchLimit(input.resultMode);
         const profile = getProfile(ctx);
@@ -446,7 +547,7 @@ export const searchCodebaseTool: McpTool = {
                 retrievalMode: queryPlan.retrievalMode,
                 responseBytes: getResponseBytes(response),
             });
-            return response;
+            return responseFormat === "text" ? renderResponseAsText(response) : response;
         }
         ctx.requestSignal?.throwIfAborted();
         if (isMissingProviderConfigIssue(executionContext)) {
@@ -479,7 +580,7 @@ export const searchCodebaseTool: McpTool = {
                 response_bytes: getResponseBytes(response),
                 error: executionContext.code,
             });
-            return response;
+            return responseFormat === "text" ? renderResponseAsText(response) : response;
         }
 
         let response: ToolResponse;
@@ -507,7 +608,7 @@ export const searchCodebaseTool: McpTool = {
                 retrievalMode: queryPlan.retrievalMode,
                 responseBytes: getResponseBytes(response),
             });
-            return response;
+            return responseFormat === "text" ? renderResponseAsText(response) : response;
         }
 
         if (input.resultMode === "raw" && input.debugMode !== "full") {
@@ -519,7 +620,12 @@ export const searchCodebaseTool: McpTool = {
             };
         }
 
+        // Diagnostics (incl. resultsReturned) are captured from the JSON
+        // envelope before any compact-text rendering replaces the payload.
         const diagnostics = extractDiagnostics(response);
+        if (responseFormat === "text") {
+            response = renderResponseAsText(response);
+        }
         emitSearchTelemetry({
             event: "search_executed",
             tool_name: "search_codebase",

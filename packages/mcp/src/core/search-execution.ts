@@ -97,6 +97,14 @@ import {
 } from "./search-expansion-reservation.js";
 import { resolveSearchAltTerms, type ResolvedSearchAltTerms } from "./search-expansion-terms.js";
 import { isLikelyAdaptiveSkip } from "./search-adaptive-rerank-policy.js";
+import {
+    cloneSearchCandidateForEval,
+    serializeEvalCandidateList,
+    summarizeEvalCandidateRef,
+    summarizeEvalSemanticResultRef,
+    type EvalCaptureCandidateRef,
+    type SearchEvalCaptureRecorder,
+} from "./search-eval-capture.js";
 
 type SearchPassId = "primary" | "expanded";
 type BackendScoreKind = "dense_similarity" | "lexical_rank" | "rrf_fusion" | "unknown";
@@ -355,6 +363,7 @@ export type SearchExecutionOutcome =
         mustConstraintRetrievalOutcome: MustConstraintRetrievalOutcome | null;
         mustConstraintMustTokens: readonly string[];
         mustCoverage: SearchMustCoverage | null;
+        evalCapture?: SearchEvalCaptureRecorder;
     }
     | {
         kind: "vector_backend_unavailable";
@@ -512,6 +521,8 @@ export type SearchExecutionInput = {
     behaviorAltTerms?: boolean;
     repositoryVocabulary?: import('@satori-code/core').RepositoryVocabularyResult;
     reservation_policy?: string;
+    /** Evaluation-only capture recorder; set solely when debugMode === "full" and SATORI_EVAL_CAPTURE_DIR is non-empty. */
+    evalCapture?: SearchEvalCaptureRecorder;
 };
 
 function buildEmptyFilterSummary(): SearchFilterSummary {
@@ -594,6 +605,7 @@ export async function runSearchExecution(
     const representedDirtyPaths = new Set<string>();
     const passesUsed = new Set<string>();
     const backendScoreKinds = new Set<BackendScoreKind>();
+    const evalCapture = input.evalCapture;
     let scored: SearchCandidate[] = [];
     let runDeferredEnrichment: (() => Promise<void>) | undefined;
     const rerankPolicy = resolveSearchRerankPolicy(input, host);
@@ -642,10 +654,16 @@ export async function runSearchExecution(
     for (let attempt = 0; attempt < maxAttempts; attempt++) {
         input.signal?.throwIfAborted();
         attemptsUsed = attempt + 1;
+        const denseReservesByPass = evalCapture
+            ? new Map<string, SemanticSearchResult[]>()
+            : undefined;
         const primaryDescriptor = { id: "primary" as const, query: input.semanticQuery };
         const primarySettled = await runSemanticSearchPasses({
             host,
             preserveDenseReserves: adaptiveLocalLateOn,
+            ...(denseReservesByPass
+                ? { onDenseReserves: (passId: string, items: SemanticSearchResult[]) => { denseReservesByPass.set(passId, items); } }
+                : {}),
             diagnostics: searchDiagnostics,
             codebasePath: input.effectiveRoot,
             retrievalMode: input.queryPlan.retrievalMode,
@@ -767,6 +785,9 @@ export async function runSearchExecution(
                 const expandedPromise = runSemanticSearchPasses({
                     host,
                     preserveDenseReserves: adaptiveLocalLateOn,
+                    ...(denseReservesByPass
+                        ? { onDenseReserves: (passId: string, items: SemanticSearchResult[]) => { denseReservesByPass.set(passId, items); } }
+                        : {}),
                     diagnostics: searchDiagnostics,
                     codebasePath: input.effectiveRoot,
                     retrievalMode: input.queryPlan.retrievalMode,
@@ -815,6 +836,9 @@ export async function runSearchExecution(
                 passSettled.push(...await runSemanticSearchPasses({
                     host,
                     preserveDenseReserves: adaptiveLocalLateOn,
+                    ...(denseReservesByPass
+                        ? { onDenseReserves: (passId: string, items: SemanticSearchResult[]) => { denseReservesByPass.set(passId, items); } }
+                        : {}),
                     diagnostics: searchDiagnostics,
                     codebasePath: input.effectiveRoot,
                     retrievalMode: input.queryPlan.retrievalMode,
@@ -833,6 +857,7 @@ export async function runSearchExecution(
             id: string;
             results: SearchResultLike[];
             diagnosticCandidateArms?: SemanticSearchExecutionResult["diagnosticCandidateArms"];
+            candidateTrace?: SemanticSearchExecutionResult["candidateTrace"];
         }> = [];
         let embeddingProviderDiagnostic = primaryEmbeddingDiagnostic;
         let vectorBackendDiagnostic: VectorBackendDiagnostic | null = null;
@@ -848,6 +873,9 @@ export async function runSearchExecution(
                     results,
                     ...(!Array.isArray(passResult.value) && passResult.value.diagnosticCandidateArms
                         ? { diagnosticCandidateArms: passResult.value.diagnosticCandidateArms }
+                        : {}),
+                    ...(evalCapture && !Array.isArray(passResult.value) && passResult.value.candidateTrace
+                        ? { candidateTrace: passResult.value.candidateTrace }
                         : {}),
                 });
                 if (candidateSurvival && !Array.isArray(passResult.value)) {
@@ -944,6 +972,9 @@ export async function runSearchExecution(
             recordSuppressedDirtyResults(outcome.suppressedDirtyResults, passId);
         };
 
+        const captureMcpPasses: Record<string, EvalCaptureCandidateRef[]> | undefined = evalCapture
+            ? {}
+            : undefined;
         for (const pass of successfulPasses) {
             if (candidateSurvival) {
                 appendSearchCandidatePass(
@@ -952,6 +983,9 @@ export async function runSearchExecution(
                     `attempt:${attempt + 1}/${pass.id}`,
                     1,
                 );
+            }
+            if (captureMcpPasses) {
+                captureMcpPasses[pass.id] = pass.results.map(summarizeEvalSemanticResultRef);
             }
             fusePass(pass.results, pass.id, 1);
         }
@@ -968,6 +1002,9 @@ export async function runSearchExecution(
                         `attempt:${attempt + 1}/dirty_overlay`,
                         1,
                     );
+                }
+                if (captureMcpPasses) {
+                    captureMcpPasses.dirty_overlay = dirtyOverlayResults.map(summarizeEvalSemanticResultRef);
                 }
                 fusePass(dirtyOverlayResults, "dirty_overlay", 1);
                 passesUsed.add("dirty_overlay");
@@ -1000,6 +1037,9 @@ export async function runSearchExecution(
                     1,
                 );
             }
+            if (captureMcpPasses) {
+                captureMcpPasses.lexical_files = trackedLexical.results.map(summarizeEvalSemanticResultRef);
+            }
             fusePass(trackedLexical.results, "lexical_files", 1);
             passesUsed.add("lexical_files");
         }
@@ -1020,6 +1060,9 @@ export async function runSearchExecution(
                         `attempt:${attempt + 1}/live_path`,
                         1,
                     );
+                }
+                if (captureMcpPasses) {
+                    captureMcpPasses.live_path = livePathResults.map(summarizeEvalSemanticResultRef);
                 }
                 fusePass(livePathResults, "live_path", 1);
                 passesUsed.add("live_path");
@@ -1172,6 +1215,9 @@ export async function runSearchExecution(
                         1,
                     );
                 }
+                if (captureMcpPasses) {
+                    captureMcpPasses.must_lane = laneResults.map(summarizeEvalSemanticResultRef);
+                }
                 fusePass(laneResults, "must_lane", 1);
                 passesUsed.add("must_lane");
                 attemptFilterSummary = buildEmptyFilterSummary();
@@ -1180,7 +1226,7 @@ export async function runSearchExecution(
             mustConstraintRetrievalOutcome = mustLane.outcome;
         }
 
-        const consumeSymbolMetadata = async (): Promise<void> => {
+        const consumeSymbolMetadata = async (recordAdditions = false): Promise<void> => {
             let symbolMetadata: Awaited<ReturnType<typeof runSymbolMetadataPasses>>;
             if (prefetchedSymbolMetadataSettled) {
                 if (prefetchedSymbolMetadataSettled.status === "rejected") {
@@ -1197,9 +1243,15 @@ export async function runSearchExecution(
                 });
             }
             const metadataResults = symbolMetadata.metadataResults;
+            const beforeIds = recordAdditions && evalCapture
+                ? new Set(scored.map((c) => searchCandidateIdentity(c.result).candidateId))
+                : undefined;
             if (candidateSurvival) {
                 appendSearchCandidatePass(candidateSurvival, metadataResults,
                     `attempt:${attempt + 1}/symbol_metadata_bm25`, 1);
+            }
+            if (captureMcpPasses) {
+                captureMcpPasses.symbol_metadata_bm25 = metadataResults.map(summarizeEvalSemanticResultRef);
             }
             fusePass(metadataResults, "symbol_metadata_bm25", 1);
             passesUsed.add("symbol_metadata_bm25");
@@ -1211,11 +1263,23 @@ export async function runSearchExecution(
                     appendSearchCandidatePass(candidateSurvival, altMetadataResults,
                         `attempt:${attempt + 1}/symbol_metadata_bm25_alt`, 1);
                 }
+                if (captureMcpPasses) {
+                    captureMcpPasses.symbol_metadata_bm25_alt = altMetadataResults.map(summarizeEvalSemanticResultRef);
+                }
                 fusePass(altMetadataResults, "symbol_metadata_bm25_alt", 1);
                 passesUsed.add("symbol_metadata_bm25");
             }
             attemptFilterSummary = buildEmptyFilterSummary();
             evaluateAllCandidates();
+            if (!beforeIds || !evalCapture) return;
+            const added: string[] = [];
+            for (const cand of scoredAttempt) {
+                const id = searchCandidateIdentity(cand.result).candidateId;
+                if (!beforeIds.has(id) || cand.retrievalPasses.includes("symbol_metadata_bm25")) {
+                    added.push(id);
+                }
+            }
+            evalCapture.record.adaptive.deferredEnrichment.symbolMetadataAddedIds = added;
         };
 
         if (shouldRunSymbolMetadata && !adaptiveLocalLateOn) {
@@ -1227,6 +1291,33 @@ export async function runSearchExecution(
         searchDiagnostics.resultsAfterFilter = scoredAttempt.length;
         filterSummary = attemptFilterSummary;
         scored = scoredAttempt;
+
+        if (evalCapture) {
+            const preTruncSorted = [...byChunkKey.values()].map(cloneSearchCandidateForEval);
+            sortNativeRetrievalCandidates(preTruncSorted, {
+                exactMatchFirst: input.queryPlan.exactMatchPinningEnabled,
+                mustMatchesFirst: input.parsedOperators.must.length > 0,
+            });
+            evalCapture.record.stage1.coreArms = successfulPasses.map((pass) => {
+                const reserves = denseReservesByPass?.get(pass.id) ?? [];
+                const coreOnly = reserves.length > 0
+                    ? pass.results.slice(0, Math.max(0, pass.results.length - reserves.length))
+                    : pass.results;
+                return {
+                    passId: pass.id,
+                    coreFusion: coreOnly.map(summarizeEvalSemanticResultRef),
+                    denseReserves: reserves.map(summarizeEvalSemanticResultRef),
+                    ...(pass.diagnosticCandidateArms
+                        ? { diagnosticCandidateArms: pass.diagnosticCandidateArms }
+                        : {}),
+                    ...(pass.candidateTrace?.stages
+                        ? { candidateTraceStages: pass.candidateTrace.stages }
+                        : {}),
+                };
+            });
+            evalCapture.record.stage1.mcpPasses = captureMcpPasses ?? {};
+            evalCapture.record.stage1.preTruncationByChunkKey = preTruncSorted.map(summarizeEvalCandidateRef);
+        }
 
         if (shouldRunCallerExpansion) {
             sortNativeRetrievalCandidates(
@@ -1258,7 +1349,7 @@ export async function runSearchExecution(
             || scored.length >= input.retrievalPolicy.retrievalResultLimit
             || attempt === maxAttempts - 1
             || candidateLimit >= retrievalPolicy.maxCandidateLimit;
-        const mergeFileSymbolSupplements = async (): Promise<void> => {
+        const mergeFileSymbolSupplements = async (recordAdditions = false): Promise<void> => {
             if (!host.supplementCandidates || !host.reranker
                 || !input.queryPlan.rerankAllowed || input.answerFocus !== "implementation"
                 || publicationOnlyStaleRead) {
@@ -1268,6 +1359,7 @@ export async function runSearchExecution(
                 host.supplementCandidates!(scored.map((candidate) => candidate.result))
             ));
             const candidatesById = new Map(scored.map((candidate) => [searchCandidateIdentity(candidate.result).candidateId, candidate]));
+            const touchedIds = evalCapture && recordAdditions ? [] as string[] : undefined;
             for (const result of supplements) {
                 const candidateId = searchCandidateIdentity(result).candidateId;
                 const existing = candidatesById.get(candidateId);
@@ -1277,17 +1369,27 @@ export async function runSearchExecution(
                     if (!existing.retrievalPasses.includes("file_symbols")) {
                         existing.retrievalPasses.push("file_symbols");
                     }
+                    touchedIds?.push(candidateId);
                     continue;
                 }
                 const candidate = createCandidate(result, 0, ["file_symbols"]);
-                if (!evaluateCandidate(candidate, attemptFilterSummary, recordFilterRemoval)) continue;
+                if (!evaluateCandidate(candidate, attemptFilterSummary, recordFilterRemoval)) {
+                    continue;
+                }
                 // Preserve retrieval slots; the provider can promote this exact
                 // source evidence through the bounded refinement reservation.
                 scored.push(candidate);
                 candidatesById.set(candidateId, candidate);
+                touchedIds?.push(candidateId);
             }
             searchDiagnostics.resultsBeforeFilter += supplements.length;
             searchDiagnostics.resultsAfterFilter = scored.length;
+            if (evalCapture && supplements.length > 0) {
+                evalCapture.record.stage1.mcpPasses.file_symbols = supplements.map(summarizeEvalSemanticResultRef);
+            }
+            if (evalCapture && touchedIds) {
+                evalCapture.record.adaptive.deferredEnrichment.fileSymbolsAddedIds = touchedIds;
+            }
         };
 
         if (finishAttempt && adaptiveLocalLateOn) {
@@ -1297,7 +1399,7 @@ export async function runSearchExecution(
                 enrichmentCompleted = true;
                 input.signal?.throwIfAborted();
                 if (shouldRunSymbolMetadata) {
-                    await consumeSymbolMetadata();
+                    await consumeSymbolMetadata(true);
                     searchDiagnostics.resultsBeforeFilter = byChunkKey.size;
                     searchDiagnostics.resultsAfterFilter = scoredAttempt.length;
                     filterSummary = attemptFilterSummary;
@@ -1318,10 +1420,24 @@ export async function runSearchExecution(
                     rankingProvenance.exactMatchPinningApplied = exactMatchPinningApplied;
                 }
                 input.signal?.throwIfAborted();
-                await mergeFileSymbolSupplements();
+                await mergeFileSymbolSupplements(true);
+                if (evalCapture) {
+                    evalCapture.record.adaptive.deferredEnrichment.ran = true;
+                    evalCapture.record.adaptive.deferredEnrichment.afterCount = scored.length;
+                }
             };
         } else if (finishAttempt) {
             await mergeFileSymbolSupplements();
+        }
+        if (evalCapture && finishAttempt) {
+            evalCapture.record.stage1.postFilterScored = serializeEvalCandidateList(scored);
+            evalCapture.record.adaptive.deferredEnrichment = {
+                ran: false,
+                symbolMetadataAddedIds: [],
+                fileSymbolsAddedIds: [],
+                beforeCount: scored.length,
+                afterCount: scored.length,
+            };
         }
         if (candidateSurvival) {
             appendSearchCandidateStage(
@@ -1432,9 +1548,15 @@ export async function runSearchExecution(
     }
 
     input.signal?.throwIfAborted();
+    const rerankHost: SearchExecutionHost = runDeferredEnrichment
+        ? {
+            ...host,
+            runDeferredEnrichment,
+        }
+        : host;
     const rerankPhase = await rerankSearchCandidates(
         input,
-        runDeferredEnrichment ? { ...host, runDeferredEnrichment } : host,
+        rerankHost,
         searchDiagnostics,
         scored,
         rerankPolicy,
@@ -1603,5 +1725,6 @@ export async function runSearchExecution(
         mustConstraintRetrievalOutcome,
         mustConstraintMustTokens: [...input.parsedOperators.must],
         mustCoverage,
+        ...(evalCapture ? { evalCapture } : {}),
     };
 }

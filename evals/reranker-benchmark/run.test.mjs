@@ -1,7 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
+import fs from 'node:fs';
+import os from 'node:os';
 import {
   buildSessionEnvironment,
+  captureQualificationQuery,
+  captureForcedQueries,
   ensureIndexed,
   parseBenchmarkArgs,
   runQualificationQuery,
@@ -474,4 +479,147 @@ test('runWithManagedSession closes owned session deterministically on body failu
   assert.equal(result, 'ok');
   assert.equal(normalClosed, true);
   assert.deepEqual(processLifecycle.remainingPids, []);
+});
+
+test('eval-capture-dir flag isolation: clean timings strip SATORI_EVAL_CAPTURE_DIR and debugCandidateLimit stays 80 by default', async () => {
+  const defaultArgs = parseBenchmarkArgs([]);
+  assert.equal(defaultArgs.evalCaptureDir, null);
+
+  const captureArgs = parseBenchmarkArgs(['--eval-capture-dir', '/tmp/satori-eval-captures']);
+  assert.equal(captureArgs.evalCaptureDir, path.resolve('/tmp/satori-eval-captures'));
+
+  // Even when inherited baseProcessEnv sets SATORI_EVAL_CAPTURE_DIR, clean timing sessions strip it!
+  const cleanEnv = buildSessionEnvironment({
+    stateRoot: '/tmp/state',
+    roots: ['/tmp/repo'],
+    armEnv: { SATORI_RERANKER_PROVIDER: 'lateon' },
+    freshnessMode: 'production_watcher',
+    runtimeMode: 'local',
+    localArtifacts: {
+      potionModelPath: '/tmp/potion',
+      potionHelperPath: '/tmp/potion-helper',
+      lateonModelPath: '/tmp/lateon',
+    },
+    evalCaptureDir: null,
+    baseProcessEnv: { SATORI_EVAL_CAPTURE_DIR: '/tmp/stale-inherited', SATORI_EVAL_FORCE_RERANK: 'full24' },
+  });
+  assert.equal('SATORI_EVAL_CAPTURE_DIR' in cleanEnv, false);
+  assert.equal('SATORI_EVAL_FORCE_RERANK' in cleanEnv, false);
+
+  const captureEnv = buildSessionEnvironment({
+    stateRoot: '/tmp/state',
+    roots: ['/tmp/repo'],
+    armEnv: { SATORI_RERANKER_PROVIDER: 'lateon' },
+    freshnessMode: 'production_watcher',
+    runtimeMode: 'local',
+    localArtifacts: {
+      potionModelPath: '/tmp/potion',
+      potionHelperPath: '/tmp/potion-helper',
+      lateonModelPath: '/tmp/lateon',
+    },
+    evalCaptureDir: '/tmp/satori-eval-captures/live',
+    baseProcessEnv: { SATORI_EVAL_FORCE_RERANK: 'adaptive' },
+  });
+  assert.equal(captureEnv.SATORI_EVAL_CAPTURE_DIR, '/tmp/satori-eval-captures/live');
+  assert.equal('SATORI_EVAL_FORCE_RERANK' in captureEnv, false);
+
+  const seenPayloads = [];
+  const fakeSession = {
+    async call(_tool, args) {
+      seenPayloads.push(args);
+      return {
+        isError: false,
+        text: '',
+        json: {
+          status: 'ok',
+          publication: { publicationId: 'pub-1' },
+          freshnessDecision: { mode: 'verified' },
+          results: [{ target: { file: 'src/x.ts' }, symbolKind: 'function', displayLabel: 'function runX' }],
+          hints: { debugSearch: { rerank: { applied: true, orderAuthority: 'reranker_order' }, phaseTimingsMs: { rerank: 50 } } },
+        },
+      };
+    },
+  };
+  await runQualificationQuery({
+    session: fakeSession,
+    repoPath: '/tmp/repo',
+    queryCase: { id: 'q1', tags: [], query: 'find runX', acceptable: [{ pathRegex: 'x\\.ts' }] },
+    expectedPublicationId: 'pub-1',
+    classifyPathCategory: () => 'srcRuntime',
+  });
+  await runQualificationQuery({
+    session: fakeSession,
+    repoPath: '/tmp/repo',
+    queryCase: { id: 'q2', tags: [], query: 'find runX', acceptable: [{ pathRegex: 'x\\.ts' }] },
+    expectedPublicationId: 'pub-1',
+    classifyPathCategory: () => 'srcRuntime',
+    debugCandidateLimit: 160,
+  });
+  assert.equal(seenPayloads[0].debugCandidateLimit, 80);
+  assert.equal('disclosureLimit' in seenPayloads[0], false);
+  assert.equal(seenPayloads[1].debugCandidateLimit, 160);
+  assert.equal('disclosureLimit' in seenPayloads[1], false);
+});
+
+test('capture binding uses directory deltas and isolated forced sessions receive only skipped cases', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-run-captures-'));
+  try {
+    const live = path.join(root, 'live');
+    fs.mkdirSync(live);
+    fs.writeFileSync(path.join(live, 'old.json'), '{}');
+    const liveCapture = await captureQualificationQuery(live, async () => {
+      fs.writeFileSync(path.join(live, 'new.json'), '{}');
+      return { rerankApplied: false };
+    });
+    assert.equal(liveCapture.captureFile, path.join(live, 'new.json'));
+    assert.equal((await captureQualificationQuery(live, async () => liveCapture.row)).captureFile, null);
+
+    const queryCases = ['skip', 'applied', 'skip-again'].map((id) => ({
+      id, query: 'same literal query', tags: [], acceptable: [],
+    }));
+    const rows = queryCases.map(({ id }) => ({ id, rerankApplied: id === 'applied' }));
+    const manifestCases = queryCases.map(({ id, query }) => ({ id, query }));
+    const events = [];
+    const lifecycle = await captureForcedQueries({
+      repo: { path: '/tmp/repo', queries: queryCases },
+      pinnedPublicationId: 'p1',
+      qualityRows: rows,
+      manifestCases,
+      classifyPathCategory: () => 'srcRuntime',
+      openSession: (mode) => {
+        let calls = 0;
+        const dir = path.join(root, `forced-${mode}`);
+        return {
+          dir,
+          open: async () => {
+            events.push(`open:${mode}`);
+            return {
+              async call(name, args) {
+                assert.equal(name, 'search_codebase');
+                assert.equal(args.debugCandidateLimit, 160);
+                fs.writeFileSync(path.join(dir, `capture-${++calls}.json`), '{}');
+                events.push(`search:${mode}`);
+                return { json: { status: 'ok', freshnessDecision: { mode: 'verified' }, results: [] } };
+              },
+              async close() { events.push(`close:${mode}`); },
+            };
+          },
+        };
+      },
+    });
+    assert.equal(lifecycle.length, 2);
+    assert.deepEqual(events, [
+      'open:adaptive', 'search:adaptive', 'search:adaptive', 'close:adaptive',
+      'open:full24', 'search:full24', 'search:full24', 'close:full24',
+    ]);
+    assert.equal(manifestCases[0].forcedAdaptiveFile, 'forced-adaptive/capture-1.json');
+    assert.equal(manifestCases[2].forcedAdaptiveFile, 'forced-adaptive/capture-2.json');
+    assert.equal(manifestCases[0].forcedFull24File, 'forced-full24/capture-1.json');
+    assert.equal(manifestCases[2].forcedFull24File, 'forced-full24/capture-2.json');
+    assert.equal(manifestCases[1].forcedAdaptiveFile, undefined);
+    assert.equal(manifestCases[1].forcedFull24File, undefined);
+    assert.deepEqual(rows.map(({ rerankApplied }) => rerankApplied), [false, true, false]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

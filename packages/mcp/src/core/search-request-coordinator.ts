@@ -7,6 +7,16 @@ import { readCurrentSourceEvidence } from "./current-source-symbols.js";
 import { supplementSearchFileSymbols } from "./search-file-symbol-supplement.js";
 import { retrieveSymbolMetadataBm25Candidates } from "./search-symbol-metadata-bm25.js";
 import { resolveSearchFlags } from './search-flags.js';
+import {
+    collectTargetOwnerInstanceIdsForEval,
+    createSearchEvalCaptureRecorder,
+    extractStructuralGraphCapture,
+    isEvalCaptureEnabled,
+    resolveEvalCaptureDir,
+    resolveEvalForceRerank,
+    summarizeEvalDisclosedItem,
+    writeSearchEvalCaptureFile,
+} from "./search-eval-capture.js";
 import { resolveBehaviorSearchTerms } from './search-behavior-aliases.js';
 import { allowsRepositoryVocabulary, buildRepositoryVocabularyFilter, resolveRepositorySearchTerms } from './search-repository-vocabulary.js';
 import {
@@ -116,7 +126,7 @@ import {
     type EntrypointOwnerEvidenceResolution,
     type PreparedEntrypointOwnerEvidence,
 } from "./entrypoint-owner-evidence.js";
-import { runExactRegistryFastPath } from "./search-exact-fast-path.js";
+import { runExactRegistryFastPath, type SearchExactFastPathOutcome } from "./search-exact-fast-path.js";
 import { attachHydratedExactSource } from "./search-exact-registry-hit.js";
 import { attachSearchEvidence, prepareSearchSourceExcerpt } from "./search-evidence-composer.js";
 import {
@@ -190,6 +200,7 @@ import { resolveSearchAnswerFocus } from "./search-answer-focus.js";
 import {
     buildSearchRerankQuery,
     resolveSearchRerankQuery,
+    SEARCH_RERANK_QUERY_RAW_IDENTITY,
 } from "./search-rerank-query.js";
 import { serializeCanonicalJson } from "./canonical-json.js";
 import type {
@@ -1874,7 +1885,10 @@ export class SearchRequestCoordinator {
                         };
                     }
                 }
-                const exactFastPath = await runExactRegistryFastPath({
+                const captureEnabled = isEvalCaptureEnabled(debugMode);
+                const exactFastPath: SearchExactFastPathOutcome = captureEnabled && resolveEvalForceRerank(debugMode)
+                    ? { kind: "continue", exactRegistryFallbackForTrackedLexical: false }
+                    : await runExactRegistryFastPath({
                     absolutePath,
                     effectiveRoot,
                     requestedSubdirectory,
@@ -1996,8 +2010,37 @@ export class SearchRequestCoordinator {
                                 });
                             }
                         }
+                        const responseText = measureResponsePhase('search.exact_serialize', () => this.hints.stringifyToolJson(exactEnvelope));
+                        if (captureEnabled) {
+                            try {
+                                const dir = resolveEvalCaptureDir();
+                                if (dir) {
+                                    const { record } = createSearchEvalCaptureRecorder({
+                                        query: input.query, semanticQuery, rerankQuery: semanticQuery,
+                                        rerankQueryProjectionIdentity: SEARCH_RERANK_QUERY_RAW_IDENTITY,
+                                        queryPlan, answerFocus: resolveSearchAnswerFocus(queryPlan, input.flags).focus,
+                                        publicationId: lease.id, effectiveRoot, scope: input.scope,
+                                        rankingMode: input.rankingMode, resultMode: input.resultMode,
+                                        groupBy: input.groupBy, navigationAuthority, limit: input.limit,
+                                        disclosureLimit: retrievalPolicy.disclosureResultLimit,
+                                    });
+                                    record.terminalPath = "exact_fast_path";
+                                    record.adaptive.orderAuthority = "retrieval_order";
+                                    const results = exactEnvelope.results.map((item, index) => summarizeEvalDisclosedItem(item, index + 1));
+                                    record.disclosed = {
+                                        results,
+                                        eligibleResults: exactFastPath.finalized.kind === "ok" && exactFastPath.finalized.resultSet
+                                            ? exactFastPath.finalized.resultSet.orderedResults.map((item, index) => summarizeEvalDisclosedItem(item, index + 1))
+                                            : results,
+                                    };
+                                    writeSearchEvalCaptureFile(dir, record);
+                                }
+                            } catch (error) {
+                                console.error("Search evaluation capture failed", error);
+                            }
+                        }
                         return {
-                            content: [{ type: "text", text: measureResponsePhase('search.exact_serialize', () => this.hints.stringifyToolJson(exactEnvelope)) }],
+                            content: [{ type: "text", text: responseText }],
                             ...(exactFastPath.finalized.kind === "page_too_large" ? { isError: true } : {}),
                             meta: {
                                 searchDiagnostics: {
@@ -2150,6 +2193,33 @@ export class SearchRequestCoordinator {
                         ),
                     })
                     : undefined;
+                const evalCapture = captureEnabled
+                    ? createSearchEvalCaptureRecorder({
+                        query: input.query,
+                        semanticQuery,
+                        rerankQuery: resolvedRerankQuery.query,
+                        rerankQueryProjectionIdentity: resolvedRerankQuery.queryProjectionIdentity,
+                        queryPlan,
+                        debugMode,
+                        groupBy: input.groupBy,
+                        navigationAuthority,
+                        parsedOperators: {
+                            lang: parsedOperators.lang,
+                            path: parsedOperators.path,
+                            must: parsedOperators.must,
+                        },
+                        hasPathConstraint: parsedOperators.path.length > 0 || requestedSubdirectory != null,
+                        flags: input.flags,
+                        answerFocus,
+                        publicationId: lease.id,
+                        effectiveRoot,
+                        scope: input.scope,
+                        rankingMode: input.rankingMode,
+                        resultMode: input.resultMode,
+                        limit: input.limit,
+                        disclosureLimit: retrievalPolicy.disclosureResultLimit,
+                    })
+                    : undefined;
                 const execution = await runSearchExecution({
                     effectiveRoot,
                     ...(signal ? { signal } : {}),
@@ -2179,6 +2249,7 @@ export class SearchRequestCoordinator {
                     behaviorAltTerms,
                     repositoryVocabulary,
                     ...(input.reservation_policy !== undefined ? { reservation_policy: input.reservation_policy } : {}),
+                    ...(evalCapture ? { evalCapture } : {}),
                 }, {
                     searchQuerySupport: this.searchQuerySupport,
                     symbolMetadataSearch: async (query = parsedOperators.semanticQuery) => {
@@ -2585,6 +2656,35 @@ export class SearchRequestCoordinator {
                 await this.readiness.touchWatchedCodebaseBestEffort(effectiveRoot);
                 signal?.throwIfAborted();
                 this.preparedRead.seedPreparedRead(preparedReadState, preservePreparedProofAge);
+                if (evalCapture) {
+                    try {
+                        const resolvedEvalRegistry = (finalized.kind === "ok" ? finalized.evalSearchSymbolRegistry : undefined)
+                            ?? searchSymbolRegistry;
+                        const manifestHash = (finalized.kind === "ok" ? finalized.evalRegistryManifestHash : undefined)
+                            ?? searchSymbolRegistryManifestHash;
+                        // An evaluation-only read must not warm the serving store.
+                        const isolatedAdjacency = !structuralContextLoad && !staleWhileSync
+                            && navigationStatus === "valid" && navigationAddress && manifestHash
+                            ? await new JsonNavigationStore({ idleMs: 0 }).getRelationshipAdjacency({
+                                ...navigationAddress,
+                                normalizedRootPath: preparedReadState.root.path,
+                                expectedSymbolRegistryManifestHash: manifestHash,
+                            })
+                            : undefined;
+                        evalCapture.record.structuralGraph = extractStructuralGraphCapture({
+                            ownerInstanceIds: collectTargetOwnerInstanceIdsForEval({
+                                stage1Scored: evalCapture.record.stage1.postFilterScored,
+                                postPolicyScored: execution.scored,
+                                resolvedOwnersByCandidateId: evalCapture.record.resolvedOwnersByCandidateId,
+                            }),
+                            registry: resolvedEvalRegistry,
+                            adjacency: (await structuralContextLoad)?.adjacency
+                                ?? (isolatedAdjacency?.status === "ok" ? isolatedAdjacency.adjacency : undefined),
+                        });
+                    } catch (error) {
+                        console.error("Search evaluation structural capture failed", error);
+                    }
+                }
                 return () => {
                     if (finalized.kind === "ok" && envelope.resultMode === "grouped") {
                         envelope = attachSearchResultSet(
@@ -2612,8 +2712,17 @@ export class SearchRequestCoordinator {
                             });
                         }
                     }
+                    const responseText = this.hints.stringifyToolJson(envelope);
+                    if (evalCapture) {
+                        try {
+                            const dir = resolveEvalCaptureDir();
+                            if (dir) writeSearchEvalCaptureFile(dir, evalCapture.record);
+                        } catch (error) {
+                            console.error("Search evaluation capture failed", error);
+                        }
+                    }
                     return {
-                        content: [{ type: "text", text: this.hints.stringifyToolJson(envelope) }],
+                        content: [{ type: "text", text: responseText }],
                         ...(initialPageTooLarge ? { isError: true } : {}),
                         meta: { searchDiagnostics }
                     };

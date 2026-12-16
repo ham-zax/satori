@@ -827,6 +827,43 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             assert.equal(exact.envelope.results[0]?.sourceExcerpt, undefined);
             assert.equal(exact.envelope.hydratedExactSource, undefined);
         });
+
+        await t.test('capture publishes the accepted retry and the exact fast path once each', async () => {
+            const captureDir = path.join(tempRoot, 'eval-capture');
+            const originalDir = process.env.SATORI_EVAL_CAPTURE_DIR;
+            const originalForce = process.env.SATORI_EVAL_FORCE_RERANK;
+            process.env.SATORI_EVAL_CAPTURE_DIR = captureDir;
+            delete process.env.SATORI_EVAL_FORCE_RERANK;
+            try {
+                admissionChecks = 0;
+                rejectFinalAdmission = true;
+                const ordinary = await search('how is billing calculated for invoices', { debugMode: 'full', hydrateExact: false });
+                assert.ok(admissionChecks > 2, 'the ordinary search must retry after the authority check');
+                const [ordinaryFile, ...otherFiles] = fs.readdirSync(captureDir);
+                assert.deepEqual(otherFiles, []);
+                const ordinaryRecord = JSON.parse(fs.readFileSync(path.join(captureDir, ordinaryFile!), 'utf8'));
+                assert.equal(ordinaryRecord.request.publicationId, publicationN1.id);
+                assert.equal(ordinaryRecord.terminalPath, undefined);
+                assert.equal(ordinaryRecord.disclosed.results[0].symbolId, ordinary.envelope.results[0].target.symbolId);
+
+                rejectFinalAdmission = false;
+                const callsBefore = servedCollections.length;
+                const exact = await search('calculateBilling', { debugMode: 'full', hydrateExact: false });
+                assert.equal(servedCollections.length, callsBefore);
+                const exactFiles = fs.readdirSync(captureDir).filter(file => file !== ordinaryFile);
+                assert.equal(exactFiles.length, 1);
+                const exactRecord = JSON.parse(fs.readFileSync(path.join(captureDir, exactFiles[0]!), 'utf8'));
+                assert.equal(exactRecord.terminalPath, 'exact_fast_path');
+                assert.equal(exactRecord.request.publicationId, publicationN1.id);
+                assert.equal(exactRecord.disclosed.results[0].symbolId, exact.envelope.results[0].target.symbolId);
+            } finally {
+                rejectFinalAdmission = false;
+                if (originalDir === undefined) delete process.env.SATORI_EVAL_CAPTURE_DIR;
+                else process.env.SATORI_EVAL_CAPTURE_DIR = originalDir;
+                if (originalForce === undefined) delete process.env.SATORI_EVAL_FORCE_RERANK;
+                else process.env.SATORI_EVAL_FORCE_RERANK = originalForce;
+            }
+        });
     } finally {
         coordinator?.releaseContinuationOwnership();
         fs.rmSync(tempRoot, { recursive: true, force: true });

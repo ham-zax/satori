@@ -81,6 +81,7 @@ export function runSemanticSearchPasses(input: {
     candidateLimit: number;
     passDescriptors: SemanticSearchPassDescriptor[];
     preserveDenseReserves?: boolean;
+    onDenseReserves?: (passId: string, items: SemanticSearchResult[]) => void;
     signal?: AbortSignal;
 }): Promise<SemanticSearchPassResults> {
     input.signal?.throwIfAborted();
@@ -125,6 +126,7 @@ export function runSemanticSearchPasses(input: {
                     : {}),
             });
             if (reserves.length === 0) return outcome;
+            input.onDenseReserves?.(pass.id, reserves);
             return Array.isArray(outcome)
                 ? [...outcome, ...reserves]
                 : { ...outcome, results: [...outcome.results, ...reserves] };

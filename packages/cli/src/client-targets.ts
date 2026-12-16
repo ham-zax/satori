@@ -45,10 +45,14 @@ export function resolveVsCodeMcpConfigPath(
 }
 
 export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = process.env): ClientTarget[] {
+    const defaultCodexHome = path.join(homeDir, ".codex");
+    const defaultClaudeHome = path.join(homeDir, ".claude");
+    const defaultOpenCodeHome = resolveOpenCodeGlobalConfigDir(homeDir, {});
+    const defaultPiHome = path.join(homeDir, ".pi", "agent");
     const codexHome = resolveConfiguredPath(env.CODEX_HOME, homeDir)
-        ?? path.join(homeDir, ".codex");
+        ?? defaultCodexHome;
     const claudeConfigDir = resolveConfiguredPath(env.CLAUDE_CONFIG_DIR, homeDir)
-        ?? path.join(homeDir, ".claude");
+        ?? defaultClaudeHome;
     const claudeUserRoot = resolveConfiguredPath(env.CLAUDE_CONFIG_DIR, homeDir) ?? homeDir;
     const agyConfigDir = path.join(homeDir, ".gemini", "config");
     const opencodeGlobalConfigDir = resolveOpenCodeGlobalConfigDir(homeDir, env);
@@ -56,7 +60,13 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
     const opencodeConfigPath = resolveConfiguredPath(env.OPENCODE_CONFIG, homeDir)
         ?? path.join(opencodeGlobalConfigDir, "opencode.json");
     const piAgentDir = resolveConfiguredPath(env.PI_CODING_AGENT_DIR, homeDir)
-        ?? path.join(homeDir, ".pi", "agent");
+        ?? defaultPiHome;
+    // Users can track their home and default client settings as dotfiles.
+    const gitRoots = (resolved: string, canonical: string) => (
+        path.join(resolved, ".") === canonical ? [homeDir, canonical] : [homeDir]
+    );
+    const codexGitRoots = gitRoots(codexHome, defaultCodexHome);
+    const piGitRoots = gitRoots(piAgentDir, defaultPiHome);
 
     // One canonical skill in the cross-agent skills directory. Codex and
     // OpenCode load it natively; Claude Code and Antigravity scan their own
@@ -69,7 +79,9 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
             client: "codex",
             configPath: path.join(codexHome, "config.toml"),
             navigationHookPath: path.join(codexHome, "hooks.json"),
+            navigationHookGitRoots: codexGitRoots,
             userInstructionsPath: path.join(codexHome, "AGENTS.md"),
+            userInstructionsGitRoots: codexGitRoots,
             companions: [
                 skill,
             ],
@@ -78,6 +90,7 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
             client: "claude",
             configPath: path.join(claudeUserRoot, ".claude.json"),
             navigationHookPath: path.join(claudeConfigDir, "settings.json"),
+            navigationHookGitRoots: gitRoots(claudeConfigDir, defaultClaudeHome),
             companions: [
                 skill,
                 {
@@ -92,7 +105,9 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
             client: "opencode",
             configPath: opencodeConfigPath,
             navigationHookPath: path.join(opencodePluginDir, "plugins", "satori-navigation.js"),
+            navigationHookGitRoots: gitRoots(opencodePluginDir, defaultOpenCodeHome),
             userInstructionsPath: path.join(opencodeGlobalConfigDir, "AGENTS.md"),
+            userInstructionsGitRoots: gitRoots(opencodeGlobalConfigDir, defaultOpenCodeHome),
             userInstructionsFallback: path.join(homeDir, ".claude", "CLAUDE.md"),
             companions: [
                 skill,
@@ -137,7 +152,9 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
             client: "pi",
             configPath: path.join(piAgentDir, "mcp.json"),
             navigationHookPath: path.join(piAgentDir, "extensions", "satori-navigation.ts"),
+            navigationHookGitRoots: piGitRoots,
             userInstructionsPath: path.join(piAgentDir, "AGENTS.md"),
+            userInstructionsGitRoots: piGitRoots,
             companions: [
                 skill,
             ],

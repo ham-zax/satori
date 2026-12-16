@@ -66,10 +66,11 @@ function hasAlternateInstructions(
     directory: string,
     current: ManagedFileSnapshot | undefined,
     fallbackPath: string | undefined,
+    gitRoots: readonly string[],
 ): boolean {
     if (client === "opencode") {
         return !current && fallbackPath !== undefined && (
-            inspectManagedDirectory(path.dirname(fallbackPath)) !== undefined
+            inspectManagedDirectory(path.dirname(fallbackPath), [...gitRoots, path.dirname(fallbackPath)]) !== undefined
             || readManagedText(fallbackPath) !== undefined
         );
     }
@@ -86,6 +87,7 @@ function prepareInstructionMutation(
     body: string | undefined,
     sharedHome: boolean,
     fallbackPath: string | undefined,
+    gitRoots: readonly string[],
 ): ManagedInstructionMutation {
     const directory = path.dirname(filePath);
     const noChange = (outcome: ManagedInstructionOutcome): ManagedInstructionMutation => ({
@@ -94,14 +96,16 @@ function prepareInstructionMutation(
     const target = { client, path: filePath };
     const skip = (reason: SkipReason) => noChange({ ...target, action: "skipped", reason });
     if (sharedHome) return skip("shared-client-home");
-    const unsafe = inspectManagedDirectory(directory);
+    const unsafe = inspectManagedDirectory(directory, gitRoots);
     if (unsafe) return skip(unsafe);
     const current = readManagedText(filePath);
     if (current === "unsafe") return skip("unsafe-path");
     const content = current?.content ?? "";
     const block = findBlock(content);
     if (block === "conflict") return skip("conflicting-instructions");
-    if (body !== undefined && hasAlternateInstructions(client, directory, current, fallbackPath)) return skip("alternate-instructions");
+    if (body !== undefined && hasAlternateInstructions(client, directory, current, fallbackPath, gitRoots)) {
+        return skip("alternate-instructions");
+    }
     if (body === undefined && !block) return noChange({ ...target, action: "unchanged" });
 
     const prefix = block ? content.slice(0, block.start) : content;
@@ -113,9 +117,9 @@ function prepareInstructionMutation(
     if (next === content) return noChange({ ...target, action: "unchanged" });
 
     const assertUnchanged = () => {
-        const actual = inspectManagedDirectory(directory) ? "unsafe" : readManagedText(filePath);
+        const actual = inspectManagedDirectory(directory, gitRoots) ? "unsafe" : readManagedText(filePath);
         if (actual !== "unsafe" && sameManagedFile(current, actual)
-            && (body === undefined || !hasAlternateInstructions(client, directory, current, fallbackPath))) return;
+            && (body === undefined || !hasAlternateInstructions(client, directory, current, fallbackPath, gitRoots))) return;
         throw new CliError("E_INSTALL_PLAN_STALE", `Managed instructions changed after planning: ${filePath}`, 1);
     };
     const action = body === undefined ? "remove" : block ? "update" : "create";
@@ -141,10 +145,12 @@ export function prepareManagedInstructions(
         throw new CliError("E_USAGE", "Invalid managed instructions body.", 2);
     }
     const normalizedBody = body === undefined || body.endsWith("\n") ? body : `${body}\n`;
-    return selectedTargets.flatMap(({ client, userInstructionsPath, userInstructionsFallback }) => {
+    return selectedTargets.flatMap(({ client, userInstructionsPath, userInstructionsFallback, userInstructionsGitRoots = [] }) => {
         if (!userInstructionsPath || (client !== "codex" && client !== "pi" && client !== "opencode")) return [];
         const sharedHome = allTargets.some((target) => target.client !== client
             && target.userInstructionsPath === userInstructionsPath);
-        return [prepareInstructionMutation(client, userInstructionsPath, normalizedBody, sharedHome, userInstructionsFallback)];
+        return [prepareInstructionMutation(
+            client, userInstructionsPath, normalizedBody, sharedHome, userInstructionsFallback, userInstructionsGitRoots,
+        )];
     });
 }

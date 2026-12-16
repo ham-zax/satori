@@ -113,6 +113,85 @@ test("Codex skips malformed configuration and preserves edited managed definitio
     });
 });
 
+test("Codex upgrades the documented and older managed SessionStart hooks in place", (t) => {
+    const { files, homeDir } = fixture(t);
+    const oldNode = path.join(homeDir, "old-node");
+    const shim = files.shim;
+    const oldMatcher = "startup|resume|clear|compact";
+    const userEntry = '{"matcher":"resume","hooks":[{"type":"command","command":"echo custom","timeout":5}]}';
+    for (const command of [
+        `${oldNode} ${shim}`, `"${oldNode}" "${shim}"`, formatSessionHookCommand(oldNode, shim),
+        `${formatSessionHookCommand(oldNode, shim)} codex`,
+    ]) {
+        const legacy = { matcher: oldMatcher, hooks: [{ type: "command", command, timeout: 5 }] };
+        const source = `{"hooks":{"SessionStart":[${userEntry},\n// keep this comment\n${JSON.stringify(legacy)}]}}`;
+        const updated = updateCodexHookConfig(source, shim, process.execPath, true);
+        assert.ok("content" in updated);
+        assert.ok(updated.content!.includes(userEntry));
+        assert.match(updated.content!, /keep this comment/);
+        assert.deepEqual(parse(updated.content!).hooks.SessionStart, [
+            JSON.parse(userEntry),
+            {
+                matcher: "startup|resume|clear|compact|fork",
+                hooks: [{ type: "command", command: `${formatSessionHookCommand(process.execPath, shim)} codex`, timeout: 5 }],
+            },
+        ]);
+        assert.deepEqual(updateCodexHookConfig(updated.content, shim, process.execPath, true), updated);
+        const withDuplicate = parse(updated.content!);
+        withDuplicate.hooks.SessionStart.push(legacy);
+        const deduplicated = updateCodexHookConfig(JSON.stringify(withDuplicate), shim, process.execPath, true);
+        assert.ok("content" in deduplicated);
+        assert.deepEqual(parse(deduplicated.content!), parse(updated.content!));
+
+        const edited = source.replace(JSON.stringify(legacy), JSON.stringify({
+            ...legacy, hooks: [{ ...legacy.hooks[0], timeout: 20 }],
+        }));
+        assert.deepEqual(updateCodexHookConfig(edited, shim, process.execPath, true), { reason: "conflicting-hook" });
+        assert.deepEqual(updateCodexHookConfig(edited, shim, process.execPath, false), { reason: "conflicting-hook" });
+    }
+});
+
+test("native hooks and instructions allow Git at HOME and canonical client homes only", async (t) => {
+    const { files, homeDir, install, options } = fixture(t);
+    const codex = path.join(homeDir, ".codex");
+    const opencode = path.join(homeDir, ".config", "opencode");
+    for (const directory of [homeDir, codex, opencode]) {
+        fs.mkdirSync(path.join(directory, ".git"), { recursive: true });
+    }
+    const defaults = { ...options, env: { PATH: "" }, managedInstructions: "Use Satori." };
+    for (const [client, directory, hook] of [
+        ["codex", codex, "hooks.json"],
+        ["opencode", opencode, "plugins/satori-navigation.js"],
+    ] as const) {
+        const command = { ...install, client };
+        const preview = await executeInstallCommand({ ...command, dryRun: true }, defaults);
+        assert.ok(preview.navigationHooks?.some((entry) => entry.client === client && entry.action === "create"));
+        assert.equal(preview.managedInstructions?.[0]?.action, "create");
+        assert.equal(fs.existsSync(path.join(directory, hook)), false);
+        const installed = await executeInstallCommand(command, defaults);
+        assert.deepEqual(installed.navigationHooks, preview.navigationHooks);
+        assert.deepEqual(installed.managedInstructions, preview.managedInstructions);
+        assert.ok(fs.existsSync(path.join(directory, hook)));
+        assert.ok(fs.existsSync(path.join(directory, "AGENTS.md")));
+    }
+    const checkout = path.join(homeDir, "checkout");
+    fs.mkdirSync(path.join(checkout, ".git"), { recursive: true });
+    const custom = { ...defaults, env: { PATH: "", CODEX_HOME: path.join(checkout, ".codex") } };
+    const preview = await executeInstallCommand({ ...install, client: "codex", dryRun: true }, custom);
+    for (const [outcomes, filename] of [[preview.navigationHooks, "hooks.json"], [preview.managedInstructions, "AGENTS.md"]] as const) {
+        assert.deepEqual(outcomes, [{
+            client: "codex", path: path.join(checkout, ".codex", filename), action: "skipped", reason: "repository-path",
+        }]);
+    }
+    const disabled = { ...defaults, managedInstructions: false } as const;
+    await executeInstallCommand({ ...install, client: "codex", navigationHints: false }, disabled);
+    assert.ok(fs.existsSync(files.shim));
+    await executeInstallCommand({ ...install, client: "opencode", navigationHints: false }, disabled);
+    assert.equal(fs.existsSync(files.shim), false);
+    assert.equal(fs.existsSync(path.join(codex, "AGENTS.md")), false);
+    assert.equal(fs.existsSync(path.join(opencode, "AGENTS.md")), false);
+});
+
 test("native hook install, preview and selected opt-outs share one shim in custom client homes", async (t) => {
     const { files, homeDir, install, options } = fixture(t);
     const candidates = Object.values(files);

@@ -239,7 +239,9 @@ export interface ClientTarget {
     configPath: string;
     companions: CompanionTarget[];
     navigationHookPath?: string;
+    navigationHookGitRoots?: readonly string[];
     userInstructionsPath?: string;
+    userInstructionsGitRoots?: readonly string[];
     userInstructionsFallback?: string;
 }
 

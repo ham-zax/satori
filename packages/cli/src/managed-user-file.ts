@@ -14,8 +14,9 @@ function isUnsafePathError(error: unknown): boolean {
     return ["EACCES", "EPERM", "ENOTDIR", "ELOOP"].includes((error as NodeJS.ErrnoException).code ?? "");
 }
 
-export function inspectManagedDirectory(directory: string): UnsafeUserPath | undefined {
+export function inspectManagedDirectory(directory: string, gitRoots: readonly string[] = []): UnsafeUserPath | undefined {
     if (!path.isAbsolute(directory)) return "unsafe-path";
+    const allowedGitRoots = new Set(gitRoots.map((directory) => path.join(directory, ".")));
     const root = path.parse(directory).root;
     let current = root;
     try {
@@ -24,7 +25,9 @@ export function inspectManagedDirectory(directory: string): UnsafeUserPath | und
             const stat = fs.lstatSync(current, { throwIfNoEntry: false });
             if (!stat) return undefined;
             if (!stat.isDirectory()) return "unsafe-path";
-            if (fs.lstatSync(path.join(current, ".git"), { throwIfNoEntry: false })) return "repository-path";
+            if (!allowedGitRoots.has(current) && fs.lstatSync(path.join(current, ".git"), { throwIfNoEntry: false })) {
+                return "repository-path";
+            }
         }
     } catch (error) {
         if (isUnsafePathError(error)) return "unsafe-path";

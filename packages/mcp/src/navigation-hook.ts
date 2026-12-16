@@ -1,14 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
 import { probeCurrentPublicationForPath } from "@satori-code/core/integration";
+import { parseNavigationCommand, type NavigationOperation } from "./navigation-command.js";
 import { navigationHint } from "./navigation-guidance.js";
 
 const TRANSCRIPT_LIMIT_BYTES = 256 * 1024;
-
-type NavigationOperation = {
-    kind: "search" | "read";
-    targets: string[];
-};
 
 export type NavigationContext = { kind: NavigationOperation["kind"]; additionalContext: string };
 
@@ -21,62 +17,15 @@ function record(value: unknown): Record<string, unknown> | undefined {
     return value as Record<string, unknown>;
 }
 
-// Recognize only literal words with optional whole-word quotes. Shell expansions,
-// escapes, assignments, redirections and compound commands are outside this grammar.
-function literalShellWords(command: string): string[] | null {
-    if (command.length > 4096 || /[^\S \t]/u.test(command) || command.includes("\0")) return null;
-    const input = command.trim();
-    const word = /[ \t]*(?:'([^']*)'|"([^"$`\\]*)"|([\w./:@%+=,-]+))(?=[ \t]|$)/gy;
-    const words: string[] = [];
-    let end = 0;
-    for (const match of input.matchAll(word)) {
-        words.push(match[1] ?? match[2] ?? match[3]);
-        end += match[0].length;
-    }
-    return end === input.length ? words : null;
-}
-
-function isSedRange(script: string): boolean {
-    return script.split(";").every((part) => {
-        const range = part.trim().match(/^([1-9]\d{0,8}),([1-9]\d{0,8})p$/);
-        return range && Number(range[1]) <= Number(range[2]);
-    });
-}
-
 function navigationOperation(tool: unknown, input: unknown): NavigationOperation | null {
     const args = record(input);
     if (tool === "Grep") {
         if (typeof args?.pattern !== "string" || !args.pattern) return null;
         const target = args.path === undefined ? "." : args.path;
-        return typeof target === "string" && target ? { kind: "search", targets: [target] } : null;
+        return typeof target === "string" && target ? { kind: "search", targets: [{path:target, search:true}] } : null;
     }
     if (tool !== "Bash" || typeof args?.command !== "string") return null;
-    const words = literalShellWords(args.command);
-    if (!words) return null;
-    const [command, ...operands] = words;
-    if (command === "sed") {
-        const target = operands.at(-1);
-        if (operands[0] !== "-n" || !target || target.startsWith("-")) return null;
-        const scripts = operands.slice(1, -1);
-        if (scripts.length === 1 && isSedRange(scripts[0])) return { kind: "read", targets: [target] };
-        if (scripts.length > 0 && scripts.length % 2 === 0
-            && scripts.every((part, index) => index % 2 === 0 ? part === "-e" : isSedRange(part))) {
-            return { kind: "read", targets: [target] };
-        }
-        return null;
-    }
-    if (command !== "rg" && command !== "grep") return null;
-    const shortFlags = command === "rg" ? /^-[nFiSwlH]+$/ : /^-[nFirRwlH]+$/;
-    let patternIndex = 0;
-    while (shortFlags.test(operands[patternIndex] ?? "")) patternIndex += 1;
-    const explicitPattern = operands[patternIndex] === "--";
-    if (explicitPattern) patternIndex += 1;
-    const pattern = operands[patternIndex];
-    if (!pattern || (!explicitPattern && pattern.startsWith("-"))) return null;
-    const targets = operands.slice(patternIndex + 1);
-    if (targets.length > 8 || targets.some((target) => !target || target.startsWith("-"))) return null;
-    if (targets.length === 0 && command === "grep") return null;
-    return { kind: "search", targets: targets.length === 0 ? ["."] : targets };
+    return parseNavigationCommand(args.command);
 }
 
 function targetInWorkspace(target: string, cwd: string, root: string, kind: NavigationOperation["kind"]): boolean {
@@ -88,7 +37,10 @@ function targetInWorkspace(target: string, cwd: string, root: string, kind: Navi
 }
 
 function satoriNavigationKind(tool: unknown): NavigationOperation["kind"] | undefined {
-    if (tool === "mcp__satori__search_codebase") return "search";
+    if (typeof tool !== "string") return;
+    if (/^mcp__satori__(search_codebase|continue_search|call_graph|find_references|architecture_overview|trace_path|detect_changes)$/.test(tool)) return "search";
+    if (tool === "mcp__satori__run_script") return "combo";
+    if (tool === "mcp__satori__file_outline") return "read";
     if (tool === "mcp__satori__read_file") return "read";
     return undefined;
 }
@@ -102,15 +54,19 @@ function codexToolInput(input: unknown): unknown {
     return typeof args?.cmd === "string" && args.command === undefined ? { command: args.cmd } : input;
 }
 
-function codexExecUsesKind(source: unknown, kind: NavigationOperation["kind"]): boolean {
-    if (typeof source !== "string") return false;
+type Action = { via: "satori" | "shell"; tool?: string; kind: NavigationOperation["kind"] } | "other";
+
+function codexExecAction(source: unknown): Action {
+    if (typeof source !== "string") return "other";
+    let action: Action = "other";
     // Skip strings and comments, and recognize direct tool references without running the cell.
     const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\btools\.(\w+)\s*\(/g;
     // Match a literal shell command in a flat argument object. Dynamic expressions are unknown.
     const shell = /\s*\{\s*(?:(?:\w+|"\w+"|'\w+')\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null)\s*,\s*)*?(?:command|cmd|"command"|"cmd"|'command'|'cmd')\s*:\s*("(?:\\.|[^"\\])*"|'[^'\\\r\n]*'|`[^`\\$\r\n]*`)\s*(?=[,}])/y;
     for (const match of source.matchAll(tokens)) {
         const tool = match[1];
-        if (satoriNavigationKind(tool) === kind) return true;
+        const kind = satoriNavigationKind(tool);
+        if (kind) return {via:"satori", kind, tool};
         if (tool !== "exec_command") continue;
         shell.lastIndex = match.index + match[0].length;
         const literal = shell.exec(source)?.[1];
@@ -122,9 +78,10 @@ function codexExecUsesKind(source: unknown, kind: NavigationOperation["kind"]): 
             // A JavaScript escape outside JSON's grammar leaves the command unknown.
             continue;
         }
-        if (navigationOperation("Bash", { command })?.kind === kind) return true;
+        const op = navigationOperation("Bash", {command});
+        if (op) action = {via:"shell", kind:op.kind};
     }
-    return false;
+    return action;
 }
 
 function transcriptToolUses(item: Record<string, unknown>, codex: boolean) {
@@ -144,7 +101,28 @@ function transcriptToolUses(item: Record<string, unknown>, codex: boolean) {
     return [];
 }
 
-function isFirstNavigation(
+function isRecoveryResult(value: unknown, tool: string, depth = 0): boolean {
+    if (depth > 5) return false;
+    if (Array.isArray(value)) return value.some(item => isRecoveryResult(item, tool, depth + 1));
+    if (typeof value === "string") {
+        const text = value.trimStart();
+        if (/(?:file_outline|call_graph)$/.test(tool) && /^(?:not_ready|indexing|not_indexed)\b/.test(text)) return true;
+        if (/^(?:find_references|detect_changes|architecture_overview|trace_path) (?:not_ready|indexing|not_indexed)\b/.test(text)
+            && tool.endsWith(text.split(" ", 1)[0])) return true;
+        if (/^(?:status=(?:not_ready|indexing|index_failed|error)|code=(?:FILE_TOO_LARGE|FILE_NOT_PUBLISHED))\b/.test(text)) return true;
+        if (!text.startsWith("{") && !text.startsWith("[")) return false;
+        try { return isRecoveryResult(JSON.parse(text), tool, depth + 1); } catch { return false; }
+    }
+    const row = record(value);
+    if (!row) return false;
+    if (row.is_error === true || row.isError === true || row.failed === true) return true;
+    if (row.status === "ok") return false;
+    if (row.status === "not_ready" || row.status === "index_failed" || row.status === "error"
+        || row.code === "FILE_TOO_LARGE" || row.code === "FILE_NOT_PUBLISHED") return true;
+    return isRecoveryResult(row.content ?? row.text, tool, depth + 1);
+}
+
+function navigationDecision(
     transcriptPath: unknown,
     toolUseId: unknown,
     kind: NavigationOperation["kind"],
@@ -164,37 +142,88 @@ function isFirstNavigation(
         if (fs.readSync(fd, buffer, 0, buffer.length, start) !== buffer.length) return false;
         const firstLineEnd = truncated ? buffer.indexOf(0x0a) : -1;
         if (truncated && (firstLineEnd === -1 || firstLineEnd === buffer.length - 1)) return false;
-        const pendingExecs = codex ? new Set<string>() : undefined;
+        const pendingExecs = new Map<string, Action>();
+        const satoriCalls = new Map<string, string>();
+        const seen = new Set<NavigationOperation["kind"]>();
+        let streak = 0;
+        let cooldown = 0;
+        let recovery = false;
+        const observe = (action: Action, id: unknown) => {
+            const skip = recovery;
+            recovery = false;
+            cooldown = Math.max(0, cooldown - 1);
+            if (action === "other" || action.via === "satori") {
+                streak = 0;
+                if (action !== "other") {
+                    if (typeof id === "string") satoriCalls.set(id, action.tool ?? "");
+                    seen.add(action.kind);
+                    cooldown = 6;
+                }
+                return;
+            }
+            if (skip) { streak = 0; return; }
+            streak++;
+            if (!seen.has(action.kind) || (streak >= 3 && !cooldown)) {
+                seen.add(action.kind);
+                cooldown = 6;
+                streak = 0;
+            }
+        };
+        const decide = () => !recovery && (!seen.has(kind) || (streak >= 2 && cooldown <= 1));
+        const resultFor = (id: unknown, output: unknown) => {
+            if (typeof id !== "string") return;
+            const tool = satoriCalls.get(id);
+            if (!tool) return;
+            satoriCalls.delete(id);
+            if (isRecoveryResult(output, tool)) recovery = true;
+        };
         // The client may already have saved the current tool call.
         for (const line of buffer.toString("utf8", firstLineEnd + 1).split("\n")) {
             if (!line.trim()) continue;
             const item = record(JSON.parse(line));
             if (!item || typeof item.type !== "string") return false;
-            if (pendingExecs && item.type === "response_item") {
+            if (codex && item.type === "response_item") {
                 const payload = record(item.payload);
                 const id = payload?.call_id;
                 if (typeof id === "string" && payload?.type === "custom_tool_call" && payload.name === "exec") {
-                    if (id === toolUseId) return true;
-                    // Nested shell hooks use their own IDs. The outer cell is prior only after it produces output.
-                    if (codexExecUsesKind(payload.input, kind)) pendingExecs.add(id);
+                    if (id === toolUseId) return decide();
+                    pendingExecs.set(id, codexExecAction(payload.input));
                 }
                 if (typeof id === "string" && payload?.type === "custom_tool_call_output" && pendingExecs.has(id)) {
-                    return false;
+                    observe(pendingExecs.get(id)!, id);
+                    pendingExecs.delete(id);
+                }
+                if (payload?.type === "function_call_output" || payload?.type === "custom_tool_call_output") {
+                    resultFor(id, payload.output);
+                }
+            } else if (!codex) {
+                const content = record(item.message)?.content;
+                if (Array.isArray(content)) for (const block of content) {
+                    if (record(block)?.type === "tool_result") resultFor(record(block)?.tool_use_id, block);
                 }
             }
             for (const use of transcriptToolUses(item, codex)) {
-                if (use.id === toolUseId) return true;
-                if (satoriNavigationKind(use.tool) === kind) return false;
+                if (use.id === toolUseId) return decide();
+                const satori = satoriNavigationKind(use.tool);
+                if (satori) { observe({via:"satori", kind:satori, tool:String(use.tool)}, use.id); continue; }
                 const name = codex ? codexToolName(use.tool) : use.tool;
-                if (name !== "Bash" && name !== "Grep") continue;
+                if (name !== "Bash" && name !== "Grep") { observe("other", use.id); continue; }
                 const input = codex && typeof use.input === "string" ? JSON.parse(use.input) : use.input;
-                if (navigationOperation(name, codex ? codexToolInput(input) : input)?.kind === kind) return false;
+                const op = navigationOperation(name, codex ? codexToolInput(input) : input);
+                observe(op ? {via:"shell", kind:op.kind} : "other", use.id);
             }
         }
-        return true;
+        return decide();
     } finally {
         fs.closeSync(fd);
     }
+}
+
+function batchSuggestion(targets: NavigationOperation["targets"]): string | undefined {
+    if (targets.length !== 2 || targets.some(t => !t.ranges || !/^[a-zA-Z0-9_./ -]{1,100}$/.test(t.path)
+        || t.path.split("/").some(part => part.startsWith(".")))) return;
+    const example = JSON.stringify(targets.map(({path, ranges}) => ({path, ranges})));
+    if (example.length <= 145) return "Batch with Satori read_file({targets:" + example + ",max_tokens:1500}).";
 }
 
 export function buildNavigationContext(
@@ -210,10 +239,17 @@ export function buildNavigationContext(
         const cwd = fs.realpathSync.native(rawCwd);
         const probe = probeCurrentPublicationForPath(cwd, { stateRoot });
         if (probe.kind !== "current") return null;
-        if (!operation.targets.every((target) => targetInWorkspace(target, cwd, probe.canonicalRoot, operation.kind))) {
-            return null;
+        const base = operation.directory ? fs.realpathSync.native(path.resolve(cwd, operation.directory)) : cwd;
+        if (!targetInWorkspace(base, cwd, probe.canonicalRoot, "search") || !fs.statSync(base).isDirectory()) return null;
+        const targets = [];
+        for (const target of operation.targets) {
+            if (!targetInWorkspace(target.path, base, probe.canonicalRoot, target.search ? "search" : "read")) return null;
+            const relative = path.relative(probe.canonicalRoot, path.resolve(base, target.path));
+            targets.push({ ...target, path: relative });
         }
-        return { kind: operation.kind, additionalContext: navigationHint(operation.kind) };
+        const additionalContext = (operation.kind === "read" && !operation.piped ? batchSuggestion(targets) : undefined)
+            ?? navigationHint(operation.kind);
+        return { kind: operation.kind, additionalContext };
     } catch {
         return null;
     }
@@ -231,8 +267,8 @@ export function buildPreToolUseHookOutput(
     const context = buildNavigationContext(workingDir, name, input, options.stateRoot);
     if (!context) return null;
     try {
-        const first = isFirstNavigation(event.transcript_path, event.tool_use_id, context.kind, options.codex === true);
-        return first ? { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context.additionalContext } } : null;
+        if (!navigationDecision(event.transcript_path, event.tool_use_id, context.kind, options.codex === true)) return null;
+        return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context.additionalContext } };
     } catch {
         return null;
     }

@@ -1,5 +1,6 @@
-export function navigationHint(kind: "search" | "read"): string {
+export function navigationHint(kind: "search" | "read" | "combo"): string {
+    if (kind === "combo") return 'Chain Satori tools.search_codebase(...) and tools.read_file({targets:[...]}) in run_script. For direct search use format="text".';
     return kind === "search"
-        ? "For code navigation, try Satori search_codebase with format=\"text\" and a behavior or quoted literal. Check the source excerpt before reading more."
-        : "For source ranges, use Satori read_file. Batch related files and line ranges in one targets array.";
+        ? 'Try Satori search_codebase({query:"...",format:"text"}) for owner excerpts.'
+        : 'Batch source ranges with Satori read_file({targets:[{path:"...",ranges:[[1,20]]}]}).';
 }

@@ -33,14 +33,73 @@ function sessionGuide(cwd) {
 function candidateKind(tool, input) {
     if (tool === "grep") return typeof input?.pattern === "string" && input.pattern ? "search" : undefined;
     if (tool !== "bash" || typeof input?.command !== "string" || input.command.length > 4096) return;
-    const match = input.command.match(/^[ \t]*(?:(["'])(rg|grep|sed)\\1|(rg|grep|sed))(?=[ \t]|$)/);
-    const command = match?.[2] ?? match?.[3];
-    if (command) return command === "sed" ? "read" : "search";
+    const match = input.command.match(/^[ \\t]*(?:cd[ \\t]+[^;&|\\n]+&&[ \\t]*)?["']?(rg|grep|sed|nl|head|tail|cat)["']?(?=[ \\t]|$)/);
+    if (!match) return;
+    if (/(?:^|;|&&|\\n)[ \\t]*["']?(?:rg|grep)\\b/.test(input.command) && /(?:;|&&|\\n)[ \\t]*["']?(?:rg|grep|sed|nl|head|tail|cat)\\b/.test(input.command.replace(/^[ \\t]*cd[^;&|\\n]+&&/, ""))) return "combo";
+    return match[1] === "rg" || match[1] === "grep" ? "search" : "read";
+}
+
+function navigationState() {
+    return { seen: new Set(), streak: 0, cooldown: 0, recovery: false };
+}
+
+function recoveryResult(text, tool) {
+    const header = text.trimStart();
+    if (/(?:file_outline|call_graph)$/.test(tool) && /^(?:not_ready|indexing|not_indexed)\\b/.test(header)) return true;
+    if (/^(?:find_references|detect_changes|architecture_overview|trace_path) (?:not_ready|indexing|not_indexed)\\b/.test(header)
+        && tool.endsWith(header.split(" ", 1)[0])) return true;
+    if (/^(?:status=(?:not_ready|indexing|index_failed|error)|code=(?:FILE_TOO_LARGE|FILE_NOT_PUBLISHED))\\b/.test(header)) return true;
+    if (!header.startsWith("{")) return false;
+    try {
+        const row = JSON.parse(header);
+        return row.is_error === true || row.isError === true || row.failed === true ||
+            (row.status !== "ok" && (["error","not_ready","index_failed"].includes(row.status)
+                || ["FILE_TOO_LARGE","FILE_NOT_PUBLISHED"].includes(row.code)));
+    } catch { return false; }
+}
+
+function shouldCheck(state, tool, input, content, failed) {
+    const satori = satoriToolKind(tool);
+    const kind = candidateKind(tool, input);
+    const text = typeof content === "string" ? content : Array.isArray(content)
+        ? content.filter(item => typeof item?.text === "string").map(item => item.text).join("") : "";
+    const skip = state.recovery;
+    state.recovery = Boolean(satori && (failed || recoveryResult(text, tool)));
+    state.cooldown = Math.max(0, state.cooldown - 1);
+    if (satori) {
+        state.seen.add(satori);
+        state.cooldown = 6;
+        state.streak = 0;
+        return false;
+    }
+    if (!kind || failed || !text || skip) {
+        state.streak = 0;
+        return false;
+    }
+    state.streak++;
+    return !state.seen.has(kind) || (state.streak >= 3 && !state.cooldown && Buffer.byteLength(text) >= 4096);
+}
+
+async function reminder(state, directory, tool, input, content, failed) {
+    if (!shouldCheck(state, tool, input, content, failed) || state.pending) return;
+    state.pending = true;
+    try {
+        const hint = await navigationGuide(directory, tool, input);
+        if (!hint || state.recovery) return;
+        state.seen.add(hint.kind);
+        state.cooldown = 6;
+        state.streak = 0;
+        return hint.additionalContext;
+    } finally {
+        state.pending = false;
+    }
 }
 
 function satoriToolKind(tool) {
-    if (tool === "satori_search_codebase" || tool === "mcp__satori__search_codebase") return "search";
-    if (tool === "satori_read_file" || tool === "mcp__satori__read_file") return "read";
+    const name = /^(?:satori_|mcp__satori__)(.+)$/.exec(tool)?.[1];
+    if (name === "run_script") return "combo";
+    if (name === "read_file" || name === "file_outline") return "read";
+    if (["search_codebase", "continue_search", "call_graph", "find_references", "detect_changes", "trace_path", "architecture_overview"].includes(name)) return "search";
 }
 
 function navigationGuide(cwd, tool, input) {
@@ -56,25 +115,16 @@ function guidanceFor(directory) {
     const sessions = new Map();
     let guide;
 
-    async function hintFor(sessionID, tool, input, hasTextResult) {
-        const satoriKind = satoriToolKind(tool);
-        const kind = satoriKind ?? (hasTextResult ? candidateKind(tool, input) : undefined);
-        if (typeof sessionID !== "string" || !kind) return;
-        let seen = sessions.get(sessionID);
-        if (!seen) {
-            if (sessions.size === 128) return;
-            seen = new Set();
-            sessions.set(sessionID, seen);
+    async function hintFor(sessionID, tool, input, content, failed) {
+        if (typeof sessionID !== "string") return;
+        let state = sessions.get(sessionID);
+        if (!state) {
+            if (sessions.size === 128) sessions.delete(sessions.keys().next().value);
+            state = navigationState();
+            sessions.set(sessionID, state);
         }
-        if (satoriKind) {
-            seen.add(kind);
-            return;
-        }
-        if (seen.has(kind)) return;
-        const hint = await navigationGuide(directory, tool, input);
-        if (hint?.kind !== kind || sessions.get(sessionID) !== seen || seen.has(kind)) return;
-        seen.add(kind);
-        return hint.additionalContext;
+        const text = await reminder(state, directory, tool, input, content, failed);
+        if (sessions.get(sessionID) === state) return text;
     }
 
     async function context() {
@@ -105,7 +155,7 @@ export default {
         await ctx.tool.hook("execute.after", async (event) => {
             const content = event.status === "completed" ? event.result?.content : undefined;
             const text = await navigation.hintFor(event.sessionID, event.tool, event.input,
-                typeof content === "string" || Array.isArray(content));
+                content, event.status !== "completed");
             if (!text) return;
             event.result = {
                 ...event.result,
@@ -129,7 +179,7 @@ export default {
                 if (text && Array.isArray(output.context)) output.context.push(text);
             },
             async "tool.execute.after"(input, output) {
-                const text = await navigation.hintFor(input.sessionID, input.tool, input.args, typeof output.output === "string");
+                const text = await navigation.hintFor(input.sessionID, input.tool, input.args, output.output, false);
                 if (text) output.output += "\\n\\n" + text;
             },
         };
@@ -142,9 +192,9 @@ export function buildPiHookExtension(shimPath: string, nodeCommand: string): str
     return hookBridge(shimPath, nodeCommand, "pi") + `
 export default function (pi) {
     let guide;
-    let sessionSeen = new Set();
+    let sessionSeen = navigationState();
     pi.on("session_start", async (_event, ctx) => {
-        sessionSeen = new Set();
+        sessionSeen = navigationState();
         await (guide = sessionGuide(ctx.cwd));
     });
     pi.on("session_compact", async (_event, ctx) => {
@@ -159,18 +209,10 @@ export default function (pi) {
     });
     pi.on("tool_result", async (event, ctx) => {
         const seen = sessionSeen;
-        const satoriKind = satoriToolKind(event.toolName);
-        if (satoriKind) {
-            seen.add(satoriKind);
-            return;
-        }
-        const kind = candidateKind(event.toolName, event.input);
-        if (!kind || seen.has(kind) || event.isError || !Array.isArray(event.content)) return;
-        const hint = await navigationGuide(ctx.cwd, event.toolName, event.input);
-        if (hint?.kind !== kind || seen !== sessionSeen || seen.has(kind)) return;
-        seen.add(kind);
+        const text = await reminder(seen, ctx.cwd, event.toolName, event.input, event.content, event.isError);
+        if (!text || seen !== sessionSeen || !Array.isArray(event.content)) return;
         return {
-            content: [...event.content, { type: "text", text: hint.additionalContext }],
+            content: [...event.content, { type: "text", text }],
             structuredContent: event.structuredContent,
         };
     });

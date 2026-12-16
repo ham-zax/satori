@@ -190,7 +190,6 @@ test("PreToolUse is silent on ambiguous operations and absent or incompatible pu
         { tool_name: "Read" },
         { tool_name: "Grep", tool_input: { path: "src" } },
         { tool_name: "Grep", tool_input: { path: "..", pattern: "entry" } },
-        { tool_input: { command: "rg entry src | head" } },
         { tool_input: { command: "rg entry src && pwd" } },
         { tool_input: { command: "rg entry src > output.txt" } },
         { tool_input: { command: 'rg "$(printf entry)" src' } },
@@ -320,4 +319,107 @@ test("Codex scans complete records in the bounded tail of a transcript larger th
     assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
     fs.appendFileSync(event.transcript_path, codexExecRecord("prior", 'await tools.exec_command({command: "rg entry src"});'));
     assert.equal(buildCodexHookOutput(event, { stateRoot }), null);
+});
+
+test("pure navigation chains, readers and filters pass while mixed commands stay silent", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const invoke = (command: string) => buildPreToolUseHookOutput({...event, tool_input: {command}}, {stateRoot})?.hookSpecificOutput.additionalContext;
+    const file = "'src/entry file.ts'";
+    for (const cmd of ["rg entry src | head", "rg -g '*.ts' -t ts -m 4 -C 3 -A 2 -B 1 --fixed-strings -e entry src | head -20",
+        "cd src && rg entry", "rg entry src; grep entry src"]) assert.match(invoke(cmd) ?? "", /search_codebase/,cmd);
+    for (const cmd of [`nl -ba ${file} | sed -n '2,3p'`, `tail -n 3 ${file}`, `cat -n ${file}`]) assert.match(invoke(cmd) ?? "", /read_file/);
+    assert.match(invoke(`rg entry src && sed -n '1,3p' ${file}`) ?? "", /run_script/);
+    fs.writeFileSync(path.join(event.cwd,"b.ts"),"ok");
+    assert.match(invoke(`sed -n '1,3p' ${file}\nsed -n '4,8p' b.ts`) ?? "", /b.ts.*4,8/);
+    for (const command of [`head -n 20 ${file}; head -n 20 b.ts`,
+        `sed -n '1,2p' ${file}; sed -n '1,2p' b.ts; sed -n '4,5p' ${file}`]) {
+        assert.equal(invoke(command), navigationHint("read"));
+    }
+    for (const cmd of ["rg entry src | node","rg entry src || true","rg entry src; git status","rg entry src && sed -i 's/a/b/' b.ts",
+        "rg entry src | head > out","rg entry src; pnpm test","rg --pre cmd entry","rg entry src | sed -n '1,3w x'","cd .. && rg entry"])
+        assert.equal(invoke(cmd),undefined,cmd);
+});
+
+test("recent recovery suppresses advice and sustained shell navigation re-arms it", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    const append = (row: unknown) => fs.appendFileSync(event.transcript_path, JSON.stringify(row)+"\n");
+    const call = (id:string,name:string) => append({type:"assistant",message:{content:[{type:"tool_use",id,name,input:event.tool_input}]}});
+    call("start","mcp__satori__search_codebase");
+    for(let i=0;i<5;i++) call(String(i),"Bash");
+    assert.ok(buildPreToolUseHookOutput(event,{stateRoot}));
+    call("six","Bash");
+    assert.equal(buildPreToolUseHookOutput(event,{stateRoot}),null);
+    call("failed","mcp__satori__search_codebase");
+    append({type:"user",message:{content:[{type:"tool_result",tool_use_id:"failed",is_error:true,content:"FILE_TOO_LARGE"}]}});
+    assert.equal(buildPreToolUseHookOutput({...event,tool_input:{command:"head -n 4 'src/entry file.ts'"}},{stateRoot}),null);
+});
+
+test("recorded read pairs stay advisory even when a legacy strict setting is present", t => {
+    const {event, stateRoot} = navigationFixture(t);
+    const previous = process.env.SATORI_NAVIGATION_HOOK_MODE;
+    t.after(() => {
+        if (previous === undefined) delete process.env.SATORI_NAVIGATION_HOOK_MODE;
+        else process.env.SATORI_NAVIGATION_HOOK_MODE = previous;
+    });
+    process.env.SATORI_NAVIGATION_HOOK_MODE = "strict";
+    event.tool_input.command = "sed -n '1,1p' a.ts; sed -n '1,1p' b.ts";
+    for (const file of ["a.ts","b.ts"]) fs.writeFileSync(path.join(event.cwd,file),"ok\n");
+    fs.appendFileSync(event.transcript_path, JSON.stringify({type:"assistant",message:{content:[
+        {type:"tool_use",id:event.tool_use_id,name:"Bash",input:event.tool_input}]}})+"\n");
+    const output = buildPreToolUseHookOutput(event,{stateRoot})?.hookSpecificOutput;
+    assert.match(output!.additionalContext,/Batch with Satori/);
+    assert.ok(output && !("permissionDecision" in output));
+    for (const command of ["head -n 20 a.ts b.ts", "cat -n a.ts b.ts"]) {
+        const hint = buildPreToolUseHookOutput({...event,tool_input:{command}}, {stateRoot});
+        assert.match(hint!.hookSpecificOutput.additionalContext, /Batch source ranges/);
+    }
+});
+
+test("mixed shell navigation re-arms after cooldown and unrelated errors do not suppress guidance", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    const append = (row: unknown) => fs.appendFileSync(event.transcript_path, JSON.stringify(row)+"\n");
+    const use = (id:string,name:string,command = "") => append({type:"assistant",message:{content:[
+        {type:"tool_use",id,name,input:{command}}]}});
+    const hint = () => buildPreToolUseHookOutput(event,{stateRoot});
+    use("error","Bash","pnpm test");
+    append({type:"user",message:{content:[{type:"tool_result",tool_use_id:"error",is_error:true,content:"FILE_NOT_PUBLISHED"}]}});
+    assert.ok(hint());
+    use("outline","mcp__satori__file_outline");
+    use("graph","mcp__satori__call_graph");
+    assert.equal(hint(),null);
+    for (let i=0; i<5; i++) use(String(i),"Bash",i%2 === 0 ? "sed -n '1,2p' a" : "rg entry src");
+    assert.ok(hint());
+    use("again","Bash","rg entry src");
+    assert.equal(hint(),null);
+    use("script","mcp__satori__run_script");
+    assert.equal(buildPreToolUseHookOutput({...event,tool_input:{command:"rg entry src; rg other src"}},{stateRoot}),null);
+});
+
+test("successful Satori source containing diagnostics does not suppress a different navigation kind", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    const check = (content:string) => {
+        fs.writeFileSync(event.transcript_path, [
+            {type:"assistant",message:{content:[{type:"tool_use",id:"read",name:"mcp__satori__read_file",input:{}}]}},
+            {type:"user",message:{content:[{type:"tool_result",tool_use_id:"read",content}]}},
+        ].map(row => JSON.stringify(row)).join("\n"));
+        return buildPreToolUseHookOutput(event,{stateRoot});
+    };
+    assert.ok(check("42| const code = 'FILE_TOO_LARGE'; // not_ready"));
+    assert.ok(check(JSON.stringify({status:"ok", content:"FILE_NOT_PUBLISHED"})));
+    assert.equal(check('{"status":"not_ready"}'), null);
+    assert.equal(check("status=index_failed reason=failed"), null);
+});
+
+test("navigation text headers suppress shell fallback without matching plain file content", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    for (const [name,content] of [["file_outline","not_ready src/a.ts"],["call_graph","indexing src/a.ts foo"],
+        ["find_references","find_references not_ready"],["detect_changes","detect_changes indexing"],
+        ["read_file","not_ready src/a.ts"]]) {
+        fs.writeFileSync(event.transcript_path, [
+            {type:"assistant",message:{content:[{type:"tool_use",id:"nav",name:"mcp__satori__"+name,input:{}}]}},
+            {type:"user",message:{content:[{type:"tool_result",tool_use_id:"nav",content}]}},
+        ].map(row => JSON.stringify(row)).join("\n"));
+        const command = name === "file_outline" || name === "read_file" ? "rg entry src" : "head -n 4 'src/entry file.ts'";
+        assert.equal(Boolean(buildPreToolUseHookOutput({...event,tool_input:{command}}, {stateRoot})), name === "read_file", name);
+    }
 });

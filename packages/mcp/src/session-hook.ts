@@ -165,7 +165,7 @@ async function runHook(
 ): Promise<void> {
     try {
         const text = await readBoundedStdin(io.stdin);
-        const output = buildOutput(text.trim() ? JSON.parse(text) : {});
+        const output = await buildOutput(text.trim() ? JSON.parse(text) : {});
         if (output) io.stdout.write(`${JSON.stringify(output)}\n`);
     } catch {
         // Advisory hooks fail open without output.

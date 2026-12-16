@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { parseCliArgs, parseWrapperArgumentsFromSchema, resolveRawArguments } from "./args.js";
+import { INSTALL_CLIENT_VALUES, parseCliArgs, parseWrapperArgumentsFromSchema, resolveRawArguments } from "./args.js";
 import type { ParsedCommand } from "./args.js";
 import { connectCliMcpSession, type CallToolResult, type ListToolsResult } from "./client.js";
 import { asCliError, CliError } from "./errors.js";
@@ -163,6 +163,12 @@ interface TextContentEntry {
     type: "text";
     text: string;
 }
+
+const AGENT_INSTRUCTIONS = [
+    "For indexed repositories, use Satori search_codebase with format=\"text\" for unfamiliar behavior or quoted literals.",
+    "Check the excerpt first. For missing source, batch files and line ranges in read_file targets.",
+    "Use call_graph for callers. Keep shell tools for edits, Git, commands and authorized fallback when Satori is unavailable.",
+].join("\n");
 
 const DEFAULT_MANAGE_INDEX_POLL_INTERVAL_MS = 250;
 
@@ -426,13 +432,13 @@ function buildHelpPayload() {
     return {
         usage: "satori <command>",
         commands: [
-            "install [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--reranker lateon|voyage|none] [--reranker-model <model>] [--no-verify] [--profile default|minimal|all-text] [--no-skill] [--index|--no-index] [--dry-run] (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, and Windsurf; agy is opt-in; local Potion embeddings with the native vector store and LateOn D24 reranking on Linux x64 and Linux ARM64 with glibc)",
+            `install [--client ${INSTALL_CLIENT_VALUES}] [--reranker lateon|voyage|none] [--reranker-model <model>] [--no-verify] [--profile default|minimal|all-text] [--no-instructions] [--no-hooks] [--no-skill] [--index|--no-index] [--dry-run] (default: auto-detect Codex, Claude Code, OpenCode, Cursor, VS Code, and Windsurf, as well as Pi; agy is opt-in; local Potion embeddings with the native vector store and LateOn D24 reranking on Linux x64 and Linux ARM64 with glibc)`,
             "version (-v, --version)",
             "upgrade",
             "terminate",
             "reranker use <provider> [--model <name>] [--no-verify]|enable|disable|status [--purge] (select and inspect the reranker for the installed runtime)",
             "policy [status|mode <automatic|approved_only>|approve <path...>|revoke <path...>] (inspect or restrict implicit local workspace access)",
-            "uninstall [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--dry-run] [--purge] (default: all supported clients; --purge also stops servers and deletes the runtime, models, and indexes)",
+            `uninstall [--client ${INSTALL_CLIENT_VALUES}] [--dry-run] [--purge] (default: all supported clients; --purge also stops servers and deletes the runtime, models, and indexes)`,
             "doctor [--verbose] [--json]",
             "status [--json]",
             "storage",
@@ -946,6 +952,8 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                 packageSpecifier = await (options.installabilityVerifier || verifyManagedPackageInstallability)();
             }
             const result = await executeInstallCommand(parsed.command, {
+                ...(parsed.command.kind === "install"
+                    ? { managedInstructions: parsed.command.instructions ? AGENT_INSTRUCTIONS : false } : {}),
                 homeDir,
                 repoDir: gitRepoRoot ?? targetWorkingDir,
                 packageSpecifier,
@@ -974,6 +982,8 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                     ? satoriCliCommand([
                         "install --runtime offline --reranker lateon",
                         `--client ${parsed.command.client}`,
+                        ...(!parsed.command.navigationHints ? ["--no-hooks"] : []),
+                        ...(!parsed.command.instructions ? ["--no-instructions"] : []),
                         ...(parsed.command.profile ? [`--profile ${parsed.command.profile}`] : []),
                     ].join(" "))
                     : undefined,

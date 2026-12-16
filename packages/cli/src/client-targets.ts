@@ -24,8 +24,9 @@ export function resolveConfiguredPath(value: string | undefined, homeDir: string
     return trimmed;
 }
 
-export function resolveOpenCodeGlobalConfigDir(homeDir: string): string {
-    return path.join(homeDir, ".config", "opencode");
+export function resolveOpenCodeGlobalConfigDir(homeDir: string, env: NodeJS.ProcessEnv = process.env): string {
+    const configHome = resolveConfiguredPath(env.XDG_CONFIG_HOME, homeDir);
+    return path.join(configHome && path.isAbsolute(configHome) ? configHome : path.join(homeDir, ".config"), "opencode");
 }
 
 export function resolveVsCodeMcpConfigPath(
@@ -50,7 +51,8 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         ?? path.join(homeDir, ".claude");
     const claudeUserRoot = resolveConfiguredPath(env.CLAUDE_CONFIG_DIR, homeDir) ?? homeDir;
     const agyConfigDir = path.join(homeDir, ".gemini", "config");
-    const opencodeGlobalConfigDir = resolveOpenCodeGlobalConfigDir(homeDir);
+    const opencodeGlobalConfigDir = resolveOpenCodeGlobalConfigDir(homeDir, env);
+    const opencodePluginDir = resolveConfiguredPath(env.OPENCODE_CONFIG_DIR, homeDir) ?? opencodeGlobalConfigDir;
     const opencodeConfigPath = resolveConfiguredPath(env.OPENCODE_CONFIG, homeDir)
         ?? path.join(opencodeGlobalConfigDir, "opencode.json");
     const piAgentDir = resolveConfiguredPath(env.PI_CODING_AGENT_DIR, homeDir)
@@ -66,6 +68,8 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         {
             client: "codex",
             configPath: path.join(codexHome, "config.toml"),
+            navigationHookPath: path.join(codexHome, "hooks.json"),
+            userInstructionsPath: path.join(codexHome, "AGENTS.md"),
             companions: [
                 skill,
             ],
@@ -73,6 +77,7 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         {
             client: "claude",
             configPath: path.join(claudeUserRoot, ".claude.json"),
+            navigationHookPath: path.join(claudeConfigDir, "settings.json"),
             companions: [
                 skill,
                 {
@@ -86,6 +91,9 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         {
             client: "opencode",
             configPath: opencodeConfigPath,
+            navigationHookPath: path.join(opencodePluginDir, "plugins", "satori-navigation.js"),
+            userInstructionsPath: path.join(opencodeGlobalConfigDir, "AGENTS.md"),
+            userInstructionsFallback: path.join(homeDir, ".claude", "CLAUDE.md"),
             companions: [
                 skill,
             ],
@@ -128,6 +136,8 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         {
             client: "pi",
             configPath: path.join(piAgentDir, "mcp.json"),
+            navigationHookPath: path.join(piAgentDir, "extensions", "satori-navigation.ts"),
+            userInstructionsPath: path.join(piAgentDir, "AGENTS.md"),
             companions: [
                 skill,
             ],
@@ -190,7 +200,7 @@ function isClientDetected(target: ClientTarget, homeDir: string, env: NodeJS.Pro
         case "opencode": {
             const customConfigDir = resolveConfiguredPath(env.OPENCODE_CONFIG_DIR, homeDir);
             return configuredPathExists(target.configPath, homeDir, false)
-                || configuredPathExists(resolveOpenCodeGlobalConfigDir(homeDir), homeDir, true)
+                || configuredPathExists(resolveOpenCodeGlobalConfigDir(homeDir, env), homeDir, true)
                 || configuredPathExists(customConfigDir, homeDir, true)
                 || executableExists("opencode", homeDir, env);
         }

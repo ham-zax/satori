@@ -30,24 +30,29 @@ For another stdio MCP client, register a server named `satori` with the path to 
 
 The installer puts the shared `satori` skill at `~/.agents/skills/satori/SKILL.md`. Claude Code and Antigravity receive links in their own skill directories. Use `--no-skill` to skip a new skill installation. An existing Satori-managed skill can still be refreshed.
 
-### Optional Codex SessionStart hook
+### Agent navigation guidance
 
-The Claude Code install writes and registers the read-only `~/.satori/bin/satori-hook.js` shim. If that file is present, Codex can reuse it. Add the following entry to the `hooks.SessionStart` array in `~/.codex/hooks.json`. Keep any existing entries and replace both paths with absolute paths from your installation.
+`satori install` configures navigation guidance by default for the selected clients. Preview the exact paths before writing anything.
 
-```json
-{
-  "matcher": "startup|resume|clear|compact",
-  "hooks": [
-    {
-      "type": "command",
-      "command": "\"/absolute/path/to/node\" \"/home/you/.satori/bin/satori-hook.js\"",
-      "timeout": 5
-    }
-  ]
-}
+```bash
+satori install --client codex --dry-run
+satori install --no-hooks --no-instructions --dry-run
 ```
 
-Review and trust the handler with `/hooks` in the Codex CLI. The hook reads index state from disk and adds guidance to the session. The MCP runtime handles background indexing. For a Codex-only install without the shim, the shared skill and repository `AGENTS.md` can guide tool selection. [Codex hooks reference](https://learn.chatgpt.com/docs/hooks)
+| Client | What the installer adds | After installation |
+| --- | --- | --- |
+| Codex | User `AGENTS.md` guidance and native hooks in `$CODEX_HOME/hooks.json` (normally `~/.codex/hooks.json`) | Restart Codex and open `/hooks` to review and trust the Satori entries. |
+| Claude Code | Session and tool hooks in Claude Code settings | Restart Claude Code. |
+| OpenCode | User `AGENTS.md` and a local plugin in `plugins/satori-navigation.js` | Restart OpenCode. |
+| Pi | User `AGENTS.md` and an extension in `extensions/satori-navigation.ts` | Restart Pi. |
+
+Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory. They do not grant permission, block commands or change tool inputs.
+
+For indexed workspaces, Codex and Claude Code can suggest Satori before simple `rg`, `grep` and `sed -n` range commands. Claude Code also recognizes its native Grep tool. A single native Read stays quiet. To suppress repeated suggestions, these hooks inspect the local session transcript and skip hints if it is missing, unreadable, malformed or larger than 256 KiB. They keep no separate transcript. OpenCode adds suggestions to the next model context. Pi appends them to the relevant tool result.
+
+The instructions ask agents to use `search_codebase` with `format="text"`, check the source excerpt first and batch remaining source ranges in `read_file`. The installer manages its own marked section of user-level `AGENTS.md`. It leaves repository instructions and manually edited sections alone.
+
+Use `--no-hooks` to skip or remove Satori hooks, plugins and extensions. Use `--no-instructions` to skip or remove Satori instruction blocks independently. Both flags apply to the selected clients for that install. Repeat them on subsequent installs to keep those features off. Neither flag disables the MCP server or shared skill.
 
 ## Index lifecycle
 
@@ -152,7 +157,7 @@ Without the global command, replace `satori` with `npx -y @satori-code/cli@lates
 | `satori tools list` | Inspect the active runtime’s tool names and schemas. |
 | `satori tool call <tool> --args-json '<json>'` | Call an MCP tool directly. Use `--args-file` to supply arguments from a file. |
 
-`satori upgrade` preserves client settings, reranker selection, and index locations. The installed Claude hook loads the upgraded runtime on its next run. Refresh the static managed skill by rerunning `satori install --client <configured-client> --no-index`. Check `satori doctor --verbose` for the current settings and use `--dry-run` to review the reinstall. Restart the client after upgrading or reinstalling. Use `satori <command> --help` to see supported arguments and flags.
+`satori upgrade` preserves client settings, reranker selection, and index locations. The shared hook launcher loads the upgraded runtime on its next run. Refresh the static managed skill by rerunning `satori install --client <configured-client> --no-index`. Check `satori doctor --verbose` for the current settings and use `--dry-run` to review the reinstall. Restart the client after upgrading or reinstalling. Use `satori <command> --help` to see supported arguments and flags.
 
 By default `gc` can evict idle worktree indexes and enforce an index storage budget. To restrict cleanup to retired or orphaned data, use:
 

@@ -4770,6 +4770,75 @@ test("pi honors PI_CODING_AGENT_DIR across auto-detect, install, inspection, and
     });
 });
 
+test("managed instructions opt in through install and follow selected client homes on uninstall", async () => {
+    await withTempHome(async (homeDir) => {
+        const repoDir = path.join(homeDir, "repo");
+        const repoInstructions = path.join(repoDir, "AGENTS.md");
+        fs.mkdirSync(repoDir);
+        fs.writeFileSync(repoInstructions, "Repository guidance\n");
+        const options = {
+            ...installOptions(homeDir),
+            repoDir,
+            env: { PATH: "", CODEX_HOME: "~/custom-codex", PI_CODING_AGENT_DIR: "~/custom-pi", XDG_CONFIG_HOME: "~/custom-xdg" },
+        };
+        const paths = {
+            codex: path.join(homeDir, "custom-codex", "AGENTS.md"),
+            opencode: path.join(homeDir, "custom-xdg", "opencode", "AGENTS.md"),
+            pi: path.join(homeDir, "custom-pi", "AGENTS.md"),
+        };
+        const body = "Use Satori for repository navigation.\n";
+        const optedIn = { ...options, managedInstructions: body };
+        const install = { kind: "install", client: "all", runtime: "offline", reranker: "none", dryRun: false } as const;
+        const defaults = await executeInstallCommand(install, options);
+        assert.equal(defaults.managedInstructions, undefined);
+        assert.equal(fs.existsSync(paths.codex), false);
+        assert.equal(fs.existsSync(paths.opencode), false);
+        assert.equal(fs.existsSync(paths.pi), false);
+
+        const preview = await executeInstallCommand({ ...install, dryRun: true }, optedIn);
+        const instructionChanges = [
+            { kind: "managed-instructions", client: "codex", path: paths.codex },
+            { kind: "managed-instructions", client: "opencode", path: paths.opencode },
+            { kind: "managed-instructions", client: "pi", path: paths.pi },
+        ];
+        assert.deepEqual(preview.plannedChanges?.filter(({ kind }) => kind === "managed-instructions"), instructionChanges);
+        assert.equal(fs.existsSync(paths.codex), false);
+        assert.equal(fs.existsSync(paths.opencode), false);
+        assert.equal(fs.existsSync(paths.pi), false);
+        const installed = await executeInstallCommand(install, optedIn);
+        assert.deepEqual(installed.managedInstructions, preview.managedInstructions);
+        const codexContents = readFile(paths.codex);
+        const opencodeContents = readFile(paths.opencode);
+        const piContents = readFile(paths.pi);
+        assert.ok(codexContents.includes(body));
+        assert.ok(opencodeContents.includes(body));
+        assert.ok(piContents.includes(body));
+        await executeInstallCommand(install, options);
+        assert.equal(readFile(paths.codex), codexContents);
+        assert.equal(readFile(paths.opencode), opencodeContents);
+        assert.equal(readFile(paths.pi), piContents);
+
+        const removeCodex = { kind: "uninstall", client: "codex", dryRun: false } as const;
+        const uninstallPreview = await executeInstallCommand({ ...removeCodex, dryRun: true }, options);
+        assert.deepEqual(uninstallPreview.plannedChanges?.filter(({ kind }) => kind === "managed-instructions"), [instructionChanges[0]]);
+        assert.deepEqual(uninstallPreview.managedInstructions, [{ client: "codex", path: paths.codex, action: "remove" }]);
+        assert.ok(readFile(paths.codex).includes(body));
+        const uninstalled = await executeInstallCommand(removeCodex, options);
+        assert.deepEqual(uninstalled.managedInstructions, uninstallPreview.managedInstructions);
+        assert.equal(fs.existsSync(paths.codex), false);
+        assert.ok(readFile(paths.pi).includes(body));
+        await executeInstallCommand({ ...removeCodex, client: "pi" }, options);
+        assert.equal(fs.existsSync(paths.pi), false);
+        const disabled = await executeInstallCommand({ ...install, client: "opencode" }, { ...options, managedInstructions: false });
+        assert.deepEqual(disabled.managedInstructions, [{ client: "opencode", path: paths.opencode, action: "remove" }]);
+        assert.equal(fs.existsSync(paths.opencode), false);
+        assert.equal(readFile(repoInstructions), "Repository guidance\n");
+        assert.equal(fs.existsSync(path.join(homeDir, ".codex", "AGENTS.md")), false);
+        assert.equal(fs.existsSync(path.join(homeDir, ".pi", "agent", "AGENTS.md")), false);
+        assert.equal(fs.existsSync(path.join(homeDir, ".config", "opencode", "AGENTS.md")), false);
+    });
+});
+
 test("vscode install, inspection, and uninstall support JSONC comments and trailing commas", async () => {
     await withTempHome(async (homeDir) => {
         const initialJsonc = [

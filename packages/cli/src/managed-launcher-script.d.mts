@@ -25,3 +25,4 @@ export declare const MANAGED_SESSION_HOOK_FILE: string;
 export declare const MANAGED_SESSION_HOOK_MARKER: string;
 
 export declare function buildSessionHookShimScript(): string;
+export declare const MANAGED_NAVIGATION_HOOK_ARG: "pre-tool-use";

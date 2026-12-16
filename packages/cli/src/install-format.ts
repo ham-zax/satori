@@ -1,4 +1,5 @@
 import path from "node:path";
+import { sanitizeTerminalText } from "./terminal-sanitize.js";
 import type { CliWriters } from "./format.js";
 import type { InstallCommandResult, PlannedChange } from "./install.js";
 import type { InstallPostflightCheck, InstallPostflightResult } from "./install-postflight.js";
@@ -13,6 +14,28 @@ const CLIENT_LABELS = {
     vscode: "VS Code",
     windsurf: "Windsurf",
     pi: "Pi",
+} as const;
+
+const INSTRUCTION_SKIP_REASONS = {
+    "unsafe-path": "Satori could not safely edit the path",
+    "repository-path": "the path is inside a repository",
+    "conflicting-instructions": "the Satori section could not be verified",
+    "alternate-instructions": "another instruction file takes precedence",
+    "shared-client-home": "multiple clients share this directory",
+} as const;
+
+const HOOK_SKIP_REASONS = {
+    "unsafe-path": "Satori could not safely edit the path",
+    "repository-path": "the path is inside a repository",
+    "conflicting-hook": "the existing hook could not be verified",
+    "invalid-config": "the configuration could not be parsed",
+} as const;
+
+const HOOK_LABELS = {
+    codex: "Codex hooks",
+    claude: "Claude Code hooks",
+    opencode: "OpenCode plugin",
+    pi: "Pi extension",
 } as const;
 
 const CHECK_LABELS: Record<InstallPostflightCheck["name"], string> = {
@@ -73,17 +96,28 @@ function plannedChangeLabel(change: PlannedChange): string {
         case "client-config": return `${client} configuration`;
         case "skill": return "Shared skill";
         case "skill-link": return `${client} skill link`;
-        case "session-hook": return `${client} session-start hook`;
+        case "managed-instructions": return `${client} instructions`;
+        case "session-hook": return HOOK_LABELS.claude;
+        case "navigation-shim": return "Shared hook launcher";
+        case "navigation-hook": return change.client && change.client in HOOK_LABELS
+            ? HOOK_LABELS[change.client as keyof typeof HOOK_LABELS] : "Navigation hooks";
     }
 }
 
 function plannedChangeLines(result: InstallCommandResult, changes: readonly PlannedChange[]): string[] {
     if (changes.length === 0) return ["No files would change."];
-    const labels = changes.map(plannedChangeLabel);
+    const removals = new Set([...(result.navigationHooks ?? []), ...(result.managedInstructions ?? [])]
+        .filter(({ action }) => action === "remove")
+        .map(({ path }) => path));
+    const labels = changes.map((change) => {
+        const label = plannedChangeLabel(change);
+        return result.action === "install" && removals.has(change.path) ? `Remove ${label}` : label;
+    });
     const width = Math.max(...labels.map((label) => label.length));
     return [
-        result.action === "uninstall" ? "Would remove or modify:" : "Would create or modify:",
-        ...changes.map((change, index) => `  ${labels[index].padEnd(width)}  ${change.path}`),
+        result.action === "uninstall" ? "Would remove or modify:"
+            : removals.size ? "Planned changes:" : "Would create or modify:",
+        ...changes.map((change, index) => `  ${labels[index].padEnd(width)}  ${sanitizeTerminalText(change.path)}`),
     ];
 }
 
@@ -132,6 +166,28 @@ export function formatInstallText(
     const clients = clientLabels(result);
     if (clients.length > 0) lines.push(`${clients.length === 1 ? "Client" : "Clients"}: ${clients.join(", ")}`);
 
+    for (const hook of result.navigationHooks ?? []) {
+        const label = hook.client ? HOOK_LABELS[hook.client] : "Shared hook launcher";
+        if (hook.action === "skipped") {
+            lines.push(`${label} left untouched because ${HOOK_SKIP_REASONS[hook.reason]}.`,
+                `  ${sanitizeTerminalText(hook.path)}`);
+        } else if (!result.dryRun && hook.client && hook.action !== "unchanged") {
+            const verb = { create: "installed", update: "updated", remove: "removed" }[hook.action];
+            lines.push(`${label} ${verb}.`);
+        }
+    }
+
+    for (const outcome of result.managedInstructions ?? []) {
+        const label = `${CLIENT_LABELS[outcome.client]} instructions`;
+        if (outcome.action === "skipped") {
+            lines.push(`${label} left untouched because ${INSTRUCTION_SKIP_REASONS[outcome.reason]}.`,
+                `  ${sanitizeTerminalText(outcome.path)}`);
+        } else if (!result.dryRun && outcome.action !== "unchanged") {
+            const verb = { create: "added", update: "updated", remove: "removed" }[outcome.action];
+            lines.push(`${label} ${verb} in ${sanitizeTerminalText(outcome.path)}`);
+        }
+    }
+
     if (result.dryRun && result.plannedChanges) {
         lines.push("", ...plannedChangeLines(result, result.plannedChanges));
     }
@@ -154,6 +210,10 @@ export function formatInstallText(
     }
     const restart = restartInstruction(result);
     if (restart) lines.push("", restart);
+    if (result.action === "install" && result.navigationHooks?.some((hook) =>
+        hook.client === "codex" && (hook.action === "create" || hook.action === "update"))) {
+        lines.push("After restarting Codex, open /hooks to review and trust the Satori hooks.");
+    }
     if (restart && (!postflight || postflight.status === "ok") && !options?.omitManualIndexHint) {
         const profile = result.runtimeEnvironment?.SATORI_RUNTIME_PROFILE ?? result.runtime;
         if (profile === "offline") {

@@ -5,7 +5,9 @@ import os from "node:os";
 import path from "node:path";
 import { PassThrough } from "node:stream";
 import test from "node:test";
-import { buildSessionStartHookOutput, runSessionStartHook } from "./session-hook.js";
+import { navigationHint } from "./navigation-guidance.js";
+import { buildPreToolUseHookOutput } from "./navigation-hook.js";
+import { buildCodexHookOutput, buildSessionStartHookOutput, runPreToolUseHook, runSessionStartHook } from "./session-hook.js";
 
 function tempDir(t: { after(fn: () => void): void }): string {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-hook-")));
@@ -141,4 +143,141 @@ test("session hook sanitizes control/invisible Unicode chars and JSON-quotes pat
     assert.equal(text.includes(hiddenTag), false, "additionalContext must strip Unicode Tag smuggling characters");
     // Embedded double quote must be JSON-escaped inside path="...".
     assert.match(text, /search_codebase with path="[^"]*\\"[^"]*"/);
+});
+
+function navigationFixture(t: { after(fn: () => void): void }) {
+    const directory = tempDir(t);
+    const cwd = path.join(directory, "repo");
+    const stateRoot = path.join(directory, "state");
+    const transcript = path.join(directory, "session.jsonl");
+    fs.mkdirSync(path.join(cwd, "src"), { recursive: true });
+    fs.writeFileSync(path.join(cwd, "src", "entry file.ts"), "export const entry = 1;\n");
+    fs.writeFileSync(transcript, JSON.stringify({ type: "user" }) + "\n");
+    writeCurrentPublication(stateRoot, cwd, 2);
+    const event = {
+        cwd,
+        hook_event_name: "PreToolUse",
+        tool_name: "Bash",
+        tool_input: { command: "rg -n 'entry' src" },
+        transcript_path: transcript,
+        tool_use_id: "toolu_current",
+    };
+    return { event, stateRoot };
+}
+
+test("PreToolUse emits only the advisory context for simple navigation in a published workspace", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const candidates = [
+        ["Bash", { command: "rg -n 'entry' src" }, "search"],
+        ["Bash", { command: "grep -rn -- 'entry' src" }, "search"],
+        ["Grep", { pattern: "entry", path: "src" }, "search"],
+        ["Bash", { command: "sed -n '1,8p' 'src/entry file.ts'" }, "read"],
+        ["Bash", { command: "sed -n '1,8p;20,30p' 'src/entry file.ts'" }, "read"],
+        ["Bash", { command: "sed -n -e '1,8p' -e '20,30p' 'src/entry file.ts'" }, "read"],
+    ] as const;
+    for (const [tool_name, tool_input, kind] of candidates) {
+        assert.deepEqual(buildPreToolUseHookOutput({ ...event, tool_name, tool_input }, { stateRoot }), {
+            hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: navigationHint(kind) },
+        });
+    }
+});
+
+test("PreToolUse is silent on ambiguous operations and absent or incompatible publications", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const options = { stateRoot };
+    const mismatches = [
+        { hook_event_name: "SessionStart" },
+        { tool_name: "Read" },
+        { tool_name: "Grep", tool_input: { path: "src" } },
+        { tool_name: "Grep", tool_input: { path: "..", pattern: "entry" } },
+        { tool_input: { command: "rg entry src | head" } },
+        { tool_input: { command: "rg entry src && pwd" } },
+        { tool_input: { command: "rg entry src > output.txt" } },
+        { tool_input: { command: 'rg "$(printf entry)" src' } },
+        { tool_input: { command: "rg entry *.ts" } },
+        { tool_input: { command: "rg entry ../" } },
+        { tool_input: { command: "rg --files src" } },
+        { tool_input: { command: "grep entry" } },
+        { tool_input: { command: "sed -i '1,8p' 'src/entry file.ts'" } },
+        { tool_input: { command: "sed -n '1,8p;w output' 'src/entry file.ts'" } },
+        { tool_input: { command: "sed -n '1,8p' absent.ts" } },
+        { cwd: "relative/path" },
+        { cwd: path.dirname(event.cwd) },
+    ];
+    for (const mismatch of mismatches) {
+        assert.equal(buildPreToolUseHookOutput({ ...event, ...mismatch }, options), null, JSON.stringify(mismatch));
+    }
+    const nested = path.join(event.cwd, "src", "nested");
+    fs.mkdirSync(path.join(nested, ".git"), { recursive: true });
+    assert.equal(buildPreToolUseHookOutput({ ...event, cwd: nested, tool_input: { command: "rg entry" } }, options), null);
+    writeCurrentPublication(stateRoot, event.cwd, 1);
+    assert.equal(buildPreToolUseHookOutput(event, options), null);
+    fs.writeFileSync(event.transcript_path, "damaged transcript");
+    writeCurrentPublication(stateRoot, event.cwd, 2);
+    assert.equal(buildPreToolUseHookOutput(event, options), null);
+});
+
+test("PreToolUse uses the transcript to suppress repeated hints by kind", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const writeToolUse = (id: string) => fs.writeFileSync(event.transcript_path, JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id, name: "Grep", input: { pattern: "entry" } }] },
+    }) + "\n");
+
+    writeToolUse(event.tool_use_id);
+    assert.ok(buildPreToolUseHookOutput(event, { stateRoot }));
+    writeToolUse("toolu_previous");
+    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    const readEvent = { ...event, tool_input: { command: "sed -n '1,8p' 'src/entry file.ts'" } };
+    assert.ok(buildPreToolUseHookOutput(readEvent, { stateRoot }));
+    fs.writeFileSync(event.transcript_path, " ".repeat(256 * 1024 + 1));
+    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    fs.rmSync(event.transcript_path);
+    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+});
+
+test("malformed PreToolUse stdin fails open with no output", async () => {
+    const stdin = new PassThrough();
+    const written: string[] = [];
+    const done = runPreToolUseHook({ stdin, stdout: { write: (text) => written.push(text) }, cwd: os.tmpdir() });
+    stdin.end("{not json");
+    await done;
+    assert.deepEqual(written, []);
+});
+
+test("Claude skips string assistant records and suppresses a hint after the equivalent Satori tool", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    fs.appendFileSync(event.transcript_path, JSON.stringify({
+        type: "assistant", message: { content: "I will find the entry point." },
+    }) + "\n");
+    assert.ok(buildPreToolUseHookOutput(event, { stateRoot }));
+    fs.appendFileSync(event.transcript_path, JSON.stringify({
+        type: "assistant",
+        message: { content: [{ type: "tool_use", id: "prior", name: "mcp__satori__search_codebase", input: {} }] },
+    }) + "\n");
+    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    assert.ok(buildPreToolUseHookOutput({ ...event, tool_input: { command: "sed -n '1,8p' 'src/entry file.ts'" } }, { stateRoot }));
+});
+
+test("Codex adds only context at startup, compaction, subagent start, and native shell navigation", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    for (const [hook_event_name, source] of [["SessionStart", "startup"], ["SessionStart", "compact"], ["SubagentStart"]]) {
+        const output = buildCodexHookOutput({ cwd: event.cwd, hook_event_name, source }, { stateRoot });
+        assert.equal(output?.hookSpecificOutput.hookEventName, hook_event_name);
+        assert.match(output!.hookSpecificOutput.additionalContext, /is indexed by Satori/);
+    }
+    const shell = {
+        ...event,
+        tool_name: "exec_command",
+        tool_input: { cmd: "rg -n entry src", workdir: event.cwd },
+    };
+    const expected = { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: navigationHint("search") } };
+    assert.deepEqual(buildCodexHookOutput(shell, { stateRoot }), expected);
+    assert.deepEqual(buildCodexHookOutput(event, { stateRoot }), expected);
+    assert.equal(buildCodexHookOutput({ ...shell, tool_target_is_remote: true }, { stateRoot }), null);
+    fs.appendFileSync(event.transcript_path, JSON.stringify({
+        type: "response_item",
+        payload: { type: "function_call", call_id: "older", name: "exec_command", arguments: JSON.stringify(shell.tool_input) },
+    }) + "\n");
+    assert.equal(buildCodexHookOutput(shell, { stateRoot }), null);
 });

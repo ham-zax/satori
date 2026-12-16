@@ -8,7 +8,10 @@ description: "Satori MCP workflow for repository code intelligence: finding wher
 # Satori
 
 The Satori MCP server already sends its short tool guidance at session start.
-This skill adds the working procedure for multi-step investigations.
+For an unfamiliar behavior, start with `search_codebase`. If you already know
+the source locations, go straight to `read_file`. Batch related files and ranges
+in one `targets` array instead of running a series of `sed` or `cat` commands.
+Skip the read when the search excerpt already answers the question.
 
 ## Explore the current workspace
 

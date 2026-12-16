@@ -1,11 +1,13 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { applyEdits, modify, parse as parseJsonc, type ParseError } from "jsonc-parser";
 import { CliError } from "./errors.js";
 import { updateCodexConfig } from "./codex-config.js";
 import { isManagedCommandParts } from "./managed-runtime-paths.js";
 import {
+    MANAGED_NAVIGATION_HOOK_ARG,
     MANAGED_SESSION_HOOK_FILE,
     MANAGED_SESSION_HOOK_MARKER,
     buildSessionHookShimScript,
@@ -28,6 +30,7 @@ export interface CompanionMutation {
     changed: boolean;
     assertUnchanged?: () => void;
     apply: () => void;
+    retainsNavigationShim?: boolean;
 }
 export interface PreparedMutation {
     target: ClientTarget;
@@ -561,15 +564,21 @@ export function isManagedOpenCodeEntry(value: unknown, expectedLauncher: string)
     return isManagedCommandParts(entry.command, entry.args, expectedLauncher);
 }
 
-export function mutateJsonc(filePath: string, current: string, pathSegments: Array<string | number>, value: unknown): FileMutation {
-    const edits = modify(current, pathSegments, value, {
+function editJsonc(current: string, pathSegments: Array<string | number>, value: unknown): string {
+    return applyEdits(current, modify(current, pathSegments, value, {
         formattingOptions: {
             insertSpaces: true,
             tabSize: 2,
             eol: "\n",
         },
-    });
-    const next = applyEdits(current, edits);
+    }));
+}
+
+export function mutateJsonc(filePath: string, current: string, pathSegments: Array<string | number>, value: unknown): FileMutation {
+    return prepareJsoncWrite(filePath, current, editJsonc(current, pathSegments, value));
+}
+
+function prepareJsoncWrite(filePath: string, current: string, next: string): FileMutation {
     return {
         changed: next !== current,
         apply: () => {
@@ -801,18 +810,18 @@ function resolveSessionHookShimPath(runtimeCommand: ManagedRuntimeCommand): stri
     return path.join(path.dirname(runtimeCommand.args[0]), MANAGED_SESSION_HOOK_FILE);
 }
 
-function sessionStartEntries(filePath: string, settings: Record<string, unknown>): unknown[] {
+function claudeHookEntries(filePath: string, settings: Record<string, unknown>, event: string): unknown[] {
     const hooks = settings.hooks;
     if (hooks === undefined) return [];
     if (!hooks || typeof hooks !== "object" || Array.isArray(hooks)) {
         throw new CliError("E_USAGE", `Expected "hooks" to be an object in ${filePath}.`, 2);
     }
-    const sessionStart = (hooks as Record<string, unknown>).SessionStart;
-    if (sessionStart === undefined) return [];
-    if (!Array.isArray(sessionStart)) {
-        throw new CliError("E_USAGE", `Expected "hooks.SessionStart" to be an array in ${filePath}.`, 2);
+    const entries = (hooks as Record<string, unknown>)[event];
+    if (entries === undefined) return [];
+    if (!Array.isArray(entries)) {
+        throw new CliError("E_USAGE", `Expected "hooks.${event}" to be an array in ${filePath}.`, 2);
     }
-    return sessionStart;
+    return entries;
 }
 
 function formatPosixShellArg(value: string): string {
@@ -844,32 +853,77 @@ export function formatSessionHookCommand(
     return `${formatPosixShellArg(command)} ${formatPosixShellArg(shimPath)}`;
 }
 
-/** Drops only hook commands that run this install's shim; other hooks and entries stay intact. */
-function withoutSatoriSessionHooks(entries: readonly unknown[], shimPath: string): unknown[] {
-    const escapedShim = formatPosixShellArg(shimPath);
-    const jsonShim = JSON.stringify(shimPath);
-    const result: unknown[] = [];
-    for (const entry of entries) {
-        const hooks = objectValue(entry)?.hooks;
-        if (!Array.isArray(hooks)) {
-            result.push(entry);
-            continue;
+function usesSatoriHookCommand(hook: unknown, shimPath: string, mode: string): boolean {
+    const entry = objectValue(hook);
+    const command = entry?.command;
+    if (entry?.type !== "command" || typeof command !== "string") return false;
+    return [formatPosixShellArg(shimPath), JSON.stringify(shimPath)].some((shim) => {
+        const suffix = " " + shim + mode;
+        if (!command.endsWith(suffix)) return false;
+        // Match a single quoted executable, including older Node installation paths.
+        return /^(?:'(?:[^']|'\\'')*'|"(?:[^"\\]|\\.)*")$/.test(command.slice(0, -suffix.length));
+    });
+}
+
+function removeSatoriHooks(
+    current: string,
+    event: string,
+    entries: unknown[],
+    ownsHook: (hook: unknown) => boolean,
+): string {
+    const eventPath = ["hooks", event];
+    let next = current;
+    let remainingEntries = entries.length;
+    // Remove only owned commands so JSONC comments on neighboring hooks survive.
+    for (let index = entries.length - 1; index >= 0; index -= 1) {
+        const hooks = objectValue(entries[index])?.hooks;
+        if (!Array.isArray(hooks)) continue;
+        const owned = hooks.flatMap((hook, position) => ownsHook(hook) ? [position] : []);
+        if (owned.length === 0) continue;
+        if (owned.length === hooks.length) {
+            next = editJsonc(next, [...eventPath, index], undefined);
+            remainingEntries -= 1;
+        } else {
+            for (const position of owned.reverse()) {
+                next = editJsonc(next, [...eventPath, index, "hooks", position], undefined);
+            }
         }
-        const kept = hooks.filter((hook) => {
-            const hookCommand = objectValue(hook)?.command;
-            return !(
-                typeof hookCommand === "string"
-                && (
-                    hookCommand.includes(shimPath)
-                    || hookCommand.includes(escapedShim)
-                    || hookCommand.includes(jsonShim)
-                )
-            );
-        });
-        if (kept.length === hooks.length) result.push(entry);
-        else if (kept.length > 0) result.push({ ...(entry as Record<string, unknown>), hooks: kept });
     }
-    return result;
+    return remainingEntries === 0 && next !== current ? editJsonc(next, eventPath, undefined) : next;
+}
+
+function upsertSatoriHook(
+    current: string,
+    settingsPath: string,
+    event: string,
+    ownsHook: (hook: unknown) => boolean,
+    desired: { matcher?: string; hooks: { type: string; command: string; timeout: number }[] },
+): string {
+    const settings = parseJsoncObject(settingsPath, current);
+    const entries = claudeHookEntries(settingsPath, settings, event);
+    const owned = entries.flatMap((entry, index) => {
+        const group = objectValue(entry);
+        const hooks = group?.hooks;
+        if (!Array.isArray(hooks)) return [];
+        const indexes = hooks.flatMap((hook, hookIndex) => ownsHook(hook) ? [hookIndex] : []);
+        return indexes.length ? [{ group, index, hooks, indexes }] : [];
+    });
+    const eventPath = ["hooks", event];
+    if (owned.length === 1) {
+        const { group, index, hooks, indexes } = owned[0];
+        if (hooks.length === indexes.length) {
+            return isDeepStrictEqual(group, desired) ? current : editJsonc(current, [...eventPath, index], desired);
+        }
+        if (indexes.length === 1 && group?.matcher === desired.matcher) {
+            const [hookIndex] = indexes;
+            return isDeepStrictEqual(hooks[hookIndex], desired.hooks[0])
+                ? current
+                : editJsonc(current, [...eventPath, index, "hooks", hookIndex], desired.hooks[0]);
+        }
+    }
+    const next = removeSatoriHooks(current, event, entries, ownsHook);
+    const existing = objectValue(parseJsoncObject(settingsPath, next).hooks)?.[event];
+    return Array.isArray(existing) ? editJsonc(next, [...eventPath, -1], desired) : editJsonc(next, eventPath, [desired]);
 }
 
 function assertShimOwned(shimPath: string, current: string | null): void {
@@ -883,55 +937,83 @@ function assertShimOwned(shimPath: string, current: string | null): void {
     }
 }
 
-export function prepareSessionHookInstall(settingsPath: string, runtimeCommand: ManagedRuntimeCommand): FileMutation {
+export function prepareSessionHookInstall(
+    settingsPath: string,
+    runtimeCommand: ManagedRuntimeCommand,
+    navigationHints?: boolean,
+    manageShim = true,
+): FileMutation & { retainsNavigationShim?: boolean } {
+    if (navigationHints === false) return prepareSessionHookRemoval(settingsPath, runtimeCommand, false);
     const shimPath = resolveSessionHookShimPath(runtimeCommand);
     const hookCommand = formatSessionHookCommand(runtimeCommand.command, shimPath);
-    assertNotSymlinkAndRegularIfPresent(shimPath, MANAGED_SESSION_HOOK_FILE);
-    const currentShim = readTextIfExists(shimPath);
-    assertShimOwned(shimPath, currentShim);
-    const shim = buildSessionHookShimScript();
+    let currentShim = null;
+    if (manageShim) {
+        assertNotSymlinkAndRegularIfPresent(shimPath, MANAGED_SESSION_HOOK_FILE);
+        currentShim = readTextIfExists(shimPath);
+        assertShimOwned(shimPath, currentShim);
+    }
+    const shim = manageShim ? buildSessionHookShimScript() : null;
     const current = readTextIfExists(settingsPath);
-    const settings = current ? parseJsoncObject(settingsPath, current) : {};
-    const entries = sessionStartEntries(settingsPath, settings);
+    const original = current || "{}\n";
     // No matcher: the hook runs for startup, resume, clear, and compact sessions.
-    const next = [
-        ...withoutSatoriSessionHooks(entries, shimPath),
+    let nextSettings = upsertSatoriHook(
+        original, settingsPath, "SessionStart", (hook) => usesSatoriHookCommand(hook, shimPath, ""),
         { hooks: [{ type: "command", command: hookCommand, timeout: 5 }] },
-    ];
-    const settingsMutation = mutateJsonc(settingsPath, current ?? "{}\n", ["hooks", "SessionStart"], next);
+    );
+    if (navigationHints === true) {
+        const mode = ` ${MANAGED_NAVIGATION_HOOK_ARG}`;
+        nextSettings = upsertSatoriHook(
+            nextSettings, settingsPath, "PreToolUse", (hook) => usesSatoriHookCommand(hook, shimPath, mode),
+            {
+                matcher: "Bash|Grep",
+                hooks: [{ type: "command", command: hookCommand + mode, timeout: 2 }],
+            },
+        );
+    }
+    const settingsMutation = prepareJsoncWrite(settingsPath, original, nextSettings);
     const shimChanged = currentShim !== shim;
     return guardFileMutation(settingsPath, current, {
         changed: shimChanged || settingsMutation.changed || current === null,
+        ...(!manageShim ? { retainsNavigationShim: true } : {}),
         apply: () => {
-            assertNotSymlinkAndRegularIfPresent(shimPath, MANAGED_SESSION_HOOK_FILE);
-            assertFileContentUnchanged(shimPath, currentShim);
-            if (shimChanged) writeTextFileAtomicNoFollow(shimPath, shim, MANAGED_SESSION_HOOK_FILE, 0o755);
+            if (shim !== null) {
+                assertNotSymlinkAndRegularIfPresent(shimPath, MANAGED_SESSION_HOOK_FILE);
+                assertFileContentUnchanged(shimPath, currentShim);
+                if (shimChanged) writeTextFileAtomicNoFollow(shimPath, shim, MANAGED_SESSION_HOOK_FILE, 0o755);
+            }
             settingsMutation.apply();
         },
     });
 }
 
-export function prepareSessionHookRemoval(settingsPath: string, runtimeCommand: ManagedRuntimeCommand): FileMutation {
+export function prepareSessionHookRemoval(
+    settingsPath: string,
+    runtimeCommand: ManagedRuntimeCommand,
+    manageShim = true,
+): FileMutation & { retainsNavigationShim?: boolean } {
     const shimPath = resolveSessionHookShimPath(runtimeCommand);
-    const currentShim = readTextIfExists(shimPath);
-    const removeShim = currentShim !== null && currentShim.includes(MANAGED_SESSION_HOOK_MARKER);
+    const currentShim = manageShim ? readTextIfExists(shimPath) : null;
     const current = readTextIfExists(settingsPath);
-    let settingsMutation: FileMutation = unchangedMutation();
+    let next = current;
     if (current) {
         const settings = parseJsoncObject(settingsPath, current);
-        const entries = sessionStartEntries(settingsPath, settings);
-        const kept = withoutSatoriSessionHooks(entries, shimPath);
-        if (kept.length !== entries.length || kept.some((entry, index) => entry !== entries[index])) {
-            const hooks = settings.hooks as Record<string, unknown>;
-            settingsMutation = kept.length > 0
-                ? mutateJsonc(settingsPath, current, ["hooks", "SessionStart"], kept)
-                : Object.keys(hooks).length > 1
-                    ? mutateJsonc(settingsPath, current, ["hooks", "SessionStart"], undefined)
-                    : mutateJsonc(settingsPath, current, ["hooks"], undefined);
+        const entries = claudeHookEntries(settingsPath, settings, "SessionStart");
+        const preToolUse = objectValue(settings.hooks)?.PreToolUse;
+        next = removeSatoriHooks(current, "SessionStart", entries, (hook) => usesSatoriHookCommand(hook, shimPath, ""));
+        if (Array.isArray(preToolUse)) {
+            const mode = ` ${MANAGED_NAVIGATION_HOOK_ARG}`;
+            next = removeSatoriHooks(next, "PreToolUse", preToolUse, (hook) => usesSatoriHookCommand(hook, shimPath, mode));
+        }
+        if (next !== current && Object.keys(objectValue(parseJsoncObject(settingsPath, next).hooks) ?? {}).length === 0) {
+            next = editJsonc(next, ["hooks"], undefined);
         }
     }
+    const retainsNavigationShim = next?.includes(MANAGED_SESSION_HOOK_FILE) ?? false;
+    const removeShim = currentShim?.includes(MANAGED_SESSION_HOOK_MARKER) ?? false;
+    const settingsMutation = prepareJsoncWrite(settingsPath, current ?? "", next ?? "");
     return guardFileMutation(settingsPath, current, {
         changed: removeShim || settingsMutation.changed,
+        ...(!manageShim ? { retainsNavigationShim } : {}),
         apply: () => {
             settingsMutation.apply();
             if (removeShim) {
@@ -947,12 +1029,13 @@ export function prepareCompanionMutation(
     command: InstallCommandInput,
     removeSharedSkill: boolean,
     runtimeCommand: ManagedRuntimeCommand,
+    manageShim = true,
 ): CompanionMutation {
     const install = command.kind === "install";
     // CLI `install` sets `skill: true` by default (opt-out via `--no-skill`).
     // Programmatic callers without `skill: true` only refresh an existing Satori-written skill.
     const skillRequested = command.kind === "install" && command.skill === true;
-    let mutation: FileMutation;
+    let mutation: FileMutation & { retainsNavigationShim?: boolean };
     switch (companion.kind) {
         case "skill":
             mutation = install
@@ -970,8 +1053,8 @@ export function prepareCompanionMutation(
             break;
         case "session-hook":
             mutation = install
-                ? prepareSessionHookInstall(companion.path, runtimeCommand)
-                : prepareSessionHookRemoval(companion.path, runtimeCommand);
+                ? prepareSessionHookInstall(companion.path, runtimeCommand, command.navigationHints, manageShim)
+                : prepareSessionHookRemoval(companion.path, runtimeCommand, manageShim);
             break;
     }
     return {
@@ -979,6 +1062,7 @@ export function prepareCompanionMutation(
         changed: mutation.changed,
         assertUnchanged: mutation.assertUnchanged,
         apply: mutation.apply,
+        ...(mutation.retainsNavigationShim === undefined ? {} : { retainsNavigationShim: mutation.retainsNavigationShim }),
     };
 }
 
@@ -1014,10 +1098,11 @@ export function prepareMutation(
     target: ClientTarget,
     command: InstallCommandInput,
     runtimeCommand: ManagedRuntimeCommand,
+    manageShim = true,
 ): PreparedMutation {
     const configMutation = prepareConfigMutation(target, command, runtimeCommand);
     const companionMutations = target.companions.map((companion) => (
-        prepareCompanionMutation(companion, command, command.client === "all", runtimeCommand)
+        prepareCompanionMutation(companion, command, command.client === "all", runtimeCommand, manageShim)
     ));
 
     return {

@@ -17,9 +17,14 @@ const COMMAND_HELP: Readonly<Record<HelpTopic, CommandHelp>> = {
     install: {
         usage: ["satori install [options]"],
         summary: "Install the Satori runtime and configure your coding agents.",
+        notes: [
+            "Navigation guidance is on by default for Codex, Claude Code, OpenCode and Pi.",
+            "After restarting Codex, review new or changed hooks with /hooks.",
+        ],
         examples: [
             "satori install",
             "satori install --client codex --dry-run",
+            "satori install --no-hooks --no-instructions",
         ],
     },
     uninstall: {

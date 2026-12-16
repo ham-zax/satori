@@ -273,11 +273,14 @@ test("runCli defaults to human help and preserves structured help on request", a
     assert.ok(help.commands.some((command: string) => command.includes("reranker use") && command.includes("--no-verify")));
     const installHelp = help.commands.find((command: string) => command.startsWith("install "));
     assert.ok(installHelp);
+    assert.match(installHelp, /\|pi\]/);
+    assert.match(installHelp, /--no-instructions.*--no-hooks/);
     assert.match(installHelp, /cursor\|vscode\|windsurf\|agy/);
     assert.match(installHelp, /\[--no-skill\] \[--index\|--no-index\]/);
     assert.match(installHelp, /Codex, Claude Code, OpenCode, Cursor, VS Code, and Windsurf/);
     const uninstallHelp = help.commands.find((command: string) => command.startsWith("uninstall "));
     assert.ok(uninstallHelp);
+    assert.match(uninstallHelp, /\|pi\]/);
     assert.match(uninstallHelp, /cursor\|vscode\|windsurf\|agy/);
     assert.ok(help.globalFlags.includes("-v, --version"));
     assert.equal("legacyAlias" in help, false);
@@ -1076,6 +1079,25 @@ test("runCli install dry-run performs no package, vector store, Potion model, or
         } finally {
             fs.rmSync(homeDir, { recursive: true, force: true });
         }
+    }
+});
+
+test("Codex-only install previews hooks and instructions with independent opt-outs", async (t) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-guidance-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    for (const flags of [[], ["--no-hooks"], ["--no-instructions"], ["--no-hooks", "--no-instructions"]]) {
+        const io = captureIo();
+        const code = await runCli(["--format", "text", "install", "--client", "codex", "--dry-run", ...flags], {
+            writeStdout: io.writeStdout, writeStderr: io.writeStderr,
+            cwd: home, env: { HOME: home }, diagnosticsPath: null,
+        });
+        const { stdout, stderr } = io.read();
+        assert.equal(code, 0, stderr);
+        assert.equal(stdout.includes(".codex/hooks.json"), !flags.includes("--no-hooks"));
+        assert.equal(stdout.includes("open /hooks"), !flags.includes("--no-hooks"));
+        assert.equal(stdout.includes(".codex/AGENTS.md"), !flags.includes("--no-instructions"));
+        assert.doesNotMatch(stdout, /Claude Code/);
+        assert.deepEqual(fs.readdirSync(home), []);
     }
 });
 

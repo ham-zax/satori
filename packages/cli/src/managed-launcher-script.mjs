@@ -485,9 +485,10 @@ export function buildLauncherScript(options) {
 
 export const MANAGED_SESSION_HOOK_FILE = "satori-hook.js";
 export const MANAGED_SESSION_HOOK_MARKER = "satori-managed-session-hook";
+export const MANAGED_NAVIGATION_HOOK_ARG = "pre-tool-use";
 
 /**
- * Static SessionStart hook shim written next to the managed launcher. It reads
+ * Static Claude Code hook shim written next to the managed launcher. It reads
  * the current runtime entry from the launcher's baseArgs line at run time, so
  * runtime upgrades need no hook rewrite. Fail-open: every error exits 0 silently.
  *
@@ -505,10 +506,19 @@ try {
   const line = launcher.split(/\\r?\\n/).find((candidate) => candidate.startsWith(${JSON.stringify(ARGS_PREFIX)}));
   const runtimeEntry = JSON.parse(line.slice(${ARGS_PREFIX.length}, -1))[0];
   const hookModule = path.join(path.dirname(runtimeEntry), "session-hook.js");
+  const mode = process.argv[2];
+  let run;
+  switch (mode) {
+    case undefined: run = "runSessionStartHook"; break;
+    case ${JSON.stringify(MANAGED_NAVIGATION_HOOK_ARG)}: run = "runPreToolUseHook"; break;
+    case "codex": run = "runCodexHook"; break;
+    case "opencode":
+    case "pi": run = "runClientHook"; break;
+    default: process.exit(0);
+  }
   import(pathToFileURL(hookModule).href)
-    .then((hook) => hook.runSessionStartHook({ stdin: process.stdin, stdout: process.stdout, cwd: process.cwd() }))
-    .catch(() => {})
-    .finally(() => process.exit(0));
+    .then((hook) => hook[run]({ stdin: process.stdin, stdout: process.stdout, cwd: process.cwd() }))
+    .catch(() => {});
 } catch {
   process.exit(0);
 }

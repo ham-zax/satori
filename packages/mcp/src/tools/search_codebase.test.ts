@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runScript } from '../codemode/runner.js';
+import { toolRegistry } from './registry.js';
 import { searchCodebaseTool } from './search_codebase.js';
 import { CapabilityResolver } from '../core/capabilities.js';
 import { ContextMcpConfig } from '../config.js';
@@ -366,6 +368,20 @@ test('search_codebase honors SATORI_SEARCH_DEFAULT_FORMAT=text unless format=jso
         process.env.SATORI_SEARCH_DEFAULT_FORMAT = 'text';
         const envText = await searchCodebaseTool.execute({ path: '/repo', query: 'auth' }, ctx);
         assert.ok(envText.content[0].text.startsWith('1. src/auth0.ts'));
+        const direct = await toolRegistry.search_codebase.execute({ path: '/repo', query: 'auth' }, ctx);
+        assert.equal(direct.content[0].text, envText.content[0].text);
+        const script = await runScript({
+            code: `
+                const [hits, compact] = await Promise.all([
+                    tools.search_codebase({ path: "/repo", query: "auth" }),
+                    tools.search_codebase({ path: "/repo", query: "auth", format: "text" }),
+                ]);
+                return [hits.status, hits.results, compact];
+            `,
+            callSessionTool: (name, args) => toolRegistry[name].execute(args, ctx),
+        });
+        assert.equal(script.isError, undefined, script.content[0].text);
+        assert.deepEqual(JSON.parse(script.content[0].text), ['ok', JSON.parse(groupedAuthEnvelope('/repo')).results, direct.content[0].text]);
 
         const explicitJson = await searchCodebaseTool.execute(
             { path: '/repo', query: 'auth', format: 'json' },
@@ -1431,4 +1447,24 @@ test('explicit diagnostics and exact preflight acquire only the necessary capabi
     ready = true;
     await search('where is readInstalledMcpLauncher');
     assert.deepEqual(calls, ['embedding_vector', 'full-search']);
+});
+
+test("unpinned registry text includes the revision of the serving publication", async () => {
+    const {toolRegistry} = await import("./registry.js");
+    const {bindNavigationRevision} = await import("../core/navigation-revision.js");
+    const ctx = {
+        capabilities: new CapabilityResolver(buildConfig()), workspacePolicy: REPO_WORKSPACE_POLICY, reranker: null,
+        toolHandlers: { handleSearchCode: async () => {
+            await bindNavigationRevision({id:"p",publication:{canonicalRoot:"/repo",git:{commit:"a".repeat(40),dirty:true}}} as unknown as Parameters<typeof bindNavigationRevision>[0]);
+            return {content:[{type:"text",text:groupedAuthEnvelope("/repo",1)}]};
+        }},
+    } as unknown as ToolContext;
+    let bytes = 0;
+    const telemetry = await captureTelemetry(async () => {
+        const response = await toolRegistry.search_codebase.execute({path:"/repo",query:"auth",format:"text"},ctx);
+        assert.match(response.content[0].text,/indexed=a{40}\+dirty/);
+        bytes = Buffer.byteLength(response.content[0].text);
+    });
+    assert.equal(telemetry.length, 1);
+    assert.equal(JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, "")).response_bytes, bytes);
 });

@@ -1,3 +1,4 @@
+import { defaultSearchFormat } from "../core/search-format.js";
 import fs from "node:fs";
 import path from "node:path";
 import { z } from "zod";
@@ -82,7 +83,7 @@ function getErrorMessage(response: ToolResponse): string {
     return "Unknown error";
 }
 
-function getResponseBytes(response: ToolResponse): number {
+export function getResponseBytes(response: ToolResponse): number {
     const text = response.content
         ?.map((part) => typeof part.text === "string" ? part.text : "")
         .join("") ?? "";
@@ -109,22 +110,12 @@ function getReturnedResultCount(response: ToolResponse): number | null {
     }
 }
 
-type SearchResponseFormat = "json" | "text";
-
-/** Explicit `format` wins; otherwise SATORI_SEARCH_DEFAULT_FORMAT=text opts in. */
-function resolveSearchResponseFormat(explicit: string | undefined): SearchResponseFormat {
-    if (explicit === "json" || explicit === "text") {
-        return explicit;
-    }
-    return process.env.SATORI_SEARCH_DEFAULT_FORMAT?.trim().toLowerCase() === "text" ? "text" : "json";
-}
-
 /**
  * Replace a JSON envelope payload with its compact text rendering. Parses
  * defensively: non-JSON payloads pass through untouched, and no
  * `structuredContent` is carried into the text response.
  */
-function renderResponseAsText(response: ToolResponse): ToolResponse {
+export function renderResponseAsText(response: ToolResponse): ToolResponse {
     const first = response.content?.[0];
     if (!first || typeof first.text !== "string") {
         return response;
@@ -237,7 +228,7 @@ function extractDiagnostics(response: ToolResponse): SearchDiagnostics {
     }
 }
 
-function emitSearchBackendErrorTelemetry(args: {
+function emitSearchBackendErrorTelemetry(emit: typeof emitSearchTelemetry, args: {
     profile: string;
     queryLength: number;
     limit: number;
@@ -247,7 +238,7 @@ function emitSearchBackendErrorTelemetry(args: {
     retrievalMode?: string;
     responseBytes?: number;
 }): void {
-    emitSearchTelemetry({
+    emit({
         event: "search_executed",
         tool_name: "search_codebase",
         profile: args.profile,
@@ -326,13 +317,14 @@ const buildSearchSchema = (ctx: ToolContext) => z.object({
     rankingMode: z.enum(["default", "auto_changed_first"]).optional().meta({ default: "auto_changed_first" }).describe("Retained for compatibility; both values currently rank changed files neutrally."),
     limit: z.number().int().positive().max(ctx.capabilities.getMaxSearchResultTotal()).optional().meta({ default: ctx.capabilities.getDefaultSearchLimit() }).describe(`Grouped mode: total frozen result-set bound across continuation pages, default ${ctx.capabilities.getDefaultSearchLimit()}. Raw mode: maximum returned chunk count, default ${ctx.capabilities.getDefaultSearchLimit("raw")}.`),
     disclosureLimit: z.number().int().positive().max(ctx.capabilities.getMaxSearchPageSize()).optional().describe(`Initial grouped page size only, default ${SEARCH_DEFAULT_DISCLOSURE_LIMIT}, bounded by limit (e.g. limit=100 and disclosureLimit=20 returns up to 20 initially and freezes up to 100 total). Later pages: continue_search.limit.`),
+    literalOutput: z.enum(["files", "count"]).optional().describe("Quoted literals only, grouped by file."),
     includeResultIndex: z.boolean().optional().describe("Optional grouped-mode compact index over the frozen ranked results. Defaults to false when omitted."),
     hydrateExact: z.boolean().optional().describe("Inline verified top-owner source in grouped mode (default true; false omits it)."),
     debugMode: z.enum(["summary", "ranking", "freshness", "full"]).optional().describe("Bounded diagnostic projection."),
     debugCandidateLimit: z.number().int().positive().max(SEARCH_MAX_DIAGNOSTIC_CANDIDATES).optional().describe("Diagnostic-only retrieval depth. Valid only with full diagnostics; it does not change the visible result limit or reranker ceilings."),
     flags: z.record(z.string(), z.boolean()).optional().describe("Experimental search flags for candidate expansion or retrieval ablation. Set repo_vocab=true to try source-grounded repository vocabulary expansion."),
     alt_terms: z.array(z.string().max(SEARCH_ALT_TERMS_TERM_MAX_CHARS)).max(SEARCH_ALT_TERMS_MAX).or(z.string().max(SEARCH_ALT_TERMS_STRING_MAX_CHARS)).optional().describe(`Likely code identifiers for plain-English queries (e.g. ['destroy', 'unmount']); omit for quoted literals. At most ${SEARCH_ALT_TERMS_MAX} terms (${SEARCH_ALT_TERMS_TERM_MAX_CHARS} chars each; string form splits on commas/whitespace).`),
-    format: z.enum(["json", "text"]).optional().describe("Output format: \"json\" (default, unless env SATORI_SEARCH_DEFAULT_FORMAT=text) or compact \"text\" with results first and a minimal footer."),
+    format: z.enum(["json", "text"]).optional().describe("Managed launchers default to compact text. Use json for structured results."),
     reservation_policy: z.enum(["cap55", "cap64", "off"]).optional().describe("Primary-slot reservation policy for the caller-expansion pass. cap55 reserves up to 55 primary slots (default, current behavior); cap64 reserves up to 64; off disables the reservation so the pool keeps fused-score order."),
 }).strict().superRefine((value, refinementContext) => {
     if (value.debugCandidateLimit !== undefined && value.debugMode !== "full") {
@@ -348,6 +340,12 @@ const buildSearchSchema = (ctx: ToolContext) => z.object({
             path: ["disclosureLimit"],
             message: "disclosureLimit is available only with grouped results.",
         });
+    }
+    if (value.literalOutput && (value.resultMode === "raw" || value.groupBy === "symbol"
+        || !resolveSearchFlags(value.flags).literal_occurrences
+        || resolveLiteralRequest(value.query, parseSearchOperators(value.query).prefixBlockChars)?.kind !== "quoted")) {
+        refinementContext.addIssue({code: "custom", path: ["literalOutput"],
+            message: "Use a quoted literal with grouped file results."});
     }
     if (value.includeResultIndex !== undefined && value.resultMode === "raw") {
         refinementContext.addIssue({
@@ -398,7 +396,8 @@ export const searchCodebaseTool: McpTool = {
             };
         }
 
-        const responseFormat = resolveSearchResponseFormat(parsed.data.format);
+        const emit = ctx.searchTelemetry ?? emitSearchTelemetry;
+        const responseFormat = parsed.data.format ?? defaultSearchFormat(process.env);
         // Workspace-relative resolution: an omitted/relative path resolves
         // against the single session workspace root only, and the resolved
         // candidate still goes through authorizePath below, so `../`
@@ -487,7 +486,7 @@ export const searchCodebaseTool: McpTool = {
             path: authorized.canonicalPath,
             scope: normalizedInput.scope ?? "runtime",
             resultMode: normalizedInput.resultMode ?? "grouped",
-            groupBy: normalizedInput.groupBy ?? "symbol",
+            groupBy: normalizedInput.literalOutput ? "file" : normalizedInput.groupBy ?? "symbol",
             rankingMode: normalizedInput.rankingMode ?? "auto_changed_first",
             debugMode: normalizedDebugMode,
         };
@@ -537,7 +536,7 @@ export const searchCodebaseTool: McpTool = {
                 ...input,
                 limit,
             }, diagnostic);
-            emitSearchBackendErrorTelemetry({
+            emitSearchBackendErrorTelemetry(emit, {
                 profile,
                 queryLength: input.query.length,
                 limit,
@@ -555,7 +554,7 @@ export const searchCodebaseTool: McpTool = {
                 ...input,
                 limit,
             }, executionContext);
-            emitSearchTelemetry({
+            emit({
                 event: "search_executed",
                 tool_name: "search_codebase",
                 profile,
@@ -598,7 +597,7 @@ export const searchCodebaseTool: McpTool = {
                 ...input,
                 limit,
             }, diagnostic);
-            emitSearchBackendErrorTelemetry({
+            emitSearchBackendErrorTelemetry(emit, {
                 profile,
                 queryLength: input.query.length,
                 limit,
@@ -626,7 +625,7 @@ export const searchCodebaseTool: McpTool = {
         if (responseFormat === "text") {
             response = renderResponseAsText(response);
         }
-        emitSearchTelemetry({
+        emit({
             event: "search_executed",
             tool_name: "search_codebase",
             profile,

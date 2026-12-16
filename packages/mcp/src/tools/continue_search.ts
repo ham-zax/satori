@@ -11,6 +11,7 @@ import {
 } from "./types.js";
 
 const buildContinueSearchSchema = (ctx: ToolContext) => z.object({
+    format: z.enum(["json", "text"]).optional(),
     cursor: z.string().trim().regex(SEARCH_CONTINUATION_CURSOR_PATTERN)
         .optional().describe("Opaque cursor from the latest search page."),
     handle: z.string().trim()
@@ -49,7 +50,7 @@ export function parseContinueSearchRequest(args: unknown, ctx: ToolContext) {
 export const continueSearchTool: McpTool = {
     name: "continue_search",
     description: () =>
-        "Page a frozen search with cursor, or handle and expectedOffset. Same position and limit replay the page. Cursors are session-bound, expire, and require current workspace access.",
+        "Page frozen search with cursor or handle + expectedOffset. Session-bound. Same offset and limit replay.",
     inputSchemaZod: (ctx: ToolContext) => buildContinueSearchSchema(ctx),
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = parseContinueSearchRequest(args, ctx);

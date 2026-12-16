@@ -1,3 +1,4 @@
+import { toolRegistry } from "./registry.js";
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
@@ -585,6 +586,10 @@ test('file_outline accepts in-root absolute paths (including under symlinked wor
     assert.equal(absPayload.file, 'src/a.ts');
     assert.equal(absPayload.outline.symbols[0].symbolId, 'syminst_alpha');
 
+    const compact = await toolRegistry.file_outline.execute({ path: canonicalRoot, file: 'src/a.ts', format: 'text' }, ctx);
+    assert.match(compact.content[0]!.text, /L1-3 .*alpha.*\[syminst_alpha\]/);
+    assert.ok(compact.content[0]!.text.length < relResponse.content[0]!.text.length);
+
     for (const [requestRoot, fileRoot] of [[linkRoot, canonicalRoot], [canonicalRoot, linkRoot]]) {
         const mixed = await fileOutlineTool.execute({ path: requestRoot, file: path.join(fileRoot, 'src', 'a.ts') }, ctx);
         assert.equal(mixed.isError, undefined, mixed.content[0]!.text);
@@ -613,6 +618,14 @@ test('file_outline accepts in-root absolute paths (including under symlinked wor
     assert.equal(outsidePayload.outline, null);
     assert.match(outsidePayload.message, /must resolve inside the indexed codebase root/);
 
+    fs.writeFileSync(path.join(canonicalRoot, 'data.csv'), 'a,b');
+    const unlisted = await fileOutlineTool.execute({ path: canonicalRoot, file: 'data.csv' }, ctx);
+    assert.equal(unlisted.isError, true);
+    const unlistedPayload = JSON.parse(unlisted.content[0]!.text);
+    assert.equal(unlistedPayload.status, 'not_found');
+    assert.match(unlistedPayload.message, /read_file/);
+    assert.doesNotMatch(unlistedPayload.message, /rg -n|grep/);
+
     // 3. Final-component symlinks (both pointing inside repo and pointing outside repo) are rejected
     for (const symlinkPath of [
         path.join(linkRoot, 'src', 'link-inside.ts'),
@@ -626,6 +639,7 @@ test('file_outline accepts in-root absolute paths (including under symlinked wor
         const symlinkPayload = JSON.parse(symlinkResponse.content[0]!.text);
         assert.equal(symlinkPayload.status, 'not_found');
         assert.equal(symlinkPayload.outline, null);
+        assert.doesNotMatch(symlinkPayload.message, /read_file|rg -n/);
     }
 
     // 4. Traversal segments inside an absolute file path are rejected
@@ -1074,6 +1088,9 @@ test('file_outline returns unsupported_language for ObjectScript UDL .cls and st
     assert.equal(udlPayload.status, 'unsupported');
     assert.equal(udlPayload.reason, 'unsupported_language');
     assert.equal(udlPayload.outline, null);
+    assert.equal(udlPayload.recommendedNextAction.tool, "read_file");
+    assert.equal(udlPayload.recommendedNextAction.args.path, path.join(tmpBase, udlRel));
+    assert.match(udlPayload.message, /read_file/);
 
     const apexResponse = await fileOutlineTool.execute({ path: tmpBase, file: apexRel }, ctx);
     assert.equal(apexResponse.isError, undefined);

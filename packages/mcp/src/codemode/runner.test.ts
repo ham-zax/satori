@@ -233,3 +233,55 @@ test("CodeMode shares a caller-owned store across successful scripts only", asyn
     assert.equal(removed.isError, undefined, removed.content[0]!.text);
     assert.deepEqual(store, {});
 });
+
+test("CodeMode decodes only explicitly structured batches and preserves JSON file contents", async () => {
+    const source = '{"targets":[{"path":"notes.md"}]}';
+    const result = await runScript({
+        code: `
+            const targets = [{ path: "notes.md" }];
+            return Promise.all([
+                tools.read_file({ targets, format: "json" }),
+                tools.read_file({ targets }),
+                tools.read_file({ targets, format: "text" }),
+                tools.read_file({ path: "data.json", format: "json" }),
+            ]);
+        `,
+        callSessionTool: async () => ({ content: [{ type: "text", text: source }] }),
+    });
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    assert.deepEqual(JSON.parse(result.content[0]!.text), [JSON.parse(source), source, source, source]);
+});
+
+test("CodeMode requests JSON search under a text-default launcher and respects explicit text", async t => {
+    const previous = process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+    process.env.SATORI_SEARCH_DEFAULT_FORMAT = "text";
+    t.after(() => {
+        if (previous === undefined) delete process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+        else process.env.SATORI_SEARCH_DEFAULT_FORMAT = previous;
+    });
+    const result = await runScript({
+        code: `
+            const [hit, text] = await Promise.all([
+                tools.search_codebase({ query: "owner" }),
+                tools.search_codebase({ query: "owner", format: "text" }),
+            ]);
+            return [hit.results[0], text];
+        `,
+        callSessionTool: async (_, args) => {
+            const { format, query } = args as { format?: string; query: string };
+            return { content: [{ type: "text", text: format === "json" ? JSON.stringify({ results: [query] }) : "123" }] };
+        },
+    });
+    assert.equal(result.isError, undefined, result.content[0]!.text);
+    assert.deepEqual(JSON.parse(result.content[0]!.text), ["owner", "123"]);
+});
+
+test("script navigation explicitly requests JSON while text overrides and plain batches survive", async () => {
+    const result = await runScript({
+        code: `return await Promise.all([tools.file_outline({}), tools.call_graph({}), tools.continue_search({}),
+            tools.detect_changes({}), tools.architecture_overview({}), tools.trace_path({}), tools.find_references({}),
+            tools.read_file({symbol:"foo"}), tools.call_graph({format:"text"}), tools.read_file({targets:[{path:"a"}]})])`,
+        callSessionTool: async (_, args) => ({content:[{type:"text",text: (args as {format?:string}).format === "json" ? '{"ok":true}' : 'plain'}]}),
+    });
+    assert.deepEqual(JSON.parse(result.content[0]!.text), [...Array(8).fill({ok:true}), "plain","plain"]);
+});

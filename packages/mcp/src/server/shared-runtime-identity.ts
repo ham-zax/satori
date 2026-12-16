@@ -1,3 +1,4 @@
+import { defaultSearchFormat } from "../core/search-format.js";
 import { readCodeModeSettings } from "../codemode/settings.js";
 import crypto from "node:crypto";
 import { SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION } from "@satori-code/core/runtime-contract";
@@ -227,6 +228,7 @@ export function buildSharedRuntimeIdentity(
             : "",
         autoIndexWorkspace: env.SATORI_AUTO_INDEX_WORKSPACE?.trim().toLowerCase() === "false" ? "false" : "true",
         watcherEnabled: env.MCP_ENABLE_WATCHER ?? "",
+        ...(defaultSearchFormat(env) === "text" ? { searchDefaultFormat: "text" } : {}),
         readFileMaxLines: env.READ_FILE_MAX_LINES ?? "",
         readFileMaxBytes: env.READ_FILE_MAX_BYTES ?? "",
         codeModeEnabled: String(codeMode.enabled),

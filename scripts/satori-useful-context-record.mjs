@@ -736,8 +736,17 @@ function assertExactOpen(task, observation) {
     }
 }
 
+const structuredTools = new Set(["search_codebase", "continue_search", "file_outline", "call_graph",
+    "find_references", "trace_path", "architecture_overview", "detect_changes"]);
+
 export async function callAndDecode(session, invocation) {
-    const result = await session.callTool(invocation.tool, invocation.args);
+    // A managed agent launcher defaults to text. Measurements require the JSON envelope.
+    const structured = structuredTools.has(invocation.tool) || (invocation.tool === "read_file"
+        && (invocation.args.symbol || invocation.args.open_symbol || invocation.args.targets));
+    const args = structured && invocation.args.format === undefined
+        ? { ...invocation.args, format: "json" }
+        : invocation.args;
+    const result = await session.callTool(invocation.tool, args);
     return { result, payload: decodeToolResponse(result) };
 }
 

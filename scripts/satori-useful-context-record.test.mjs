@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { assertMeasuredReadiness } from "./satori-useful-context-record.mjs";
+import { assertMeasuredReadiness, callAndDecode } from "./satori-useful-context-record.mjs";
 
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = path.join(SCRIPT_DIR, "satori-useful-context-record.mjs");
@@ -995,4 +995,34 @@ test("recorder escalates to SIGKILL for a non-cooperative MCP child that ignores
         }
         fs.rmSync(temp, { recursive: true, force: true });
     }
+});
+
+test("recorder requests structured search without changing the frozen invocation", async () => {
+    const args = Object.freeze({ query: "owner" });
+    const session = {
+        callTool: async (tool, input) => {
+            assert.equal(tool, "search_codebase");
+            assert.deepEqual(input, { ...args, format: "json" });
+            return { content: [{ type: "text", text: '{"results":[]}' }] };
+        },
+    };
+    const { payload } = await callAndDecode(session, { tool: "search_codebase", args });
+    assert.deepEqual(payload.results, []);
+});
+
+test("recorder pins structured navigation and preserves explicit formats", async () => {
+    const calls = [];
+    const session = {callTool: async (_, args) => {
+        calls.push(args);
+        return {content:[{type:"text",text:"{}"}]};
+    }};
+    for (const tool of ["continue_search","call_graph","file_outline","architecture_overview","detect_changes",
+        "find_references","trace_path","read_file"]) {
+        const args = Object.freeze(tool === "read_file" ? {symbol:"foo"} : {});
+        await callAndDecode(session, {tool,args});
+        assert.deepEqual(calls.pop(), {...args,format:"json"});
+    }
+    const args = {format:"text"};
+    await callAndDecode(session,{tool:"call_graph",args});
+    assert.equal(calls.pop(),args);
 });

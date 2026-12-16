@@ -34,6 +34,8 @@ export interface ToolResponse {
 }
 
 export interface ToolContext {
+    /** A registry wrapper may defer search diagnostics until after response rendering. */
+    searchTelemetry?: typeof import("../telemetry/search.js").emitSearchTelemetry;
     context: Context;
     mutationRuntime: RootMutationRuntime;
     syncManager: SyncManager;

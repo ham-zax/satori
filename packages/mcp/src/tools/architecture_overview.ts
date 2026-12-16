@@ -12,6 +12,10 @@ import { resolveVectorBackedToolContext } from "./provider-context.js";
 import { WorkspaceAuthorizationError } from "../core/session-workspace-policy.js";
 
 const architectureOverviewInputSchema = z.object({
+    glob: z.string().min(1).max(128).regex(/^[a-zA-Z0-9_./*? -]+$/)
+        .refine(value => value.split("*").length <= 9 && !value.split("/").includes(".."))
+        .optional().describe("List published paths matching a repo-relative glob."),
+    format: z.enum(["json", "text"]).optional(),
     path: absoluteFilesystemPathSchema(
         "ABSOLUTE filesystem path to the indexed codebase root.",
     ),
@@ -108,6 +112,7 @@ export const architectureOverviewTool: McpTool = {
 
         return executionContext.context.toolHandlers.handleArchitectureOverview({
             path: authorizedRoot,
+            ...(parsed.data.glob ? { glob: parsed.data.glob } : {}),
             scope: parsed.data.scope ?? "runtime",
             limit: parsed.data.limit ?? 8,
             ...(parsed.data.subtree ? { subtree: parsed.data.subtree } : {}),

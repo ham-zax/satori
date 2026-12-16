@@ -15,6 +15,7 @@ import {
 } from '../core/session-workspace-policy.js';
 
 const fileOutlineInputSchema = z.object({
+    format: z.enum(['json', 'text']).optional(),
     path: absoluteFilesystemPathSchema('Absolute path to the indexed codebase root.'),
     file: navigationBoundaryFilePathSchema('Repo-relative file path inside the codebase root, or an absolute file path inside it.'),
     start_line: z.number().int().positive().optional().describe('Start line (1-based, inclusive).'),
@@ -89,7 +90,7 @@ function formatWorkspaceAuthorizationError(
 
 export const fileOutlineTool: McpTool = {
     name: 'file_outline',
-    description: () => 'Indexed symbols for one published file, with call_graph jump handles when available. Edited files keep published IDs/spans plus source-drift warnings (currentSpan when proven). detail="summary" (default); "analysis" = Python or Go structural metrics (exact symbol only, refuses stale); "relationships" = exact symbol metadata; "relationship_coverage" = file-wide call-construct calibration.',
+    description: () => 'Published file symbols and call_graph handles. Check drift and currentSpan after edits. detail=summary, analysis (Python or Go structural metrics for fresh symbols), relationships (exact symbol), relationship_coverage (file).',
     inputSchemaZod: () => fileOutlineInputSchema,
     // Continuation/diagnostic params stay accepted server-side but unadvertised.
     advertisedInputSchemaZod: () => z.strictObject(fileOutlineInputSchema.shape)

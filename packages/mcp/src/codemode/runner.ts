@@ -1,5 +1,6 @@
 import type { CodemodeSandbox, CodemodeTool } from "@earendil-works/pi-codemode";
 import { parseCodemodeSource, type ParsedCodemodeSource } from "@earendil-works/pi-codemode/source";
+import { usesManagedFormat } from "../tools/managed-format.js";
 import { withScriptRevisionScope } from "../core/navigation-revision.js";
 import { hasExactSymbolMarker } from "../core/symbol-context-public-contract.js";
 import type { ToolContext, ToolResponse } from "../tools/types.js";
@@ -167,20 +168,24 @@ export async function runScript(options: {
             const read = args as {
                 mode?: string;
                 format?: string;
+                targets?: unknown;
                 presentation?: string;
                 symbol?: unknown;
                 open_symbol?: unknown;
             } | null;
             const symbol = read?.symbol;
-            const decodeJson = name !== "read_file" || (
-                read?.format !== "text" && (
-                    read?.mode === "annotated"
-                    || read?.presentation === "compact"
-                    || (typeof symbol === "string" && symbol.trim().length > 0)
-                    || hasExactSymbolMarker(read?.open_symbol)
-                )
+            const decodeJson = read?.format !== "text" && (
+                name !== "read_file"
+                || (Array.isArray(read?.targets) && read.format === "json")
+                || read?.mode === "annotated"
+                || read?.presentation === "compact"
+                || (typeof symbol === "string" && symbol.trim().length > 0)
+                || hasExactSymbolMarker(read?.open_symbol)
             );
-            return nestedValue(name, await options.callSessionTool(name, args, callSignal), decodeJson);
+            // Scripts consume structured hits even when the launcher defaults to compact text.
+            const request = usesManagedFormat(name, args) && args && typeof args === "object"
+                && !Array.isArray(args) && read?.format === undefined ? { ...args, format: "json" } : args;
+            return nestedValue(name, await options.callSessionTool(name, request, callSignal), decodeJson);
         }));
         for (const [name, invoke] of downstream?.tools ?? []) {
             tools.push(tool(name, async (args, callSignal) =>

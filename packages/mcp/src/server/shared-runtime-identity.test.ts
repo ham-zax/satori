@@ -401,3 +401,11 @@ test("a configured LateOn model defaults to the Rust worker and isolates explici
     assert.equal(normal.hash, rust.hash);
     assert.notEqual(normal.hash, node.hash);
 });
+
+test("shared hosts separate text and JSON search defaults", () => {
+    const env = offlineEnv("/tmp/satori-format");
+    const hash = (format?: string) => buildSharedRuntimeIdentity(runtimeEntry, { ...env, SATORI_SEARCH_DEFAULT_FORMAT: format }).hash;
+    assert.equal(hash(), hash("json"));
+    assert.notEqual(hash(), hash("text"));
+    assert.equal(hash("text"), hash(" TEXT "));
+});

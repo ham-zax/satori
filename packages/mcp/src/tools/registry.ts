@@ -4,7 +4,12 @@ import { SCRIPT_TOOL_GUIDE } from "../codemode/tool-guide.js";
 import { CapabilityResolver, type CapabilityMatrix } from "../core/capabilities.js";
 import { architectureOverviewTool } from "./architecture_overview.js";
 import { manageIndexTool } from "./manage_index.js";
-import { searchCodebaseTool } from "./search_codebase.js";
+import path from "node:path";
+import { renderGraphText, renderOutlineText, renderDiscoveryText } from "../core/navigation-text-renderer.js";
+import { defaultSearchFormat } from "../core/search-format.js";
+import { usesManagedFormat } from "./managed-format.js";
+import { emitSearchTelemetry, type SearchTelemetryEvent } from "../telemetry/search.js";
+import { searchCodebaseTool, renderResponseAsText, getResponseBytes } from "./search_codebase.js";
 import { continueSearchTool } from "./continue_search.js";
 import { callGraphTool } from "./call_graph.js";
 import { tracePathTool } from "./trace_path.js";
@@ -14,7 +19,7 @@ import { findReferencesTool } from "./find_references.js";
 import { readFileTool } from "./read_file.js";
 import { listCodebasesTool } from "./list_codebases.js";
 import { runScriptTool } from "./run_script.js";
-import { McpTool, ToolContext } from "./types.js";
+import { McpTool, ToolContext, type ToolResponse } from "./types.js";
 import { revisionAware } from "./revision.js";
 
 type ToolDescriptor = ListToolsResult["tools"][number];
@@ -55,9 +60,8 @@ function workspaceNavigation(tool: McpTool): McpTool {
     const optionalRoot = (build: McpTool["inputSchemaZod"]) => (ctx: ToolContext) => {
         const schema = build(ctx);
         if (!(schema instanceof z.ZodObject)) throw new Error("Expected a navigation input object");
-        const field = schema.shape.path;
         return schema.safeExtend({
-            path: field.optional().describe(`${field.description} Omit for the sole workspace root.`),
+            path: z.string().trim().min(1).optional().describe("Absolute directory, or omit/use relative with one workspace."),
         });
     };
     return revisionAware({
@@ -65,30 +69,89 @@ function workspaceNavigation(tool: McpTool): McpTool {
         inputSchemaZod: optionalRoot(tool.inputSchemaZod),
         advertisedInputSchemaZod: optionalRoot(tool.advertisedInputSchemaZod ?? tool.inputSchemaZod),
         async execute(args, ctx) {
-            if (args && typeof args === "object" && !Array.isArray(args) && !("path" in args)) {
+            if (args && typeof args === "object" && !Array.isArray(args) && (!("path" in args) || args.path === undefined || (typeof args.path === "string" && args.path.trim() && !path.isAbsolute(args.path.trim())))) {
                 const roots = ctx.workspacePolicy?.roots;
                 if (roots?.length !== 1) {
                     return { isError: true, content: [{ type: "text", text:
                         "Supply an absolute repository path when there is no single workspace root." }] };
                 }
-                args = { ...args, path: roots[0] };
+                const root = roots[0];
+                if ("path" in args && typeof args.path === "string") {
+                    const candidate = path.resolve(root, args.path.trim());
+                    const inside = (p: string) => {
+                        const rel = path.relative(root, p);
+                        return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+                    };
+                    try {
+                        if (!inside(candidate)) throw new Error();
+                        const canonical = ctx.workspacePolicy!.authorizePath(candidate).canonicalPath;
+                        if (!inside(canonical)) throw new Error();
+                        args = { ...args, path: canonical };
+                    } catch {
+                        return { isError: true, content: [{ type: "text", text: "Relative path must stay inside the authorized workspace." }] };
+                    }
+                } else args = { ...args, path: root };
             }
             return tool.execute(args, ctx);
         },
     });
 }
 
+function measuredSearch(tool: McpTool): McpTool {
+    return {
+        ...tool,
+        async execute(args, ctx) {
+            let diagnostics: SearchTelemetryEvent | undefined;
+            const response = await tool.execute(args, {
+                ...ctx, searchTelemetry: event => { diagnostics = event; },
+            });
+            if (diagnostics) emitSearchTelemetry({...diagnostics, response_bytes: getResponseBytes(response)});
+            return response;
+        },
+    };
+}
+
+// Render after revision validation and pagination. Rendering earlier would hide
+// freshness evidence and prevent revision pins from reaching the next page.
+function textCapable(tool: McpTool): McpTool {
+    return {
+        ...tool,
+        async execute(args, ctx) {
+            if (!args || typeof args !== "object" || Array.isArray(args)) return tool.execute(args, ctx);
+            const search = tool.name === "search_codebase";
+            const format = "format" in args ? args.format : undefined;
+            if (format !== "text" && !(usesManagedFormat(tool.name, args) && format === undefined && defaultSearchFormat(process.env) === "text")) {
+                return tool.execute(args, ctx);
+            }
+            if (tool.name === "read_file") return tool.execute({ ...args, format: "text" }, ctx);
+            const response = await tool.execute({ ...args, format: "json" }, ctx);
+            if (search || tool.name === "continue_search") return renderResponseAsText(response);
+            const [first, ...rest] = response.content;
+            if (!first?.text.startsWith("{")) return response;
+            let payload;
+            try { payload = JSON.parse(first.text); } catch { return response; }
+            const text = tool.name === "file_outline" && typeof payload?.file === "string" ? renderOutlineText(payload)
+                : tool.name === "call_graph" && payload?.symbolRef && Array.isArray(payload.nodes) && Array.isArray(payload.edges)
+                    ? renderGraphText(payload) : renderDiscoveryText(tool.name, payload);
+            if (!text) return response;
+            const result: ToolResponse = { ...response, content: [{ ...first, text }, ...rest] };
+            delete result.structuredContent;
+            return result;
+        },
+    };
+}
+
 export const toolList: McpTool[] = [
     manageIndexTool,
-    revisionAware(searchCodebaseTool),
-    workspaceNavigation(architectureOverviewTool),
-    revisionAware(continueSearchTool),
-    workspaceNavigation(callGraphTool),
-    workspaceNavigation(tracePathTool),
-    workspaceNavigation(findReferencesTool),
-    workspaceNavigation(detectChangesTool),
-    workspaceNavigation(fileOutlineTool),
-    revisionAware(readFileTool),
+    measuredSearch(textCapable(revisionAware(searchCodebaseTool))),
+    textCapable(workspaceNavigation(architectureOverviewTool)),
+    textCapable(revisionAware(continueSearchTool)),
+    textCapable(workspaceNavigation(callGraphTool)),
+    textCapable(workspaceNavigation(tracePathTool)),
+    textCapable(workspaceNavigation(findReferencesTool)),
+    textCapable(workspaceNavigation(detectChangesTool)),
+    textCapable(workspaceNavigation(fileOutlineTool)),
+    textCapable(revisionAware(readFileTool)),
     listCodebasesTool,
     runScriptTool,
 ];

@@ -235,7 +235,7 @@ test('continue_search advertises an opaque cursor and bounded legacy controls', 
     assert.ok(continueTool);
 
     const properties = continueTool!.inputSchema.properties as Record<string, SchemaProperty>;
-    assert.deepEqual(Object.keys(properties), ['cursor', 'handle', 'expectedOffset', 'limit']);
+    assert.deepEqual(Object.keys(properties), ['format', 'cursor', 'handle', 'expectedOffset', 'limit']);
     assert.equal(properties.cursor.type, 'string');
     assert.equal(properties.handle.type, 'string');
     assert.equal(properties.expectedOffset.minimum, 0);
@@ -466,4 +466,63 @@ test('navigation defaults only to the single session root and still checks autho
         await run([root, other], { ...args, path: other });
         assert.deepEqual(calls.splice(0), [root, root, other], name);
     }
+});
+
+test("managed continuation renders after pagination and leaves JSON replay intact", async t => {
+    const previous = process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+    t.after(() => {
+        if (previous === undefined) delete process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+        else process.env.SATORI_SEARCH_DEFAULT_FORMAT = previous;
+    });
+    const handle = "b".repeat(48);
+    const page = JSON.stringify({ status: "ok", results: [], revision: { current: { dirty: true } } });
+    const ctx = buildContext();
+    Object.assign(ctx, {toolHandlers: {handleContinueSearch: async (args: unknown) => {
+        assert.deepEqual(args, {handle, expectedOffset: 1});
+        return {content: [{type: "text", text: page}]};
+    }}});
+    const replay = async (format?: string) => (await toolRegistry.continue_search.execute({
+        cursor: handle + ":1", ...(format ? {format} : {}),
+    }, ctx)).content[0].text;
+    process.env.SATORI_SEARCH_DEFAULT_FORMAT = "text";
+    assert.match(await replay(), /0 results.*[\s\S]*dirty/);
+    assert.equal(await replay("json"), page);
+    delete process.env.SATORI_SEARCH_DEFAULT_FORMAT;
+    assert.equal(await replay(), page);
+    assert.match(await replay("text"), /0 results/);
+});
+
+test("relative navigation resolves the authorized child and rejects lexical or physical escapes", async () => {
+    const ctx = buildContext();
+    const root = ctx.workspacePolicy!.roots[0];
+    const resolved: string[] = [];
+    const run = (directory: string, physical: string) => toolRegistry.architecture_overview.execute({path:directory}, {
+        ...ctx, workspacePolicy: { ...ctx.workspacePolicy!,
+            authorizePath: () => ({canonicalPath:physical,workspaceRoot:root,relativePath:path.relative(root,physical)}),
+            authorizeRoot: (p: string) => { resolved.push(p); throw new WorkspaceAuthorizationError("ROOT_NOT_AUTHORIZED","test"); },
+        } as ToolContext["workspacePolicy"],
+    });
+    await run("src", path.join(root,"src"));
+    await run("../other", root);
+    await run("link", os.tmpdir());
+    assert.deepEqual(resolved, [path.join(root,"src")]);
+});
+
+test("literal file projections require a quoted grouped query", () => {
+    const schema = toolRegistry.search_codebase.inputSchemaZod(buildContext());
+    const args = {query: '"entry"', literalOutput: "count"};
+    assert.ok(schema.safeParse(args).success);
+    for (const extra of [{query:"entry"}, {resultMode:"raw"}, {groupBy:"symbol"}]) {
+        assert.equal(schema.safeParse({...args,...extra}).success, false);
+    }
+});
+
+test("undefined navigation paths use the same workspace as omitted paths", async () => {
+    const ctx = buildContext();
+    const run = (args: object) => toolRegistry.architecture_overview.execute(args, {
+        ...ctx, workspacePolicy: {...ctx.workspacePolicy!, authorizeRoot() {
+            throw new WorkspaceAuthorizationError("ROOT_NOT_AUTHORIZED", "bound");
+        }},
+    });
+    assert.deepEqual(await run({path:undefined}), await run({}));
 });

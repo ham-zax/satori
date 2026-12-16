@@ -15,6 +15,7 @@ import {
 } from "../core/session-workspace-policy.js";
 
 export const findReferencesInputSchema = z.object({
+    format: z.enum(["json", "text"]).optional(),
     path: absoluteFilesystemPathSchema(
         "ABSOLUTE filesystem path to the indexed codebase root. Exact occurrence search is scoped separately with subtree/includePaths/excludePaths.",
     ),
@@ -63,7 +64,7 @@ function formatWorkspaceAuthorizationError(
 export const findReferencesTool: McpTool = {
     name: "find_references",
     description: () =>
-        "Find exact textual occurrences of one published symbol across the Publication (for arbitrary strings/errors, use quoted search_codebase). Ranking-independent and observational (not authoritative CALLS). coverage=complete means every eligible file matched its Publication content hash and all hits returned; changed/unverified source, unreadable files, or truncation yield coverage=partial with reasons. Use symbolRef={file,symbolId} or {file,symbolLabel}. Filter with subtree/includePaths/excludePaths; page with cursor=nextCursor.",
+        "Exact published symbol occurrences via symbolRef={file,symbolLabel} or {file,symbolId}. Ranking-independent, observational, not CALLS. coverage=complete requires Publication content hash matches and all hits returned. Gaps, changed/unverified source or limits yield coverage=partial. Page with cursor=nextCursor. For strings use quoted search_codebase.",
     inputSchemaZod: () => findReferencesInputSchema,
     execute: async (args: unknown, ctx: ToolContext) => {
         const parsed = findReferencesInputSchema.safeParse(args || {});

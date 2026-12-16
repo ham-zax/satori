@@ -212,6 +212,7 @@ test("find_references pages through every occurrence with a scope-bound cursor",
     assert.equal(crossScope.isError, true);
     assert.equal(crossScope.payload.status, "not_found");
     assert.equal(crossScope.payload.reason, "invalid_continuation");
+    assert.match(crossScope.payload.message, /without the cursor/);
 });
 
 test("returned object methods have distinct exact identities and scoped source occurrences", async (t) => {
@@ -1210,4 +1211,25 @@ test("prefilter never trusts a stat witness that was racy at capture time even a
             `expected bravo() in edited.ts to be found after ${delayMs}ms delay (zero false negatives)`,
         );
     }
+});
+
+test("find_references during indexing distinguishes text matches from reference evidence", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.resolve("satori-references-indexing-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const navigationHandlers = new NavigationHandlers({
+        prepareNavigationRead: async () => ({ state: "indexing", codebasePath: root }),
+        stringifyToolJson: JSON.stringify,
+    } as unknown as ConstructorParameters<typeof NavigationHandlers>[0]);
+    const ctx = {
+        toolHandlers: { navigationHandlers, handleFindReferences: ToolHandlers.prototype.handleFindReferences },
+        workspacePolicy: createSessionWorkspacePolicy({ roots: [root], homeDirectory: path.dirname(root), stateRoot: path.join(root, ".state") }),
+    } as unknown as ToolContext;
+    const result = await findReferencesTool.execute({
+        path: root, symbolRef: { file: "src/main.ts", symbolId: "target" },
+    }, ctx);
+    const payload = JSON.parse(result.content[0].text);
+    assert.equal(payload.status, "not_ready");
+    assert.equal(payload.reason, "indexing");
+    assert.match(payload.message, /read_file.*rg -n.*candidates only/);
+    assert.equal(payload.references, undefined);
 });

@@ -1,3 +1,4 @@
+import { toolRegistry } from "./registry.js";
 import type { PublicationLease, SymbolRecord, SymbolRegistry } from '@satori-code/core';
 import { ToolHandlers } from '../core/handlers.js';
 import { ToolResponseBuilders } from "../core/tool-response-builders.js";
@@ -653,6 +654,7 @@ test("call_graph resolves unique symbolLabel (bare name and formatted label) and
     }, ctx);
     const missingIdPayload = JSON.parse(missingId.content[0]!.text);
     assert.equal(missingIdPayload.reason, "missing_symbol");
+    assert.match(missingIdPayload.message, /file_outline/);
     assert.equal(missingIdPayload.recommendedNextAction, undefined);
     assert.equal(missingIdPayload.symbolRef.symbolId, "unknown-id");
 
@@ -673,6 +675,12 @@ test("call_graph resolves unique symbolLabel (bare name and formatted label) and
     assert.equal(outsidePayload.reason, "invalid_symbol_ref");
     assert.match(outsidePayload.message, /must resolve inside the indexed codebase root/);
     assert.deepEqual(traversedIds, Array(4).fill("syminst_run_target"));
+    const compact = await toolRegistry.call_graph.execute({
+        path: canonicalRoot, symbolRef: { file: "src/target.ts", symbolLabel: "runTarget" }, format: "text",
+    }, ctx);
+    assert.match(compact.content[0]!.text, /#1 .*runTarget.*\[syminst_run_target\]/);
+    assert.match(compact.content[0]!.text, /0 edges returned/);
+    assert.ok(compact.content[0]!.text.length < byName.content[0]!.text.length);
 });
 
 test("call_graph fails closed with ambiguous_symbol and capped deterministic candidates when symbolLabel matches multiple symbols", async (t) => {

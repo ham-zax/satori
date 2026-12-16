@@ -2292,3 +2292,23 @@ test("rebuilt launcher stores the Voyage model without the API key and removes i
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
 });
+
+test("managed launcher defaults search to text and honors explicit JSON", async t => {
+    const { execFileSync } = await import("node:child_process");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "satori-launcher-format-"));
+    t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+    const launcher = path.join(home, "launcher.cjs");
+    fs.writeFileSync(launcher, buildLauncherScript({
+        command: process.execPath,
+        args: ["-e", "process.stdout.write(process.env.SATORI_SEARCH_DEFAULT_FORMAT ?? 'unset')"],
+    }));
+    for (const format of [undefined, "json"]) {
+        const output = execFileSync(process.execPath, [launcher], {
+            encoding: "utf8", env: { HOME: home, SATORI_SEARCH_DEFAULT_FORMAT: format },
+        });
+        assert.equal(output, format ?? "text");
+    }
+    assert.equal(execFileSync(process.execPath, [launcher], {
+        encoding: "utf8", env: { HOME: home, SATORI_RUN_MODE: "cli" },
+    }), "json");
+});

@@ -159,6 +159,7 @@ export function buildLauncherScript(options) {
     `const managedCohortToken = ${JSON.stringify(managedCohortToken)};`,
     `const shutdownGraceMs = ${JSON.stringify(shutdownGraceMs)};`,
     "const effectiveEnv = { ...process.env, ...managedEnv };",
+    'effectiveEnv.SATORI_SEARCH_DEFAULT_FORMAT ??= effectiveEnv.SATORI_RUN_MODE === "cli" ? "json" : "text";',
     "const runtimeEntry = baseArgs[0];",
     'const identityModule = typeof runtimeEntry === "string"',
     '  ? path.join(path.dirname(runtimeEntry), "server", "shared-runtime-identity.js")',

@@ -1,18 +1,18 @@
 export const SCRIPT_TOOL_GUIDE: ReadonlyMap<string, string> = new Map([
-    ["architecture_overview", "({path?}) for repository boundaries and hotspots"],
+    ["architecture_overview", "({path?, glob?, scope?, format?}) for boundaries or published files"],
     ["detect_changes", "({path?, baseRef?, includeIndirectTests?}) for Git diff impact"],
     ["list_codebases", "({}) for indexed repositories and readiness; use search_codebase directly for a known path"],
-    ["trace_path", "({path?, sourceSymbolId, targetSymbolId}) for a path between exact symbols"],
+    ["trace_path", "({path?,sourceSymbolId,targetSymbolId}) or sourceSymbolRef/targetSymbolRef={file,symbolLabel}"],
 ]);
 
 export const SCRIPT_ALL_TOOL_GUIDES: ReadonlyMap<string, string> = new Map([
     ...SCRIPT_TOOL_GUIDE,
     ["find_references", "({path?, symbolRef: {file, symbolId}}) for exact occurrences"],
-    ["search_codebase", "({query, path?, format?, scope?, resultMode?, groupBy?, limit?}) use format='text' for compact hits, 'json' for structured actions"],
-    ["continue_search", "({handle, cursor?}) to fetch the next page of a search continuation"],
-    ["read_file", "({targets:[{path,ranges:[[start,end]]}], max_tokens?, codebaseRoot?}) or ({path, start_line?, end_line?, symbol?, open_symbol?, format?, codebaseRoot?}). Relative files need codebaseRoot unless one workspace root is bound"],
-    ["call_graph", "({path?, symbolRef: {file, symbolId}, direction?, depth?, limit?}) for callers/callees"],
-    ["file_outline", "({path?, file, start_line?, limitSymbols?}) for file symbols and spans"],
+    ["search_codebase", "({query, path?, format?, literalOutput?, scope?, resultMode?, groupBy?, limit?}) JSON by default here, format='text' for compact hits"],
+    ["continue_search", "({cursor, format?}) to fetch the next page of a search continuation"],
+    ["read_file", "({targets:[{path,ranges:[[start,end]]}], max_tokens?, codebaseRoot?, format?}) or ({path, start_line?, end_line?, symbol?, open_symbol?, format?, codebaseRoot?}). Use format='json' for parsed batches. Relative files need codebaseRoot unless one workspace root is bound"],
+    ["call_graph", "({path?, symbolRef: {file, symbolId}, direction?, depth?, limit?, format?}) returns nodes and edges (srcSymbolId -> dstSymbolId)"],
+    ["file_outline", "({path?, file, start_line?, limitSymbols?, format?}) for file symbols and spans"],
     ["manage_index", "({action: 'status', path, detail?}) for index readiness and diagnostics (status only here)"],
 ]);
 

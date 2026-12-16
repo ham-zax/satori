@@ -102,6 +102,31 @@ function codexToolInput(input: unknown): unknown {
     return typeof args?.cmd === "string" && args.command === undefined ? { command: args.cmd } : input;
 }
 
+function codexExecUsesKind(source: unknown, kind: NavigationOperation["kind"]): boolean {
+    if (typeof source !== "string") return false;
+    // Skip strings and comments, and recognize direct tool references without running the cell.
+    const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\btools\.(\w+)\s*\(/g;
+    // Match a literal shell command in a flat argument object. Dynamic expressions are unknown.
+    const shell = /\s*\{\s*(?:(?:\w+|"\w+"|'\w+')\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null)\s*,\s*)*?(?:command|cmd|"command"|"cmd"|'command'|'cmd')\s*:\s*("(?:\\.|[^"\\])*"|'[^'\\\r\n]*'|`[^`\\$\r\n]*`)\s*(?=[,}])/y;
+    for (const match of source.matchAll(tokens)) {
+        const tool = match[1];
+        if (satoriNavigationKind(tool) === kind) return true;
+        if (tool !== "exec_command") continue;
+        shell.lastIndex = match.index + match[0].length;
+        const literal = shell.exec(source)?.[1];
+        if (!literal) continue;
+        let command: unknown;
+        try {
+            command = literal.startsWith('"') ? JSON.parse(literal) : literal.slice(1, -1);
+        } catch {
+            // A JavaScript escape outside JSON's grammar leaves the command unknown.
+            continue;
+        }
+        if (navigationOperation("Bash", { command })?.kind === kind) return true;
+    }
+    return false;
+}
+
 function transcriptToolUses(item: Record<string, unknown>, codex: boolean) {
     if (codex && item.type === "response_item") {
         const payload = record(item.payload);
@@ -130,14 +155,33 @@ function isFirstNavigation(
     const fd = fs.openSync(transcriptPath, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
     try {
         const stat = fs.fstatSync(fd);
-        if (!stat.isFile() || stat.size === 0 || stat.size > TRANSCRIPT_LIMIT_BYTES) return false;
-        const buffer = Buffer.alloc(stat.size);
-        if (fs.readSync(fd, buffer, 0, buffer.length, 0) !== buffer.length) return false;
+        if (!stat.isFile() || stat.size === 0) return false;
+        const truncated = stat.size > TRANSCRIPT_LIMIT_BYTES;
+        if (truncated && !codex) return false;
+        // Include the byte just before the window to find its first JSONL boundary.
+        const start = truncated ? stat.size - TRANSCRIPT_LIMIT_BYTES - 1 : 0;
+        const buffer = Buffer.alloc(stat.size - start);
+        if (fs.readSync(fd, buffer, 0, buffer.length, start) !== buffer.length) return false;
+        const firstLineEnd = truncated ? buffer.indexOf(0x0a) : -1;
+        if (truncated && (firstLineEnd === -1 || firstLineEnd === buffer.length - 1)) return false;
+        const pendingExecs = codex ? new Set<string>() : undefined;
         // The client may already have saved the current tool call.
-        for (const line of buffer.toString("utf8").split("\n")) {
+        for (const line of buffer.toString("utf8", firstLineEnd + 1).split("\n")) {
             if (!line.trim()) continue;
             const item = record(JSON.parse(line));
             if (!item || typeof item.type !== "string") return false;
+            if (pendingExecs && item.type === "response_item") {
+                const payload = record(item.payload);
+                const id = payload?.call_id;
+                if (typeof id === "string" && payload?.type === "custom_tool_call" && payload.name === "exec") {
+                    if (id === toolUseId) return true;
+                    // Nested shell hooks use their own IDs. The outer cell is prior only after it produces output.
+                    if (codexExecUsesKind(payload.input, kind)) pendingExecs.add(id);
+                }
+                if (typeof id === "string" && payload?.type === "custom_tool_call_output" && pendingExecs.has(id)) {
+                    return false;
+                }
+            }
             for (const use of transcriptToolUses(item, codex)) {
                 if (use.id === toolUseId) return true;
                 if (satoriNavigationKind(use.tool) === kind) return false;

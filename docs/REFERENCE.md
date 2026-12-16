@@ -48,9 +48,13 @@ satori install --no-hooks --no-instructions --dry-run
 
 Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory. They do not grant permission, block commands or change tool inputs.
 
-For indexed workspaces, Codex and Claude Code can suggest Satori before simple `rg`, `grep` and `sed -n` range commands. Claude Code also recognizes its native Grep tool. A single native Read stays quiet. To suppress repeated suggestions, these hooks inspect the local session transcript and skip hints if it is missing, unreadable, malformed or larger than 256 KiB. They keep no separate transcript. OpenCode adds suggestions to the next model context. Pi appends them to the relevant tool result.
+For indexed workspaces, Codex and Claude Code can suggest Satori before simple `rg`, `grep` and `sed -n` range commands. Claude Code also recognizes its native Grep tool. A single native Read stays quiet.
 
-The instructions ask agents to use `search_codebase` with `format="text"`, check the source excerpt first and batch remaining source ranges in `read_file`. The installer manages its own marked section of user-level `AGENTS.md`. It leaves repository instructions and manually edited sections alone.
+Both hooks use the local transcript to suppress repeated suggestions. Codex checks complete records in the most recent 256 KiB. It recognizes direct Satori calls and literal shell commands in completed Code Mode cells. A suggestion can recur when the earlier call falls outside that window. Claude Code skips transcripts larger than 256 KiB. Neither hook stores a separate transcript.
+
+OpenCode and Pi append navigation suggestions to relevant tool results. OpenCode keeps its system prompt stable across those calls.
+
+The instructions ask agents to use `search_codebase` with `format="text"`, check the source excerpt first and batch remaining source ranges in `read_file`. The installer manages its own marked section of user-level `AGENTS.md`. You can keep your home directory or default client directory under Git. The installer skips project repositories and preserves manually edited sections.
 
 Use `--no-hooks` to skip or remove Satori hooks, plugins and extensions. Use `--no-instructions` to skip or remove Satori instruction blocks independently. Both flags apply to the selected clients for that install. Repeat them on subsequent installs to keep those features off. Neither flag disables the MCP server or shared skill.
 

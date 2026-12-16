@@ -20,7 +20,7 @@ function fixture(t: TestContext, build: typeof buildOpenCodeHookPlugin) {
         if (payload.event === "session") {
             console.log(JSON.stringify({ additionalContext: "session guide" }));
         } else if (payload.event === "navigation") {
-            const kind = payload.tool === "grep" ? "search" : "read";
+            const kind = payload.tool === "grep" || payload.input.command.startsWith("rg ") ? "search" : "read";
             console.log(JSON.stringify({ kind, additionalContext: kind + " hint" }));
         }
     `);
@@ -32,56 +32,62 @@ function fixture(t: TestContext, build: typeof buildOpenCodeHookPlugin) {
     };
 }
 
-test("OpenCode delivers startup, compaction and one contextual reminder per kind", async (t) => {
+test("OpenCode keeps the system prompt stable and appends each hint to a successful tool result once", async (t) => {
     const { cwd, load, calls } = fixture(t, buildOpenCodeHookPlugin);
     const plugin = await load();
     const handlers = new Map<string, (event: Record<string, unknown>) => unknown>();
     const register = (name: string, handler: (event: Record<string, unknown>) => unknown) => handlers.set(name, handler);
     await plugin.setup({ location: { directory: cwd }, session: { hook: register }, tool: { hook: register } });
     assert.equal(plugin.id, "satori.navigation");
-    assert.deepEqual([...handlers.keys()], ["context", "compaction", "execute.before"]);
-
-    const execute = handlers.get("execute.before")!;
     const grep = { sessionID: "one", tool: "grep", input: { pattern: "symbol" } };
     const bash = { sessionID: "one", tool: "bash", input: Object.freeze({ command: "sed -n '1,5p' src.ts" }) };
     const text = (value: string) => ({ type: "text", text: value });
+    const content = Object.freeze([text("tool output")]);
+    const output = Object.freeze({ matches: [] });
+    const result = Object.freeze({ content, output });
+    const execute = async (tool: Record<string, unknown>, overrides: Record<string, unknown> = {}) => {
+        const event = { status: "completed", result, ...tool, ...overrides };
+        await handlers.get("execute.after")?.(event);
+        return event.result;
+    };
     const context = async (sessionID: string) => {
         const event = { sessionID, system: [text("original")] };
         await handlers.get("context")!(event);
         return event.system;
     };
     assert.deepEqual(await context("one"), [text("original"), text("session guide")]);
-    assert.equal(await execute({ ...bash, tool: "read" }), undefined);
-    assert.equal(await execute({ ...grep, tool: "satori_search_codebase" }), undefined);
-    assert.equal(await execute(grep), undefined);
+    assert.equal(await execute({ ...bash, tool: "read" }), result);
+    assert.equal(await execute({ ...bash, input: { command: "git status" } }), result);
+    assert.equal(await execute({ ...grep, tool: "satori_search_codebase" }), result);
+    assert.equal(await execute(grep), result);
+    assert.equal(await execute({ ...bash, input: { command: "rg symbol" } }), result);
+    assert.equal(await execute(bash, { status: "error" }), result);
+    const structuredOnly = Object.freeze({ output });
+    assert.equal(await execute(bash, { result: structuredOnly }), structuredOnly);
     assert.equal(calls().length, 1);
-    assert.equal(await execute(bash), undefined);
-    assert.deepEqual(await context("one"), [text("original"), text("session guide"), text("read hint")]);
-    await execute(bash);
+    assert.deepEqual(await execute(bash), { content: [...content, text("read hint")], output });
+    assert.equal(await execute(bash), result);
     assert.deepEqual(await context("one"), [text("original"), text("session guide")]);
-
-    await execute({ ...grep, sessionID: "two" });
-    await execute({ ...grep, sessionID: "two", tool: "mcp__satori__search_codebase" });
+    assert.deepEqual(await execute({ ...grep, sessionID: "two" }), { content: [...content, text("search hint")], output });
     assert.deepEqual(await context("two"), [text("original"), text("session guide")]);
-    await execute({ ...grep, sessionID: "three" });
-    assert.deepEqual(await context("three"), [text("original"), text("session guide"), text("search hint")]);
-    assert.deepEqual(await context("three"), [text("original"), text("session guide")]);
 
     const compaction = { sessionID: "one", system: [text("compact")] };
     await handlers.get("compaction")!(compaction);
     assert.deepEqual(compaction.system, [text("compact"), text("session guide")]);
+    assert.deepEqual(await context("one"), [text("original"), text("session guide")]);
     assert.deepEqual(calls().map(({ mode, event, tool }) => [mode, event, tool]), [
         ["opencode", "session", undefined], ["opencode", "navigation", "bash"],
-        ["opencode", "navigation", "grep"], ["opencode", "navigation", "grep"], ["opencode", "session", undefined],
+        ["opencode", "navigation", "grep"], ["opencode", "session", undefined],
     ]);
 
     const classic = await plugin.server({ directory: cwd });
-    const input = { sessionID: "classic", tool: "grep" };
-    const args = Object.freeze({ pattern: "symbol" });
-    await classic["tool.execute.before"](input, { args });
-    const output = { system: ["original"] };
-    await classic["experimental.chat.system.transform"](input, output);
-    assert.deepEqual(output.system, ["original", "session guide", "search hint"]);
+    const input = { sessionID: "classic", tool: "grep", args: Object.freeze({ pattern: "symbol" }) };
+    const classicOutput = { title: "original", output: "tool output", metadata: Object.freeze({}) };
+    await classic["tool.execute.after"](input, classicOutput);
+    assert.deepEqual(classicOutput, { title: "original", output: "tool output\n\nsearch hint", metadata: {} });
+    const prompt = { system: ["original"] };
+    await classic["experimental.chat.system.transform"](input, prompt);
+    assert.deepEqual(prompt.system, ["original", "session guide"]);
     const compactOutput = { context: ["compact"] };
     await classic["experimental.session.compacting"](input, compactOutput);
     assert.deepEqual(compactOutput.context, ["compact", "session guide"]);
@@ -104,6 +110,7 @@ test("Pi delivers its session guide and preserves tool results while suppressing
     assert.equal(await run("tool_result", { ...tool, toolName: "mcp__satori__read_file" }), undefined);
     assert.equal(await run("tool_result", { ...tool, isError: true }), undefined);
     assert.equal(calls().length, 1);
+    assert.equal(await run("tool_result", { ...tool, toolName: "bash", input: { command: "git status" } }), undefined);
     assert.equal(await run("tool_result", { ...tool, toolName: "bash", input: { command: "sed -n '1,5p' src.ts" } }), undefined);
     assert.deepEqual(await run("tool_result", tool), {
         content: [...content, { type: "text", text: "search hint" }],
@@ -112,7 +119,7 @@ test("Pi delivers its session guide and preserves tool results while suppressing
     assert.equal(await run("session_compact"), undefined);
     assert.equal(await run("tool_result", tool), undefined);
     assert.deepEqual(calls().map(({ mode, event, tool: name }) => [mode, event, name]), [
-        ["pi", "session", undefined], ["pi", "navigation", "bash"], ["pi", "navigation", "grep"], ["pi", "session", undefined],
+        ["pi", "session", undefined], ["pi", "navigation", "grep"], ["pi", "session", undefined],
     ]);
     assert.equal(await run("session_start"), undefined);
     assert.deepEqual(await run("tool_result", tool), {

@@ -126,4 +126,32 @@ test("Pi delivers its session guide and preserves tool results while suppressing
         content: [...content, { type: "text", text: "search hint" }],
         structuredContent,
     });
+    const large = { ...tool, content: [{ type: "text", text: "x".repeat(4096) }] };
+    for (let i = 0; i < 5; i++) assert.equal(await run("tool_result", large), undefined);
+    assert.ok(await run("tool_result", large));
+    await run("tool_result", { ...tool, toolName: "satori_read_file", isError: true });
+    assert.equal(await run("tool_result", { ...large, toolName: "bash", input: { command: "cd src && rg x; sed -n '1,2p' a" } }), undefined);
+    await run("session_start");
+    const before = calls().length;
+    for (const [toolName, command] of [
+        ["mcp__satori__file_outline", "head -n 2 a b"],
+        ["satori_call_graph", "rg entry src"],
+        ["mcp__satori__run_script", "rg entry src; sed -n '1,2p' a"],
+    ]) {
+        await run("tool_result", {...tool, toolName});
+        assert.equal(await run("tool_result", {...large, toolName:"bash", input:{command}}), undefined);
+    }
+    assert.equal(calls().length, before);
+    await run("session_start");
+    await run("tool_result", {...tool, toolName:"satori_read_file", content:[{type:"text", text:"42| index_failed"}]});
+    assert.ok(await run("tool_result", tool));
+    await run("session_start");
+    await run("tool_result", {...tool, toolName:"satori_read_file", content:[{type:"text", text:'{"status":"not_ready"}'}]});
+    assert.equal(await run("tool_result", tool), undefined);
+    for (const [name, text] of [["file_outline","not_ready src/a.ts"],["find_references","find_references indexing"]]) {
+        await run("session_start");
+        await run("tool_result", {...tool, toolName:"satori_"+name, content:[{type:"text", text}]});
+        const fallback = name === "file_outline" ? tool : {...tool, toolName:"bash", input:{command:"head -n 4 a"}};
+        assert.equal(await run("tool_result", fallback), undefined);
+    }
 });

@@ -1333,11 +1333,11 @@ export class SearchRequestCoordinator {
                                     : {}),
                             },
                         );
-                        // A commit empties `git status` while the publication still lacks the
-                        // committed edits; the full comparison names them, so the overlay serves them.
-                        if (sourceChangedPaths && changedFilesState.available) {
+                        // A full comparison also names edits after a commit or outside Git.
+                        // Preserve Git availability separately for diagnostics.
+                        if (sourceChangedPaths) {
                             observedChangedFilesForSearch = {
-                                available: true,
+                                available: changedFilesState.available,
                                 files: new Set([...changedFilesState.files, ...sourceChangedPaths]),
                             };
                         }
@@ -1502,8 +1502,7 @@ export class SearchRequestCoordinator {
                     changedFilesBoostApplied: false,
                     changedFilesBoostSkippedForLargeChangeSet: initialChangedFilesBoostSkippedForLargeChangeSet,
                 };
-                const initialDirtyFilesNotFreshened = initialObservedChangedFilesState.available
-                    && initialObservedChangedFilesCount > 0
+                const initialDirtyFilesNotFreshened = initialObservedChangedFilesCount > 0
                     && freshnessDecision.mode !== 'synced'
                     && freshnessDecision.mode !== 'skipped_source_unchanged'
                     && freshnessDecision.mode !== 'reconciled_ignore_change';

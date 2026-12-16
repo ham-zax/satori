@@ -453,3 +453,11 @@ test("semantic search sees a deletion inside the Git cache lifetime even if the 
     await assert.rejects(coordinator.attempt(args, 0, stop.signal), { name: "AbortError" });
     assert.deepEqual(compared, ["receipt.ts"]);
 });
+
+test("forced Git refresh never revives a previous result after probe failure", t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-git-unavailable-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const changedFilesCache = new Map([[root, { available: true, files: new Set(["old.ts"]), expiresAtMs: 5000 }]]);
+    const result = getChangedFilesForCodebase({ codebasePath: root, nowMs: 10, ttlMs: 5000, changedFilesCache, forceRefresh: true });
+    assert.deepEqual(result, { available: false, files: new Set() });
+});

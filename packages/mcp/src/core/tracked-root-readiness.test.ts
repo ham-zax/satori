@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 
 import type { PublicationRef } from '@satori-code/core';
@@ -108,6 +111,130 @@ test('a failed create with no tracked root reads as index_failed, not not_indexe
 
     const never = await new TrackedRootReadiness(host(undefined)).prepareTrackedRootForRead('/repo', 'semantic');
     assert.equal(never.state, 'not_indexed');
+});
+
+test('a retryable failed create is retried at the same root and reads as indexing', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-readiness-retry-'));
+    fs.mkdirSync(path.join(root, '.git'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const targets: string[] = [];
+    const host = {
+        isPathWithinCodebase: () => false,
+        listTrackedRoots: () => [],
+        getFailedIndexOperation: () => ({
+            error: 'ECONNRESET from vector backend',
+            progress: 40,
+            updatedAt: '2026-09-30T00:00:00.000Z',
+        }),
+        getIndexingOperation: () => ({ action: 'create' as const, phase: 'scanning' as const, generation: 3 }),
+        requestAutomaticCreate: (target: string) => {
+            targets.push(target);
+            return true;
+        },
+    } as unknown as TrackedRootReadinessHost;
+
+    const result = await new TrackedRootReadiness(host).prepareTrackedRootForRead(root, 'semantic');
+    assert.equal(result.state, 'indexing');
+    if (result.state === 'indexing') {
+        assert.equal(result.codebasePath, root);
+        assert.equal(result.searchableGenerationAvailable, false);
+        assert.deepEqual(result.operation, { action: 'create', phase: 'scanning', generation: 3 });
+    }
+    assert.deepEqual(targets, [root]);
+});
+
+test('a retryable failed create stays index_failed when admission is suppressed', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-readiness-backoff-'));
+    fs.mkdirSync(path.join(root, '.git'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let creates = 0;
+    const host = {
+        isPathWithinCodebase: () => false,
+        listTrackedRoots: () => [],
+        getFailedIndexOperation: () => ({ error: 'ECONNRESET from vector backend', updatedAt: '2026-09-30T00:00:00.000Z' }),
+        requestAutomaticCreate: () => {
+            creates += 1;
+            return false;
+        },
+    } as unknown as TrackedRootReadinessHost;
+
+    const result = await new TrackedRootReadiness(host).prepareTrackedRootForRead(root, 'semantic');
+    assert.equal(result.state, 'index_failed');
+    assert.equal(result.state === 'index_failed' && result.info.errorMessage, 'ECONNRESET from vector backend');
+    assert.equal(creates, 1, 'readiness must ask the coordinator whether a retry is admitted');
+});
+
+test('resource, deterministic, and cancelled failures stay index_failed without an automatic create', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-readiness-terminal-'));
+    fs.mkdirSync(path.join(root, '.git'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let creates = 0;
+    for (const error of [
+        'replacement candidate reached an indexing resource limit',
+        'missing embedding configuration',
+        'Indexing was cancelled.',
+    ]) {
+        const host = {
+            isPathWithinCodebase: () => false,
+            listTrackedRoots: () => [],
+            getFailedIndexOperation: () => ({ error, updatedAt: '2026-09-30T00:00:00.000Z' }),
+            requestAutomaticCreate: () => {
+                creates += 1;
+                return true;
+            },
+        } as unknown as TrackedRootReadinessHost;
+        const result = await new TrackedRootReadiness(host).prepareTrackedRootForRead(root, 'semantic');
+        assert.equal(result.state, 'index_failed', error);
+        assert.equal(result.state === 'index_failed' && result.info.errorMessage, error);
+    }
+    assert.equal(creates, 0);
+});
+
+test('a failed read that disallows automatic creation never schedules a retry', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-readiness-no-create-'));
+    fs.mkdirSync(path.join(root, '.git'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let creates = 0;
+    const host = {
+        isPathWithinCodebase: () => false,
+        listTrackedRoots: () => [],
+        getFailedIndexOperation: () => ({ error: 'ECONNRESET from vector backend', updatedAt: '2026-09-30T00:00:00.000Z' }),
+        requestAutomaticCreate: () => {
+            creates += 1;
+            return true;
+        },
+    } as unknown as TrackedRootReadinessHost;
+
+    const result = await new TrackedRootReadiness(host).prepareTrackedRootForRead(
+        root,
+        'semantic',
+        undefined,
+        { allowAutomaticCreate: false },
+    );
+    assert.equal(result.state, 'index_failed');
+    assert.equal(creates, 0);
+});
+
+test('a failed subpath read does not create an ancestor root', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-readiness-subpath-'));
+    fs.mkdirSync(path.join(root, '.git'));
+    const subdir = path.join(root, 'src');
+    fs.mkdirSync(subdir);
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    let creates = 0;
+    const host = {
+        isPathWithinCodebase: () => false,
+        listTrackedRoots: () => [],
+        getFailedIndexOperation: () => ({ error: 'ECONNRESET from vector backend', updatedAt: '2026-09-30T00:00:00.000Z' }),
+        requestAutomaticCreate: () => {
+            creates += 1;
+            return true;
+        },
+    } as unknown as TrackedRootReadinessHost;
+
+    const result = await new TrackedRootReadiness(host).prepareTrackedRootForRead(subdir, 'semantic');
+    assert.equal(result.state, 'index_failed');
+    assert.equal(creates, 0);
 });
 
 test('prepareTrackedRootForRead attaches searchableRead during reindex only when previous publication is compatible and collection is ready', async () => {

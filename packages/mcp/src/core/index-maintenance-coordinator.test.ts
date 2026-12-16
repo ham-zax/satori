@@ -67,6 +67,219 @@ test('transient workspace failure retries only after bounded backoff and does no
     assert.deepEqual(started, ['/a', '/b', '/a', '/a']);
 });
 
+test('a durable workspace failure retries only a transient cause after its backoff window', async () => {
+    let now = 0;
+    let latest: RootMutationOperation | undefined;
+    const started: string[] = [];
+    const operation = (
+        id: string,
+        phase: RootMutationOperation['phase'],
+        error?: string,
+    ): RootMutationOperation => ({
+        id,
+        action: 'create',
+        canonicalRoot: '/a',
+        generation: 1,
+        acceptedAt: new Date(0).toISOString(),
+        updatedAt: new Date(0).toISOString(),
+        phase,
+        ...(error ? { error } : {}),
+        ...(phase === 'cancelled' ? { cancelReason: 'requested_by_manage_index' } : {}),
+    });
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        now: () => now,
+        retryBackoffMs: 100,
+        getOperation: () => latest,
+        startCreate: async (root) => {
+            started.push(root);
+            const operationId = `auto-${started.length}`;
+            latest = operation(operationId, 'completed');
+            return { accepted: true, operationId, completion: Promise.resolve() };
+        },
+    });
+
+    latest = operation('prior', 'failed', 'ECONNRESET from vector backend');
+    assert.equal(coordinator.admitWorkspaceIndexing('/a'), null, 'retried inside the backoff window');
+    now = 99;
+    assert.equal(coordinator.admitWorkspaceIndexing('/a'), null, 'retried one tick early');
+    now = 100;
+    const completion = coordinator.admitWorkspaceIndexing('/a');
+    assert.ok(completion, 'transient durable failure must be admitted after its backoff');
+    await completion;
+    assert.deepEqual(started, ['/a']);
+
+    for (const [phase, error] of [
+        ['failed', 'missing embedding configuration'],
+        ['failed', 'replacement candidate reached an indexing resource limit'],
+        ['cancelled', undefined],
+    ] as const) {
+        latest = operation('prior', phase, error);
+        now = 1_000_000;
+        assert.equal(
+            coordinator.admitWorkspaceIndexing('/a'),
+            null,
+            `${phase} ${error ?? 'cancelled'} must not be retried automatically`,
+        );
+    }
+    assert.deepEqual(started, ['/a']);
+});
+
+test('automatic workspace creates stop after the per-epoch attempt budget', async () => {
+    let now = 0;
+    let launches = 0;
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        now: () => now,
+        retryBackoffMs: 100,
+        maxAutomaticAttempts: 3,
+        startCreate: async () => {
+            launches += 1;
+            throw new Error('ECONNRESET from vector backend');
+        },
+    });
+
+    for (const at of [0, 100, 300]) {
+        now = at;
+        await assert.rejects(coordinator.requestWorkspaceIndexing('/a'), /ECONNRESET/);
+    }
+    assert.equal(launches, 3);
+
+    now = 1_000_000;
+    assert.equal(coordinator.admitWorkspaceIndexing('/a'), null, 'exhausted retries must stay suppressed');
+    await coordinator.requestWorkspaceIndexing('/a');
+    assert.equal(launches, 3, 'suppressed requests must not spawn another create');
+});
+
+test('concurrent automatic create admissions share one spawn', async () => {
+    let launches = 0;
+    let release!: () => void;
+    const completion = new Promise<void>((resolve) => { release = resolve; });
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        startCreate: async (root) => {
+            launches += 1;
+            return { accepted: true, operationId: `${root}-${launches}`, completion };
+        },
+    });
+
+    const first = coordinator.admitWorkspaceIndexing('/a');
+    const second = coordinator.admitWorkspaceIndexing('/a');
+    assert.ok(first && second);
+    assert.equal(first, second, 'a second admission must reuse the in-flight create');
+    await Promise.resolve();
+    assert.equal(launches, 1);
+    release();
+    await first;
+    assert.equal(launches, 1);
+});
+
+test('concurrent workspace retries after backoff share one spawn', async () => {
+    let now = 0;
+    let launches = 0;
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        now: () => now,
+        retryBackoffMs: 100,
+        startCreate: async () => {
+            launches += 1;
+            throw new Error('ECONNRESET from vector backend');
+        },
+    });
+
+    await assert.rejects(coordinator.requestWorkspaceIndexing('/a'), /ECONNRESET/);
+    assert.equal(launches, 1);
+
+    now = 100;
+    const first = coordinator.admitWorkspaceIndexing('/a');
+    const second = coordinator.admitWorkspaceIndexing('/a');
+    assert.ok(first && second);
+    assert.equal(first, second, 'concurrent retry admissions must coalesce onto the in-flight create');
+    await assert.rejects(first, /ECONNRESET/);
+    assert.equal(launches, 2, 'two concurrent retries must spawn exactly one new create');
+});
+
+test('a newer manual cancellation supersedes a cached transient workspace failure', async () => {
+    let now = 0;
+    let launches = 0;
+    let latest: RootMutationOperation | undefined;
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        now: () => now,
+        retryBackoffMs: 100,
+        getOperation: () => latest,
+        startCreate: async (root) => {
+            launches += 1;
+            latest = {
+                id: `auto-${launches}`,
+                action: 'create',
+                canonicalRoot: root,
+                generation: launches,
+                acceptedAt: new Date(now).toISOString(),
+                updatedAt: new Date(now).toISOString(),
+                phase: 'failed',
+                error: 'ECONNRESET from vector backend',
+            };
+            return { accepted: true, operationId: latest.id, completion: Promise.reject(new Error('ECONNRESET from vector backend')) };
+        },
+    });
+
+    await assert.rejects(coordinator.requestWorkspaceIndexing('/a'), /ECONNRESET/);
+    assert.equal(launches, 1);
+
+    latest = {
+        id: 'manual-cancel',
+        action: 'create',
+        canonicalRoot: '/a',
+        generation: 99,
+        acceptedAt: new Date(now).toISOString(),
+        updatedAt: new Date(now).toISOString(),
+        phase: 'cancelled',
+        cancelReason: 'requested_by_manage_index',
+    };
+    now = 100_000;
+    assert.equal(coordinator.admitWorkspaceIndexing('/a'), null, 'a cancelled latest operation must suppress automatic retries');
+    await coordinator.requestWorkspaceIndexing('/a');
+    assert.equal(launches, 1, 'suppressed retries must not spawn another create');
+});
+
+test('a newer retryable durable failure still requires its own backoff window', async () => {
+    let now = 0;
+    let launches = 0;
+    let latest: RootMutationOperation | undefined;
+    const coordinator = new IndexMaintenanceCoordinator({
+        ...options,
+        now: () => now,
+        retryBackoffMs: 100,
+        getOperation: () => latest,
+        startCreate: async () => {
+            launches += 1;
+            throw new Error('ECONNRESET from vector backend');
+        },
+    });
+
+    await assert.rejects(coordinator.requestWorkspaceIndexing('/a'), /ECONNRESET/);
+    assert.equal(launches, 1);
+
+    latest = {
+        id: 'manual-failure',
+        action: 'create',
+        canonicalRoot: '/a',
+        generation: 99,
+        acceptedAt: new Date(500).toISOString(),
+        updatedAt: new Date(500).toISOString(),
+        phase: 'failed',
+        error: 'ECONNRESET from vector backend',
+    };
+    now = 550;
+    assert.equal(coordinator.admitWorkspaceIndexing('/a'), null, 'the newer failure backoff window has not passed yet');
+    now = 600;
+    const retry = coordinator.admitWorkspaceIndexing('/a');
+    assert.ok(retry, 'retry is admitted once both backoff windows pass');
+    await assert.rejects(retry, /ECONNRESET/);
+    assert.equal(launches, 2);
+});
+
 test('deterministic workspace failure stays suppressed for the runtime epoch', async () => {
     const started: string[] = [];
     let now = 0;

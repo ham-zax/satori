@@ -13,6 +13,21 @@ type ParserPlan = Pick<IndexingResourcePlan, 'analysisWorkers' | 'analysisProces
 type Job = { id: number; input: LanguageAnalysisInput; mode?: 'indexing'; resolve(result: AnalysisWorkerPayload): void; reject(error: Error): void };
 type Entry = { child: ChildProcess; exited: Promise<void>; stopping: boolean; files: number; bytes: number; job?: Job };
 
+// A parser child exits on SIGTERM unless it is wedged in native code. The
+// grace window keeps normal recycling prompt while guaranteeing that dispose()
+// never reports teardown with a live child.
+const STOP_GRACE_MS = 1_000;
+
+function waitForExit(exited: Promise<void>, timeoutMs: number): Promise<boolean> {
+    return new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(false), timeoutMs);
+        void exited.then(() => {
+            clearTimeout(timer);
+            resolve(true);
+        });
+    });
+}
+
 /** Small-budget parser owner: baseline WASM, bounded reuse, and process exit before slot reuse. */
 export function createProcessLanguageAnalysisService(options: LanguageAnalysisServiceOptions, plan: ParserPlan, signal?: AbortSignal): LanguageAnalysisPort & { dispose(): Promise<void> } {
     const local = createLanguageAnalysisService(options);
@@ -25,7 +40,10 @@ export function createProcessLanguageAnalysisService(options: LanguageAnalysisSe
 
     const stop = async (entry: Entry) => {
         entry.stopping = true;
-        if (entry.child.exitCode === null && entry.child.signalCode === null) entry.child.kill();
+        if (entry.child.exitCode === null && entry.child.signalCode === null) {
+            entry.child.kill();
+            if (!await waitForExit(entry.exited, STOP_GRACE_MS)) entry.child.kill('SIGKILL');
+        }
         await entry.exited;
         entries.delete(entry);
     };

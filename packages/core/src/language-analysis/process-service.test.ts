@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import childProcess, { type ChildProcess } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 import { IndexingResourcePlanner } from '../indexing/resources';
 import { createLanguageAnalysisService } from './service';
@@ -34,6 +35,43 @@ test('recycle every file preserves parser evidence and waits for process exit', 
         assert.ok(children.every(exited));
     } finally {
         await pool.dispose(); await local.dispose?.(); childProcess.fork = original; syncBuiltinESMExports();
+    }
+});
+
+test('dispose escalates a parser that ignores SIGTERM and waits for its exit', async () => {
+    const original = childProcess.fork;
+    const signals: string[] = [];
+    const fake = Object.assign(new EventEmitter(), {
+        pid: 424242,
+        exitCode: null as number | null,
+        signalCode: null as NodeJS.Signals | null,
+        connected: true,
+        send: () => true,
+        kill: (signal?: NodeJS.Signals | number) => {
+            const name = typeof signal === 'string' ? signal : 'SIGTERM';
+            signals.push(name);
+            // Only SIGKILL ends this parser; SIGTERM is swallowed like a child
+            // wedged in native parser code.
+            if (name === 'SIGKILL') { fake.signalCode = 'SIGKILL'; fake.emit('close', null, 'SIGKILL'); }
+            return true;
+        },
+    });
+    const child = fake as unknown as ChildProcess;
+    childProcess.fork = (() => child) as typeof original;
+    syncBuiltinESMExports();
+    const pool = createProcessLanguageAnalysisService({}, plan);
+    try {
+        const analysis = assert.rejects(pool.analyze(input), /disposed/);
+        const disposed = pool.dispose();
+        assert.deepEqual(signals, ['SIGTERM'], 'dispose must start with a graceful signal');
+        await disposed;
+        assert.deepEqual(signals, ['SIGTERM', 'SIGKILL'], 'dispose must escalate after the grace window');
+        assert.ok(exited(child), 'dispose resolved before the parser exited');
+        await analysis;
+    } finally {
+        await pool.dispose();
+        childProcess.fork = original;
+        syncBuiltinESMExports();
     }
 });
 

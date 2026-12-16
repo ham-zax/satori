@@ -25,6 +25,10 @@ const MAX_PENDING_ITEMS = 256;
 const FOREGROUND_QUERY_RESERVE_ITEMS = 1;
 const NORMALIZATION_TOLERANCE = 1e-5;
 const POTION_STARTUP_SMOKE_TEXT = 'satori potion runtime conformance smoke';
+// SIGKILL cannot be caught, but the parent still owns the wait for the child's
+// exit. This bound only guards against a process stuck in uninterruptible
+// sleep; the normal kill is observed within a few milliseconds.
+const CHILD_EXIT_TIMEOUT_MS = 1_000;
 
 export interface PotionEmbeddingConfig {
     helperPath: string;
@@ -365,7 +369,11 @@ export class PotionEmbedding extends Embedding {
         if (this.idleShutdownMs <= 0 || this.state !== 'ready' || this.activeOperations > 0 || this.pending.size > 0) return;
         this.idleShutdownTimer = setTimeout(() => {
             this.idleShutdownTimer = null;
-            void this.releaseIdleWorker();
+            // Background idle release has no caller to propagate to; surface
+            // teardown failures instead of leaking an unhandled rejection.
+            void this.releaseIdleWorker().catch((error: unknown) => {
+                console.warn(`[Potion] Idle worker release failed: ${error instanceof Error ? error.message : String(error)}`);
+            });
         }, this.idleShutdownMs);
         this.idleShutdownTimer.unref?.();
     }
@@ -378,11 +386,46 @@ export class PotionEmbedding extends Embedding {
             this.state = 'idle';
             this.stdoutBuffer = Buffer.alloc(0);
             this.frameScan = { index: 0, depth: 0, inString: false, escaped: false };
-            this.idleRelease = this.stopChild(child, true).finally(() => {
-                this.idleRelease = null;
-            });
+            this.idleRelease = this.stopChild(child, true).then(
+                () => {
+                    this.idleRelease = null;
+                },
+                (error) => {
+                    // stopChild could not confirm the helper exited (e.g. it
+                    // is stuck in uninterruptible sleep). Retain ownership of
+                    // the child and the rejected release: clearing either
+                    // would let close() report closed over a live helper and
+                    // let a restart spawn a second helper while the first is
+                    // unaccounted for. A later actual exit confirms teardown
+                    // and clears the retained failure.
+                    if (this.child === null) this.child = child;
+                    child.once('exit', () => {
+                        if (this.child !== child) return;
+                        this.child = null;
+                        this.idleRelease = null;
+                    });
+                    throw error;
+                },
+            );
         }
         await this.idleRelease;
+    }
+
+    /** Resolves true once the child exited, false when the bounded wait expired. */
+    private waitForChildExit(child: ChildProcessWithoutNullStreams, timeoutMs: number): Promise<boolean> {
+        if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve(true);
+        return new Promise<boolean>((resolve) => {
+            let timer: NodeJS.Timeout;
+            const onExit = (): void => {
+                clearTimeout(timer);
+                resolve(true);
+            };
+            timer = setTimeout(() => {
+                child.off('exit', onExit);
+                resolve(false);
+            }, timeoutMs);
+            child.once('exit', onExit);
+        });
     }
 
     private async stopChild(child: ChildProcessWithoutNullStreams, requestShutdown: boolean): Promise<void> {
@@ -392,23 +435,20 @@ export class PotionEmbedding extends Embedding {
                 id: `potion-${++this.requestSequence}`,
             })}\n`;
             child.stdin.end(shutdownFrame);
-        } else {
-            child.kill('SIGKILL');
+            if (await this.waitForChildExit(child, Math.min(this.requestTimeoutMs, CHILD_EXIT_TIMEOUT_MS))) return;
         }
-        await new Promise<void>((resolve) => {
-            if (child.exitCode !== null || child.signalCode !== null) {
-                resolve();
-                return;
-            }
-            const timeout = setTimeout(() => {
-                child.kill('SIGKILL');
-                resolve();
-            }, Math.min(this.requestTimeoutMs, 1_000));
-            child.once('exit', () => {
-                clearTimeout(timeout);
-                resolve();
-            });
-        });
+        child.kill('SIGKILL');
+        // A clean close must mean the helper is gone, not merely signalled:
+        // the mutation worker exits right after this and a surviving helper
+        // would keep the worker's process group alive. If the bounded wait
+        // expires (e.g. an uninterruptible child), teardown fails loudly:
+        // callers must not observe a successful close over a live helper.
+        // The child's exit handler still finishes closure if it exits later.
+        if (!await this.waitForChildExit(child, CHILD_EXIT_TIMEOUT_MS)) {
+            throw new Error(
+                `[Potion] Worker ${child.pid ?? 'unknown'} did not exit within ${CHILD_EXIT_TIMEOUT_MS}ms of SIGKILL; teardown cannot be reported complete.`,
+            );
+        }
     }
 
     private async ensureStarted(): Promise<void> {
@@ -496,6 +536,14 @@ export class PotionEmbedding extends Embedding {
                 this.finishClosed();
                 return;
             }
+            if (this.state === 'idle') {
+                // The retained child of a failed idle release exited late:
+                // teardown is now confirmed, so the failure clears and a
+                // restart may spawn its replacement.
+                this.child = null;
+                this.idleRelease = null;
+                return;
+            }
             this.failWorker(providerError({
                 code: 'EMBEDDING_PROVIDER_UNAVAILABLE',
                 retryable: true,
@@ -520,7 +568,9 @@ export class PotionEmbedding extends Embedding {
     }
 
     private handleStdout(chunk: Buffer): void {
-        if (this.state === 'closing' || this.state === 'closed' || this.state === 'failed') return;
+        // 'idle' is included for the retained child of a failed idle release:
+        // a helper being torn down must not drive provider state.
+        if (this.state === 'idle' || this.state === 'closing' || this.state === 'closed' || this.state === 'failed') return;
         this.lastHelperOutputAt = Date.now();
         this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
         while (true) {

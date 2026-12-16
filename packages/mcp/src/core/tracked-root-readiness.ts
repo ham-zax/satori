@@ -16,6 +16,7 @@ import type {
     AutomaticReindexReason,
     AutomaticReindexScheduleResult,
 } from "./index-maintenance-coordinator.js";
+import { classifyAutomaticMaintenanceFailure } from "./index-maintenance-coordinator.js";
 import type {
     SearchGroupBy,
     SearchResultMode,
@@ -453,6 +454,30 @@ export class TrackedRootReadiness {
         if (!root) {
             const failed = this.host.getFailedIndexOperation?.(absolutePath);
             if (failed) {
+                // A terminal failure is not a dead end for a transient cause:
+                // the coordinator owns classification, backoff, and attempt
+                // bounding, and reports whether it admitted a retry. Recovery
+                // only targets the failed root itself; an ancestor create
+                // would be a different root.
+                const autoTarget = this.resolveAutomaticCreateTarget(absolutePath);
+                const retryable = classifyAutomaticMaintenanceFailure({
+                    phase: "failed",
+                    error: failed.error,
+                }) === "retryable_external";
+                if (
+                    retryable
+                    && autoTarget === absolutePath
+                    && options?.allowAutomaticCreate !== false
+                    && this.host.requestAutomaticCreate?.(autoTarget)
+                ) {
+                    const operation = this.host.getIndexingOperation?.(autoTarget);
+                    return {
+                        state: "indexing",
+                        codebasePath: autoTarget,
+                        ...(operation ? { operation } : {}),
+                        searchableGenerationAvailable: false,
+                    };
+                }
                 return {
                     state: "index_failed",
                     codebasePath: absolutePath,

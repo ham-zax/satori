@@ -401,12 +401,21 @@ process.on('message', (message) => {
         });
         await worker.ready;
         worker.start();
-        await assert.rejects(
-            withDeadline(worker.completion, 5_000),
+        const error = await withDeadline(worker.completion, 5_000).then(
+            () => assert.fail('containment violation expected'),
+            (reason: unknown) => reason,
+        );
+        assert.match(
+            String(error),
             /Mutation worker exited while descendants were still live \(exit code 0\)/,
         );
         assert.equal(completed, false);
         const descendantPid = Number(fs.readFileSync(descendantPidPath, 'utf8'));
+        assert.match(
+            String(error),
+            new RegExp(`survivors=.*\\b${descendantPid}:`),
+            'containment error must name the surviving process',
+        );
         assert.throws(() => process.kill(descendantPid, 0), { code: 'ESRCH' });
     } finally {
         fs.rmSync(root, { recursive: true, force: true });

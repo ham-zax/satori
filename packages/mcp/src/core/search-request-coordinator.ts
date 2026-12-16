@@ -1302,7 +1302,9 @@ export class SearchRequestCoordinator {
                                 ...(fullSourceComparisonRequired
                                     ? {
                                         fullSourceComparison: true,
-                                        requireCurrentChangedPaths: !covered,
+                                        requireCurrentChangedPaths: !covered || sourceDriftRetryCount > 0,
+                                        ...(!covered && sourceDriftRetryCount === 0 && effectiveWatcherObservation.coverage === "ready"
+                                            ? { comparisonCheckout: changedFilesState } : {}),
                                         onSourceChangedPaths: (paths: readonly string[]) => {
                                             sourceChangedPaths = paths;
                                         },

@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { observeSearchWorkingTree } from "./working-tree-state.js";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rename, rm, unlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -1203,4 +1205,66 @@ test("fullSourceComparison does not cache a scan if watcher coverage left ready 
     await run();
     assert.equal(comparisonCalls, 2, "coverage bounce mid-scan must prevent caching the first result");
     assert.deepEqual(reported[1], ["src/first.ts", "src/missed-during-restart.ts"]);
+});
+
+test("current changed paths reuse only a stable Git checkout and ready watcher", async t => {
+    const root = await mkdtemp(path.join(os.tmpdir(), "satori-diff-"));
+    t.after(() => rm(root, {recursive:true, force:true}));
+    const git = (...args:string[]) => execFileSync("git", ["-C", root, "-c", "user.name=test", "-c", "user.email=test@example.org", ...args]);
+    git("init", "-q");
+    const file = path.join(root, "a.ts");
+    await writeFile(file, "original");
+    git("add", ".");
+    git("commit", "-qm", "initial");
+    await writeFile(file, "new");
+    let scans = 0;
+    let changed = ["a.ts"];
+    const publication = {id:"p", publication:{canonicalRoot:root, status:"complete", policy:{}}};
+    const manager = new SyncManager({
+        listCurrentPublications: () => [],
+        getCurrentPublication: () => publication,
+        inspectSourceFreshnessCheckpoint: async () => ({status:"valid", observationToken:"o", publicationId:"p"}),
+        getCurrentPublicationSourceObservation: () => "o",
+        compareSourceObservationToFreshnessCheckpoint: async () => {
+            scans++;
+            return {status:"differs", changedPaths:changed};
+        },
+    } as never, {watchEnabled:true, mutationRuntime:{getCurrentOperation:()=>undefined} as never});
+    const internal = manager as unknown as {watcherModeStarted:boolean; setWatcherCoverage(root:string, state:string):void};
+    internal.watcherModeStarted = true;
+    internal.setWatcherCoverage(root, "ready");
+    const check = async (expected:number, useGit = true) => {
+        let paths: readonly string[] | undefined;
+        const result = await manager.assessReadFreshness(root, 0, {
+            fullSourceComparison:true, requireCurrentChangedPaths:true,
+            comparisonCheckout:useGit ? await observeSearchWorkingTree(root) : undefined,
+            onSourceChangedPaths: value => { paths = value; },
+        });
+        assert.deepEqual(result.sourceFreshness, {state:"changed", reason:"full_source_comparison"});
+        assert.deepEqual(paths, changed);
+        assert.equal(scans, expected);
+    };
+    await check(1);
+    await check(1);
+    // No watcher notifications. Git still reports the same filename after replacement.
+    await writeFile(path.join(root,"tmp"), "two");
+    await rename(path.join(root,"tmp"), file);
+    await check(2);
+    const added = path.join(root,"b.ts");
+    await writeFile(added,"new");
+    changed = ["a.ts","b.ts"];
+    await check(3);
+    await rename(added,path.join(root,"c.ts"));
+    changed = ["a.ts","c.ts"];
+    await check(4);
+    await unlink(path.join(root,"c.ts"));
+    changed = ["a.ts"];
+    await check(5);
+    git("commit","--allow-empty","-qm","move HEAD");
+    await check(6);
+    await check(6);
+    assert.equal(manager.recordWatcherEvent(root,"source_changed"), 1);
+    await check(7);
+    await check(8,false);
+    await check(9,false);
 });

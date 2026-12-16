@@ -1,3 +1,4 @@
+import type { SearchWorkingTree } from "./working-tree-state.js";
 import * as fs from "fs";
 import { createHash } from "node:crypto";
 import * as path from "path";
@@ -12,6 +13,7 @@ import type {
 import {
     AtomicIncrementalPublicationUnsupportedError,
     computeIndexPolicyControlSignature,
+    readFileWitnessSync,
     Context,
     createIndexIgnoreMatcher,
     type IndexIgnoreMatcher,
@@ -340,6 +342,7 @@ interface RootWatcherObservation {
     // same watcher generation and coverage epoch: a gap or restart can miss events.
     differingComparison?: {
         publicationId: string;
+        checkoutKey?: string;
         comparedEventEpoch: number;
         watcherGeneration: number;
         coverageEpoch: number;
@@ -401,12 +404,35 @@ interface EnsureFreshnessOptions {
     ) => void;
 }
 
+// Git names additions, removals and moves even before watcher delivery. An edit
+// to an already dirty path need not change that list, so bind it to its inode
+// and nanosecond timestamps too. Larger or uncertain observations rescan.
+function comparisonCheckoutKey(root: string, state?: SearchWorkingTree): string | undefined {
+    if (!state?.available || !state.checkout?.commit || state.files.size > 256
+        || state.checkout.dirty !== (state.files.size > 0)) return;
+    const hash = createHash("sha256").update(state.checkout.commit);
+    try {
+        for (const file of [...state.files].sort()) {
+            const {witness, stat} = readFileWitnessSync(path.join(root, file));
+            if (stat && !stat.isFile()) return;
+            hash.update("\0" + file + "\0");
+            if (witness.exists) {
+                hash.update([witness.dev, witness.ino, witness.size, witness.mtimeNs, witness.ctimeNs].join(":"));
+            }
+        }
+        return hash.digest("hex");
+    } catch {
+        return;
+    }
+}
+
 export type ReadFreshnessOptions = Pick<
     EnsureFreshnessOptions,
     'preparedPublication' | 'exactSourceComparisonPaths' | 'fullSourceComparison' | 'onPhaseTiming'
 > & {
     // Search without a covering Git observation needs the current diff even on a quiet watcher.
     requireCurrentChangedPaths?: boolean;
+    comparisonCheckout?: SearchWorkingTree;
     // Receives the paths a full source comparison found different from the publication.
     onSourceChangedPaths?: (paths: readonly string[]) => void;
 };
@@ -1112,6 +1138,7 @@ export class SyncManager {
             publication?: PublicationRef,
         ) => Promise<WholeTreeSourceComparisonResult>,
         sourcePublication: PublicationRef | undefined,
+        checkoutKey?: string,
     ): Promise<WholeTreeSourceComparisonResult> {
         // Only share an in-flight scan when coverage is continuously ready: during a
         // coverage gap ('starting', etc.), file edits do not bump observedEventEpoch,
@@ -1123,7 +1150,7 @@ export class SyncManager {
                 sourcePublication,
             ));
         }
-        const key = `${codebasePath}\0${publicationId ?? ''}\0${start.watcherGeneration}\0${start.coverageEpoch}\0${start.observedEventEpoch}`;
+        const key = `${codebasePath}\0${publicationId ?? ''}\0${start.watcherGeneration}\0${start.coverageEpoch}\0${start.observedEventEpoch}\0${checkoutKey ?? ""}`;
         const existing = this.activeSourceComparisons.get(key);
         if (existing) {
             return existing;
@@ -1148,6 +1175,7 @@ export class SyncManager {
         start: ComparisonStartSnapshot,
         comparedPublicationId: string | undefined,
         changedPaths?: readonly string[],
+        checkoutKey?: string,
     ): void {
         const observation = start.observation;
         // Record only when the comparison both started and finished under continuous
@@ -1167,6 +1195,7 @@ export class SyncManager {
         ) {
             observation.differingComparison = {
                 publicationId: comparedPublicationId,
+                checkoutKey,
                 comparedEventEpoch: start.observedEventEpoch,
                 watcherGeneration: start.watcherGeneration,
                 coverageEpoch: start.coverageEpoch,
@@ -1383,8 +1412,11 @@ export class SyncManager {
 
         let fullMatched = false;
         if (options.fullSourceComparison === true) {
-            const currentDifferingComparison = options.requireCurrentChangedPaths ? undefined : getCurrentDifferingComparison();
-            if (currentDifferingComparison) {
+            const checkoutKey = comparisonCheckoutKey(codebasePath, options.comparisonCheckout);
+            const currentDifferingComparison = getCurrentDifferingComparison();
+            if (currentDifferingComparison && (!options.requireCurrentChangedPaths
+                || (checkoutKey && currentDifferingComparison.checkoutKey === checkoutKey
+                    && currentDifferingComparison.changedPaths?.length))) {
                 const cachedChangedPaths = currentDifferingComparison.changedPaths;
                 if (cachedChangedPaths) options.onSourceChangedPaths?.(cachedChangedPaths);
                 return withReadMetadata({
@@ -1414,6 +1446,7 @@ export class SyncManager {
                     start,
                     compareFullSource,
                     sourcePublication,
+                    checkoutKey,
                 );
                 options.onPhaseTiming?.(
                     'exact_path_comparison',
@@ -1425,6 +1458,8 @@ export class SyncManager {
                         start,
                         comparedPublicationId,
                         comparison.changedPaths,
+                        checkoutKey && comparisonCheckoutKey(codebasePath, options.comparisonCheckout) === checkoutKey
+                            ? checkoutKey : undefined,
                     );
                     if (comparison.changedPaths) options.onSourceChangedPaths?.(comparison.changedPaths);
                     return withReadMetadata({

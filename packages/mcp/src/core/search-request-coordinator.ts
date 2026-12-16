@@ -1,3 +1,4 @@
+import { SEARCH_SOURCE_RECOVERY, RESTART_SEARCH } from "./search-recovery.js";
 import { matchesCleanPublicationCheckout, type SearchWorkingTree } from "./working-tree-state.js";
 import { invocationJsonHeadroom } from "../telemetry/invocation.js";
 import { bindNavigationRevision, requestedRevision } from "./navigation-revision.js";
@@ -996,6 +997,8 @@ export class SearchRequestCoordinator {
             ...(args.disclosureLimit !== undefined
                 ? { disclosureLimit: rawDisclosureLimit }
                 : {}),
+            ...(args.literalOutput === "count" || args.literalOutput === "files"
+                ? { literalOutput: args.literalOutput } : {}),
             ...(args.includeResultIndex !== undefined
                 ? { includeResultIndex: args.includeResultIndex === true }
                 : {}),
@@ -1813,7 +1816,8 @@ export class SearchRequestCoordinator {
                         ? await perfSpan("search.literal_occurrences", () => findSearchLiteralOccurrences({
                             root: effectiveRoot, workspacePolicy, files, request: literalRequest,
                             publicationId: lease.id,
-                            limit: input.resultMode === "grouped"
+                            literalOutput: input.literalOutput,
+                            limit: input.resultMode === "grouped" && (!input.literalOutput || input.disclosureLimit !== undefined)
                                 ? Math.min(retrievalPolicy.disclosureResultLimit, retrievalPolicy.retrievalResultLimit)
                                 : retrievalPolicy.retrievalResultLimit,
                             groupBy: input.resultMode === "grouped" ? input.groupBy : undefined,
@@ -1859,6 +1863,7 @@ export class SearchRequestCoordinator {
                             navigationState: { relationshipReady: navigationAuthority === "valid" },
                             navigationHelpers: this.hints.getSearchNavigationHelpers(),
                             codebaseRoot: effectiveRoot, absolutePath, query: input.query,
+                            literalOutput: input.literalOutput,
                             scope: input.scope, groupBy: input.groupBy, limit: input.limit, resultMode: input.resultMode,
                             debugMode, freshnessDecision, freshnessSummary: initialFreshnessSummary,
                             warnings: [...partialIndexSearchWarnings, ...buildFreshnessWarningCodes(freshnessDecision),
@@ -2487,7 +2492,7 @@ export class SearchRequestCoordinator {
                         groupBy: input.groupBy,
                         resultMode: input.resultMode,
                         limit: input.limit
-                    }, "Search backend failed: all semantic search passes failed. Retry and verify embedding/vector backends are reachable.", "not_ready", "search_backend_failed");
+                    }, "Search backend failed: all semantic search passes failed. Verify embedding/vector backends are reachable." + SEARCH_SOURCE_RECOVERY, "not_ready", "search_backend_failed");
                     if (debugMode === 'full') {
                         payload.hints = {
                             ...(payload.hints || {}),
@@ -2851,13 +2856,13 @@ export class SearchRequestCoordinator {
         const nowMs = this.environment.now();
         const lookup = routedLookup ?? this.continuationCoordinator.lookupForInspection(handle, nowMs);
         if (lookup.status === "expired") {
-            return fail("SEARCH_RESULT_SET_EXPIRED", "Search continuation handle has expired. Run search_codebase again.");
+            return fail("SEARCH_RESULT_SET_EXPIRED", "Search continuation handle has expired." + RESTART_SEARCH);
         }
         if (lookup.status === "not_found") {
-            return fail("SEARCH_RESULT_SET_NOT_FOUND", "Search continuation handle is unavailable for this session. Run search_codebase again.");
+            return fail("SEARCH_RESULT_SET_NOT_FOUND", "Search continuation handle is unavailable for this session." + RESTART_SEARCH);
         }
         if (lookup.status === "owner_unavailable") {
-            return fail("SEARCH_RESULT_SET_STALE", "Search continuation runtime is no longer available. Run search_codebase again.");
+            return fail("SEARCH_RESULT_SET_STALE", "Search continuation runtime is no longer available." + RESTART_SEARCH);
         }
         if (lookup.owner !== this) {
             return lookup.owner.continueOwned(args, lookup, signal, workspacePolicy);
@@ -2932,7 +2937,7 @@ export class SearchRequestCoordinator {
             this.continuationCoordinator.remove(handle);
             return fail(
                 "SEARCH_RESULT_SET_STALE",
-                "Search result-set identity changed. Run search_codebase again.",
+                "Search result-set identity changed." + RESTART_SEARCH,
             );
         }
         signal?.throwIfAborted();
@@ -2940,7 +2945,7 @@ export class SearchRequestCoordinator {
         signal?.throwIfAborted();
         if (!admitted) {
             this.continuationCoordinator.remove(handle);
-            return fail("SEARCH_RESULT_SET_STALE", "Search Publication is no longer admitted by current selection controls. Run search_codebase again.");
+            return fail("SEARCH_RESULT_SET_STALE", "Search Publication is no longer admitted by current selection controls." + RESTART_SEARCH);
         }
 
         await bindNavigationRevision(entry.publication, entry.revision);
@@ -3037,7 +3042,7 @@ export class SearchRequestCoordinator {
             this.continuationCoordinator.remove(handle);
             return fail(
                 "SEARCH_RESULT_SET_STALE",
-                "Search Publication selection controls changed while the continuation page was being projected. Run search_codebase again.",
+                "Search Publication selection controls changed while the continuation page was being projected." + RESTART_SEARCH,
             );
         }
         const nextOffset = lookup.nextOffset + projection.results.length;

@@ -246,3 +246,17 @@ test("non-envelope values fall back without throwing", () => {
     assert.equal(renderSearchResponseText({ status: "not_indexed", message: "no index" }),
         "status=not_indexed\nno index");
 });
+
+test("relationship disclosure links visible owners and reports off-page peers and limits", () => {
+    const page = {
+        status: "ok", results: ["a","b"].map(symbolId => ({ target: { file: symbolId, symbolId } })),
+        nodes: [{symbolId: "c", file: "other.ts", span: {startLine: 12}}],
+        edges: ["b","c"].map(dstSymbolId => ({srcSymbolId: "a", dstSymbolId, kind:"call", resolutionAuthority:"direct_binding"})),
+        testReferences: [{targetSymbolId:"a", file:"a.test.ts", span:{startLine:3}}],
+        hints: {relationshipCoverage:{authority:"publication_graph_1hop",freshness:"partial_dirty_omitted",counts:{truncated:true,dirtyPeersOmitted:2},warnings:["PARTIAL"]}},
+    };
+    const before = JSON.stringify(page);
+    const text = renderSearchResponseText(page);
+    for (const fragment of ["calls #2","called by #1","other.ts:12","a.test.ts:3","truncated","dirty=2","PARTIAL"]) assert.ok(text.includes(fragment),text);
+    assert.equal(JSON.stringify(page), before);
+});

@@ -1,3 +1,6 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 import type {
@@ -246,7 +249,7 @@ test("architecture overview limits ancestor Publication evidence to the authoriz
  * cross-file call, and a resolution-claim loader that counts its own calls so a
  * test can prove the warm path skipped the full-disk shard scan.
  */
-function architectureCacheFixture() {
+function architectureCacheFixture(ignoreRoot?: string) {
     const symbols = [
         ["entry", "src/entry.ts"],
         ["helper", "src/helper.ts"],
@@ -291,7 +294,10 @@ function architectureCacheFixture() {
         acquirePublicationLease: () => fakeLease(publicationId),
         isPublicationAdmitted: async () => true,
         getPublicationNavigationStatus: async () => "valid",
-        getPublicationPackageOwnership: () => ownership,
+        getPublicationPackageOwnership: () => ignoreRoot ? null : ownership,
+        buildSourceIgnoreMatcher: async () => ignoreRoot
+            ? (await import("./source-ignore.js")).buildSourceIgnoreMatcher(ignoreRoot, () => ["src/entry.ts"])
+            : () => false,
         loadPreparedNavigationManifest: async () => ({
             status: "ok",
             manifestHash,
@@ -465,4 +471,29 @@ test("architecture overview bounds the wrapped MCP envelope to 20 KiB when fresh
     assert.equal(parsed.status, "ok");
     assert.equal(parsed.responseTruncated, true);
     assert.ok(Array.isArray(parsed.truncatedSections) && parsed.truncatedSections.length > 0);
+});
+
+test("inventory lists only scoped published files and respects exclusions", async () => {
+    const { handler } = architectureCacheFixture();
+    const list = async (excludePaths: string[]) => JSON.parse((await handler.handleArchitectureOverview({
+        path: "/repo", scope: "all", glob: "**/help*.ts", excludePaths,
+    })).content[0].text);
+    assert.deepEqual((await list([])).files, ["src/helper.ts"]);
+    assert.deepEqual((await list(["src"])).files, []);
+});
+
+test("published inventory respects live ignore files without package ownership", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "inventory-"));
+    t.after(() => fs.rmSync(root, {recursive:true, force:true}));
+    const {handler} = architectureCacheFixture(root);
+    const list = async () => JSON.parse((await handler.handleArchitectureOverview({
+        path:"/repo", scope:"all", glob:"**/*.ts",
+    })).content[0].text).files;
+    assert.deepEqual(await list(), ["src/helper.ts"]);
+    for (const name of [".satoriignore", ".gitignore"]) {
+        fs.writeFileSync(path.join(root, name), "src/helper.ts\n");
+        assert.deepEqual(await list(), []);
+        fs.unlinkSync(path.join(root, name));
+        assert.deepEqual(await list(), ["src/helper.ts"]);
+    }
 });

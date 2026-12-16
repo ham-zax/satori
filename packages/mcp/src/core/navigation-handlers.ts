@@ -1,3 +1,4 @@
+import { graphRecovery, outlineRecovery, traceRecovery } from "./navigation-recovery.js";
 import * as crypto from "node:crypto";
 import * as fs from "fs";
 import * as path from "path";
@@ -39,6 +40,7 @@ import {
     ArchitecturePackageOwnershipError,
     boundArchitectureOverviewResult,
     buildArchitectureOverview,
+    includeArchitectureFile,
     type ArchitectureOverviewResult,
     type ArchitectureOverviewScope,
 } from "./architecture-overview.js";
@@ -419,6 +421,7 @@ type NavigationHandlersHost = {
 
     acquirePublicationLease(codebasePath: string, publicationId?: string): PublicationLease | undefined;
     isPublicationAdmitted(publication: PublicationRef): Promise<boolean>;
+    buildSourceIgnoreMatcher(root: string): Promise<(file: string) => boolean>;
     getPublicationPackageOwnership(publication: PublicationRef): PublicationPackageOwnership | null;
     getPublicationNavigationAddress(publication: PublicationRef): {
         publicationId: string;
@@ -890,7 +893,7 @@ export class NavigationHandlers {
         signal?.throwIfAborted();
         const requestedPath = String(args.path);
         const respond = (payload: Record<string, unknown>): ToolTextResponse => ({
-            content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
+            content: [{ type: "text", text: this.host.stringifyToolJson(traceRecovery(payload)) }],
         });
         const session = new PreparedPublicationReadSession<TrackedRootReadinessState, PublicationLease | null>({
             prepareReadiness: () => this.host.prepareNavigationRead(requestedPath, signal),
@@ -922,12 +925,39 @@ export class NavigationHandlers {
             } catch {
                 return respond({ status: "error", reason: "path_outside_indexed_root", path: requestedPath });
             }
+            let sourceSymbolId = String(args.sourceSymbolId);
+            let targetSymbolId = String(args.targetSymbolId);
+            if (args.sourceSymbolRef || args.targetSymbolRef) {
+                const manifest = await this.host.loadPreparedNavigationManifest({
+                    ...prepared, publication: lease, navigationStatus: await this.host.getPublicationNavigationStatus(lease),
+                });
+                signal?.throwIfAborted();
+                if (manifest.status !== "ok") return respond({status:"not_ready", reason:manifest.status, path:requestedPath});
+                const scope = resolveRequestedSearchSubdirectory({indexedRoot:lease.publication.canonicalRoot, requestedPath});
+                for (const end of ["source", "target"] as const) {
+                    const ref = args[`${end}SymbolRef`] as CallGraphSymbolRef | undefined;
+                    if (!ref) continue;
+                    const file = resolveBoundaryFileToRepoRelative(ref.file, lease.publication.canonicalRoot, end);
+                    if (!file.ok || !candidateWithinRequestedSubdirectory(file.relativePath, scope))
+                        return respond({status:"not_found",reason:"symbol_outside_scope",end,path:requestedPath});
+                    const match = resolveSymbolRefInFile({
+                        file:file.relativePath, symbols:manifest.registry.symbolsByFile.get(file.relativePath) ?? [],
+                        symbolId:ref.symbolId, symbolLabel:ref.symbolLabel,
+                    });
+                    if (match.status !== "resolved") return respond({
+                        status:"not_found", reason:match.status === "missing" ? "missing_symbol" : "ambiguous_symbol",
+                        end, path:requestedPath, ...(match.status === "ambiguous" ? {candidates:match.candidates.slice(0,4),totalCandidateCount:match.totalCandidateCount} : {}),
+                    });
+                    if (end === "source") sourceSymbolId = match.symbol.symbolInstanceId;
+                    else targetSymbolId = match.symbol.symbolInstanceId;
+                }
+            }
             const result = await this.host.tracePath({
                 normalizedRootPath: lease.publication.canonicalRoot,
                 publicationId: lease.id,
                 navigationRoot: navigation.navigationRoot,
-                sourceSymbolId: String(args.sourceSymbolId),
-                targetSymbolId: String(args.targetSymbolId),
+                sourceSymbolId,
+                targetSymbolId,
                 allowedTypes: args.relationshipKinds as TraceRelationshipPathInput["allowedTypes"],
                 ...(scopeSubtree ? { scopeSubtree } : {}),
                 maxDepth: Number(args.maxDepth),
@@ -957,8 +987,8 @@ export class NavigationHandlers {
                 path: requestedPath,
                 codebaseRoot: lease.publication.canonicalRoot,
                 publicationId: lease.id,
-                sourceSymbolId: args.sourceSymbolId,
-                targetSymbolId: args.targetSymbolId,
+                sourceSymbolId,
+                targetSymbolId,
                 relationshipKinds: args.relationshipKinds,
                 maxDepth: args.maxDepth,
                 maxVisitedNodes: args.maxVisitedNodes,
@@ -992,7 +1022,7 @@ export class NavigationHandlers {
                 ...(freshnessDecision ? { freshnessDecision } : {}),
                 message: result.path
                     ? "One shortest path found in the selected Publication and relationship scope."
-                    : "No path found within this Publication, path scope, relationship kinds, and traversal budgets.",
+                    : "No path found within this Publication, path scope, relationship kinds, and traversal budgets. Check each endpoint with find_references and verify candidate links with read_file.",
             });
         }, { signal });
         return outcome.status === "completed"
@@ -1064,47 +1094,49 @@ export class NavigationHandlers {
                 navigationStatus: await this.host.getPublicationNavigationStatus(lease),
             };
             signal?.throwIfAborted();
-            let packageOwnership: PublicationPackageOwnership | null;
-            try {
-                packageOwnership = this.host.getPublicationPackageOwnership(lease);
-            } catch (error) {
-                return {
-                    content: [{
-                        type: "text",
-                        text: this.host.stringifyToolJson({
-                            status: "not_ready",
-                            reason: "incompatible_package_ownership",
-                            path: leasedRootState.root.path,
-                            message: `Publication package ownership could not be read: ${formatUnknownError(error)}`,
-                        }),
-                    }],
-                };
-            }
-            if (!packageOwnership) {
-                return {
-                    content: [{
-                        type: "text",
-                        text: this.host.stringifyToolJson({
-                            status: "not_ready",
-                            reason: "missing_package_ownership",
-                            path: leasedRootState.root.path,
-                            message: "The leased Publication is missing its package ownership snapshot.",
-                        }),
-                    }],
-                };
-            }
-            if (packageOwnership.canonicalRoot !== lease.publication.canonicalRoot) {
-                return {
-                    content: [{
-                        type: "text",
-                        text: this.host.stringifyToolJson({
-                            status: "not_ready",
-                            reason: "incompatible_package_ownership",
-                            path: leasedRootState.root.path,
-                            message: "The leased Publication package ownership root is incompatible.",
-                        }),
-                    }],
-                };
+            let packageOwnership: PublicationPackageOwnership | null = null;
+            if (typeof args.glob !== "string") {
+                try {
+                    packageOwnership = this.host.getPublicationPackageOwnership(lease);
+                } catch (error) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: this.host.stringifyToolJson({
+                                status: "not_ready",
+                                reason: "incompatible_package_ownership",
+                                path: leasedRootState.root.path,
+                                message: `Publication package ownership could not be read: ${formatUnknownError(error)}`,
+                            }),
+                        }],
+                    };
+                }
+                if (!packageOwnership) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: this.host.stringifyToolJson({
+                                status: "not_ready",
+                                reason: "missing_package_ownership",
+                                path: leasedRootState.root.path,
+                                message: "The leased Publication is missing its package ownership snapshot.",
+                            }),
+                        }],
+                    };
+                }
+                if (packageOwnership.canonicalRoot !== lease.publication.canonicalRoot) {
+                    return {
+                        content: [{
+                            type: "text",
+                            text: this.host.stringifyToolJson({
+                                status: "not_ready",
+                                reason: "incompatible_package_ownership",
+                                path: leasedRootState.root.path,
+                                message: "The leased Publication package ownership root is incompatible.",
+                            }),
+                        }],
+                    };
+                }
             }
 
             const manifest = await this.host.loadPreparedNavigationManifest(leasedRootState);
@@ -1125,6 +1157,36 @@ export class NavigationHandlers {
                 };
             }
 
+            const requestedSubdirectory = resolveRequestedSearchSubdirectory({
+                indexedRoot: leasedRootState.root.path,
+                requestedPath: requestedRoot,
+            });
+            if (typeof args.glob === "string") {
+                const ignored = await this.host.buildSourceIgnoreMatcher(leasedRootState.root.path);
+                signal?.throwIfAborted();
+                const files: string[] = [];
+                let bytes = 0;
+                let truncated = false;
+                for (const file of manifest.registry.manifest.files) {
+                    if (requestedSubdirectory && !candidateWithinRequestedSubdirectory(file.path, requestedSubdirectory)) continue;
+                    if (!includeArchitectureFile(file.path, scope, { subtree, excludePaths })
+                        || !path.posix.matchesGlob(file.path, args.glob) || ignored(file.path)) continue;
+                    bytes += Buffer.byteLength(JSON.stringify(file.path)) + 1;
+                    if (files.length >= limit || bytes > 32 * 1024) {
+                        truncated = true;
+                        break;
+                    }
+                    files.push(file.path);
+                }
+                return { content: [{ type: "text", text: this.host.stringifyToolJson({
+                    status: "ok", basis: "published_paths", publicationId: lease.id,
+                    freshnessDecision: leasedRootState.freshnessDecision, files, truncated,
+                    warnings: leasedRootState.freshnessDecision
+                        ? buildFreshnessWarningCodes(leasedRootState.freshnessDecision) : [],
+                }) }] };
+            }
+
+            if (!packageOwnership) throw new Error("Missing validated package ownership");
             const compatibility = await this.host.loadPreparedNavigationCompatibility(
                 leasedRootState,
                 manifest.manifestHash,
@@ -1146,10 +1208,6 @@ export class NavigationHandlers {
                 };
             }
 
-            const requestedSubdirectory = resolveRequestedSearchSubdirectory({
-                indexedRoot: leasedRootState.root.path,
-                requestedPath: requestedRoot,
-            });
             const effectiveSubtree = subtree ?? requestedSubdirectory?.relativePrefix;
             // The overview is a pure function of the immutable Publication
             // navigation inputs and the request scope, so the witness is the
@@ -1375,7 +1433,7 @@ export class NavigationHandlers {
                             status: "not_ready",
                             reason: trackedRootState.state,
                             path: requestedRoot,
-                            message: "A compatible completed Publication with symbol navigation is required.",
+                            message: "A compatible completed Publication with symbol navigation is required. Inspect the file with read_file or use authorized rg -n -F for the symbol name. Text matches are candidates only.",
                         }),
                     }],
                 };
@@ -1399,7 +1457,7 @@ export class NavigationHandlers {
                                 ? "missing_symbol_registry"
                                 : "incompatible_symbol_registry",
                             path: leasedRootState.root.path,
-                            message: "Symbol registry is " + manifest.status + ": " + manifest.reason,
+                            message: "Symbol registry is " + manifest.status + ": " + manifest.reason + ". Use search_codebase with the quoted symbol name and verify candidates with read_file.",
                         }),
                     }],
                 };
@@ -1469,7 +1527,7 @@ export class NavigationHandlers {
                             reason: "missing_symbol",
                             path: leasedRootState.root.path,
                             symbolRef: resolvedInputSymbolRef,
-                            message: "No exact canonical symbol matched symbolRef.",
+                            message: "No exact canonical symbol matched symbolRef. Check file_outline for a current ID or search_codebase for the quoted name.",
                             ...buildMissingSymbolSourceSearchHint(
                                 leasedRootState.root.path,
                                 normalizedSymbolFile,
@@ -1529,7 +1587,7 @@ export class NavigationHandlers {
                                 reason: "invalid_continuation",
                                 path: leasedRootState.root.path,
                                 symbolRef: canonicalSymbolRef,
-                                message: error.message,
+                                message: error.message + " Restart find_references without the cursor, keeping the intended symbol and scope.",
                             }),
                         }],
                         isError: true,
@@ -1693,8 +1751,9 @@ export class NavigationHandlers {
         sourceOptions?: NavigationSourceOptions,
     ): Promise<ToolTextResponse> {
         const { payload, isError } = await this.executeFileOutline(args, workspacePolicy, sourceOptions, false);
+        const response = isError ? payload : outlineRecovery(payload, args.path);
         return {
-            content: [{ type: "text", text: this.host.stringifyToolJson(payload) }],
+            content: [{ type: "text", text: this.host.stringifyToolJson(response) }],
             ...(isError ? { isError: true } : {}),
         };
     }
@@ -2118,8 +2177,9 @@ export class NavigationHandlers {
         sourceOptions?: NavigationSourceOptions,
     ): Promise<ToolTextResponse> {
         const result = await this.executeCallGraph(args, workspacePolicy, signal, sourceOptions, true);
+        const response = result.isError ? result.payload : graphRecovery(result.payload, args.path);
         return {
-            content: [{ type: "text", text: this.host.stringifyToolJson(result.payload) }],
+            content: [{ type: "text", text: this.host.stringifyToolJson(response) }],
             ...(result.isError ? { isError: true } : {}),
         };
     }
@@ -3164,7 +3224,7 @@ export class NavigationHandlers {
                     limit,
                 },
                 invalidEvidenceContinuation
-                    ? error.message
+                    ? error.message + " Restart evidence retrieval without the cursor."
                     : `Unexpected call_graph failure: ${formatUnknownError(error)}`,
                 invalidEvidenceContinuation ? "not_found" : "not_ready",
                 invalidEvidenceContinuation ? "invalid_evidence_continuation" : undefined,
@@ -3463,7 +3523,9 @@ export class NavigationHandlers {
             file: input.normalizedFile,
             outline: null,
             hasMore: false,
-            message: input.fallbackMessage,
+            message: input.error instanceof PublishedFileAuthorizationError && input.error.code === "FILE_NOT_PUBLISHED"
+                ? input.fallbackMessage + " Try plain read_file with the same path and root for authorized text."
+                : input.fallbackMessage,
         };
         return { payload: this.host.withProofDebugHint(payload, input.proofDebugHint), isError: true };
     }

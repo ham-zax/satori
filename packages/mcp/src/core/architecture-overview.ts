@@ -241,7 +241,7 @@ function includeRuntimeFile(file: string): boolean {
         && !isArchitectureSupportPath(file);
 }
 
-function includeArchitectureFile(
+export function includeArchitectureFile(
     file: string,
     scope: ArchitectureOverviewScope,
     pathScope: PublishedPathScope,

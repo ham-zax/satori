@@ -632,6 +632,9 @@ test("continuation uses borrowed reads for cursor, replay, and concurrent replay
     const continuationCoordinator = new SearchContinuationCoordinator();
     const owner = new SearchRequestCoordinator(collaborators, searchQuerySupport, null, continuationCoordinator);
     t.after(() => owner.releaseContinuationOwnership());
+    const expired = await owner.continueOwned({ handle: "a".repeat(48), expectedOffset: 0 }, { status: "expired" });
+    assert.equal(JSON.parse(expired.content[0]!.text).code, "SEARCH_RESULT_SET_EXPIRED");
+    assert.match(JSON.parse(expired.content[0]!.text).message, /Discard the old cursor/);
     const cancelled = requireStored(continuationCoordinator.store(owner, {
         value: snapshot, nextOffset: 0, reservedReplayBytes: 4_096, nowMs: 0,
     }));
@@ -1131,6 +1134,7 @@ test("continued output and exact retry remain equal after checkpoint restore whi
     fixture.state.admitted = false;
     const stalePublication = await restoredOwner.continueOwned({ handle: stored.handle, expectedOffset: 1 });
     assert.equal(JSON.parse(stalePublication.content[0]!.text).code, "SEARCH_RESULT_SET_STALE");
+    assert.match(JSON.parse(stalePublication.content[0]!.text).message, /original query and scope/);
 
     const altered = decodeSearchResultSetCheckpoint<ScopedOwnedSearchResultSet<FrozenSearchResultSet>>(bytes);
     altered.entries[0]!.value.value.orderedResults.reverse();

@@ -56,6 +56,55 @@ function renderPlainLines(content: string): string[] {
     return content.replace(/\n$/, "").split("\n").map((line) => `  ${line}`);
 }
 
+function relationshipLines(envelope: UnknownRecord, results: UnknownRecord[], footer: string[]) {
+    const links = new Map<string, Set<string>>();
+    const coverage = asRecord(asRecord(envelope.hints)?.relationshipCoverage);
+    if (coverage?.authority !== "publication_graph_1hop") return links;
+    const counts = asRecord(coverage.counts);
+    footer.push("relationships=1-hop (non-exhaustive)");
+    if (counts?.truncated) footer.push("truncated");
+    if (counts?.dirtyPeersOmitted) footer.push("dirty=" + counts.dirtyPeersOmitted);
+    if (coverage.freshness === "partial_dirty_omitted") footer.push("partial");
+    if (Array.isArray(coverage.warnings)) footer.push(...coverage.warnings.map(String));
+    const refs = new Map<string, string>();
+    const rows = (v: unknown) => Array.isArray(v) ? v.filter(isRecord) : [];
+    const place = (row: UnknownRecord) => {
+        const file = asText(row.file)?.replace(/[\r\n]/g, " ");
+        return file ? file + ":" + spanStartLine(row.span) : undefined;
+    };
+    for (const node of rows(envelope.nodes)) {
+        const id = asText(node.symbolId);
+        const location = place(node);
+        if (id && location) refs.set(id, location);
+    }
+    results.forEach((r, i) => {
+        const id = asText(asRecord(r.target)?.symbolId);
+        if (id) {
+            refs.set(id, "#" + (i + 1));
+            links.set(id, new Set());
+        }
+    });
+    for (const edge of rows(envelope.edges)) {
+        if (edge.kind !== "call" || (edge.resolutionAuthority !== "direct_binding" && edge.resolutionAuthority !== "origin_flow")) {
+            footer.push("unverified edge omitted");
+            continue;
+        }
+        const src = asText(edge.srcSymbolId), dst = asText(edge.dstSymbolId);
+        if (!src || !dst) continue;
+        if (refs.has(dst)) links.get(src)?.add("calls " + refs.get(dst));
+        if (refs.has(src)) links.get(dst)?.add("called by " + refs.get(src));
+        if (!links.has(src) && !links.has(dst) && refs.has(src) && refs.has(dst))
+            footer.push(refs.get(src) + " calls " + refs.get(dst));
+    }
+    for (const test of rows(envelope.testReferences)) {
+        const id = asText(test.targetSymbolId);
+        if (!id || !place(test)) continue;
+        if (links.has(id)) links.get(id)!.add("test ref " + place(test));
+        else footer.push("test ref " + place(test) + " -> " + (refs.get(id) ?? id));
+    }
+    return links;
+}
+
 /** Header + body lines for one grouped or raw hit. */
 function renderHit(result: UnknownRecord, index: number, envelope: UnknownRecord): string[] {
     const target = asRecord(result.target);
@@ -161,6 +210,13 @@ function footerParts(envelope: UnknownRecord, status: string, shown: number): st
         const cursor = continuationCursor(envelope);
         if (cursor) parts.push(`cursor=${cursor}`);
     }
+    const revision = asRecord(envelope.revision);
+    for (const field of ["indexed", "current"]) {
+        const state = asRecord(revision?.[field]);
+        if (!state) continue;
+        const commit = asText(state.commit);
+        parts.push(field + "=" + (commit ?? "unknown") + (state.dirty === true ? "+dirty" : ""));
+    }
     const retryAfterMs = asNumber(envelope.retryAfterMs);
     if (retryAfterMs !== undefined) parts.push(`retry-after=${Math.floor(retryAfterMs)}ms`);
     const literal = literalCoverageText(envelope);
@@ -203,8 +259,19 @@ export function renderSearchResponseText(envelope: unknown): string {
         if (message) lines.push(message);
     }
 
+    const extra: string[] = [];
+    const links = relationshipLines(envelope, results, extra);
     results.forEach((result, index) => {
-        lines.push(...renderHit(result, index, envelope));
+        if (envelope.literalOutput === "count" || envelope.literalOutput === "files") {
+            const file = asText(asRecord(result.target)?.file);
+            if (file) lines.push(file + (envelope.literalOutput === "count" ? ":" + result.matchCount : ""));
+            return;
+        }
+        const hit = renderHit(result, index, envelope);
+        const id = asText(asRecord(result.target)?.symbolId);
+        const peers = id && links.get(id);
+        if (peers && peers.size) hit[0] += " · " + [...peers].join(" · ");
+        lines.push(...hit);
     });
 
     if (status === "ok" && results.length === 0) {
@@ -212,6 +279,7 @@ export function renderSearchResponseText(envelope: unknown): string {
     }
 
     const parts = footerParts(envelope, status, results.length);
+    parts.push(...new Set(extra));
     // Avoid duplicating a lone `0 results` line into the footer.
     const footer = parts.filter((part) => !(status === "ok" && results.length === 0 && part === "0 results"));
     if (footer.length > 0) lines.push(`-- ${footer.join("; ")}`);

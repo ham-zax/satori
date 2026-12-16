@@ -238,6 +238,7 @@ export interface SearchGroupedDebugV2 {
 }
 
 export interface SearchGroupedResultV2 {
+    matchCount?: number;
     literalEvidence?: SearchLiteralEvidence;
     registryBuiltAt?: string | null;
     indexedAt?: string | null;
@@ -1062,6 +1063,7 @@ export interface SearchRequestInput {
     rankingMode: SearchRankingMode;
     limit: number;
     disclosureLimit?: number;
+    literalOutput?: "count" | "files";
     includeResultIndex?: boolean;
     debugMode?: SearchDebugMode;
     debugCandidateLimit?: number;

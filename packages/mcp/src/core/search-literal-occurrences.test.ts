@@ -1,3 +1,4 @@
+import { renderSearchResponseText } from "./search-text-renderer.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -1875,4 +1876,26 @@ test("epoch fast path honors mid-scan grandparent-directory symlink swap: swappe
     assert.deepEqual(gated.occurrences.map(o => o.file), ["src/a-hit.ts"]);
     assert.equal(gated.coverage.inspectedFiles, 1);
     assert.equal(gated.coverage.skippedFiles, 2);
+});
+
+test("literal summaries count occurrences before grouping and preserve partial disclosure", async t => {
+    const f = fixture(t);
+    f.publish("a.ts", diagnostic + "\n" + diagnostic);
+    f.publish("b.ts", diagnostic);
+    for (const literalOutput of ["count", "files"] as const) {
+        const scan = await f.scan({ groupBy: "file", literalOutput, limit: 1 });
+        const page = buildLiteralSearchResponse({ literalOutput,
+        scan, codebaseRoot: f.root, absolutePath: f.root, query: '"' + diagnostic + '"',
+        navigationHelpers, navigationState: { relationshipReady: false },
+        scope: "runtime", groupBy: "file", limit: 10, resultMode: "grouped", debugMode: "none",
+        freshnessDecision: { mode: "skipped_recent", checkedAt: "2026-11-30", thresholdMs: 100 },
+        freshnessSummary: { syncMode: "skipped_recent", lastSyncAt: null, changedFileCount: 0,
+            gitDirtyFilesConsidered: true, changedFilesBoostApplied: false, changedFilesBoostSkippedForLargeChangeSet: false },
+        warnings: [], includeResultIndex: false, maxResponseBytes: 48 * 1024,
+    });
+        assert.equal(page.hints?.literalCoverage?.returnedOccurrences, 2);
+        assert.equal(page.hints?.literalCoverage?.status, "partial");
+        const text = renderSearchResponseText(page);
+        assert.equal(text.split("\n")[0], literalOutput === "count" ? "a.ts:2" : "a.ts");
+    }
 });

@@ -148,6 +148,8 @@ test('trace_path reports the freshness decision of a read served during a sync',
     assert.equal(payload.status, 'ok');
     assert.deepEqual(payload.freshnessDecision, freshnessDecision);
     assert.deepEqual(payload.warnings, ['SOURCE_CHANGES_PENDING']);
+    assert.equal(payload.found, false);
+    assert.match(payload.message, /find_references/);
 });
 
 test('trace_path does not read navigation when the Publication lease is not admitted', async () => {
@@ -173,6 +175,7 @@ test('trace_path does not read navigation when the Publication lease is not admi
         relationshipKinds: ['CALLS'], maxDepth: 3, maxVisitedNodes: 100, maxTraversedEdges: 500,
     });
     assert.equal(JSON.parse(response.content[0]!.text).status, 'not_ready');
+    assert.match(JSON.parse(response.content[0]!.text).message, /read_file/);
     assert.equal(read, false);
     assert.equal(released, true);
 });
@@ -278,4 +281,26 @@ test('trace_path uses the runtime navigation store for the admitted publication'
         normalizedRootPath: '/repo', publicationId: 'pub', navigationRoot: '/snap/pub/navigation',
     });
     assert.equal(JSON.parse(response.content[0]!.text).reason, 'missing_navigation');
+});
+
+test("trace endpoint labels resolve within one admitted registry and never escape scope", async () => {
+    const lease={id:"p",publication:{canonicalRoot:"/repo"},release(){}};
+    const symbols=["one","two"].map(name=>({name,label:name,kind:"function",language:"typescript",file:"src/a.ts",symbolInstanceId:"id-"+name,span:{startLine:1,endLine:2}}));
+    const handler=new NavigationHandlers({
+        stringifyToolJson:JSON.stringify,
+        prepareNavigationRead:async()=>({state:"ready",root:{path:"/repo"},publication:lease}),
+        acquirePublicationLease:()=>lease,isPublicationAdmitted:async()=>true,
+        getPublicationNavigationAddress:()=>({publicationId:"p",navigationRoot:"/nav"}),
+        getPublicationNavigationStatus:async()=>"valid",
+        loadPreparedNavigationManifest:async()=>({status:"ok",registry:{symbolsByFile:new Map([["src/a.ts",symbols]])}}),
+        tracePath:async(input:TraceRelationshipPathInput)=>{
+            assert.equal(input.sourceSymbolId,"id-one");
+            assert.equal(input.targetSymbolId,"id-two");
+            return {status:"ok",path:null,coverage:{},warnings:[]};
+        }
+    } as unknown as Host);
+    const args={path:"/repo/src",sourceSymbolRef:{file:"src/a.ts",symbolLabel:"one"},targetSymbolRef:{file:"src/a.ts",symbolLabel:"two"}};
+    const run=async (params:typeof args)=>JSON.parse((await handler.handleTracePath(params)).content[0].text);
+    assert.equal((await run(args)).sourceSymbolId,"id-one");
+    assert.equal((await run({...args,path:"/repo/other"})).reason,"symbol_outside_scope");
 });

@@ -1,3 +1,4 @@
+import { SEARCH_SOURCE_RECOVERY } from "./search-recovery.js";
 import * as fs from "fs";
 import * as path from "path";
 import type { PublicationNavigationStatus, PublicationRef } from "@satori-code/core";
@@ -125,6 +126,19 @@ function buildReadinessWarnings(
 }
 
 function buildBlockedReadinessPayload(
+    state: TrackedRootReadinessState,
+    searchContext: SearchFrontDoorSearchContext,
+    host: SearchFrontDoorHost,
+): SearchResponseEnvelope | null {
+    const payload = readinessFailure(state, searchContext, host);
+    if (!payload || state.state === "indexing") return payload;
+    return {
+        ...payload,
+        message: ((payload.message ?? "") + SEARCH_SOURCE_RECOVERY).trim(),
+    };
+}
+
+function readinessFailure(
     state: TrackedRootReadinessState,
     searchContext: SearchFrontDoorSearchContext,
     host: SearchFrontDoorHost,

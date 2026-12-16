@@ -166,7 +166,9 @@ Before `9820f1de`, a settled strict failure could disappear before the next sync
 
 Three isolated runs before and after `9820f1de` changed disposal from returning before the pack barrier to waiting in every run. First lookup medians after the change were 5.6 ms fresh, 4.3 ms after delta, 4.6 ms with a pinned predecessor, 20.2 ms after hard-link invalidation and 16.0 ms after simulated interruption. Sidecar results matched. The strict lifecycle subset passed. Two production-mode diagnostic tests also fail on the original tree when the whole snapshot file is forced into strict mode. Preserve their assertions.
 
-- [ ] Drain the same root before a full rebuild as well as an incremental sync. Verify blocked and failed writes. Make retirement of settled entries explicit in the drain.
+- [x] Drain the same root before a full rebuild as well as an incremental sync. Verify blocked and failed writes. Make retirement of settled entries explicit in the drain.
+
+`53030016` closes the full-rebuild gap. Both new tests failed before the fix. All 23 workflow and lifecycle checks passed in ordinary and strict modes.
 
 H5 moved snapshot work to publication. Earlier implementation lookups reportedly fell from 3,135 to 157.5 ms cold and 38 to 17.9 ms warm. A later predecessor unlink can change hard-link ctime and invalidate a witness. Keep sidecar fallback and measure its cost. Never relax witness checks for latency.
 
@@ -188,7 +190,7 @@ The local V8 profile corroborates directory scans. Its sampled stacks include ab
 
 - [x] Trace both observation points, watcher starts, whole-tree comparisons, exact-path checks, Git refreshes and provider initialization. Compare quoted-first, explicitly lexical, semantic-first then quoted, and disabled-watcher sessions on the same publication.
 - [x] Preserve the metadata-only provider invariant. The shared lifecycle owns observation. Measure watcher startup time, idle RSS and descriptor counts with one and multiple roots, including repeat attach, provider handoff, detach and shutdown. Verify no duplicate watchers or retained resources.
-- [ ] Reuse a real root-scoped watcher where available. For literal-only startup, establish lightweight observation through the existing watcher lifecycle without scheduling embedding syncs or loading Potion or LateOn. Wiring only `preparedReadObservationSource` cannot supply an absent watcher or change the earlier scan decision. Avoid self-delegation through the active-context list. Keep one owner across provider handoff and disposal.
+- [x] Reuse a real root-scoped watcher where available. For literal-only startup, establish lightweight observation through the existing watcher lifecycle without scheduling embedding syncs or loading Potion or LateOn. Wiring only `preparedReadObservationSource` cannot supply an absent watcher or change the earlier scan decision. Avoid self-delegation through the active-context list. Keep one owner across provider handoff and disposal.
 - [ ] Prove clean continuity avoids repeated scans. Starting, pending, missed events, overflow, watcher loss, disabled mode and uncertain publication identity must retain conservative freshness behavior. Compare edits, replacement, deletion, rename, ignore changes and concurrent reads against forced comparison. Verify published results, drift handling and diagnostics. A genuine change to freshness provenance is expected.
 
 Start with MCP `sync-read-freshness.test.ts`, `sync-watcher-lifecycle.test.ts`, `sync-source-observation.test.ts`, `shared-runtime.test.ts` and `search-literal-occurrences.differential.test.ts`. Stop if any stale source becomes visible or literal-only sessions initialize embedding services.
@@ -197,8 +199,24 @@ Start with MCP `sync-read-freshness.test.ts`, `sync-watcher-lifecycle.test.ts`, 
 
 Dropped notifications also exposed a stale semantic result immediately after deletion. `9061c546` checks checkout state across routes and refreshes the overlay during active sync. Forced comparison and missed-event replays agreed after deletion, restoration, editing and reversion. The 160 focused tests passed. Removing the 150 ms startup wait triggered a second whole-tree scan in the lexical control, so retain it.
 
-- [ ] Measure actual full comparisons and duplicate Git probes for dirty and non-Git roots. Preserve immediate visibility when notifications are dropped, coverage is lost or the publication changes.
-- [ ] Verify checkpoint restoration across reversed startup order, rollback after partial promotion, observation flags across stop and restart, the watcher policy argument and redundant manager construction.
+- [x] Measure actual full comparisons and duplicate Git probes for dirty and non-Git roots. Preserve immediate visibility when notifications are dropped, coverage is lost or the publication changes.
+- [x] Verify checkpoint restoration across reversed startup order, rollback after partial promotion, observation flags across stop and restart, the watcher policy argument and redundant manager construction.
+
+**Follow-up evidence through `225e28f6`.** `1c1c0ddd` fixes the stop/restart flags and watcher policy type. `eac7b0a7` restores native checkpoints in either startup order, skips construction when the second role finds a manager and rolls back unrequested registrations on failure. A concurrent read retains its own watcher. The strict provider and worker run passed all 57 tests.
+
+`0fee5ec4` limits live-path admission evidence to one read request. A second request sees a newly created file immediately and denies an unpublished path once it loses Git eligibility. All 42 read tests passed. `14a7db25` preserves full comparison paths when Git is unavailable and prevents a forced failure from reviving cached Git results. Previously a non-Git deletion still returned a lexical hit in all three runs.
+
+The 151-file fixture used three sessions and two warm calls per route in each. The quoted and lexical medians below are in milliseconds. Load was higher on the candidate, so these controls establish the mechanism and do not replace the matched release measurements.
+
+| Tree at indexing | Earlier quoted / lexical | Candidate quoted / lexical | Median load before / after |
+|---|---|---|---|
+| Clean Git | 37 / 24 | 40 / 26 | 1.20 / 2.89 |
+| Dirty Git | 193 / 166 | 63 / 30 | 1.32 / 3.02 |
+| No Git | 178 / 151 | 95 / 39 | 1.40 / 3.18 |
+
+A single edit after clean indexing normally ended the exact comparison early. Repeated hashing dominated when dirty bytes already matched the publication or Git was unavailable. `ec88c7f9` reuses newly verified stats only after a complete match. In the non-Git trace, warm hashing fell from 151 files to one recently written file. Non-Git reads still enumerate the tree and refresh changed paths to detect missed events.
+
+`225e28f6` obtains HEAD and paths in one pre-search Git call. The independent post-read revision observation remains necessary for edits during a read. Dirty publications require a whole-tree match before using exact paths, the same publication and commit, and all previously dirty paths still present in status. A revert can remove a path from status while leaving the indexed bytes stale. Each Git trace made 14 pre-search probes for 14 requests. Both Git traces made two whole-tree comparisons including the deletion retry. The non-Git trace made 14. All deletions were absent on both routes. The 92 focused tests passed, including revision and ignore checks. Removing the publication identity guard failed the new regression test.
 
 ### 4B. Reprofile after continuity works
 

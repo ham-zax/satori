@@ -197,7 +197,9 @@ test('search_codebase schema exposes scoped grouped/raw controls', () => {
     assert.equal(Object.prototype.hasOwnProperty.call(properties, 'useReranker'), false);
 
     const required = searchTool!.inputSchema.required as string[];
-    assert.ok(required.includes('path'));
+    assert.ok(properties.path, 'path is advertised');
+    assert.equal(required.includes('path'), false, 'path is optional when one session workspace root is bound');
+    assert.match(String(properties.path.description), /relative to the single session workspace root/);
     assert.ok(required.includes('query'));
 });
 

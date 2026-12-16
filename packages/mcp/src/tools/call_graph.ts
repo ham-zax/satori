@@ -51,13 +51,13 @@ export function navigationBoundaryFilePathSchema(description: string) {
 }
 
 export const callGraphSymbolRefSchema: z.ZodType<CallGraphSymbolRef> = z.object({
-    file: navigationBoundaryFilePathSchema('Repo-relative file path from the codebase root, or an absolute file path inside that root.'),
-    symbolId: z.string().min(1).optional().describe('Concrete symbol identifier from search_codebase grouped result target.symbolId.'),
-    symbolLabel: z.string().min(1).optional().describe('Exact symbol label or name in the target file when symbolId is not yet known.'),
+    file: navigationBoundaryFilePathSchema('Repo-relative file path, or an absolute file path inside the root.'),
+    symbolId: z.string().min(1).optional().describe('Symbol identifier from a grouped result target.symbolId.'),
+    symbolLabel: z.string().min(1).optional().describe('Exact symbol label/name in the file when symbolId is unknown.'),
     span: z.object({
         startLine: z.number().int().positive(),
         endLine: z.number().int().positive(),
-    }).optional().describe('Optional symbol span in the file.'),
+    }).optional().describe('Optional symbol span.'),
 }).superRefine((ref, ctx) => {
     const hasSymbolId = typeof ref.symbolId === 'string' && ref.symbolId.trim().length > 0;
     const hasSymbolLabel = typeof ref.symbolLabel === 'string' && ref.symbolLabel.trim().length > 0;
@@ -71,11 +71,11 @@ export const callGraphSymbolRefSchema: z.ZodType<CallGraphSymbolRef> = z.object(
 });
 
 export const callGraphInputSchema = z.object({
-    path: absoluteFilesystemPathSchema('ABSOLUTE filesystem path to the indexed codebase root or subdirectory (relative paths are rejected).'),
-    symbolRef: callGraphSymbolRefSchema.describe('Pass a graph-ready grouped search result target or { file, symbolLabel }.'),
-    direction: z.enum(['callers', 'callees', 'both']).optional().meta({ default: 'both' }).describe('Traversal direction from the starting symbol. both unions separate caller and callee traversals within the shared edge limit.'),
+    path: absoluteFilesystemPathSchema('Absolute path to the codebase root or a confining subdirectory.'),
+    symbolRef: callGraphSymbolRefSchema.describe('Grouped result target with navigation.graph="ready", or { file, symbolLabel }.'),
+    direction: z.enum(['callers', 'callees', 'both']).optional().meta({ default: 'both' }).describe('callers, callees, or both (default; union within the shared edge limit).'),
     depth: z.number().int().min(1).max(3).optional().meta({ default: 1 }).describe('Traversal depth (max 3).'),
-    limit: z.number().int().positive().max(50).optional().meta({ default: 20 }).describe('Maximum number of returned edges (at most 50, which keeps one response within the 48 KiB budget the other navigation tools use).'),
+    limit: z.number().int().positive().max(50).optional().meta({ default: 20 }).describe('Max returned edges (max 50, within the 48 KiB navigation budget).'),
     evidence: z.object({
         kind: z.enum([
             'exact_references',
@@ -126,8 +126,11 @@ function formatWorkspaceAuthorizationError(
 
 export const callGraphTool: McpTool = {
     name: 'call_graph',
-    description: () => 'Use { file, symbolLabel } directly as symbolRef, or pass a grouped result target with navigation.graph="ready". Set path to the codebase root or a confining subdirectory. Traverse callers/callees in the current Publication where canonical language capability supports it. Pass evidence={kind,limit,cursor?} for details. CALLS is bounded and advisory. A fresh direct_binding edge with no candidate conflict establishes that call at its site. Heuristic name-based and qualified direct-call edges lack receiver/type-aware dispatch. It is not a compiler-grade call graph or authoritative blast-radius proof. Check missing or disputed calls and broader impact with find_references, read_file, or tests.',
+    description: () => 'Use { file, symbolLabel } directly as symbolRef, or pass a grouped result target with navigation.graph="ready". Set path to the codebase root or a confining subdirectory. Traverses callers/callees in the current Publication where canonical language capability supports it; evidence={kind,limit,cursor?} discloses details. CALLS is bounded and advisory: heuristic name-based and qualified direct-call edges, no receiver/type-aware dispatch. Not a compiler-grade call graph or authoritative blast-radius proof — check gaps/impact with find_references, read_file, or tests.',
     inputSchemaZod: () => callGraphInputSchema,
+    // Evidence disclosure is diagnostic; accepted server-side, unadvertised.
+    advertisedInputSchemaZod: () => z.strictObject(callGraphInputSchema.shape)
+        .omit({ evidence: true }),
     execute: async (args: unknown, ctx: ToolContext) => {
         const normalizedArgs = (args && typeof args === 'object')
             ? { ...(args as Record<string, unknown>) }

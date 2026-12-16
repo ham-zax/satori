@@ -46,13 +46,15 @@ satori install --no-hooks --no-instructions --dry-run
 | OpenCode | User `AGENTS.md` and a local plugin in `plugins/satori-navigation.js` | Restart OpenCode. |
 | Pi | User `AGENTS.md` and an extension in `extensions/satori-navigation.ts` | Restart Pi. |
 
-Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory. They do not grant permission, block commands or change tool inputs.
+Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory by default. They never grant permission or change tool inputs.
 
-For indexed workspaces, Codex and Claude Code can suggest Satori before simple `rg`, `grep` and `sed -n` range commands. Claude Code also recognizes its native Grep tool. A single native Read stays quiet.
+For indexed workspaces, Codex and Claude Code can suggest Satori before literal read-only searches and range commands, including `cd src && rg name | head`, `nl -ba file | sed -n '1,8p'` and pairs of `sed -n` reads. Unknown pipeline stages, redirections, command substitution and in-place edits stay quiet. Claude Code also recognizes its native Grep tool. A single native Read stays quiet.
 
 Both hooks use the local transcript to suppress repeated suggestions. Codex checks complete records in the most recent 256 KiB. It recognizes direct Satori calls and literal shell commands in completed Code Mode cells. A suggestion can recur when the earlier call falls outside that window. Claude Code skips transcripts larger than 256 KiB. Neither hook stores a separate transcript.
 
-OpenCode and Pi append navigation suggestions to relevant tool results. OpenCode keeps its system prompt stable across those calls.
+After a Satori recovery error the next shell fallback stays quiet. Sustained shell navigation can trigger a reminder after a six-call cooldown. Hooks are advisory only and always allow shell fallback.
+
+OpenCode and Pi append navigation suggestions to relevant tool results. Repeat reminders require at least 4 KiB of output. OpenCode keeps its system prompt stable across those calls.
 
 The instructions ask agents to use `search_codebase` with `format="text"`, check the source excerpt first and batch remaining source ranges in `read_file`. The installer manages its own marked section of user-level `AGENTS.md`. You can keep your home directory or default client directory under Git. The installer skips project repositories and preserves manually edited sections.
 
@@ -176,7 +178,7 @@ Review the preview before applying it. Active runtime owners can prevent Publica
 | Tool | Purpose |
 | --- | --- |
 | `search_codebase` | Find behavior, configuration, and owning symbols using semantic, lexical, and exact evidence. |
-| `read_file` | Read an exact symbol or a bounded source range inside an authorized searchable root. |
+| `read_file` | Read bounded UTF-8 text by path, including files outside the search index. Workspace, ignore, symlink and size restrictions still apply. Annotated and symbol reads require a current Publication. |
 | `file_outline` | Inspect indexed symbols and spans in a file. |
 | `architecture_overview` | Explore repository areas, boundaries, and hotspots. |
 | `call_graph` | Inspect supported callers and callees for a concrete symbol. |
@@ -211,6 +213,16 @@ A pin requires a clean publication and clean checkout at the same full commit ID
 ### CodeMode
 
 Send `run_script` a `code` string containing a JavaScript function body. Use `return` for a value and `text()` to emit text. Scripts can call all ten Satori read and discovery tools and `tools.manage_index({ action: "status", path })` under the originating session's workspace policy. Use a direct `manage_index` call for index mutations. Nested calls return structured content, decoded Satori JSON, or plain text. Tool errors reject the promise and can be caught inside the script. Set `SATORI_CODEMODE=0` in the Satori server environment to disable CodeMode.
+
+Managed launchers default search, continuation, outline, graph, references, change impact, trace, architecture and exact symbol reads to compact text. Explicit `format` wins. Set `SATORI_SEARCH_DEFAULT_FORMAT=json` in the launcher environment for structured defaults. Raw servers and `run_script` default those calls to JSON. Plain reads keep their source format and batches default to text. Inside scripts, use `format:"json"` for a parsed read batch.
+
+- Search for `{query:'"entry"',literalOutput:"count"}` or use `"files"` for unique paths. Counts are case-sensitive substring occurrences in inspected published paths. Check literal coverage for partial scans or omitted files. Use `rg` for regex or complete live workspace enumeration.
+- Use `architecture_overview({glob:"src/**/*.ts",scope:"all",limit:50})` for a bounded publication inventory, including non-runtime paths. This snapshot can omit new or unindexed files. Globs are repo-relative and support `*`, `**` and `?`. Check `truncated` and narrow the subtree when needed.
+- Search text shows attached verified calls, off-page locations, test references and partial coverage. Page numbers refer only to the current response. Use `continue_search({cursor,format:"json"})` to retrieve structured evidence.
+- Use `read_file({path:"src/a.ts:12-25"})` for a span. A real filename takes precedence. Batch bodies with `read_file({targets:[{path:"src/a.ts",symbols:["foo","bar"]}]})`. An exact symbol still needs navigation evidence. Partial JSON results keep successful slices and report failed lookups in the same target’s `symbolErrors` array when space permits.
+- With one workspace, omit the repository directory or use a contained relative directory for navigation. Use `{file,symbolLabel}` for unique names in `symbolRef` on graph and reference calls or in `sourceSymbolRef` and `targetSymbolRef` on traces. Use IDs to disambiguate. Index mutations still require an explicit root.
+
+Inside `run_script`, searches default to parsed JSON even on a text-default launcher. Use `read_file({targets, format:"json"})` for parsed batches or omit the format for compact text. To identify callers, match `edges[].dstSymbolId` to the target and look up each `srcSymbolId` in `nodes`. An empty page alone cannot establish absence of callers.
 
 Compact is the default. It exposes eight direct tools (`search_codebase`, `read_file`, `file_outline`, `find_references`, `continue_search`, `call_graph`, `manage_index`, and `run_script`). It omits field descriptions from the advertised input schemas while preserving validation. Invoke `architecture_overview`, `detect_changes`, `list_codebases`, and `trace_path` inside `run_script` using the signatures in its description. For example, send `{"code":"return await tools.list_codebases({});"}`.
 

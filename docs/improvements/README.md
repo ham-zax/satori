@@ -18,6 +18,7 @@ bridge is now the default-on `behavior_alt_terms` flag in `9abe9006`; on the
 
 | Proposal | Status | Summary |
 |---|---|---|
+| [Agent navigation and adoption](agent-navigation-2026-12-17.md) | Locally verified | Managed formats, verified links, navigation, hook safety and measured retrieval limits. |
 | [Astra execution handoff, 16 December 2026](satori-astra-handoff-2026-12-16.md) | Ready to start | Coordinate the qualified baseline, live recovery, matched measurements and release checks. |
 | [Satori retrieval, reliability and release plan, 16 December 2026](satori-retrieval-release-plan-2026-12-16.md) | Post-bump check unverified | Matched quality and freshness verified. Qualify the bumped packages before local retrieval diagnostics and conditional Ettin evaluation. |
 | [Whole-file identifier postings on MCP, 14 December 2026](identifier-postings-mcp-2026-12-14.md) | Release-qualified (GO for release on `681825fa`) | Stage 5 + post-repair benchmarks, 26/26 normalized output parity, packed dependency graph, Native upgrade compatibility, and legacy LanceDB migration verified. |

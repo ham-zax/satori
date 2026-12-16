@@ -122,6 +122,20 @@ function isScriptRuntimePath(normalizedPath: string): boolean {
     return normalizedPath === "scripts" || normalizedPath.startsWith("scripts/");
 }
 
+/**
+ * Non-executable contract sources: IDL/schema definitions and type-only stubs.
+ * They describe a shape that executable code consumes, in every language, so
+ * they are never the body an implementation query is asking for.
+ */
+const SCHEMA_OR_STUB_EXTENSIONS = [
+    ".proto", ".graphql", ".gql", ".thrift", ".fbs", ".avsc",
+    ".d.ts", ".d.mts", ".d.cts", ".pyi",
+];
+
+function isSchemaOrStubPath(normalizedPath: string): boolean {
+    return SCHEMA_OR_STUB_EXTENSIONS.some((extension) => normalizedPath.endsWith(extension));
+}
+
 const PATH_CATEGORY_CACHE_MAX_ENTRIES = 16_384;
 const pathCategoryCache = new Map<string, PathCategory>();
 
@@ -213,6 +227,75 @@ const NON_EXECUTABLE_DECLARATION_KINDS = new Set([
     "variable",
 ]);
 
+/**
+ * Unambiguous tooling nouns that make standalone scripts the requested
+ * answer. Exact forms only for short/ambiguous terms: "eval" must not match
+ * "evaluate", and "ci" is already exact-only. Generic behavioral verbs
+ * (build, release, tool) are deliberately absent — "build combinations" and
+ * "tool calling" ask for behavior, not tooling, and must not bypass the
+ * script demotion.
+ */
+const SCRIPT_REQUEST_EXACT_QUERY_TERMS = new Set([
+    "script", "scripts", "benchmark", "benchmarks", "eval", "evals",
+    "migration", "migrations", "automation", "ci",
+]);
+
+/** Long unambiguous tooling stems where simple inflections stay tooling. */
+const SCRIPT_REQUEST_QUERY_STEMS = ["script", "benchmark", "migration", "automation"];
+
+/**
+ * Exact IDL/stub terms that make schema files the requested answer. "type"
+ * and "interface" are deliberately absent: declaration-seeking handles
+ * "show me the interface definition" asks, while behavioral queries such as
+ * "exception type" or "where is the union type validated" must keep the
+ * FALLBACK_DECLARATION_SEEKING_CUE negative-lookahead grammar in force so
+ * `.proto`/`.d.ts`/`.pyi` sources stay demoted. Short stems stay exact
+ * ("proto" must not prefix-match "protocol").
+ */
+const SCHEMA_REQUEST_EXACT_QUERY_TERMS = new Set([
+    "proto", "protos", "protobuf", "protobufs", "idl", "avro", "stub", "stubs",
+    "typedef", "typedefs", "declaration", "declarations",
+]);
+
+/** Long unambiguous IDL stems where simple inflections stay schema asks. */
+const SCHEMA_REQUEST_QUERY_STEMS = ["graphql", "thrift", "flatbuffer"];
+
+/**
+ * Behavioral verbs that pair with a bare "schema" word in implementation
+ * queries ("schema changes", "collection schema validated"). Mirrors the
+ * verb family in the FALLBACK_DECLARATION_SEEKING_CUE negative lookahead,
+ * plus handle/change forms, so a bare schema mention inside a behavioral
+ * question does not keep stubs in place. Explicit IDL terms above are
+ * unaffected: "handle the protobuf schema" still requests the schema.
+ */
+const SCHEMA_BEHAVIORAL_VERB_CUE =
+    /\b(?:handle|handles|handling|handled|validate|validates|validating|validated|enforce|enforces|enforcing|enforced|parse|parses|parsing|parsed|serialize|serializes|serializing|serialized|deserialize|deserializes|deserializing|deserialized|convert|converts|converting|converted|cast|casts|casting|check|checks|checking|checked|resolve|resolves|resolving|resolved|compute|computes|computing|computed|evaluate|evaluates|evaluating|evaluated|compare|compares|comparing|compared|apply|applies|applied|used|uses|using|change|changes|changed|changing|work|works|working)\b/i;
+
+function matchesQueryStem(term: string, stem: string): boolean {
+    return term === stem || (stem.length >= 4 && term.startsWith(stem));
+}
+
+function requestsAnyQueryStem(queryTerms: ReadonlySet<string>, stems: readonly string[]): boolean {
+    for (const term of queryTerms) {
+        if (stems.some((stem) => matchesQueryStem(term, stem))) return true;
+    }
+    return false;
+}
+
+function requestsAnyExactQueryTerm(queryTerms: ReadonlySet<string>, terms: ReadonlySet<string>): boolean {
+    for (const term of queryTerms) {
+        if (terms.has(term)) return true;
+    }
+    return false;
+}
+
+/** Bare "schema" counts only outside a behavioral framing (see the cue above). */
+function requestsBareSchemaTerm(queryTerms: ReadonlySet<string>, semanticQuery: string | undefined): boolean {
+    if (!queryTerms.has("schema") && !queryTerms.has("schemas")) return false;
+    const queryText = semanticQuery ?? [...queryTerms].join(" ");
+    return !SCHEMA_BEHAVIORAL_VERB_CUE.test(queryText);
+}
+
 const FALLBACK_DECLARATION_SEEKING_CUE =
     /\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\s+(?:definition|declaration|signature|fields|members|values|variants|alias)\b|\b(?:defined|declared)\s+as\s+(?:a|an)\s+(?:type|interface|enum|struct|constant)\b|\b(?:show|find|get|display|inspect|locate|what|which|where)\b[^?\n]{0,40}\b(?:type|types|typedef|interface|interfaces|enum|enums|struct|structs|const|constant|constants)\b(?!\s+(?:is|are)?\s*(?:validated|checked|enforced|resolved|parsed|converted|cast|serialized|deserialized|handled|used|applied|compared|computed|evaluated|when|during|in)\b)/i;
 
@@ -239,8 +322,10 @@ function isNonExecutableDeclarationCandidate<T>(
  * ordering share this partition so skipped supporting candidates can never
  * outrank reranked implementations. Within implementation focus, verified
  * non-executable declarations (types, interfaces, enums, constants, variables)
- * rank behind executable implementation bodies without overriding explicit
- * declaration/type/config/test/exact-path requests.
+ * and schema/IDL/type-stub files rank behind executable implementation bodies,
+ * and standalone tooling ranks behind runtime code unless the query asks for
+ * it, without overriding explicit declaration/type/config/test/exact-path
+ * requests and without dropping any candidate from the result set.
  */
 export function partitionImplementationCandidates<T>(input: {
     candidates: readonly T[];
@@ -267,6 +352,11 @@ export function partitionImplementationCandidates<T>(input: {
     }
     const declarationSeeking = isExplicitDeclarationSeekingQuery(plan);
     const queryTerms = new Set(plan.lexicalTerms.map((term) => term.value.toLowerCase()));
+    const scriptRequested = requestsAnyExactQueryTerm(queryTerms, SCRIPT_REQUEST_EXACT_QUERY_TERMS)
+        || requestsAnyQueryStem(queryTerms, SCRIPT_REQUEST_QUERY_STEMS);
+    const schemaRequested = requestsAnyExactQueryTerm(queryTerms, SCHEMA_REQUEST_EXACT_QUERY_TERMS)
+        || requestsAnyQueryStem(queryTerms, SCHEMA_REQUEST_QUERY_STEMS)
+        || requestsBareSchemaTerm(queryTerms, plan.semanticQuery);
     const implementations: T[] = [];
     const declarationRivals: T[] = [];
     const adapters: T[] = [];
@@ -274,7 +364,12 @@ export function partitionImplementationCandidates<T>(input: {
     for (const candidate of input.candidates) {
         const path = normalizeSearchPath(input.relativePath(candidate));
         const category = classifyPathCategory(path);
-        if (category === "adapter") {
+        if (category === "scriptRuntime") {
+            // A standalone eval/deploy/build script is tooling, not the library
+            // or service body a behavioral query asks for. It stays in the
+            // result set, behind runtime code, unless the query names tooling.
+            (scriptRequested ? implementations : adapters).push(candidate);
+        } else if (category === "adapter") {
             // A named integration is implementation evidence when the query
             // asks for that integration. Its package name alone is not enough.
             const requested = path.split(/[^a-z0-9]+/).some((term) => (
@@ -285,6 +380,8 @@ export function partitionImplementationCandidates<T>(input: {
             || category === "generated" || category === "example" || category === "artifact"
             || category === "landing" || isConfigurationPath(path)) {
             supporting.push(candidate);
+        } else if (!declarationSeeking && isSchemaOrStubPath(path) && !schemaRequested) {
+            declarationRivals.push(candidate);
         } else if (!declarationSeeking && isNonExecutableDeclarationCandidate(candidate, input.symbolKind)) {
             declarationRivals.push(candidate);
         } else {

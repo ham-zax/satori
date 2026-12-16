@@ -53,7 +53,7 @@ export function formatToolsListText(result: unknown, width: number = DEFAULT_TEX
         ...lines,
         "",
         ...(entries.some((tool) => tool.name === "run_script") && !entries.some((tool) => tool.name === "list_codebases")
-            ? ["Compact profile: call specialists through run_script; use --format json for its signatures.", ""]
+            ? ["Compact profile: call specialists through run_script. Use --format json for signatures or SATORI_TOOL_PROFILE=full for direct access.", ""]
             : []),
         "Use --format json for full tool descriptions and input schemas.",
         "",

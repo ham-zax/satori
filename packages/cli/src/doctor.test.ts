@@ -1520,6 +1520,10 @@ test("doctor distinguishes terminal and client tool settings without exposing do
     assert.match(output, /Terminal: CodeMode enabled; tools compact/);
     assert.match(output, /Claude Code: CodeMode disabled; tools full/);
     assert.doesNotMatch(JSON.stringify(result) + output, /private\/downstream/);
+    const defaults = await runDoctor(baseDoctorOptions({ env: {} }));
+    assert.equal(defaults.ambientToolSettings?.profile, "compact");
+    const full = await runDoctor(baseDoctorOptions({ env: { SATORI_TOOL_PROFILE: "full" } }));
+    assert.equal(full.ambientToolSettings?.profile, "full");
     const invalid = await runDoctor(baseDoctorOptions({ env: { SATORI_TOOL_PROFILE: "invalid" } }));
     assert.equal(invalid.ambientToolSettings?.profile, "full (unrecognized setting)");
 });

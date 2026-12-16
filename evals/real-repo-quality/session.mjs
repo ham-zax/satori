@@ -75,6 +75,7 @@ export async function openLocalSession({ stateRoot, roots, home = os.homedir() }
         ...process.env,
         ...await localOfflineEnvironment(home),
         ...explicitRuntimeEnvironment(),
+        SATORI_TOOL_PROFILE: "full",
         SATORI_STATE_ROOT: stateRoot,
         SATORI_SESSION_ROOTS_JSON: JSON.stringify(roots),
         SATORI_VECTOR_PATH: path.join(stateRoot, 'vector', 'native'),

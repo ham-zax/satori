@@ -112,13 +112,15 @@ export function resolveMcpTool(name: string, ctx: ToolContext): McpTool | undefi
 }
 
 /** Project the server schema into the dialect validated by MCP clients. */
-function normalizeAdvertisedSchema(value: unknown): void {
+function normalizeAdvertisedSchema(value: unknown, compact: boolean): void {
     if (value === null || typeof value !== "object") return;
     if (Array.isArray(value)) {
-        for (const child of value) normalizeAdvertisedSchema(child);
+        for (const child of value) normalizeAdvertisedSchema(child, compact);
         return;
     }
     const schema = value as Record<string, unknown>;
+    // Compact keeps the tool-level guide and all validation keywords.
+    if (compact && typeof schema.description === "string") delete schema.description;
     // Let spelling aliases reach server-side normalization before strict validation.
     if (schema.additionalProperties === false) delete schema.additionalProperties;
     if (schema.type === "integer" && schema.exclusiveMinimum === 0) {
@@ -129,10 +131,10 @@ function normalizeAdvertisedSchema(value: unknown): void {
         schema.enum = [schema.const];
         delete schema.const;
     }
-    for (const child of Object.values(schema)) normalizeAdvertisedSchema(child);
+    for (const child of Object.values(schema)) normalizeAdvertisedSchema(child, compact);
 }
 
-function toJsonSchema(schema: z.ZodType): ToolInputSchema {
+function toJsonSchema(schema: z.ZodType, compact: boolean): ToolInputSchema {
     const jsonSchema = z.toJSONSchema(schema, {
         target: 'draft-2020-12',
         io: 'input',
@@ -141,7 +143,7 @@ function toJsonSchema(schema: z.ZodType): ToolInputSchema {
 
     // MCP 2025-11-25 defaults to JSON Schema 2020-12, so omit redundant $schema metadata.
     delete jsonSchema.$schema;
-    normalizeAdvertisedSchema(jsonSchema);
+    normalizeAdvertisedSchema(jsonSchema, compact);
     if (jsonSchema.type !== 'object') {
         throw new Error(`MCP tool inputSchema root must have type "object", got ${String(jsonSchema.type)}`);
     }
@@ -156,7 +158,7 @@ function buildAllMcpTools(ctx: ToolContext): McpToolAdvertisement[] {
     return toolList.map((tool) => ({
         name: tool.name,
         description: tool.description(ctx),
-        inputSchema: toJsonSchema((tool.advertisedInputSchemaZod ?? tool.inputSchemaZod)(ctx)),
+        inputSchema: toJsonSchema((tool.advertisedInputSchemaZod ?? tool.inputSchemaZod)(ctx), ctx.codeMode?.compact === true),
         ...(readOnlyTools.has(tool.name) ? { annotations: readOnlyAnnotations } : {}),
     }));
 }
@@ -173,7 +175,7 @@ export function getMcpToolList(ctx: ToolContext): McpToolAdvertisement[] {
     const cache = ctx.codeMode?.compact ? compactToolListByMatrix : fullToolListByMatrix;
     let cached = cache.get(witness);
     if (!cached) {
-        // Only run_script's description varies by profile. Availability is applied after caching.
+        // Profile-specific schemas are cached separately. Apply availability per session.
         cached = deepFreeze(buildAllMcpTools(ctx));
         cache.set(witness, cached);
     }

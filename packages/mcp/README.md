@@ -25,6 +25,8 @@ For grouped search, `limit` controls the whole frozen ranking and `disclosureLim
 
 Eligible Git workspaces automatically index within the runtime’s byte and file budgets. A ready Publication groups search, source checkpoints, symbols, and relationships for one repository generation. While a replacement is pending, tools may return evidence from the compatible prior generation with freshness warnings. See the [index lifecycle](https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md#index-lifecycle) for readiness and recovery.
 
+The default compact profile exposes eight direct tools. Call `architecture_overview`, `detect_changes`, `list_codebases`, and `trace_path` through `run_script`. Set `SATORI_TOOL_PROFILE=full` for all twelve direct tools.
+
 <!-- TOOLS_START -->
 
 ## Tools

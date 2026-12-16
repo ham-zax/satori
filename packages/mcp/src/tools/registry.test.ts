@@ -391,12 +391,18 @@ test("tool advertisements are cached by capability and profile while CodeMode di
     const compact = { ...enabled, codeMode: { enabled: true, compact: true, configPath: undefined } };
     assert.equal(getMcpToolList(disabled).some((tool) => tool.name === "run_script"), false);
     const compactList = getMcpToolList(compact);
-    assert.equal(compactList.length, 7);
+    assert.equal(compactList.length, 8);
+    assert.ok(compactList.some(tool => tool.name === "find_references"));
+    assert.ok(Buffer.byteLength(JSON.stringify(compactList)) <= 12_000);
+    const withoutFieldDescriptions = (schema: unknown) =>
+        JSON.parse(JSON.stringify(schema, (key, value) => key === "description" ? undefined : value));
     const fullList = getMcpToolList(enabled);
     assert.equal(fullList.length, 12);
     for (const [index, tool] of getMcpToolList(compact).entries()) {
         assert.equal(tool, compactList[index]);
-        if (tool.name !== "run_script") assert.deepEqual(tool, fullList.find(({ name }) => name === tool.name));
+        const full = fullList.find(({ name }) => name === tool.name)!;
+        assert.deepEqual(tool.inputSchema, withoutFieldDescriptions(full.inputSchema));
+        if (tool.name !== "run_script") assert.deepEqual(tool, { ...full, inputSchema: tool.inputSchema });
     }
     assert.match(compactList.find(({ name }) => name === "run_script")!.description, /tools\.trace_path\(/);
     assert.match(compactList.find(({ name }) => name === "run_script")!.description, /use search_codebase directly for a known path/);

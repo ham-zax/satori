@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { SCRIPT_TOOL_GUIDE } from "../codemode/tool-guide.js";
+import { FULL_PROFILE_GUIDANCE, SCRIPT_TOOL_GUIDE } from "../codemode/tool-guide.js";
 import { formatZodError, type McpTool } from "./types.js";
 
 export const SCRIPT_SOURCE_MAX_BYTES = 64 * 1024;
@@ -18,7 +18,7 @@ const description = "Chain tool calls in bounded JavaScript. Use return or text(
 export const runScriptTool: McpTool = {
     name: "run_script",
     description: (ctx) => ctx.codeMode?.compact
-        ? `${description} Example code is 'return await tools.list_codebases({});'. ${specialistCalls} Omit path for the sole workspace root. Otherwise use absolute paths.`
+        ? `${description} Example code is 'return await tools.list_codebases({});'. ${specialistCalls} Omit path for the sole workspace root. Otherwise use absolute paths. ${FULL_PROFILE_GUIDANCE}`
         : description,
     inputSchemaZod: () => inputSchema,
     async execute(args, ctx) {

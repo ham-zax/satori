@@ -425,6 +425,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
         let registry: SymbolRegistry | undefined;
         let publishedHashes: Map<string, string> | undefined;
         let changedFiles = new Set<string>();
+        let nonGitChanges: string[] | undefined;
         let comparison: "exact_source_comparison" | "full_source_comparison" | undefined;
         const lifecycle: string[] = [];
         const sourceFile = 'src/billing0.ts';
@@ -483,13 +484,16 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                     lifecycle.push(`touch:${root}`);
                     abortOnTouch?.abort();
                 },
-                assessReadFreshness: async () => ({
-                    mode: 'read_only',
-                    checkedAt: new Date().toISOString(),
-                    thresholdMs: 0,
-                    sourceFreshness: comparison ? { state: 'changed', reason: comparison }
-                        : { state: 'verified', reason: 'watcher_continuity' },
-                }),
+                assessReadFreshness: async (_root, _threshold, options) => {
+                    if (nonGitChanges) options?.onSourceChangedPaths?.(nonGitChanges);
+                    return {
+                        mode: 'read_only',
+                        checkedAt: new Date().toISOString(),
+                        thresholdMs: 0,
+                        sourceFreshness: comparison ? { state: 'changed', reason: comparison }
+                            : { state: 'verified', reason: 'watcher_continuity' },
+                    };
+                },
                 prepareTrackedRootReadWithObservation: async (): Promise<any> => {
                     const isN = currentGeneration === 'N';
                     const publication = isN ? publicationN : publicationN1;
@@ -512,7 +516,7 @@ test('coordinator characterization: five parallel stale reads stay pinned across
                 },
                 loadRegistryValidatedRelationshipNavigation: async () => ({ relationshipReady: false }),
                 getWatcherObservation: () => ({ coverage: 'ready', available: true, snapshot: 'watch' } as any),
-                getChangedFilesForCodebase: () => ({ available: true, files: changedFiles }),
+                getChangedFilesForCodebase: () => ({ available: !nonGitChanges, files: changedFiles }),
                 getTrackedRootReadiness: () => ({} as any),
                 isPartialIndexNavigationUnavailable: () => false,
                 getIndexingOperationForReadiness: () => undefined,
@@ -719,6 +723,22 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             return { envelope: JSON.parse(response.content[0]!.text), route: diagnostics?.routeKind };
         };
         const literalFlags = { flags: { literal_occurrences: true } };
+
+        await t.test('lexical search suppresses a deleted source named by comparison without Git', async () => {
+            const before = await search('calculateBilling');
+            assert.equal(before.envelope.results[0]?.target.file, sourceFile);
+            fs.unlinkSync(sourcePath);
+            try {
+                comparison = 'full_source_comparison';
+                nonGitChanges = [sourceFile];
+                const deleted = await search('calculateBilling');
+                assert.ok(!deleted.envelope.results.some((hit: { target: { file: string } }) => hit.target.file === sourceFile));
+            } finally {
+                fs.writeFileSync(sourcePath, sourceText);
+                comparison = undefined;
+                nonGitChanges = undefined;
+            }
+        });
 
         await t.test('literal coverage tracks only in-scope unpublished changes and records successful reads', async () => {
             const query = 'must:required "Literal receipt marker"';

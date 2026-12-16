@@ -152,7 +152,7 @@ export function getChangedFilesForCodebase(input: GetChangedFilesForCodebaseInpu
             );
             state = { available: true, files: parseGitStatusChangedPathsZ(stdout, { includeUntracked: true }) };
         } catch {
-            state = cached ?? { available: false, files: new Set<string>() };
+            state = (!input.forceRefresh && cached) || { available: false, files: new Set<string>() };
         }
     }
 

@@ -5,6 +5,7 @@ import {
     beginSourceMeasurementObservation,
     canUseDescriptorBoundSyncReads,
     finishSourceMeasurementObservation,
+    openRegularFileWithIdentityInsideRoot,
     openRegularFileInsideRootNoFollow,
     readFileHandleExactly,
     readStableRegularFileInsideRootNoFollowSync,
@@ -94,11 +95,10 @@ export type AuthorizedSourceRead = Readonly<{
  * 6. The descriptor is closed on success AND failure; the caller never owns a
  *    handle and no pathname-based read ever happens here.
  */
-export async function readAuthorizedPublishedSource(input: {
+type AuthorizedSourceOpenInput = {
     workspacePolicy: SessionWorkspacePolicy;
     codebaseRoot: string;
     requestedPath: string;
-    publishedRelativePaths: ReadonlySet<string>;
     maxBytes?: number;
     signal?: AbortSignal;
     onAuthorized?: (observedStat: fs.Stats) => Promise<void> | void;
@@ -107,15 +107,99 @@ export async function readAuthorizedPublishedSource(input: {
         filePath: string;
         scanKind: "complete" | "partial";
     };
-}): Promise<AuthorizedSourceRead> {
+};
+
+/**
+ * Open an authorized regular file under `codebaseRoot` WITHOUT a publication
+ * manifest check. This is the plain-read fallback opener: callers must apply
+ * their own path policy (workspace authorization above, ignore rules in the
+ * caller) before calling, because no manifest membership is verified here.
+ * Every other layer of `openAuthorizedPublishedFile` is preserved exactly:
+ * workspace root/parent authorization, separator-boundary containment,
+ * final-symlink rejection before any existence disclosure, regular-file
+ * rejection, and the descriptor-bound identity open.
+ */
+async function openAuthorizedUnindexedFile(input: {
+    workspacePolicy: SessionWorkspacePolicy;
+    codebaseRoot: string;
+    requestedPath: string;
+}): Promise<Awaited<ReturnType<typeof openAuthorizedPublishedFile>>> {
+    const canonicalRoot = input.workspacePolicy.authorizeRoot(input.codebaseRoot).canonicalPath;
+    if (canonicalRoot !== path.resolve(input.codebaseRoot)) {
+        throw new PublishedFileAuthorizationError("OUTSIDE_CODEBASE_ROOT", "The codebase root changed.");
+    }
+    const logicalPath = path.resolve(input.requestedPath);
+    const parent = input.workspacePolicy.authorizePath(path.dirname(logicalPath)).canonicalPath;
+    const canonicalPath = path.join(parent, path.basename(logicalPath));
+    if (!(canonicalPath === canonicalRoot || canonicalPath.startsWith(`${canonicalRoot}${path.sep}`))) {
+        throw new PublishedFileAuthorizationError(
+            "OUTSIDE_CODEBASE_ROOT",
+            `Requested path resolves outside the codebase root: ${input.requestedPath}`,
+        );
+    }
+    const relativePath = normalizeRelativePath(path.relative(canonicalRoot, canonicalPath));
+    if (
+        relativePath.length === 0
+        || relativePath === ".."
+        || relativePath.startsWith("../")
+        || path.isAbsolute(relativePath)
+    ) {
+        throw new PublishedFileAuthorizationError(
+            "OUTSIDE_CODEBASE_ROOT",
+            `Requested path has no codebase-relative path: ${input.requestedPath}`,
+        );
+    }
+    let preStat: fs.Stats | undefined;
+    try {
+        preStat = fs.lstatSync(canonicalPath);
+    } catch {
+        preStat = undefined;
+    }
+    if (preStat?.isSymbolicLink()) {
+        throw new PublishedFileAuthorizationError(
+            "FINAL_SYMLINK_REJECTED",
+            `Final path component is a symlink: ${input.requestedPath}`,
+        );
+    }
+    if (!preStat) {
+        throw new PublishedFileAuthorizationError(
+            "NOT_A_REGULAR_FILE",
+            `Requested file does not exist: ${input.requestedPath}`,
+        );
+    }
+    if (!preStat.isFile()) {
+        throw new PublishedFileAuthorizationError(
+            "NOT_A_REGULAR_FILE",
+            `Requested path is not a regular file: ${input.requestedPath}`,
+        );
+    }
+    const opened = await openRegularFileWithIdentityInsideRoot(canonicalPath, canonicalRoot, {
+        rejectFinalSymlink: true,
+    });
+    if (opened.identity.canonicalRelativePath !== relativePath) {
+        await opened.handle.close();
+        throw new PublishedFileAuthorizationError(
+            "OUTSIDE_CODEBASE_ROOT",
+            `Opened file differs from its authorized path: ${input.requestedPath}`,
+        );
+    }
+    return Object.freeze({
+        handle: opened.handle,
+        codebaseRoot: canonicalRoot,
+        absolutePath: canonicalPath,
+        relativePath,
+        observedStat: opened.observedStat,
+        identity: opened.identity,
+    });
+}
+
+async function readAuthorizedSourceWithOpener(
+    input: AuthorizedSourceOpenInput,
+    open: () => Promise<Awaited<ReturnType<typeof openAuthorizedPublishedFile>>>,
+): Promise<AuthorizedSourceRead> {
     input.signal?.throwIfAborted();
     const maxBytes = Math.max(1, input.maxBytes ?? READ_FILE_MAX_BYTES_DEFAULT);
-    const authorized = await openAuthorizedPublishedFile({
-        workspacePolicy: input.workspacePolicy,
-        codebaseRoot: input.codebaseRoot,
-        requestedPath: input.requestedPath,
-        publishedRelativePaths: input.publishedRelativePaths,
-    });
+    const authorized = await open();
     const { handle, codebaseRoot, absolutePath, relativePath, observedStat, identity } = authorized;
     try {
         input.signal?.throwIfAborted();
@@ -199,6 +283,34 @@ export async function readAuthorizedPublishedSource(input: {
         // The descriptor is released on success, denial, and error alike.
         await handle.close().catch(() => undefined);
     }
+}
+
+export async function readAuthorizedPublishedSource(input: AuthorizedSourceOpenInput & {
+    publishedRelativePaths: ReadonlySet<string>;
+}): Promise<AuthorizedSourceRead> {
+    return readAuthorizedSourceWithOpener(input, () => openAuthorizedPublishedFile({
+        workspacePolicy: input.workspacePolicy,
+        codebaseRoot: input.codebaseRoot,
+        requestedPath: input.requestedPath,
+        publishedRelativePaths: input.publishedRelativePaths,
+    }));
+}
+
+/**
+ * Plain-read fallback twin of `readAuthorizedPublishedSource` for roots with
+ * no ready Publication. Shares the byte ceiling, descriptor-bound read, and
+ * stability verification; the opener skips only the manifest membership
+ * check (see `openAuthorizedUnindexedFile`). Callers own ignore-policy
+ * enforcement before invoking this reader.
+ */
+export async function readAuthorizedUnindexedSource(
+    input: AuthorizedSourceOpenInput,
+): Promise<AuthorizedSourceRead> {
+    return readAuthorizedSourceWithOpener(input, () => openAuthorizedUnindexedFile({
+        workspacePolicy: input.workspacePolicy,
+        codebaseRoot: input.codebaseRoot,
+        requestedPath: input.requestedPath,
+    }));
 }
 
 /**

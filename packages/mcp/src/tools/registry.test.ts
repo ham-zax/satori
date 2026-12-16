@@ -261,8 +261,9 @@ test('read_file schema includes optional start_line and end_line parameters', ()
     assert.deepEqual(properties.presentation.enum, ['compact', 'full']);
     assert.equal(Object.prototype.hasOwnProperty.call(properties.presentation, 'default'), false);
 
-    const required = readFileTool!.inputSchema.required as string[];
-    assert.deepEqual(required, ['path']);
+    assert.ok(properties.targets, 'targets[] batch alternative is advertised');
+    const required = readFileTool!.inputSchema.required as string[] | undefined;
+    assert.deepEqual(required ?? [], [], 'path is optional when targets[] is provided');
     assert.equal(Object.prototype.hasOwnProperty.call(properties.start_line, 'default'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(properties.end_line, 'default'), false);
 });

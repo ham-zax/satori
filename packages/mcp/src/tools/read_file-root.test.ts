@@ -218,11 +218,20 @@ test('recommended plain-range reads retain their bound root across overlapping p
     assert.equal(childBlocked.isError, undefined);
     assert.deepEqual(childBlocked.structuredContent, childBlockedPayload);
 
-    // When child has no publication at all, a child-pinned read must not silently fall back to parent.
+    // When child has no publication at all and is not indexing, a child-pinned
+    // plain read uses the authorized unindexed fallback bound to the child
+    // root itself. It must not silently fall back to the parent Publication:
+    // the served lines are the child's own file, read directly under the
+    // child workspace authorization (never via the parent manifest).
     indexingRoot = undefined;
     const childUnindexed = await readFileTool.execute(childBoundAction.args, ctx);
-    assert.equal(childUnindexed.isError, true);
-    assert.equal(JSON.parse(childUnindexed.content[0].text).status, 'outside_indexed_root');
+    assert.notEqual(childUnindexed.isError, true, childUnindexed.content[0].text);
+    assert.equal(childUnindexed.content[0].text, 'line 1\nline 2');
+
+    // The fallback stays plain-only: annotated reads still require a Publication.
+    const childAnnotated = await readFileTool.execute({ ...childBoundAction.args, mode: 'annotated' }, ctx);
+    assert.equal(childAnnotated.isError, true);
+    assert.equal(JSON.parse(childAnnotated.content[0].text).status, 'outside_indexed_root');
 
     // Manual range read without codebaseRoot remains backward-compatible and resolves the indexed parent.
     const manualRead = await readFileTool.execute({ path: filePath, start_line: 2, end_line: 3 }, ctx);

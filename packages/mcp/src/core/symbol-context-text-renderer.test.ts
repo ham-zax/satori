@@ -18,6 +18,7 @@ import {
     resolveSymbolContextOperation,
 } from "./symbol-context-public-contract.js";
 import {
+    renderBatchedTargetsText,
     renderOrdinaryRangeText,
     renderSymbolContextText,
 } from "./symbol-context-text-renderer.js";
@@ -449,6 +450,26 @@ test("renderOrdinaryRangeText handles empty files, CRLF lines, and continuation 
     );
 });
 
+test("renderBatchedTargetsText renders slices, per-target errors, and the truncation footer", () => {
+    const rendered = renderBatchedTargetsText({
+        sections: [
+            { kind: "slice", displayPath: "src/a.ts", startLine: 2, endLine: 3, totalLines: 5, lines: ["b\r", "c"] },
+            { kind: "error", displayPath: "src/.env", code: "FILE_NOT_PUBLISHED", message: "File is not available for plain reading: src/.env" },
+        ],
+        truncated: true,
+    });
+    assert.equal(rendered, [
+        "=== src/a.ts:2-3 (of 5) ===",
+        "2| b",
+        "3| c",
+        "",
+        "=== src/.env: error FILE_NOT_PUBLISHED ===",
+        "File is not available for plain reading: src/.env",
+        "",
+        "(Batch truncated: max_tokens budget reached; narrow ranges or raise max_tokens.)",
+    ].join("\n"));
+});
+
 test("composer-aware text budgeting strictly bounds rendered UTF-8 bytes and preserves source_range continuation", async () => {
     const bodyLines = Array.from(
         { length: 40 },
@@ -878,4 +899,13 @@ test("followDelegator defaults stay out of the effective request so default enve
     assert.equal(resolved.include.followDelegator, undefined);
     assert.equal(resolved.effectiveRequest.include.followDelegator, undefined);
     assert.equal(JSON.stringify(resolved.effectiveRequest).includes("followDelegator"), false);
+});
+
+test("renderBatchedTargetsText renders an empty slice without an invalid numeric range", () => {
+    const rendered = renderBatchedTargetsText({
+        sections: [
+            { kind: "slice", displayPath: "src/empty.ts", startLine: 1, endLine: 1, totalLines: 0, lines: [] },
+        ],
+    });
+    assert.equal(rendered, "=== src/empty.ts: empty (of 0) ===");
 });

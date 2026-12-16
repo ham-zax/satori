@@ -441,3 +441,20 @@ test("parseWrapperArgumentsFromSchema supports array, anyOf, kebab-case camelCas
         alt_terms: ["steer", "worker"],
     });
 });
+
+test("install enables guidance by default with independent opt-outs", () => {
+    for (const client of ["auto", "all", "codex", "claude", "pi", "opencode"]) {
+        const install = (...flags: string[]) => {
+            const command = parseCliArgs(["install", "--client", client, ...flags]).command;
+            assert.equal(command.kind, "install");
+            return [command.instructions, command.navigationHints];
+        };
+        assert.deepEqual(install(), [true, true]);
+        assert.deepEqual(install("--no-hooks"), [true, false]);
+        assert.deepEqual(install("--no-instructions"), [false, true]);
+        assert.deepEqual(install("--no-instructions", "--no-hooks"), [false, false]);
+    }
+    for (const flag of ["--no-hooks", "--no-instructions"]) {
+        assert.throws(() => parseCliArgs(["uninstall", flag]), /Unknown arguments/);
+    }
+});

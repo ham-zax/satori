@@ -1,8 +1,10 @@
 import os from "node:os";
+import path from "node:path";
 import { CliError } from "./errors.js";
 import type {
     InstallCommandInput,
     InstallCommandOptions,
+    ClientTarget,
     ManagedRuntimeCommand,
 } from "./install-contracts.js";
 import {
@@ -10,7 +12,10 @@ import {
     resolveManagedClientCommand,
 } from "./managed-runtime-paths.js";
 import { resolveManagedPackageSpecifier } from "./managed-package.js";
-import { selectClientTargets } from "./client-targets.js";
+import { resolveClientTargets, selectClientTargets } from "./client-targets.js";
+import { prepareManagedInstructions, type ManagedInstructionMutation } from "./managed-instructions.js";
+import { prepareNavigationHooks } from "./managed-navigation-hooks.js";
+import { inspectManagedDirectory, readManagedText } from "./managed-user-file.js";
 import {
     prepareMutation,
     prepareProjectProfileInstall,
@@ -33,6 +38,8 @@ export interface InstallPlan {
     readonly clientCommand: ManagedRuntimeCommand;
     readonly profileMutation: FileMutation & { filePath?: string };
     readonly prepared: readonly PreparedMutation[];
+    readonly managedInstructions?: readonly ManagedInstructionMutation[];
+    readonly navigationHooks?: ReturnType<typeof prepareNavigationHooks>;
     readonly options: InstallPlanOptions;
 }
 
@@ -43,6 +50,20 @@ export function resolveDefaultPackageSpecifier(): string {
         // Fall through to hard failure below.
     }
     throw new CliError("E_USAGE", "Unable to resolve the installed Satori package version for CLI install.", 2);
+}
+
+export function prepareInstallClientMutation(
+    target: ClientTarget,
+    command: InstallCommandInput,
+    clientCommand: ManagedRuntimeCommand,
+): PreparedMutation {
+    const hookPath = target.client === "claude" ? target.navigationHookPath : undefined;
+    const unsafeHook = hookPath && (inspectManagedDirectory(path.dirname(hookPath))
+        || readManagedText(hookPath) === "unsafe");
+    return prepareMutation(unsafeHook ? {
+        ...target,
+        companions: target.companions.filter(({ kind }) => kind !== "session-hook"),
+    } : target, command, clientCommand, false);
 }
 
 export function createInstallPlan(
@@ -58,9 +79,19 @@ export function createInstallPlan(
         ? prepareProjectProfileInstall(repoDir, command.profile)
         : { changed: false, apply: () => {} };
 
+    const env = options.env ?? process.env;
+    const targets = selectClientTargets(homeDir, command.client, env);
+    const allTargets = resolveClientTargets(homeDir, env);
+    const instructions = command.kind === "uninstall" || options.managedInstructions === false ? { kind: "uninstall" as const }
+        : options.managedInstructions === undefined ? undefined
+        : { kind: "install" as const, body: options.managedInstructions };
+    const managedInstructions = instructions && Object.freeze(
+        prepareManagedInstructions(targets, allTargets, instructions)
+            .map((mutation) => Object.freeze({ ...mutation, outcome: Object.freeze(mutation.outcome) })),
+    );
     const prepared = Object.freeze(
-        selectClientTargets(homeDir, command.client, options.env ?? process.env)
-            .map((target) => prepareMutation(target, command, clientCommand))
+        targets
+            .map((target) => prepareInstallClientMutation(target, command, clientCommand))
             .map((mutation) => Object.freeze({
                 ...mutation,
                 configMutation: Object.freeze({ ...mutation.configMutation }),
@@ -69,6 +100,7 @@ export function createInstallPlan(
                 ),
             })),
     );
+    const navigationHooks = prepareNavigationHooks(command, prepared, allTargets, clientCommand);
 
     // Snapshot only the application-relevant option fields so application is
     // bound to the plan that was created, not to the caller's mutable object.
@@ -94,6 +126,8 @@ export function createInstallPlan(
         }),
         profileMutation: Object.freeze({ ...profileMutation }),
         prepared,
+        ...(managedInstructions?.length ? { managedInstructions } : {}),
+        ...(navigationHooks.beforeClients.length || navigationHooks.afterClients.length ? { navigationHooks } : {}),
         options: planOptions,
     });
 }

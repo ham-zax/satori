@@ -3,7 +3,6 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { CliError } from "./errors.js";
-import { prepareMutation } from "./client-config-mutations.js";
 import { withVoyageApiKeyFallback } from "./voyage-api-key.js";
 import type {
 } from "./args.js";
@@ -61,6 +60,7 @@ import {
 import { planCbmExtendedPath, resolveCbmExtendedPath } from "./cbm-extractor-store.js";
 import {
     createInstallPlan,
+    prepareInstallClientMutation,
     resolveDefaultPackageSpecifier,
     type InstallPlan,
 } from "./install-planning.js";
@@ -133,7 +133,7 @@ export async function executeInstallCommand(
         // rereads mutable config after preflight and guards it again before writing.
         const clientCommand = resolveManagedClientCommand(homeDir);
         for (const target of selectClientTargets(homeDir, command.client, env)) {
-            prepareMutation(target, command, clientCommand);
+            prepareInstallClientMutation(target, command, clientCommand);
         }
     }
     let preflight: InstallPreflightResult | undefined;

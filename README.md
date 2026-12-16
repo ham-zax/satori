@@ -35,6 +35,8 @@ npx -y @satori-code/cli@latest doctor
 
 The installer detects **Codex, Claude Code, OpenCode, Cursor, VS Code, Windsurf, and Pi**. For Antigravity, use `install --client agy`. Restart your client after installation. See the [client setup reference](docs/REFERENCE.md#client-setup) for other MCP clients.
 
+Codex, Claude Code, OpenCode and Pi receive navigation guidance by default. In Codex, open `/hooks` to review new or changed hooks. Use `install --dry-run` to preview files or `install --no-hooks --no-instructions` to skip or remove these integrations. [Agent navigation guidance](docs/REFERENCE.md#agent-navigation-guidance)
+
 **Moving from LanceDB or Milvus?** Satori now uses native local storage. Run the install and doctor commands above, restart your client, and rebuild your repository indexes. Existing vector collections cannot be reused. See [index lifecycle](docs/REFERENCE.md#index-lifecycle) for automatic and explicit rebuilds.
 
 ## Ask your first question

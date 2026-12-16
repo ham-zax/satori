@@ -57,6 +57,8 @@ export type ParsedCommand =
         rerankerModel?: string;
         noVerify?: boolean;
         skill?: boolean;
+        instructions: boolean;
+        navigationHints: boolean;
         index?: boolean;
     }
     | { kind: "uninstall"; client: InstallClient; dryRun: boolean; purge: boolean }
@@ -95,7 +97,7 @@ export const GLOBAL_OPTION_SPECS: readonly CommandOptionSpec[] = [
     { flag: "--call-timeout-ms", value: "n", description: "MCP call timeout in milliseconds (default: 600000)" },
 ];
 
-const INSTALL_CLIENT_VALUES = "auto|all|claude|codex|opencode|agy|cursor|vscode|windsurf|pi";
+export const INSTALL_CLIENT_VALUES = "auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy|pi";
 
 /** The flags each command's parser below accepts; per-command help renders exactly this table. */
 export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOptionSpec[]>> = {
@@ -108,6 +110,8 @@ export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOp
         { flag: "--no-verify", description: "Skip the Voyage reranker test call (requires --reranker voyage)" },
         { flag: "--profile", value: "default|minimal|all-text", description: "Repository index profile" },
         { flag: "--no-skill", description: "Skip installing the satori agent skill (installed by default)" },
+        { flag: "--no-instructions", description: "Skip or remove Satori guidance in user AGENTS.md" },
+        { flag: "--no-hooks", description: "Skip or remove Satori hooks, plugins and extensions" },
         { flag: "--index", description: "Index the current repository immediately after install" },
         { flag: "--no-index", description: "Skip indexing the current repository after install" },
         { flag: "--dry-run", description: "Show what would change without changing anything" },
@@ -371,6 +375,8 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
     let rerankerModel: string | undefined;
     let noVerify = false;
     let skill = true;
+    let instructions = true;
+    let navigationHints = true;
     let indexRepo: boolean | undefined;
 
     for (let i = 0; i < args.length; i += 1) {
@@ -455,6 +461,14 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
             noVerify = true;
             continue;
         }
+        if (kind === "install" && (token === "--instructions" || token === "--no-instructions")) {
+            instructions = token === "--instructions";
+            continue;
+        }
+        if (kind === "install" && (token === "--navigation-hints" || token === "--no-hooks")) {
+            navigationHints = token === "--navigation-hints";
+            continue;
+        }
         if (kind === "install" && token === "--skill") {
             skill = true;
             continue;
@@ -500,6 +514,8 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
         ...(rerankerModel ? { rerankerModel } : {}),
         ...(noVerify ? { noVerify: true } : {}),
         ...(skill ? { skill: true } : {}),
+        instructions,
+        navigationHints,
         ...(indexRepo !== undefined ? { index: indexRepo } : {}),
     };
 }

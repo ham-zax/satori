@@ -16,6 +16,8 @@ import type {
     LateOnAuthorityLoader,
 } from "./lateon-model-store.js";
 import type { ModelProgressReporter } from "./model-store.js";
+import type { ManagedInstructionOutcome } from "./managed-instructions.js";
+import type { NavigationHookOutcome } from "./managed-navigation-hooks.js";
 
 export const SATORI_SKILL_NAME = "satori";
 export const MANAGED_RUNTIME_DIR = "mcp-runtime";
@@ -93,6 +95,7 @@ type InstallCommandBase = {
      * Programmatic callers that omit `skill: true` only refresh an existing Satori-managed skill.
      */
     skill?: boolean;
+    navigationHints?: boolean;
     /** Index the current repository immediately after install. */
     index?: boolean;
 };
@@ -115,6 +118,8 @@ export type InstallCommandInput =
 export interface InstallCommandOptions {
     homeDir?: string;
     repoDir?: string;
+    /** Install or update the user-level block with a body, or remove the owned block with false. */
+    managedInstructions?: string | false;
     packageSpecifier?: string;
     runtimeCommand?: ManagedRuntimeCommand;
     execFileSyncImpl?: ExecFileSyncLike;
@@ -165,6 +170,9 @@ export type PlannedChangeKind =
     | "launcher"
     | "profile"
     | "client-config"
+    | "managed-instructions"
+    | "navigation-hook"
+    | "navigation-shim"
     | CompanionTarget["kind"];
 
 /** A file or directory an install or uninstall would create, modify, or remove. */
@@ -189,6 +197,10 @@ export interface InstallCommandResult {
     results: ClientInstallResult[];
     /** Dry runs only: every path the same command would change, in application order. */
     plannedChanges?: PlannedChange[];
+    /** User-level instruction changes and preserved conflicts for supported selected clients. */
+    managedInstructions?: readonly ManagedInstructionOutcome[];
+    /** Native hook and shared shim changes, including skipped conflicts. */
+    navigationHooks?: readonly NavigationHookOutcome[];
     /** Directories removed (or, for a dry run, that would be removed) by uninstall --purge. */
     purgedPaths?: string[];
 }
@@ -226,6 +238,9 @@ export interface ClientTarget {
     client: ClientName;
     configPath: string;
     companions: CompanionTarget[];
+    navigationHookPath?: string;
+    userInstructionsPath?: string;
+    userInstructionsFallback?: string;
 }
 
 /**

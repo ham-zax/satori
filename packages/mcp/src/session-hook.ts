@@ -3,6 +3,7 @@ import path from "node:path";
 import { probeCurrentPublicationForPath, type PublicationPathProbe } from "@satori-code/core/integration";
 import { CODEMODE_AGENT_GUIDANCE } from "./codemode/tool-guide.js";
 import { SESSION_WORKSPACE_AGENT_GUIDANCE } from "./core/session-workspace-roots.js";
+import { buildNavigationContext, buildPreToolUseHookOutput } from "./navigation-hook.js";
 
 /**
  * Claude Code SessionStart hook body, loaded by the installer-managed
@@ -152,16 +153,55 @@ async function readBoundedStdin(stdin: NodeJS.ReadableStream & { isTTY?: boolean
     return text;
 }
 
-export async function runSessionStartHook(io: {
+type HookIO = {
     stdin: NodeJS.ReadableStream & { isTTY?: boolean };
     stdout: { write(text: string): unknown };
     cwd: string;
-}): Promise<void> {
+};
+
+async function runHook(
+    io: HookIO,
+    buildOutput: (payload: unknown) => object | null,
+): Promise<void> {
     try {
         const text = await readBoundedStdin(io.stdin);
-        const output = buildSessionStartHookOutput(text.trim() ? JSON.parse(text) : {}, { fallbackCwd: io.cwd });
+        const output = buildOutput(text.trim() ? JSON.parse(text) : {});
         if (output) io.stdout.write(`${JSON.stringify(output)}\n`);
     } catch {
-        // Fail-open by contract: the session starts without Satori context.
+        // Advisory hooks fail open without output.
     }
+}
+
+export function runSessionStartHook(io: HookIO): Promise<void> {
+    return runHook(io, (payload) => buildSessionStartHookOutput(payload, { fallbackCwd: io.cwd }));
+}
+
+export function runPreToolUseHook(io: HookIO): Promise<void> {
+    return runHook(io, buildPreToolUseHookOutput);
+}
+
+export function buildCodexHookOutput(payload: unknown, options: { stateRoot?: string } = {}) {
+    if (!payload || typeof payload !== "object" || !("hook_event_name" in payload)) return null;
+    const event = payload.hook_event_name;
+    if (event === "PreToolUse") return buildPreToolUseHookOutput(payload, { ...options, codex: true });
+    if (event !== "SessionStart" && event !== "SubagentStart") return null;
+    const session = buildSessionStartHookOutput(payload, options);
+    if (!session) return null;
+    return {
+        hookSpecificOutput: { hookEventName: event, additionalContext: session.hookSpecificOutput.additionalContext },
+    };
+}
+
+export function runCodexHook(io: HookIO): Promise<void> {
+    return runHook(io, buildCodexHookOutput);
+}
+
+export function runClientHook(io: HookIO): Promise<void> {
+    return runHook(io, (payload) => {
+        if (!payload || typeof payload !== "object" || !("event" in payload) || !("cwd" in payload)) return null;
+        if (payload.event === "session") return buildSessionStartHookOutput(payload)?.hookSpecificOutput ?? null;
+        if (payload.event !== "navigation" || !("tool" in payload) || !("input" in payload)) return null;
+        const tool = payload.tool === "bash" ? "Bash" : payload.tool === "grep" ? "Grep" : undefined;
+        return buildNavigationContext(payload.cwd, tool, payload.input);
+    });
 }

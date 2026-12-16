@@ -39,6 +39,7 @@ import {
     type FileMutation,
 } from "./client-config-mutations.js";
 import type { InstallPlan } from "./install-planning.js";
+import type { NavigationHookMutation } from "./managed-navigation-hooks.js";
 import {
     acquireManagedRuntimeMutationLock,
     pruneManagedRuntimeStore,
@@ -386,7 +387,7 @@ export function applyInstallPlan(
     plan: InstallPlan,
     preflight?: InstallPreflightResult,
 ): InstallCommandResult {
-    const { command, homeDir, packageSpecifier, profileMutation, prepared, options } = plan;
+    const { command, homeDir, packageSpecifier, profileMutation, prepared, managedInstructions, navigationHooks, options } = plan;
     if (command.kind === "install" && !command.dryRun && !preflight) {
         throw new CliError(
             "E_INSTALL_PREFLIGHT_REQUIRED",
@@ -414,6 +415,16 @@ export function applyInstallPlan(
         changed: boolean;
         apply: () => void;
     }> = [];
+    const addHookStep = ({ outcome, changed, apply }: NavigationHookMutation) => {
+        plannedSteps.push({
+            kind: outcome.client === "claude" ? "session-hook" : outcome.client ? "navigation-hook" : "navigation-shim",
+            client: outcome.client,
+            path: outcome.path,
+            description: `${outcome.client ?? "shared"} navigation hook at ${outcome.path}`,
+            changed,
+            apply,
+        });
+    };
     try {
         if (command.kind === "install" && !options.runtimeCommand) {
             const runtimeRoot = resolveRuntimeRoot(homeDir, packageSpecifier);
@@ -471,6 +482,7 @@ export function applyInstallPlan(
                 },
             });
         }
+        navigationHooks?.beforeClients.forEach(addHookStep);
         const plannedCompanionPaths = new Set<string>();
         for (const mutation of prepared) {
             plannedSteps.push({
@@ -485,6 +497,7 @@ export function applyInstallPlan(
                 },
             });
             for (const companion of mutation.companionMutations) {
+                if (navigationHooks && companion.companion.kind === "session-hook") continue;
                 // Clients share the canonical skill; apply each path once.
                 const companionKey = `${companion.companion.kind}:${companion.companion.path}`;
                 if (plannedCompanionPaths.has(companionKey)) continue;
@@ -501,6 +514,18 @@ export function applyInstallPlan(
                     },
                 });
             }
+        }
+        navigationHooks?.afterClients.forEach(addHookStep);
+        for (const mutation of managedInstructions ?? []) {
+            const { client, path: instructionsPath } = mutation.outcome;
+            plannedSteps.push({
+                kind: "managed-instructions",
+                client,
+                path: instructionsPath,
+                description: `${client} user instructions at ${instructionsPath}`,
+                changed: mutation.changed,
+                apply: mutation.apply,
+            });
         }
 
         const mutationSteps = command.dryRun ? [] : plannedSteps.filter((step) => step.changed);
@@ -547,6 +572,10 @@ export function applyInstallPlan(
         runtimeEnvironment: command.kind === "install" && command.runtime
             ? runtimeEnvironment
             : undefined,
+        ...(managedInstructions ? { managedInstructions: managedInstructions.map(({ outcome }) => outcome) } : {}),
+        ...(navigationHooks ? {
+            navigationHooks: [...navigationHooks.beforeClients, ...navigationHooks.afterClients].map(({ outcome }) => outcome),
+        } : {}),
         ...(command.dryRun
             ? {
                 plannedChanges: plannedSteps
@@ -567,7 +596,10 @@ export function applyInstallPlan(
             skillChanged: mutation.companionMutations.some((entry) => (
                 (entry.companion.kind === "skill" || entry.companion.kind === "skill-link") && entry.changed
             )),
-            status: mutation.configChanged || mutation.companionMutations.some((entry) => entry.changed) || launcherMutation.changed || profileMutation.changed ? "updated" : "unchanged",
+            status: mutation.configChanged || mutation.companionMutations.some((entry) => entry.changed)
+                || managedInstructions?.some((entry) => entry.changed && entry.outcome.client === mutation.target.client)
+                || navigationHooks?.afterClients.some((entry) => entry.changed && entry.outcome.client === mutation.target.client)
+                || launcherMutation.changed || profileMutation.changed ? "updated" : "unchanged",
             dryRun: command.dryRun,
         })),
     };

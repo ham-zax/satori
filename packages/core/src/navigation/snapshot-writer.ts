@@ -18,8 +18,10 @@ const PACK_YIELD_BUDGET_MS = 6;
  * Shared elapsed-time yield budget for one packing phase: loops call
  * `checkpoint()` per item and actually yield only once the budget is spent,
  * so packing a large publication never stalls the main-thread event loop.
+ * Exported so publication-time packing outside this module (the per-file
+ * shard encoding loop) reuses the same ~6ms cadence instead of a second one.
  */
-class YieldBudget {
+export class YieldBudget {
     private start = performance.now();
 
     public async checkpoint(): Promise<void> {
@@ -61,6 +63,35 @@ export function shardClaimKeys(claims: readonly ResolutionClaim[] = []): string[
     return [...new Set(claims.flatMap(resolutionClaimKeys))];
 }
 
+/**
+ * Returns a copy of a shard-bound record with explicit undefined-valued
+ * object keys removed, recursively. Sidecar shards persist as JSON, which
+ * drops those keys, so packed shards must drop them too or decoded packed
+ * records would carry undefined-valued keys the sidecar readers never
+ * return. Arrays keep their length (undefined elements become null, as
+ * JSON.stringify encodes them); non-plain objects (class instances, Dates,
+ * Buffers) pass through untouched because JSON shard records never hold
+ * them. This is the single normalizer for packed symbols and relationship
+ * records; callers must not hand-roll parallel copies.
+ */
+export function stripUndefinedValuedKeys<T>(value: T): T {
+    if (Array.isArray(value)) {
+        return value.map((entry) => (entry === undefined ? null : stripUndefinedValuedKeys(entry))) as T;
+    }
+    if (value !== null && typeof value === 'object') {
+        const prototype: unknown = Object.getPrototypeOf(value);
+        if (prototype !== Object.prototype && prototype !== null) return value;
+        const entries: Array<[string, unknown]> = [];
+        for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+            if (entry !== undefined) entries.push([key, stripUndefinedValuedKeys(entry)]);
+        }
+        // fromEntries defines '__proto__' as an own property instead of
+        // mutating the copy's prototype, matching JSON.parse semantics.
+        return Object.fromEntries(entries) as T;
+    }
+    return value;
+}
+
 /** Preserve both stable sort passes of the full reader without retaining its graph. */
 export function encodeShard(records: readonly RelationshipRecord[], claimKeys: string[] = []) {
     const edges = [...records].sort(compareRelationshipRecords).sort(compareNavigationRelationshipRecords)
@@ -92,7 +123,10 @@ async function packSymbols(symbols: readonly SymbolRecord[]) {
     const ids = new Map<string, number>();
     const rows: Buffer[] = new Array(symbols.length);
     for (let index = 0; index < symbols.length; index++) {
-        const symbol = symbols[index]!;
+        // Symbols persist in JSON shards, so explicit undefined-valued keys
+        // must not survive packing via the v8 fallback below: normalize to
+        // exactly what a sidecar reader decodes for the same publication.
+        const symbol = stripUndefinedValuedKeys(symbols[index]!);
         const keys = Object.keys(symbol);
         if (keys.includes('__proto__')) {
             rows[index] = v8.serialize(symbol);

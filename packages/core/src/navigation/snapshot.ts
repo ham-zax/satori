@@ -1,18 +1,12 @@
 import { openSnapshotIndex, snapshotSymbols } from './snapshot-index';
 import { packSnapshot, type EdgeShards } from './snapshot-writer';
-import type {
-    SnapshotPayloadWorkerRequest,
-    SnapshotPayloadWorkerResponse,
-} from './snapshot-payload-worker';
-import { filterWorkerExecArgv, resolveWorkerScriptPath } from '../utils/worker-threads';
-import { Worker } from 'node:worker_threads';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import v8 from 'node:v8';
 import { SATORI_NAVIGATION_SNAPSHOT_VERSION } from '../runtime-contract';
-import { recordBackgroundError, trackBackgroundTimer } from '../runtime/background-diagnostics';
+import { recordBackgroundError } from '../runtime/background-diagnostics';
 import type { RelationshipManifest, SymbolRegistry } from '../symbols';
 import type { RelationshipAdjacency } from './relationship-adjacency';
 
@@ -406,284 +400,33 @@ export function warnSnapshotPersistenceOnce(publicationId: string, phase: string
 }
 
 /**
- * Upper bound on joining worker termination after a terminal outcome.
- * `terminate()` on a healthy one-shot worker settles in milliseconds;
- * the bound only guards a worker stuck in uninterruptible native work,
- * whose (unref'd) thread is left to finish terminating in the background
- * rather than hanging the awaiting write/drain forever.
+ * Packs an already-validated trio into its serialized payload. `packSnapshot`
+ * yields to the event loop between chunks, so packing a publication's snapshot
+ * never blocks query traffic for longer than one yield budget.
  */
-const SNAPSHOT_PAYLOAD_WORKER_TERMINATE_TIMEOUT_MS = 5_000;
-
-/**
- * Execution deadline for one payload-worker request: a worker that
- * neither responds, errors, nor exits within this bound is recorded as
- * timed out, terminated, and its outcome joined like any other terminal
- * signal, so a wedged worker can never hang the awaiting write forever.
- */
-export const SNAPSHOT_PAYLOAD_WORKER_EXECUTION_TIMEOUT_MS = 60_000;
-
-/**
- * Structural view of the one-shot payload worker used by the lifecycle
- * runner. `error` is a persistent listener: after the first error records
- * the outcome, later worker errors during termination are absorbed by it
- * instead of crashing the process as an unhandled `'error'` event.
- */
-export type SnapshotPayloadWorkerLike = {
-    once(event: 'message', listener: (message: SnapshotPayloadWorkerResponse) => void): unknown;
-    on(event: 'error', listener: (error: Error) => void): unknown;
-    once(event: 'exit', listener: (code: number) => void): unknown;
-    off?(event: string, listener: (...args: never[]) => void): unknown;
-    removeListener?(event: string, listener: (...args: never[]) => void): unknown;
-    postMessage(message: SnapshotPayloadWorkerRequest): void;
-    terminate(): Promise<number>;
-};
-
-type SnapshotPayloadWorkerOutcome =
-    | { status: 'ok'; payload: Buffer }
-    | { status: 'aborted' }
-    | { status: 'error'; error: Error };
-
-/**
- * Runs one request on a payload worker and settles exactly once from the
- * first terminal signal — a response message, a worker `error`, worker
- * `exit` (including a clean exit that never responded), the execution
- * deadline (`executionTimeoutMs`), or a synchronous `postMessage`
- * failure. Ownership returns only after the worker's actual
- * termination has been joined (bounded by `terminateTimeoutMs`; see
- * `SNAPSHOT_PAYLOAD_WORKER_TERMINATE_TIMEOUT_MS`), so no caller can race
- * a still-running worker into fallback packing, publishing, or drain.
- * A termination failure never masks the recorded outcome.
- */
-export async function runSnapshotPayloadWorker(
-    worker: SnapshotPayloadWorkerLike,
-    input: SnapshotPayloadWorkerRequest,
-    options: { terminateTimeoutMs?: number; executionTimeoutMs?: number; signal?: AbortSignal } = {},
-): Promise<Buffer> {
-    const terminateTimeoutMs = options.terminateTimeoutMs ?? SNAPSHOT_PAYLOAD_WORKER_TERMINATE_TIMEOUT_MS;
-    const executionTimeoutMs = options.executionTimeoutMs ?? SNAPSHOT_PAYLOAD_WORKER_EXECUTION_TIMEOUT_MS;
-    let outcome: SnapshotPayloadWorkerOutcome | undefined;
-    let signalOutcome!: () => void;
-    const outcomeRecorded = new Promise<void>((resolve) => { signalOutcome = resolve; });
-    const recordOutcome = (next: SnapshotPayloadWorkerOutcome): void => {
-        if (outcome !== undefined) return;
-        outcome = next;
-        signalOutcome();
-    };
-    worker.once('message', (message) => {
-        if (message?.ok !== true || !(message.payload instanceof ArrayBuffer)) {
-            recordOutcome({ status: 'error', error: new Error('snapshot payload worker returned an invalid response') });
-            return;
-        }
-        recordOutcome({ status: 'ok', payload: Buffer.from(message.payload) });
-    });
-    // Persistent: a second worker 'error' during terminate() must be
-    // absorbed, not thrown as an uncaught ERR_UNHANDLED_ERROR.
-    const onWorkerError = (error: Error) => {
-        recordOutcome({ status: 'error', error });
-    };
-    worker.on('error', onWorkerError);
-    const onAbort = () => {
-        recordOutcome({ status: 'aborted' });
-    };
-    const signal = options.signal;
-    if (signal) {
-        if (signal.aborted) onAbort();
-        else signal.addEventListener('abort', onAbort, { once: true });
-    }
-    let workerExited = false;
-    worker.once('exit', (code) => {
-        workerExited = true;
-        recordOutcome({
-            status: 'error',
-            error: new Error(`snapshot payload worker exited with code ${code} before responding`),
-        });
-    });
-    if (!signal?.aborted) {
-        // An already-aborted runner never posts the request.
-        try {
-            worker.postMessage(input);
-        } catch (error) {
-            recordOutcome({ status: 'error', error: error instanceof Error ? error : new Error(String(error)) });
-        }
-    }
-    let executionTimer: ReturnType<typeof setTimeout> | undefined;
-    executionTimer = setTimeout(() => {
-        recordOutcome({ status: 'error', error: new Error('snapshot payload worker timed out before responding') });
-    }, executionTimeoutMs);
-    const trackedExecutionTimer = trackBackgroundTimer(
-        `navigation.snapshot.worker.execution:${input.publicationId}`,
-        executionTimer,
-    );
-    try {
-        await outcomeRecorded;
-    } finally {
-        trackedExecutionTimer.clear();
-    }
-    const termination = await terminateSnapshotPayloadWorker(
-        worker,
-        terminateTimeoutMs,
-        `navigation.snapshot.worker.terminate:${input.publicationId}`,
-    );
-    if (termination !== 'terminated') {
-        try {
-            recordBackgroundError({
-                source: 'navigation.snapshot.worker',
-                key: input.publicationId,
-                error: new Error(`snapshot payload worker termination ${termination} for publication ${input.publicationId}`),
-                warnOnce: true,
-                message: `[satori navigation snapshot] payload worker termination ${termination} for publication ${input.publicationId}`,
-            });
-        } catch (diagnosticError) {
-            // Already recorded (and warned) by the sink; in strict mode the
-            // recorder throws, but a termination failure must never mask the
-            // recorded payload outcome (see the runner contract above).
-            void diagnosticError;
-        }
-    }
-    if (signal) signal.removeEventListener('abort', onAbort);
-    const detachWorkerError = () => {
-        (worker.off ?? worker.removeListener)?.call(worker, 'error', onWorkerError);
-    };
-    if (termination === 'terminated' || workerExited) {
-        detachWorkerError();
-    } else {
-        // Termination timed out or failed and the worker has not exited:
-        // keep absorbing late 'error' events until it actually exits, or
-        // a late error would crash the process as ERR_UNHANDLED_ERROR.
-        worker.once('exit', detachWorkerError);
-    }
-    const finalOutcome = outcome!;
-    if (finalOutcome.status === 'ok') return finalOutcome.payload;
-    if (finalOutcome.status === 'aborted') {
-        throw new Error('snapshot payload worker aborted', { cause: 'aborted' });
-    }
-    throw finalOutcome.error;
-}
-
-async function terminateSnapshotPayloadWorker(
-    worker: SnapshotPayloadWorkerLike,
-    timeoutMs: number,
-    label = 'navigation.snapshot.worker.terminate',
-): Promise<'terminated' | 'failed' | 'timeout'> {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const timedOut = new Promise<'timeout'>((resolve) => {
-        timer = setTimeout(() => resolve('timeout'), timeoutMs);
-    });
-    const trackedTimer = trackBackgroundTimer(label, timer!);
-    const terminated = Promise.resolve()
-        .then(() => worker.terminate())
-        .then(() => 'terminated' as const, () => 'failed' as const);
-    try {
-        return await Promise.race([terminated, timedOut]);
-    } finally {
-        trackedTimer.clear();
-    }
-}
-
-/**
- * Generates one snapshot payload on a one-shot worker thread that re-reads
- * the publication sidecars by path and manifest hash. Packing, corpus
- * building and `v8.serialize` all stay off the main thread; this thread
- * retains the witness checks, hashing and atomic rename. Throws when the
- * worker cannot be spawned or reports a failure so callers can fall back
- * to the chunked main-thread path.
- */
-export async function generateNavigationSnapshotPayloadInWorker(input: {
-    normalizedRootPath: string;
+async function packNavigationSnapshotPayload(input: {
     publicationId: string;
-    navigationRoot: string;
-    symbolRegistryManifestHash: string;
-    relationshipManifestHash: string;
     packed: boolean;
-    signal?: AbortSignal;
-}): Promise<Buffer> {
-    const worker = new Worker(resolveWorkerScriptPath(__filename, 'snapshot-payload-worker'), {
-        execArgv: filterWorkerExecArgv(),
-    });
-    // The write task awaiting this payload owns completion; the worker
-    // itself must never keep the process alive.
-    worker.unref();
-    const { signal, ...request } = input;
-    return await runSnapshotPayloadWorker(worker as unknown as SnapshotPayloadWorkerLike, request, { signal });
-}
-
-/** Lazy main-thread trio: built only if the worker fails (see `writeNavigationSnapshot`). */
-export type NavigationSnapshotTrio = {
-    registry: SnapshotRegistryOk;
-    verification: SnapshotVerificationOk;
-    adjacency: SnapshotAdjacencyOk;
-};
-
-/**
- * Worker payload first; chunked main-thread packing as the fallback when
- * spawning or running the worker fails. An abort (supersedence/eviction)
- * skips the fallback entirely — the publication is gone, so packing its
- * payload on the main thread would be wasted work. With `lazyTrio`, the
- * expensive trio (grouping/encoding/adjacency) is only built when the
- * worker actually failed. With `skipWorker` (shutdown drain), the
- * already-resident trio is packed directly, avoiding a slow sidecar
- * re-read when no interactive queries can arrive anymore.
- */
-async function generateNavigationSnapshotPayload(input: {
-    normalizedRootPath: string;
-    publicationId: string;
-    navigationRoot: string;
-    signal?: AbortSignal;
-    skipWorker?: boolean;
-    packed?: boolean;
-    lazyTrio?: () => Promise<NavigationSnapshotTrio & { edgeShards?: EdgeShards }>;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
-    adjacency?: SnapshotAdjacencyOk;
+    adjacency: SnapshotAdjacencyOk;
 }): Promise<Buffer | null> {
-    if (!input.skipWorker && !input.signal?.aborted) {
-        try {
-            return await generateNavigationSnapshotPayloadInWorker({
-                normalizedRootPath: input.normalizedRootPath,
-                publicationId: input.publicationId,
-                navigationRoot: input.navigationRoot,
-                symbolRegistryManifestHash: input.registry.manifestHash,
-                relationshipManifestHash: input.verification.manifestHash,
-                packed: input.packed ?? input.edgeShards !== undefined,
-                signal: input.signal,
-            });
-        } catch (error) {
-            if (input.signal?.aborted || (error as { cause?: unknown } | null)?.cause === 'aborted') return null;
-            // Fall through to the chunked main-thread path below.
-        }
-    }
     try {
-        let edgeShards = input.edgeShards;
-        let { registry, verification, adjacency } = input;
-        if (input.lazyTrio) {
-            const trio = await input.lazyTrio();
-            ({ registry, verification, adjacency } = trio);
-            edgeShards = trio.edgeShards;
-            // The fallback trio must agree with the hashes the caller
-            // already validated before any worker was spawned.
-            if (verification.manifestHash !== input.verification.manifestHash
-                || verification.manifest.symbolRegistryManifestHash !== registry.manifestHash
-                || adjacency.manifestHash !== verification.manifestHash
-                || adjacency.manifest.symbolRegistryManifestHash !== registry.manifestHash) {
-                return null;
-            }
+        if (!input.packed) {
+            return v8.serialize([input.registry, input.verification, input.adjacency]);
         }
-        if (input.signal?.aborted) return null;
-        if (!adjacency) return null;
-        const wantPacked = input.packed ?? edgeShards !== undefined;
-        if (!wantPacked) {
-            return v8.serialize([registry, verification, adjacency]);
-        }
-        // Packed format is the indexed snapshot; without edge shards it
-        // cannot be built, so an explicit packed request with no shards
-        // (and no lazy trio supplying them) fails closed to null.
-        if (!edgeShards) return null;
-        return v8.serialize(await packSnapshot(registry, verification, adjacency, edgeShards));
+        // The packed format is the indexed snapshot; a packed request without
+        // edge shards cannot be built, so it fails closed to no snapshot.
+        if (!input.edgeShards) return null;
+        return v8.serialize(await packSnapshot(
+            input.registry,
+            input.verification,
+            input.adjacency,
+            input.edgeShards,
+        ));
     } catch (error) {
-        if (!input.signal?.aborted) {
-            warnSnapshotPersistenceOnce(input.publicationId, 'payload', error);
-        }
+        warnSnapshotPersistenceOnce(input.publicationId, 'payload', error);
         return null;
     }
 }
@@ -795,46 +538,31 @@ export async function readNavigationSnapshot(input: {
  * Atomically persists a verified navigation snapshot only when the live
  * `navigationRoot` directory witness matches `initialWitness` unchanged.
  * Failures never break reads; temporary files are always cleaned up.
+ *
+ * Publication creation and sync are the only writers, so this runs on a
+ * publication path rather than on a read: no abort signal or currency callback
+ * is needed, and a stale witness is what stops an obsolete payload from being
+ * published.
  */
 export async function writeNavigationSnapshot(input: {
     normalizedRootPath: string;
     publicationId: string;
     navigationRoot: string;
     initialWitness: NavigationDirectoryWitness;
-    signal?: AbortSignal;
-    isCurrent?: () => boolean;
-    skipWorker?: boolean;
-    packed?: boolean;
-    lazyTrio?: () => Promise<NavigationSnapshotTrio & { edgeShards?: EdgeShards }>;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
-    adjacency?: SnapshotAdjacencyOk;
+    adjacency: SnapshotAdjacencyOk;
 }): Promise<boolean> {
     const resolvedNavRoot = path.resolve(input.navigationRoot);
     const snapshotPath = resolveNavigationSnapshotPath(resolvedNavRoot, input.publicationId);
     if (!snapshotPath) return false;
-    // Cancellation and currency are re-checked after every async boundary
-    // through publication below: an abort or supersedence landing at any
-    // point — including between the last fsync/close and the rename —
-    // must never publish. Returning false lets the `finally` close any
-    // open handle and delete the temp file without touching snapshotPath.
-    const isCancelled = () => input.signal?.aborted === true || (input.isCurrent !== undefined && !input.isCurrent());
-
-    // Registry + verification hashes are always known up front (the
-    // verification object is O(1) and already resident). Adjacency may be
-    // deferred behind `lazyTrio` on the interactive path; when present it
-    // is validated here, and the fallback trio is re-validated after
-    // `lazyTrio()` resolves in `generateNavigationSnapshotPayload`.
-    if (!input.adjacency && !input.lazyTrio) return false;
     if (
         !SYMBOL_MANIFEST_HASH_RE.test(input.registry.manifestHash)
         || !SHA256_HEX_RE.test(input.verification.manifestHash)
         || input.verification.manifest.symbolRegistryManifestHash !== input.registry.manifestHash
-        || (input.adjacency && (
-            input.verification.manifestHash !== input.adjacency.manifestHash
-            || input.adjacency.manifest.symbolRegistryManifestHash !== input.registry.manifestHash
-        ))
+        || input.verification.manifestHash !== input.adjacency.manifestHash
+        || input.adjacency.manifest.symbolRegistryManifestHash !== input.registry.manifestHash
     ) {
         return false;
     }
@@ -843,22 +571,25 @@ export async function writeNavigationSnapshot(input: {
     if (!finalWitness || !sameNavigationDirectoryWitness(input.initialWitness, finalWitness)) {
         return false;
     }
-    if (isCancelled()) return false;
 
-    const payloadBytes = await generateNavigationSnapshotPayload(input);
+    const payloadBytes = await packNavigationSnapshotPayload({
+        publicationId: input.publicationId,
+        packed: input.edgeShards !== undefined,
+        edgeShards: input.edgeShards,
+        registry: input.registry,
+        verification: input.verification,
+        adjacency: input.adjacency,
+    });
     if (!payloadBytes) return false;
-    if (isCancelled()) return false;
-    // Payload generation (worker or chunked main thread) takes long enough
-    // for the publication directory to change underneath it: never publish
-    // a snapshot whose witness no longer matches the live directory.
+    // Packing takes long enough for the publication directory to change
+    // underneath it: never publish a snapshot whose witness no longer matches
+    // the live directory.
     const witnessedAfterPack = await captureNavigationDirectoryWitness(resolvedNavRoot);
     if (!witnessedAfterPack || !sameNavigationDirectoryWitness(input.initialWitness, witnessedAfterPack)) {
         return false;
     }
-    if (isCancelled()) return false;
 
     const payloadSha256 = await sha256Hex(payloadBytes);
-    if (isCancelled()) return false;
     const header: NavigationSnapshotHeader = {
         version: SATORI_NAVIGATION_SNAPSHOT_VERSION,
         v8Version: process.versions.v8,
@@ -900,28 +631,22 @@ export async function writeNavigationSnapshot(input: {
         } catch (error) {
             if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return false;
         }
-        if (isCancelled()) return false;
         handle = await fs.promises.open(
             tempPath,
             fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
             0o600,
         );
-        if (isCancelled()) return false;
         for (const chunk of [prefix, headerBytes, payloadBytes]) {
             let offset = 0;
             while (offset < chunk.byteLength) {
-                if (isCancelled()) return false;
                 const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
-                if (isCancelled()) return false;
                 if (bytesWritten <= 0) return false;
                 offset += bytesWritten;
             }
         }
         await handle.sync();
-        if (isCancelled()) return false;
         await handle.close();
         handle = undefined;
-        if (isCancelled()) return false;
         await fs.promises.rename(tempPath, snapshotPath);
         renamed = true;
         return true;

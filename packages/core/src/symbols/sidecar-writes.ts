@@ -16,6 +16,7 @@ import type {
     RelationshipManifestFile,
     RelationshipRecord,
     SymbolRecord,
+    SymbolRegistryManifest,
     SymbolRegistryManifestFile,
 } from './contracts';
 import type { SymbolRegistry } from './registry';
@@ -62,6 +63,8 @@ export interface WriteSymbolRegistrySidecarInput {
 export interface WriteSymbolRegistrySidecarResult {
     rootPath: string;
     manifestHash: string;
+    /** The persisted manifest (non-file counts applied); its hash is `manifestHash`. */
+    manifest: SymbolRegistryManifest;
     fileShardCount: number;
     symbolCount: number;
 }
@@ -82,6 +85,8 @@ export interface WriteRelationshipSidecarInput {
 export interface WriteRelationshipSidecarResult {
     rootPath: string;
     manifestHash: string;
+    /** The persisted manifest; its serialized hash is `manifestHash`. */
+    manifest: RelationshipManifest;
     fileShardCount: number;
     relationshipCount: number;
 }
@@ -367,6 +372,7 @@ async function writeSymbolRegistrySidecarInternal(
     return {
         rootPath,
         manifestHash,
+        manifest,
         fileShardCount: input.registry.manifest.files.length,
         symbolCount: input.registry.symbols.length,
     };
@@ -682,6 +688,7 @@ async function writeRelationshipSidecarInternal(
     }
 
     let manifestHash: string;
+    let manifest: RelationshipManifest;
     try {
         const mkdirStartedAt1 = timing ? performance.now() : 0;
         await fs.promises.mkdir(rootPath, { recursive: true });
@@ -775,7 +782,7 @@ async function writeRelationshipSidecarInternal(
             manifestFiles.push(...batchFiles);
         }
 
-        const manifest = buildRelationshipManifest(
+        manifest = buildRelationshipManifest(
             input.symbolRegistryManifestHash,
             input.relationshipVersion,
             input.builtAt,
@@ -801,6 +808,7 @@ async function writeRelationshipSidecarInternal(
     return {
         rootPath,
         manifestHash,
+        manifest,
         fileShardCount: shardPaths.size,
         relationshipCount: input.records.length,
     };

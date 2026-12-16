@@ -428,8 +428,7 @@ export class IndexGenerationWorkflow {
             // Keep the batch visible to overlapping sync and shutdown drains.
             const results = await Promise.allSettled(batch.map(entry => entry.task));
             for (const [index, result] of results.entries()) {
-                if (result.status === 'fulfilled') continue;
-                failures.push(result.reason);
+                if (result.status === 'rejected') failures.push(result.reason);
                 const { root, pending, task } = batch[index];
                 pending.delete(task);
                 if (!pending.size && this.pendingDeltaSnapshots.get(root) === pending) {
@@ -899,6 +898,7 @@ export class IndexGenerationWorkflow {
         if (mutationLease.canonicalRoot !== canonicalRoot) {
             throw new Error(`Full candidate mutation lease does not own '${canonicalRoot}'.`);
         }
+        await this.drainPendingDeltaSnapshots(canonicalRoot);
         this.ports.recordIndexingMemoryBudget?.(canonicalRoot, resourcePlan.memoryBudget);
         const publicationId = mutationLease.operationId;
         const initialGit = await observeGitCheckout(canonicalRoot);

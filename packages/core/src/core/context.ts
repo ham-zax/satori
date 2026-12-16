@@ -2172,11 +2172,17 @@ export class Context {
      */
     public dispose(): Promise<void> {
         if (!this.disposePromise) {
-            this.disposePromise = Promise.all([
-                Promise.resolve(this.semanticAnalyzer?.dispose?.()),
-                Promise.resolve(this.resolutionAnalyzer?.dispose?.()),
-                Promise.resolve(this.ownsLanguageAnalyzer ? this.languageAnalyzer.dispose?.() : undefined),
-            ]).then(() => undefined);
+            const cleanup = [
+                () => this.semanticAnalyzer?.dispose?.(),
+                () => this.resolutionAnalyzer?.dispose?.(),
+                () => this.ownsLanguageAnalyzer ? this.languageAnalyzer.dispose?.() : undefined,
+                () => this.indexGenerationWorkflow.drainPendingDeltaSnapshots(),
+            ];
+            this.disposePromise = Promise.allSettled(cleanup.map(task => Promise.resolve().then(task))).then(results => {
+                const failures = results.flatMap(result => result.status === 'rejected' ? [result.reason] : []);
+                if (failures.length === 1) throw failures[0];
+                if (failures.length) throw new AggregateError(failures, 'Context disposal failed');
+            });
         }
         return this.disposePromise;
     }

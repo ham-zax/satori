@@ -977,23 +977,32 @@ export class ProviderRuntime {
         this.vectorRuntimePromise = null;
         this.syncRuntimePromise = null;
         await this.drainDetachedMutationCompletions();
-        await this.navigationStore.drainPendingSnapshotWrites();
-        // Synchronization can still use shared providers until every context has drained.
-        await Promise.all(this.activeContexts.map(async (toolContext) => {
-            toolContext.toolHandlers?.releaseSearchContinuationOwnership();
-            await toolContext.syncManager.stopAndDrainLifecycle();
+        const failures: unknown[] = [];
+        const drain = async (tasks: (() => unknown)[]) => {
+            const results = await Promise.allSettled(tasks.map(task => Promise.resolve().then(task)));
+            for (const result of results) {
+                if (result.status === "rejected") failures.push(result.reason);
+            }
+        };
+        await drain([() => this.navigationStore.drainPendingSnapshotWrites()]);
+        // A failed sibling must not allow shared providers to close while a
+        // sync still uses them, or skip the later context snapshot drains.
+        await drain(this.activeContexts.map(toolContext => async () => {
+            try {
+                toolContext.toolHandlers?.releaseSearchContinuationOwnership();
+            } finally {
+                await toolContext.syncManager.stopAndDrainLifecycle();
+            }
         }));
         const vectorBackends = new Set<VectorDatabase>(this.activeVectorBackends);
         for (const toolContext of this.activeContexts) {
             vectorBackends.add(toolContext.context.getVectorStore());
         }
-        await Promise.all([
-            Promise.all(this.activeContexts.map(async (toolContext) => {
-                await toolContext.context.dispose?.();
-            })),
-            Promise.all([...vectorBackends].map((backend) => backend.close?.())),
-            Promise.all([...this.activeEmbeddings].map((embedding) => embedding.close())),
-            Promise.all([...this.activeRerankers].map((reranker) => reranker.close?.())),
+        await drain([
+            ...this.activeContexts.map(({ context }) => () => context.dispose?.()),
+            ...Array.from(vectorBackends, backend => () => backend.close?.()),
+            ...Array.from(this.activeEmbeddings, embedding => () => embedding.close()),
+            ...Array.from(this.activeRerankers, reranker => () => reranker.close?.()),
         ]);
         this.activeContexts = [];
         this.activeVectorBackends.clear();
@@ -1001,5 +1010,7 @@ export class ProviderRuntime {
         this.sharedVectorBackendKey = null;
         this.activeEmbeddings.clear();
         this.activeRerankers.clear();
+        if (failures.length === 1) throw failures[0];
+        if (failures.length) throw new AggregateError(failures, "Provider shutdown failed");
     }
 }

@@ -375,16 +375,9 @@ export class IndexGenerationWorkflow {
     private navigationDeltaStateReleaseTimer?: ReturnType<typeof setTimeout>;
     private readonly preparedNavigationDeltaStates =
         new WeakMap<StagedPublicationNavigation, CachedNavigationDeltaState>();
-    /**
-     * Tracked post-GC delta snapshot packs, keyed by canonical root. A sync
-     * starts its delta pack here instead of awaiting a full-repo repack
-     * inline; the promise is awaited at the start of the next sync for the
-     * same root (latest-wins: a newer pack supersedes the map entry, and
-     * superseded packs are idempotent and witness-guarded). Every pack has
-     * an owner, a drain point, and a catch that records failures, so no
-     * background work is orphaned.
-     */
-    private readonly pendingDeltaSnapshots = new Map<string, Promise<void>>();
+    // Successful writes retire immediately. Strict failures stay observable
+    // until the next sync for this root or the final context drain.
+    private readonly pendingDeltaSnapshots = new Map<string, Set<Promise<void>>>();
 
     constructor(private readonly ports: IndexGenerationWorkflowPorts) {}
 
@@ -414,23 +407,38 @@ export class IndexGenerationWorkflow {
                 recordSnapshotPersistenceFailure(preparedNavigation.publicationId, 'sync-snapshot', snapshotError);
             }
         })();
-        this.pendingDeltaSnapshots.set(canonicalRoot, promise);
-        const cleanup = (): void => {
-            if (this.pendingDeltaSnapshots.get(canonicalRoot) === promise) {
-                this.pendingDeltaSnapshots.delete(canonicalRoot);
-            }
-        };
-        // Handles rejection when no next sync drains this pack (strict mode),
-        // so a never-drained strict failure cannot become an unhandled
-        // rejection; awaiting the promise later still surfaces it.
-        void promise.then(cleanup, cleanup);
+        const pending = this.pendingDeltaSnapshots.get(canonicalRoot) ?? new Set<Promise<void>>();
+        this.pendingDeltaSnapshots.set(canonicalRoot, pending);
+        pending.add(promise);
+        // Attach a rejection handler now, without consuming the failure on the
+        // original promise or losing it when another pack starts.
+        void promise.then(() => {
+            pending.delete(promise);
+            if (!pending.size) this.pendingDeltaSnapshots.delete(canonicalRoot);
+        }, () => undefined);
     }
 
-    private async drainPendingDeltaSnapshot(canonicalRoot: string): Promise<void> {
-        const pending = this.pendingDeltaSnapshots.get(canonicalRoot);
-        if (!pending) return;
-        this.pendingDeltaSnapshots.delete(canonicalRoot);
-        await pending;
+    async drainPendingDeltaSnapshots(canonicalRoot?: string): Promise<void> {
+        const failures: unknown[] = [];
+        for (;;) {
+            const batch = Array.from(this.pendingDeltaSnapshots)
+                .filter(([root]) => canonicalRoot === undefined || root === canonicalRoot)
+                .flatMap(([root, pending]) => Array.from(pending, task => ({ root, pending, task })));
+            if (!batch.length) break;
+            // Keep the batch visible to overlapping sync and shutdown drains.
+            const results = await Promise.allSettled(batch.map(entry => entry.task));
+            for (const [index, result] of results.entries()) {
+                if (result.status === 'fulfilled') continue;
+                failures.push(result.reason);
+                const { root, pending, task } = batch[index];
+                pending.delete(task);
+                if (!pending.size && this.pendingDeltaSnapshots.get(root) === pending) {
+                    this.pendingDeltaSnapshots.delete(root);
+                }
+            }
+        }
+        if (failures.length === 1) throw failures[0];
+        if (failures.length) throw new AggregateError(failures, 'Delta snapshot persistence failed');
     }
 
     private retainNavigationDeltaState(
@@ -1935,7 +1943,7 @@ export class IndexGenerationWorkflow {
         // Drain the previous sync's deferred delta pack for this root before
         // doing new work: packing is idempotent, and a strict-mode pack
         // failure surfaces here instead of being lost in the background.
-        await this.drainPendingDeltaSnapshot(canonicalRoot);
+        await this.drainPendingDeltaSnapshots(canonicalRoot);
         this.ports.recordIndexingMemoryBudget?.(canonicalRoot, resourcePlan.memoryBudget);
         this.ports.refreshRuntimePolicyAuthority(canonicalRoot);
         const currentPublicationSource = this.ports.getCurrentPublicationSourceCheckpoint(canonicalRoot);

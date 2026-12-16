@@ -1,6 +1,6 @@
 # Satori retrieval, reliability and release plan
 
-16 December 2026 · Qualified code committed · Follow-up work proposed · Release on hold
+16 December 2026 · Reliability fixes under verification · Release on hold
 
 **Release track.** Recover the live index (§1), freeze the matched quality and performance baseline (§2), repair snapshot shutdown (§3), and prove literal-first watcher continuity (§4). Reprofile before retaining further optimizations. Go directly to §6 for packed qualification. Keep H5 and the current ranking defaults.
 
@@ -30,8 +30,10 @@ Keep optional or relative paths for a single bound root, explicit absolute repos
 ## 1. Preserve the baseline and recover the live workflow
 
 - [x] Preserved the exact qualified tree in `e2de9a6d` (workers and recovery), `e81b5f94` (compact search and schema slimming), then `ffe63bd3` (authorized batch reads and the session hook advertising them). Search went first to free space under the tools-list limit. Split registry assertions by hunk. The middle source snapshot passed 68 focused tests. Verify with `git rev-parse ffe63bd3^{tree}`. Later documentation commits change the repository tree.
-- [ ] Identify the runtime serving the live session. Inspect index status and the current operation for the canonical repository root. Use the qualified runtime and normal maintenance path to recover the failed index. Respect backoff, cancellations, resource limits and active writers. Never erase leases or existing state to force a retry.
-- [ ] Verify a completed publication with a fresh session, quoted search, semantic search, symbol open and relative multi-range read against known source. Check for duplicate creates or surviving helpers. If still blocked, capture the operation ID, classification and descendant diagnostics. Distinguish a successful local build from the runtime actually serving MCP.
+- [x] Identify the runtime serving the live session. Inspect index status and the current operation for the canonical repository root. Use the qualified runtime and normal maintenance path to recover the failed index. Respect backoff, cancellations, resource limits and active writers. Never erase leases or existing state to force a retry.
+- [x] Verify a completed publication with a fresh session, quoted search, semantic search, symbol open and relative multi-range read against known source. Check for duplicate creates or surviving helpers. If still blocked, capture the operation ID, classification and descendant diagnostics. Distinguish a successful local build from the runtime actually serving MCP.
+
+Recovery used one normal create through the qualified local MCP. Publication `2e2b9fbd-e918-4203-951c-c3cfdb0d5fbe` covered 1,639 files and 69,180 chunks. Installed MCP 0.19.1 and the local build have different provider code. Both served three quoted hits, semantic owner discovery and the expected symbol. The fresh local entry also returned three relative ranges matching disk. The installed entry lacks `targets[]` and was left unchanged.
 
 Owners include `packages/core/src/embedding/potion-embedding{,-pool}.ts`, `language-analysis/process-service.ts` under core, and MCP's `index-maintenance-coordinator.ts`, `tracked-root-readiness.ts`, `provider-runtime.ts` and `mutation-worker-supervisor.ts`.
 
@@ -46,7 +48,15 @@ Owners include `packages/core/src/embedding/potion-embedding{,-pool}.ts`, `langu
 
 The tuning runs used different Tessera revisions. The saved quality runs used full debug and did not sample RSS. An earlier Wave B candidate scored 0.6939 on Gin and Flask. Moving one query from rank 2 to 3 costs 0.00556 over 30 queries, enough to explain the observed gap. Reproduce the paired `f2` change and isolate skip vetoes before attributing the difference.
 
-- [ ] Freeze candidate and baseline runtime identities, corpus hashes, model digests, query manifests, policy, freshness mode and scorer. Use the original Tessera `ff2c57f` for a matched historical run alongside the separate `df1ea55` result. Verify the actual paths used by the runner. Preserve user worktrees.
+- [x] Freeze the baseline runtime, inputs, policy, scorer and measurements before implementation. Preserve the separate Tessera `df1ea55` result.
+- [ ] Record the final candidate identity, repeat both suites and verify all paired results and hashes against the frozen arm.
+
+**Matched baseline.** HEAD `5209ae88` matches `ffe63bd3` outside documentation. Node 24.19.0, MCP 0.19.1, watcher enabled and Tessera `ff2c57f` were used. Private evidence is under `/tmp/satori-release-xIrR25p5/`. Check `baseline.sha256` before reuse. Historical scores above used different inputs.
+
+| Frozen suite | Hit@1 | Hit@5 | MRR@10 | Strict @1 / @5 / MRR | Clean p50 / p95 in ms |
+|---|---:|---:|---:|---|---|
+| Validation | 18/30 | 26/30 | 0.688333 | 18 / 26 / 0.688333 | 67.8 / 100.3 (90 samples) |
+| Tuning | 34/45 | 42/45 | 0.815556 | 34 / 40 / 0.805767 | 114.6 / 156.3 (135 samples) |
 
 ### Freeze inputs once before source changes
 
@@ -146,13 +156,17 @@ Confirm both `results.json` files report the pinned profile and activation polic
 
 ## 3. Close the snapshot lifecycle gap before release
 
-[Generation workflow](../../packages/core/src/generation/index-generation-workflow.ts) removes a pending delta pack on both success and rejection. A strict rejection that settles before the next sync disappears from the map. The drain also deletes the entry before awaiting it. [Context disposal](../../packages/core/src/core/context.ts) currently waits for analyzers only. Existing [snapshot tests](../../packages/core/src/navigation/snapshot.test.ts) verify throwing and diagnostics at the writer, which leaves the later synchronization boundary untested.
+Before `9820f1de`, a settled strict failure could disappear before the next sync and disposal could finish during a pack. [Generation workflow](../../packages/core/src/generation/index-generation-workflow.ts) now owns per-root sets of writes. [Context disposal](../../packages/core/src/core/context.ts) and provider shutdown settle sibling cleanup before reporting failures.
 
-- [ ] Inject a controlled pending write and rejection. Cover rejection before and during the next sync, disposal while packing, overlapping drain attempts, multiple roots with one failure, and successful completion. Assert every task settles before shutdown returns or throws. Use barriers instead of sleeps.
-- [ ] Hold the snapshot writer behind a deterministic barrier. Reject an unrelated analyzer disposal while the pack is active. Assert that disposal remains unsettled until the barrier opens, all owned cleanup finishes and the failure reaches the caller. Cover a simultaneous strict pack failure. Simply adding a drain to fail-fast `Promise.all` still permits an early rejection. Check the analogous sibling failure in [provider shutdown](../../packages/mcp/src/server/provider-runtime.ts). Its navigation store drain does not cover the generation workflow map.
-- [ ] Trace [mutation-sync-worker.ts](../../packages/mcp/src/server/mutation-sync-worker.ts) through provider shutdown and context disposal. Prove `workerRuntime.complete(result)` cannot run before confirmed teardown and cannot signal success after a strict failure.
-- [ ] Keep task ownership in `IndexGenerationWorkflow`. Retain strict failures until observed, prevent a superseding pack from orphaning earlier work, and expose a shutdown drain that `Context.dispose()` delegates to. Preserve best-effort production diagnostics. Check the worker completion path reaches the drain.
-- [ ] Run focused lifecycle checks with and without `SATORI_STRICT_BACKGROUND=1`. Verify no unhandled rejection or retained completed-success entry. Measure first lookup after fresh creation, delta sync, delta with an active predecessor reader, and restart during deferred persistence.
+- [x] Inject a controlled pending write and rejection. Cover rejection before and during the next sync, disposal while packing, overlapping drain attempts, multiple roots with one failure, and successful completion. Assert every task settles before shutdown returns or throws. Use barriers instead of sleeps.
+- [x] Hold the snapshot writer behind a deterministic barrier. Reject an unrelated analyzer disposal while the pack is active. Assert that disposal remains unsettled until the barrier opens, all owned cleanup finishes and the failure reaches the caller. Cover a simultaneous strict pack failure. Simply adding a drain to fail-fast `Promise.all` still permits an early rejection. Check the analogous sibling failure in [provider shutdown](../../packages/mcp/src/server/provider-runtime.ts). Its navigation store drain does not cover the generation workflow map.
+- [x] Trace [mutation-sync-worker.ts](../../packages/mcp/src/server/mutation-sync-worker.ts) through provider shutdown and context disposal. Prove `workerRuntime.complete(result)` cannot run before confirmed teardown and cannot signal success after a strict failure.
+- [x] Keep task ownership in `IndexGenerationWorkflow`. Retain strict failures until observed, prevent a superseding pack from orphaning earlier work, and expose a shutdown drain that `Context.dispose()` delegates to. Preserve best-effort production diagnostics. Check the worker completion path reaches the drain.
+- [x] Run focused lifecycle checks with and without `SATORI_STRICT_BACKGROUND=1`. Verify no unhandled rejection or retained completed-success entry. Measure first lookup after fresh creation, delta sync, delta with an active predecessor reader, and restart during deferred persistence.
+
+Three isolated runs before and after `9820f1de` changed disposal from returning before the pack barrier to waiting in every run. First lookup medians after the change were 5.6 ms fresh, 4.3 ms after delta, 4.6 ms with a pinned predecessor, 20.2 ms after hard-link invalidation and 16.0 ms after simulated interruption. Sidecar results matched. The strict lifecycle subset passed. Two production-mode diagnostic tests also fail on the original tree when the whole snapshot file is forced into strict mode. Preserve their assertions.
+
+- [ ] Drain the same root before a full rebuild as well as an incremental sync. Verify blocked and failed writes. Make retirement of settled entries explicit in the drain.
 
 H5 moved snapshot work to publication. Earlier implementation lookups reportedly fell from 3,135 to 157.5 ms cold and 38 to 17.9 ms warm. A later predecessor unlink can change hard-link ctime and invalidate a witness. Keep sidecar fallback and measure its cost. Never relax witness checks for latency.
 
@@ -170,16 +184,25 @@ The local V8 profile corroborates directory scans. Its sampled stacks include ab
 
 ### 4A. Observe the same root throughout the request
 
-[Search routing](../../packages/mcp/src/tools/search_codebase.ts) uses `vector_only` for lexical requests and can use it for quoted preflight before embeddings are ready. [Provider startup](../../packages/mcp/src/server/provider-runtime.ts) skips sync lifecycle for a non-embedding context. [Search coordination](../../packages/mcp/src/core/search-request-coordinator.ts) checks watcher coverage and pending events before deciding on a full comparison. [SyncManager](../../packages/mcp/src/core/sync.ts) can delegate prepared observations later, after that decision.
+[Search routing](../../packages/mcp/src/tools/search_codebase.ts) uses `vector_only` for lexical requests and can use it for quoted preflight before embeddings are ready. [Provider startup](../../packages/mcp/src/server/provider-runtime.ts) now enables observation without scheduling background sync for a non-embedding tool context. [Search coordination](../../packages/mcp/src/core/search-request-coordinator.ts) checks watcher coverage and pending events before deciding on a full comparison. [SyncManager](../../packages/mcp/src/core/sync.ts) can delegate prepared observations later, after that decision.
 
-- [ ] Trace both observation points, watcher starts, whole-tree comparisons, exact-path checks, Git refreshes and provider initialization. Compare quoted-first, explicitly lexical, semantic-first then quoted, and disabled-watcher sessions on the same publication.
-- [ ] Preserve the metadata-only provider invariant. The shared lifecycle owns observation. Measure watcher startup time, idle RSS and descriptor counts with one and multiple roots, including repeat attach, provider handoff, detach and shutdown. Verify no duplicate watchers or retained resources.
+- [x] Trace both observation points, watcher starts, whole-tree comparisons, exact-path checks, Git refreshes and provider initialization. Compare quoted-first, explicitly lexical, semantic-first then quoted, and disabled-watcher sessions on the same publication.
+- [x] Preserve the metadata-only provider invariant. The shared lifecycle owns observation. Measure watcher startup time, idle RSS and descriptor counts with one and multiple roots, including repeat attach, provider handoff, detach and shutdown. Verify no duplicate watchers or retained resources.
 - [ ] Reuse a real root-scoped watcher where available. For literal-only startup, establish lightweight observation through the existing watcher lifecycle without scheduling embedding syncs or loading Potion or LateOn. Wiring only `preparedReadObservationSource` cannot supply an absent watcher or change the earlier scan decision. Avoid self-delegation through the active-context list. Keep one owner across provider handoff and disposal.
 - [ ] Prove clean continuity avoids repeated scans. Starting, pending, missed events, overflow, watcher loss, disabled mode and uncertain publication identity must retain conservative freshness behavior. Compare edits, replacement, deletion, rename, ignore changes and concurrent reads against forced comparison. Verify published results, drift handling and diagnostics. A genuine change to freshness provenance is expected.
 
 Start with MCP `sync-read-freshness.test.ts`, `sync-watcher-lifecycle.test.ts`, `sync-source-observation.test.ts`, `shared-runtime.test.ts` and `search-literal-occurrences.differential.test.ts`. Stop if any stale source becomes visible or literal-only sessions initialize embedding services.
 
+**Interim evidence.** On the same 1,367 eligible files, three cold and nine warm observations per route at `590e23dc` gave warm quoted medians of 821 → 174 ms and lexical medians of 666 → 52 ms. Traced full comparisons fell from five to one, including the separate debug call. No embedding service started. Two-root watcher counts stayed at 70 through promotion and reached zero on detach. Cold symbol open was 359 ms against 377 ms after restricting watcher startup to search.
+
+Dropped notifications also exposed a stale semantic result immediately after deletion. `9061c546` checks checkout state across routes and refreshes the overlay during active sync. Forced comparison and missed-event replays agreed after deletion, restoration, editing and reversion. The 160 focused tests passed. Removing the 150 ms startup wait triggered a second whole-tree scan in the lexical control, so retain it.
+
+- [ ] Measure actual full comparisons and duplicate Git probes for dirty and non-Git roots. Preserve immediate visibility when notifications are dropped, coverage is lost or the publication changes.
+- [ ] Verify checkpoint restoration across reversed startup order, rollback after partial promotion, observation flags across stop and restart, the watcher policy argument and redundant manager construction.
+
 ### 4B. Reprofile after continuity works
+
+The four-call CPU profiles in `serving/profile/` put most ignore work in watcher startup and scanning. Query normalization accounts for part of symbol supplementation. No additional cache, descriptor rewrite or native batching change has demonstrated a net win.
 
 1. **Ignore matching.** [Search query support](../../packages/mcp/src/core/search-query-support.ts) checks a normalized path and, on a miss, its slash form. Cache only with a trustworthy root, ordered active patterns and publication or manifest identity. Prove invalidation on policy edits, negation, directory-only patterns, nested paths and publication swaps. A trailing slash can change matching semantics. Preserve both checks unless differential evidence proves equivalence. Bound retention and evict retired publications.
 2. **Git and script overhead.** Time `getChangedFilesForCodebase`, identifier resolution, serialization, `search-file-symbol-supplement.ts` and CodeMode bridging separately on watcher-ready requests. Keep refresh when dirty or uncertain. Optimize only a measured repeat cost. Distinguish query-dependent normalization from immutable publication data.
@@ -243,6 +266,8 @@ Compare against the matched qualified baseline in §2. Use raw values before rou
 | New ranking mechanisms only | Require sealed evaluation and an independently demonstrated gain. Apply the same correctness and cost gates. Preserve existing defaults if evidence is insufficient. |
 
 For the current release, skip §5 and qualify the reliability and watcher work. Keep only demonstrated follow-up wins from §4B. If a gate fails, isolate the responsible change, repair or exclude it, then rerun invalidated checks. Never change the frozen oracle to pass.
+
+**Qualification checkpoint.** Build and check passed on `590e23dc`. The uncached suite passed 3,889 tests with six skips, but exited nonzero because `index-equivalence-sync-scripted-cold-workers.test.ts` took 105 seconds against the 90-second budget. The installed indexer ran concurrently. Repeat all invalidated gates on the combined candidate without changing timing limits. Packed reads and matched candidate scoring remain open.
 
 - [ ] Reuse the qualified baseline only while its inputs match. After source changes, run affected checks and qualify the final combined candidate serially with `pnpm run build`, `pnpm run check`, `pnpm run test:no-cache`, strict snapshot checks and `pnpm run release:check`. Verify the packed runtime opens the expected source and preserves fresh literal and batched reads from a fresh session. Confirm a clean intended diff and no unfinished workers.
 - [ ] Require verified live reads, preserved ignore and freshness behavior, snapshot drains, matched quality evidence and clean latency plus memory measurements. Report unresolved regressions. A broader manifest migration or new neural model can remain outside this release.

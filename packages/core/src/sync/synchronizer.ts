@@ -116,6 +116,7 @@ export class FileSynchronizer {
     private supportedExtensions: Set<string>;
     private additionalObservablePaths: Set<string>;
     private checkpointVersion: number;
+    private comparisonStats?: ReadonlyMap<string, FileStatSignature>;
     private commitQueue: Promise<void>;
 
     constructor(
@@ -308,9 +309,16 @@ export class FileSynchronizer {
     }
 
     public async prepareChanges(options: PrepareFileChangesOptions = {}): Promise<PreparedFileChangeSet> {
+        return this.prepareChangesWithStats(options, this.fileStats);
+    }
+
+    private async prepareChangesWithStats(
+        options: PrepareFileChangesOptions,
+        stats: ReadonlyMap<string, FileStatSignature>,
+    ): Promise<PreparedFileChangeSet> {
         const baseVersion = this.checkpointVersion;
         const previousHashes = new Map(this.fileHashes);
-        const previousStats = new Map(this.fileStats);
+        const previousStats = new Map(stats);
         const fullHashInterval = this.getFullHashInterval();
         const nextCounter = fullHashInterval > 0 ? this.fullHashCounter + 1 : this.fullHashCounter;
         const capturedFullIndexSource = options.capturedFullIndexSource;
@@ -430,6 +438,7 @@ export class FileSynchronizer {
                     }
                     assertMutationCurrent?.();
                     this.applyCheckpointState(nextState);
+                    this.comparisonStats = undefined;
                     this.checkpointVersion += 1;
                     return {
                         status: 'committed' as const,
@@ -583,7 +592,9 @@ export class FileSynchronizer {
         const checkpointVersionBefore = this.checkpointVersion;
         if (checkpointVersionBefore < 1) return { status: 'unavailable' };
         try {
-            const prepared = await this.prepareChanges({ forceFullHash });
+            const prepared = await this.prepareChangesWithStats(
+                { forceFullHash }, this.comparisonStats ?? this.fileStats,
+            );
             const { added, removed, modified } = prepared.changes;
             if (added.length > 0 || removed.length > 0 || modified.length > 0) {
                 return {
@@ -592,6 +603,11 @@ export class FileSynchronizer {
                 };
             }
             await prepared.assertSourceObservationCurrent();
+            // A complete match binds these newly captured stats to the original hashes.
+            // The scan still rejects racy witnesses and enumerates added/removed files.
+            if (!forceFullHash && checkpointVersionBefore === this.checkpointVersion) {
+                this.comparisonStats = new Map(prepared.sourceCheckpoint.fileStats);
+            }
         } catch {
             return { status: 'unavailable' };
         }

@@ -15,6 +15,7 @@ import {
     restoreVerifiedOwnerExecutableBit,
 } from './potion-embedding.js';
 import { EmbeddingProviderError } from './base-embedding.js';
+import { EventEmitter } from 'node:events';
 
 type TestPotionEmbeddingConstructor = new (config: {
     helperPath: string;
@@ -129,6 +130,164 @@ test('Potion close lets a ready worker exit cleanly on shutdown ack without SIGK
     assert.equal(internals.state, 'closed');
     assert.equal(child.exitCode, 0);
     assert.equal(child.signalCode, null);
+});
+
+test('Potion close reaps a worker that ignores shutdown before resolving', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-potion-close-ignore-'));
+    const helperPath = path.join(root, 'ignore-shutdown-worker.cjs');
+    // Ignore both the shutdown frame and SIGTERM so close() must escalate to
+    // SIGKILL and then prove the child exited before resolving.
+    fs.writeFileSync(helperPath, `${NODE_SHEBANG}\nprocess.stdout.write(JSON.stringify({
+  ready: true,
+  modelLoadedOnce: true,
+  retainedTokenLimit: 4096,
+  networkBlocked: true,
+}) + '\\n');
+process.on('SIGTERM', () => {});
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+    const embedding = new TestPotionEmbedding({
+        helperPath,
+        modelPath: root,
+        requestTimeoutMs: 100,
+        startupTimeoutMs: 1_000,
+        maxBatchItems: 1,
+    });
+    t.after(async () => {
+        await embedding.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+
+    const internals = embedding as unknown as {
+        start(): Promise<void>;
+        child: import('node:child_process').ChildProcess | null;
+    };
+    await internals.start();
+    const child = internals.child;
+    assert.ok(child?.pid, 'worker process should be running');
+    const pid = child.pid;
+
+    await embedding.close();
+    assert.ok(
+        child.exitCode !== null || child.signalCode !== null,
+        'close() resolved before the worker process exited',
+    );
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' }, 'worker process survived close()');
+});
+
+test('Potion close rejects instead of reporting closed when the worker never exits', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-potion-close-unexit-'));
+    try {
+        const embedding = new TestPotionEmbedding({
+            helperPath: path.join(root, 'unused.cjs'),
+            modelPath: root,
+            requestTimeoutMs: 50,
+            startupTimeoutMs: 1_000,
+            maxBatchItems: 1,
+        });
+        // A child that accepts signals but never emits 'exit' (e.g. stuck in
+        // uninterruptible sleep): bounded waits must fail teardown loudly
+        // rather than letting close() report success over a live helper.
+        const fakeChild = new EventEmitter() as EventEmitter & {
+            pid: number;
+            exitCode: number | null;
+            signalCode: NodeJS.Signals | null;
+            killedWith: NodeJS.Signals[];
+            kill(signal?: NodeJS.Signals): boolean;
+            stdin: { end(frame: string): void };
+        };
+        fakeChild.pid = 424242;
+        fakeChild.exitCode = null;
+        fakeChild.signalCode = null;
+        fakeChild.killedWith = [];
+        fakeChild.kill = (signal?: NodeJS.Signals) => {
+            fakeChild.killedWith.push(signal ?? 'SIGTERM');
+            return true;
+        };
+        fakeChild.stdin = { end: () => undefined };
+        const internals = embedding as unknown as {
+            state: string;
+            child: unknown;
+            stopChild(child: unknown, requestShutdown: boolean): Promise<void>;
+        };
+        internals.state = 'ready';
+        internals.child = fakeChild;
+
+        await assert.rejects(embedding.close(), /did not exit/);
+        assert.ok(fakeChild.killedWith.includes('SIGKILL'), 'close must escalate to SIGKILL');
+        assert.equal(internals.state, 'closing', 'close must not report closed while the worker is unaccounted for');
+        await embedding.close().catch(() => undefined);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('Potion failed idle release blocks restart and close until the worker exit is confirmed', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-potion-idle-unexit-'));
+    try {
+        // If a restart erroneously spawns a helper, this marker records it.
+        const spawnMarker = path.join(root, 'spawned');
+        const helperPath = path.join(root, 'counter-worker.cjs');
+        fs.writeFileSync(helperPath, `${NODE_SHEBANG}
+const fs = require('node:fs');
+fs.appendFileSync(${JSON.stringify(spawnMarker)}, 'x');
+process.stdout.write(JSON.stringify({
+  ready: true,
+  modelLoadedOnce: true,
+  retainedTokenLimit: 4096,
+  networkBlocked: true,
+}) + '\\n');
+process.stdin.resume();
+`, { mode: 0o755 });
+        const embedding = new TestPotionEmbedding({
+            helperPath,
+            modelPath: root,
+            requestTimeoutMs: 50,
+            startupTimeoutMs: 1_000,
+            maxBatchItems: 1,
+        });
+        // Same fake non-exiting child as the close test above: signals are
+        // accepted but 'exit' is never emitted, so stopChild cannot confirm
+        // the helper is gone and the idle-release failure must be retained.
+        const fakeChild = new EventEmitter() as EventEmitter & {
+            pid: number;
+            exitCode: number | null;
+            signalCode: NodeJS.Signals | null;
+            killedWith: NodeJS.Signals[];
+            kill(signal?: NodeJS.Signals): boolean;
+            stdin: { end(frame: string): void };
+        };
+        fakeChild.pid = 424243;
+        fakeChild.exitCode = null;
+        fakeChild.signalCode = null;
+        fakeChild.killedWith = [];
+        fakeChild.kill = (signal?: NodeJS.Signals) => {
+            fakeChild.killedWith.push(signal ?? 'SIGTERM');
+            return true;
+        };
+        fakeChild.stdin = { end: () => undefined };
+        const internals = embedding as unknown as {
+            state: string;
+            child: unknown;
+        };
+        internals.state = 'ready';
+        internals.child = fakeChild;
+
+        await assert.rejects(embedding.releaseIdleWorker(), /did not exit/);
+        assert.ok(fakeChild.killedWith.includes('SIGKILL'), 'idle release must escalate to SIGKILL');
+        assert.notEqual(internals.state, 'closed');
+
+        // Restart must not spawn a second helper over the unconfirmed first.
+        await assert.rejects(embedding.embedQuery('after failed idle release'), /did not exit/);
+        assert.equal(fs.existsSync(spawnMarker), false, 'restart spawned a second helper without confirmed exit');
+
+        // A later close must not resolve closed over the unconfirmed worker.
+        await assert.rejects(embedding.close(), /did not exit/);
+        assert.equal(internals.state, 'closing', 'close must not report closed while the worker is unaccounted for');
+        await embedding.close().catch(() => undefined);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
 });
 
 const FAKE_WORKER = `${NODE_SHEBANG}\n` + String.raw`const readline = require('node:readline');

@@ -113,6 +113,45 @@ test('Potion pool closes a helper that finishes starting after close', async () 
     void results;
 });
 
+test('Potion pool close waits for a late helper closed by a concurrent close', async () => {
+    const first = fakeMember(0);
+    const late = fakeMember(1);
+    let finishStart!: () => void;
+    let finishLateClose!: () => void;
+    let markLateClosing!: () => void;
+    const lateCloseGate = new Promise<void>(resolve => { finishLateClose = resolve; });
+    const lateClosing = new Promise<void>(resolve => { markLateClosing = resolve; });
+    late.member.close = async () => {
+        markLateClosing();
+        await lateCloseGate;
+        late.closed = true;
+    };
+    const pool = new PotionEmbeddingPool(first.member, 2, async () => {
+        await new Promise<void>(resolve => { finishStart = resolve; });
+        return late.member;
+    });
+    const results = [pool.embedDocuments(['0']), pool.embedDocuments(['1'])];
+    await settle();
+
+    const firstClose = pool.close();
+    finishStart();
+    await lateClosing;
+
+    // The growth path owns this helper's close, and the first close() is still
+    // waiting for it. A second close() must join that teardown instead of
+    // observing an empty member list and resolving while the helper lives.
+    let secondSettled = false;
+    const secondClose = pool.close().then(() => { secondSettled = true; });
+    await settle();
+    assert.equal(secondSettled, false, 'close() resolved before the late helper finished closing');
+
+    finishLateClose();
+    await Promise.all([firstClose, secondClose]);
+    assert.equal(first.closed, true);
+    assert.equal(late.closed, true);
+    void results;
+});
+
 const defaultRealHelperPath = path.resolve(__dirname, `../../../mcp/assets/potion/linux-${process.arch}/satori-potion`);
 // The model bytes are architecture-neutral, so every Linux host shares the x64 model directory.
 const defaultRealModelPath = path.resolve(__dirname, '../../../mcp/assets/potion/linux-x64/model');

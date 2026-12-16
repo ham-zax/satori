@@ -26,6 +26,13 @@ type AutomaticMaintenanceFailureState = Readonly<{
     retryAfterMs?: number;
 }>;
 
+/** The terminal outcome fields that decide whether maintenance may retry. */
+export type AutomaticMaintenanceFailureObservation = Readonly<{
+    phase?: RootMutationOperation["phase"];
+    error?: string;
+    cancelReason?: string;
+}>;
+
 type AutomaticReindexSuccess = Readonly<{
     operationId: string;
     reason: AutomaticReindexReason;
@@ -47,12 +54,15 @@ type IndexMaintenanceCoordinatorOptions = Readonly<{
     now?: () => number;
     retryBackoffMs?: number;
     maxRetryBackoffMs?: number;
+    /** Automatic create attempts per runtime epoch, including the first one. */
+    maxAutomaticAttempts?: number;
 }>;
 
 const DEFAULT_RETRY_BACKOFF_MS = 30_000;
 const DEFAULT_MAX_RETRY_BACKOFF_MS = 15 * 60_000;
+const DEFAULT_MAX_AUTOMATIC_ATTEMPTS = 3;
 
-function errorText(operation: RootMutationOperation | undefined, error?: unknown): string {
+function errorText(operation: AutomaticMaintenanceFailureObservation | undefined, error?: unknown): string {
     const fragments = [
         operation?.error,
         operation?.cancelReason,
@@ -62,7 +72,7 @@ function errorText(operation: RootMutationOperation | undefined, error?: unknown
 }
 
 function classifyFailure(
-    operation: RootMutationOperation | undefined,
+    operation: AutomaticMaintenanceFailureObservation | undefined,
     error?: unknown,
 ): AutomaticMaintenanceFailureClass {
     if (operation?.phase === "cancelled") return "cancelled";
@@ -76,6 +86,16 @@ function classifyFailure(
     }
     if (operation?.phase === "blocked") return "deterministic";
     return "retryable_external";
+}
+
+/**
+ * The single classification used by automatic maintenance and by readers that
+ * decide whether a durable failure may be retried automatically.
+ */
+export function classifyAutomaticMaintenanceFailure(
+    observation: AutomaticMaintenanceFailureObservation | undefined,
+): AutomaticMaintenanceFailureClass {
+    return classifyFailure(observation);
 }
 
 /**
@@ -96,6 +116,7 @@ export class IndexMaintenanceCoordinator {
     private readonly now: () => number;
     private readonly retryBackoffMs: number;
     private readonly maxRetryBackoffMs: number;
+    private readonly maxAutomaticAttempts: number;
 
     constructor(private readonly options: IndexMaintenanceCoordinatorOptions) {
         this.now = options.now ?? (() => Date.now());
@@ -104,23 +125,67 @@ export class IndexMaintenanceCoordinator {
             this.retryBackoffMs,
             options.maxRetryBackoffMs ?? DEFAULT_MAX_RETRY_BACKOFF_MS,
         );
+        this.maxAutomaticAttempts = Math.max(
+            1,
+            Math.trunc(options.maxAutomaticAttempts ?? DEFAULT_MAX_AUTOMATIC_ATTEMPTS),
+        );
     }
 
     /** One automatic create at a time; transient failures may retry after bounded backoff. */
     requestWorkspaceIndexing(codebasePath: string): Promise<void> {
-        if (!this.options.enabled || !this.options.startCreate) return Promise.resolve();
+        return this.enqueueWorkspaceIndexing(codebasePath) ?? Promise.resolve();
+    }
+
+    /**
+     * Admission for callers that must know whether this call owns the create:
+     * the shared completion when admitted, null when the coordinator's
+     * classification, backoff, or attempt budget suppressed it.
+     */
+    admitWorkspaceIndexing(codebasePath: string): Promise<void> | null {
+        return this.enqueueWorkspaceIndexing(codebasePath);
+    }
+
+    private enqueueWorkspaceIndexing(codebasePath: string): Promise<void> | null {
+        if (!this.options.enabled || !this.options.startCreate) return null;
         const epochKey = this.epochKey(codebasePath);
+        // Coalesce onto an in-flight create before any failure bookkeeping:
+        // concurrent admissions after a transient failure becomes retry-due
+        // must share the one tracked launch, never delete its registration
+        // and spawn a duplicate.
+        const inFlight = this.workspaceRequests.get(codebasePath);
+        if (inFlight && this.activeWorkspaceCreates.has(codebasePath)) return inFlight;
         const previousFailure = this.workspaceFailures.get(epochKey);
         if (previousFailure) {
             const latest = this.options.getOperation(codebasePath);
             if (this.completedReplacement(latest, previousFailure)) {
                 this.workspaceFailures.delete(epochKey);
                 this.workspaceRequests.delete(codebasePath);
-            } else if (!this.retryDue(previousFailure)) {
-                return Promise.resolve();
+            } else if (this.supersedingTerminalOperation(latest, previousFailure)) {
+                // A newer durable operation (e.g. a manual cancel) owns the
+                // retry decision now; the cached transient failure must not
+                // resurrect automatic creates behind its back.
+                if (classifyFailure(latest) !== "retryable_external") {
+                    this.recordFailure(this.workspaceFailures, epochKey, latest!.id, latest);
+                    return null;
+                }
+                if (
+                    previousFailure.attempts >= this.maxAutomaticAttempts
+                    || !this.retryDue(previousFailure)
+                    || !this.durableBackoffPassed(latest!)
+                ) {
+                    return null;
+                }
+                this.workspaceRequests.delete(codebasePath);
+            } else if (
+                previousFailure.attempts >= this.maxAutomaticAttempts
+                || !this.retryDue(previousFailure)
+            ) {
+                return null;
             } else {
                 this.workspaceRequests.delete(codebasePath);
             }
+        } else if (!this.durableFailureRetryAllowed(codebasePath)) {
+            return null;
         }
 
         const existing = this.workspaceRequests.get(codebasePath);
@@ -228,6 +293,15 @@ export class IndexMaintenanceCoordinator {
             const latest = this.options.getOperation(codebasePath);
             if (this.completedReplacement(latest, previousFailure)) {
                 this.failures.delete(epochKey);
+            } else if (this.supersedingTerminalOperation(latest, previousFailure)) {
+                if (classifyFailure(latest) !== "retryable_external") {
+                    this.recordFailure(this.failures, epochKey, latest!.id, latest, undefined, previousFailure.attempts);
+                    return Object.freeze({ outcome: "suppressed" });
+                }
+                if (!this.retryDue(previousFailure) || !this.durableBackoffPassed(latest!)) {
+                    return Object.freeze({ outcome: "suppressed" });
+                }
+                previousAttempts = previousFailure.attempts;
             } else if (!this.retryDue(previousFailure)) {
                 return Object.freeze({ outcome: "suppressed" });
             } else {
@@ -382,6 +456,29 @@ export class IndexMaintenanceCoordinator {
             || operation.phase === "cancelled";
     }
 
+    /**
+     * The durable latest operation superseded the operation behind the cached
+     * failure: it is a different create/reindex that already reached a
+     * terminal phase, so its classification — not the stale cached one —
+     * decides whether automatic maintenance may run again.
+     */
+    private supersedingTerminalOperation(
+        latest: RootMutationOperation | undefined,
+        failure: AutomaticMaintenanceFailureState,
+    ): latest is RootMutationOperation {
+        return Boolean(
+            latest
+            && latest.id !== failure.operationId
+            && (latest.action === "create" || latest.action === "reindex")
+            && this.isTerminalFailure(latest),
+        );
+    }
+
+    private durableBackoffPassed(operation: RootMutationOperation): boolean {
+        const updatedAt = Date.parse(operation.updatedAt);
+        return !Number.isFinite(updatedAt) || this.now() - updatedAt >= this.retryBackoffMs;
+    }
+
     private completedReplacement(
         latest: RootMutationOperation | undefined,
         failure: AutomaticMaintenanceFailureState,
@@ -398,6 +495,26 @@ export class IndexMaintenanceCoordinator {
         return failure.classification === "retryable_external"
             && failure.retryAfterMs !== undefined
             && this.now() >= failure.retryAfterMs;
+    }
+
+    /**
+     * A terminal create/reindex failure recorded before this runtime epoch
+     * still owns the retry decision after a restart: a transient failure may
+     * retry once its backoff window passed, while every other class waits for
+     * a manual operation to replace it.
+     */
+    private durableFailureRetryAllowed(codebasePath: string): boolean {
+        const latest = this.options.getOperation(codebasePath);
+        if (
+            !latest
+            || !this.isTerminalFailure(latest)
+            || (latest.action !== "create" && latest.action !== "reindex")
+        ) {
+            return true;
+        }
+        if (classifyFailure(latest) !== "retryable_external") return false;
+        const updatedAt = Date.parse(latest.updatedAt);
+        return !Number.isFinite(updatedAt) || this.now() - updatedAt >= this.retryBackoffMs;
     }
 
     private recordFailure(

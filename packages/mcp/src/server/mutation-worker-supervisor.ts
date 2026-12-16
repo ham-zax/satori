@@ -182,6 +182,37 @@ function isProcessGroupLive(processGroupId: number): boolean {
     }
 }
 
+/**
+ * Names the processes still inside a worker's group so a containment failure
+ * identifies the escaping child owner instead of only the group id.
+ */
+function processGroupMemberSummary(processGroupId: number): string {
+    let entries: string[];
+    try {
+        entries = fs.readdirSync("/proc");
+    } catch {
+        return "";
+    }
+    const members: string[] = [];
+    for (const entry of entries) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        let raw: string;
+        try {
+            raw = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+        } catch {
+            continue;
+        }
+        const close = raw.lastIndexOf(")");
+        if (close < 0) continue;
+        const fields = raw.slice(close + 2).trim().split(/\s+/);
+        if (Number(fields[2]) !== processGroupId) continue;
+        members.push(`${pid}:${raw.slice(raw.indexOf("(") + 1, close)}(ppid=${fields[1]})`);
+        if (members.length >= 8) break;
+    }
+    return members.length > 0 ? ` survivors=${members.join(",")}` : "";
+}
+
 function killProcessGroup(processGroupId: number, signal: NodeJS.Signals): void {
     try {
         process.kill(-processGroupId, signal);
@@ -335,6 +366,7 @@ export function spawnSupervisedMutationWorker(
     let forced = false;
     let terminalShutdownForced = false;
     let containmentViolation = false;
+    let containmentSurvivors = "";
     let terminalMessage: WorkerTerminalMessage | undefined;
     let stoppingNotified = false;
     let stoppingObserverFailed = false;
@@ -539,6 +571,7 @@ export function spawnSupervisedMutationWorker(
             }
             if (isProcessGroupLive(executor.processGroupId)) {
                 containmentViolation = !cancelRequested && !terminalShutdownForced;
+                containmentSurvivors = processGroupMemberSummary(executor.processGroupId);
                 await forceAndProveProcessGroupQuiescence(executor.processGroupId);
             }
             containmentWatchdog.kill("SIGTERM");
@@ -552,7 +585,7 @@ export function spawnSupervisedMutationWorker(
             if (containmentViolation) {
                 rejectCompletion(new MutationWorkerFailureError(
                     options.operationId,
-                    `Mutation worker exited while descendants were still live (${exitDetail}); the process group was forcibly quiesced.`,
+                    `Mutation worker exited while descendants were still live (${exitDetail})${containmentSurvivors}; the process group was forcibly quiesced.`,
                 ));
                 return;
             }

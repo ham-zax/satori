@@ -88,8 +88,11 @@ export class PotionEmbeddingPool extends Embedding {
         // every helper busy can start the next helper at once.
         this.growing = this.createMember().then(async (member) => {
             if (this.closed) {
-                this.growing = null;
+                // Keep `growing` published until this helper is closed so a
+                // concurrent close() cannot observe teardown as finished while
+                // a just-started helper is still alive.
                 await member.close();
+                this.growing = null;
                 return;
             }
             this.members.push(member);

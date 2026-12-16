@@ -420,7 +420,10 @@ export class ProviderRuntime {
         if (this.validate("embedding_vector") !== null) return false;
         const decision = this.evaluateAutoIndex(codebasePath, "tool_demand", true);
         if (!decision.allow) return false;
-        const completion = this.indexMaintenanceCoordinator.requestWorkspaceIndexing(codebasePath);
+        // The coordinator owns classification, backoff, and the attempt budget.
+        // A suppressed request must not be reported as indexing to readiness.
+        const completion = this.indexMaintenanceCoordinator.admitWorkspaceIndexing(codebasePath);
+        if (!completion) return false;
         this.ownDetachedMutationCompletion(completion);
         void completion.catch((error: unknown) => {
             console.warn(`[AUTO-INDEX] '${codebasePath}': ${error instanceof Error ? error.message : String(error)}`);

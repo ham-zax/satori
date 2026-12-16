@@ -2225,20 +2225,33 @@ test("managed launcher closes the real postflight runtime on stdin EOF and unreg
     }
 });
 
-test("managed offline launchers attach independent sessions to one shared runtime host", {
-    skip: process.platform !== "linux" || process.arch !== "x64"
-        ? "shared offline runtime is supported on Linux x64"
-        : false,
-    timeout: 30_000,
-}, async (t) => {
-    const runtimeEntry = path.resolve(PACKAGE_ROOT, "..", "mcp", "dist", "index.js");
-    if (!fs.existsSync(runtimeEntry)) {
-        t.skip("built MCP runtime is required");
-        return;
-    }
+for (const profile of ["default", "full"] as const) {
+    test(`managed offline launchers attach independent sessions to one shared runtime host (${profile})`, {
+        skip: process.platform !== "linux" || process.arch !== "x64"
+            ? "shared offline runtime is supported on Linux x64"
+            : false,
+        timeout: 30_000,
+    }, async (t) => {
+        const runtimeEntry = path.resolve(PACKAGE_ROOT, "..", "mcp", "dist", "index.js");
+        if (!fs.existsSync(runtimeEntry)) {
+            t.skip("built MCP runtime is required");
+            return;
+        }
+        await verifySharedLauncherSessions(runtimeEntry, profile);
+    });
+}
 
-    async function assertFullCatalog(session: CliMcpSession): Promise<void> {
+async function verifySharedLauncherSessions(runtimeEntry: string, profile: "default" | "full"): Promise<void> {
+
+    async function assertSessionCatalog(session: CliMcpSession): Promise<void> {
         const { tools } = await session.listTools();
+        if (profile === "default") {
+            assert.deepEqual(tools.map((tool) => tool.name), [
+                "manage_index", "search_codebase", "continue_search", "call_graph",
+                "find_references", "file_outline", "read_file", "run_script",
+            ]);
+            return;
+        }
         assert.deepEqual(tools.map((tool) => tool.name), [
             "manage_index",
             "search_codebase",
@@ -2287,6 +2300,7 @@ test("managed offline launchers attach independent sessions to one shared runtim
         }), "utf8");
         fs.chmodSync(launcherPath(homeDir), 0o755);
         const clientEnv = {
+            ...(profile === "full" ? { SATORI_TOOL_PROFILE: "full" } : {}),
             HOME: homeDir,
             SATORI_STATE_ROOT: stateRoot,
             XDG_RUNTIME_DIR: runtimeDirectory,
@@ -2316,8 +2330,8 @@ test("managed offline launchers attach independent sessions to one shared runtim
             }),
         ]);
 
-        await assertFullCatalog(first!);
-        await assertFullCatalog(second!);
+        await assertSessionCatalog(first!);
+        await assertSessionCatalog(second!);
         assert.notEqual(first!.launcherPid, second!.launcherPid);
 
         const metadataRoot = path.join(stateRoot, "runtime-host");
@@ -2332,7 +2346,7 @@ test("managed offline launchers attach independent sessions to one shared runtim
 
         await first!.close();
         first = undefined;
-        await assertFullCatalog(second!);
+        await assertSessionCatalog(second!);
         await second!.close();
         second = undefined;
 
@@ -2363,8 +2377,8 @@ test("managed offline launchers attach independent sessions to one shared runtim
                 replacementSecond = session;
             }),
         ]);
-        await assertFullCatalog(replacement!);
-        await assertFullCatalog(replacementSecond!);
+        await assertSessionCatalog(replacement!);
+        await assertSessionCatalog(replacementSecond!);
         const replacementMetadata = JSON.parse(fs.readFileSync(
             path.join(metadataRoot, identities[0]!, "host.json"),
             "utf8",
@@ -2401,7 +2415,7 @@ test("managed offline launchers attach independent sessions to one shared runtim
         }
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
-});
+}
 
 test("eligible shared launcher failure does not execute a direct runtime fallback", {
     skip: process.platform !== "linux" || process.arch !== "x64"

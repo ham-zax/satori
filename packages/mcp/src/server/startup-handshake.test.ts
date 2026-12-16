@@ -554,6 +554,9 @@ test("one MCP script call uses only allowed downstream tools and reuses its stdi
         });
         assert.equal(response.result?.isError, undefined, JSON.stringify(response));
         assert.deepEqual(parseToolPayload(response), { value: 12, calls: 2, secret: false, denied: true });
-        assert.equal(fs.readFileSync(log, "utf8"), "initialize\ntools/call\ntools/call\nclosed\n");
+        // Downstream stdio clients are pooled across script calls for the session
+        // and shut down when the MCP session closes.
+        assert.equal(fs.readFileSync(log, "utf8"), "initialize\ntools/call\ntools/call\n");
     });
+    assert.equal(fs.readFileSync(log, "utf8"), "initialize\ntools/call\ntools/call\nclosed\n");
 });

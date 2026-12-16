@@ -473,6 +473,7 @@ export class SyncManager {
     private searchObservationOnly = false;
     private watchEnabled: boolean;
     private watchedCodebases: Set<string> = new Set();
+    private provisionalWatchRoots?: Set<string>;
     private readonly unwatchingCodebases = new Map<string, number>();
     private watchers: Map<string, Pick<FSWatcher, 'close'>> = new Map();
     private readonly sourceObservation?: SourceObservationDriver;
@@ -2536,6 +2537,8 @@ export class SyncManager {
         if (this.searchObservationOnly && !request) return;
         const candidatePolicy = request && 'policyHash' in request ? request : undefined;
         codebasePath = this.canonicalWatcherRoot(codebasePath);
+        // A concurrent search takes ownership even if provider promotion later fails.
+        this.provisionalWatchRoots?.delete(codebasePath);
         this.watchedCodebases.add(codebasePath);
         this.ensureWatcherObservation(codebasePath, this.watchEnabled ? 'starting' : 'disabled');
         if (candidatePolicy) {
@@ -2941,6 +2944,13 @@ export class SyncManager {
         this.searchObservationOnly = false;
         this.onSyncCompleted = onSyncCompleted;
         this.startBackgroundSync();
+        this.provisionalWatchRoots = undefined;
+    }
+
+    public async rollbackReadObservationPromotion(): Promise<void> {
+        const roots = this.provisionalWatchRoots;
+        this.provisionalWatchRoots = undefined;
+        if (roots) await Promise.allSettled([...roots].map(root => this.unwatchCodebase(root)));
     }
 
     public async startWatcherMode(): Promise<void> {
@@ -2955,8 +2965,11 @@ export class SyncManager {
 
     public async watchCurrentPublications(): Promise<void> {
         if (!this.watcherModeStarted) return;
+        if (this.searchObservationOnly) this.provisionalWatchRoots = new Set();
         for (const publication of this.context.listCurrentPublications()) {
-            this.watchedCodebases.add(this.canonicalWatcherRoot(publication.publication.canonicalRoot));
+            const root = this.canonicalWatcherRoot(publication.publication.canonicalRoot);
+            if (!this.watchedCodebases.has(root)) this.provisionalWatchRoots?.add(root);
+            this.watchedCodebases.add(root);
         }
         await this.refreshWatchersFromWatchList();
         console.log(`[SYNC-WATCH] Watcher mode enabled.`);
@@ -2964,6 +2977,7 @@ export class SyncManager {
 
     public async stopWatcherMode(): Promise<void> {
         this.sourceObservationStopped = true;
+        this.provisionalWatchRoots = undefined;
         this.searchObservationOnly = false;
         this.sourceObservationLifecycle += 1;
         this.pendingSourceObservationCheckpoints.clear();

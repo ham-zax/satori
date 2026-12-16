@@ -423,3 +423,25 @@ test('recreate without authority retires aliases; required authority failure pre
     assert.equal(owner.getMutationTarget('family'), undefined);
     assert.equal(owner.getMutationTarget('other-root'), 'target');
 });
+
+test('a verified read refreshes legacy stat evidence without advancing publication hashes', async t => {
+    await fixture(async (root, checkpoint) => {
+        const now = Date.now() + 5000;
+        t.mock.method(Date, 'now', () => now);
+        const comparison = new FileSynchronizer(root, [], ['.ts'], { sourceCheckpoint: checkpoint });
+        const original = comparison.getSourceCheckpoint();
+        const open = t.mock.method(fs.promises, 'open');
+        assert.deepEqual(await comparison.compareSourceObservationToOwnedCheckpoint(), { status: 'matches' });
+        assert.ok(open.mock.callCount() > 0);
+        open.mock.resetCalls();
+        assert.deepEqual(await comparison.compareSourceObservationToOwnedCheckpoint(), { status: 'matches' });
+        assert.equal(open.mock.callCount(), 0);
+        assert.deepEqual(await comparison.compareAllSourceToOwnedCheckpoint(), { status: 'matches' });
+        assert.ok(open.mock.callCount() > 0);
+        const file = path.join(root, 'source.ts');
+        fs.writeFileSync(file, 'export const value = 2;\n');
+        fs.utimesSync(file, new Date(0), new Date(0));
+        assert.deepEqual(await comparison.compareSourceObservationToOwnedCheckpoint(), sourceDiffers[2]);
+        assert.deepEqual(comparison.getSourceCheckpoint(), original);
+    });
+});

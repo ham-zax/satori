@@ -477,6 +477,21 @@ test("an implementation question about an MCP server retains the requested adapt
     assert.equal(outcome.scored[0]?.result.relativePath, "packages/helper-mcp-server/src/index.ts");
 });
 
+test("a named adapter module keeps its rank without promoting unrelated tools or identifier fragments", async () => {
+    const files = ["src/tools/read_file.ts", "src/tools/file.ts", "src/tools/read_file_extra.ts", "src/core/batch.ts"];
+    const results = files.map((file, index) => candidate(file, 0.95 - index * 0.1));
+    const reranker = rerankerReturning(results.map((_, index) => ({ index, relevanceScore: 1 - index * 0.1 })));
+    const order = async (query: string) => {
+        const outcome = await run(buildInput(query), buildHost(results, reranker));
+        assert.equal(outcome.kind, "ok");
+        return outcome.scored.map(entry => entry.result.relativePath);
+    };
+    assert.deepEqual(await order("How does read_file batch multiple targets and max_tokens?"),
+        [files[0], files[3], files[1], files[2]]);
+    assert.deepEqual(await order("How does a file batch multiple targets?"),
+        [files[3], files[0], files[1], files[2]]);
+});
+
 test("implementation focus skips reranking supporting test chunks when enough production candidates fill the window", async () => {
     const tests = Array.from({ length: 6 }, (_, index) => candidate(`tests/cleanup-${index}.test.ts`, 0.99 - index * 0.01));
     const production = Array.from({ length: 10 }, (_, index) => candidate(`src/core/impl-${index}.ts`, 0.80 - index * 0.01));

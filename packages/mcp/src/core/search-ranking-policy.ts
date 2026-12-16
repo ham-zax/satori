@@ -370,9 +370,13 @@ export function partitionImplementationCandidates<T>(input: {
             // result set, behind runtime code, unless the query names tooling.
             (scriptRequested ? implementations : adapters).push(candidate);
         } else if (category === "adapter") {
-            // A named integration is implementation evidence when the query
-            // asks for that integration. Its package name alone is not enough.
-            const requested = path.split(/[^a-z0-9]+/).some((term) => (
+            // A query can name the module itself without saying "tool" or
+            // "adapter". Require a whole compound identifier so ordinary
+            // prose and fragments like "file" do not opt in unrelated tools.
+            const stem = path.slice(path.lastIndexOf("/") + 1).replace(/\.[^.]+$/, "");
+            const namedModule = /[_-]/.test(stem)
+                && plan.lexicalTerms.some(term => term.kind === "whole" && term.value.toLowerCase() === stem);
+            const requested = namedModule || path.split(/[^a-z0-9]+/).some((term) => (
                 /^(?:mcp|cli|tools?|adapters?)$/.test(term) && queryTerms.has(term)
             ));
             (requested ? implementations : adapters).push(candidate);

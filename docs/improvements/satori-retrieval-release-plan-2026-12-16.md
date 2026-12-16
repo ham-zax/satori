@@ -1,6 +1,6 @@
 # Satori retrieval, reliability and release plan
 
-16 December 2026 · Candidate `21af284f` · Matched quality passed · Release on hold
+16 December 2026 · Matched quality passed at `21af284f` · Versions updated at `5b45bc9b` · Post-bump qualification unverified
 
 **Release track.** Recover the live index (§1), freeze the matched quality and performance baseline (§2), repair snapshot shutdown (§3), and prove literal-first watcher continuity (§4). Reprofile before retaining further optimizations. Go directly to §6 for packed qualification. Keep H5 and the current ranking defaults.
 
@@ -254,10 +254,33 @@ Record at least three comparable runs per condition before and after each isolat
 
 ## 5. Post-release retrieval research
 
-- [ ] Audit [the 45-query definitions](../../evals/reranker-benchmark/cases.json) separately. Both Tessera revisions define `mergeIncrement` in `packages/ssot/src/merge-kernel.ts` and `parseAiJsonText` in `packages/agent-runtime/src/model-json.ts`. These ranked first for `ts3` and `ts14` but the fixture names the importing files. Adjudicate compound intents, especially cost estimation plus parsing. Keep original scores untouched and publish any revised oracle separately.
-- [ ] Treat Gin and Flask as regression data after using their misses for design. Freeze a separate unseen set before tuning further. Include diverse languages, mixed applications, opposite registration/execution intents, tests, configuration, scripts and schemas as valid owners. Pin revisions, acceptable symbols and scoring before inspecting candidate output.
+**Decision at `5b45bc9b`.** Complete §6 first. Then run local CPU Phase 0. Retain Potion-code-16M-v2, LateOn-Code-edge and the current defaults. The first deliverable is a reproducible explanation of where eligible owners are lost and which intervention recovers them. A measured decision to keep the incumbent is a successful outcome. No custom training, GPU spend, new serving runtime or index migration is part of Phase 0.
 
-Of 75 queries, 52 ranked first, 15 ranked 2–5 and 8 had no acceptable top-ten result. Strict scoring moves `th14` from 3 to 7. Fourteen of the 15 near misses already ran LateOn. The sole skipped near miss was `g5`. A perfect selector over the existing standard top five could reach 67/75. This is an oracle ceiling, not a forecast.
+### Matched evidence and limits
+
+The ranking implementation is unchanged between `21af284f` and `5b45bc9b` (five commits). The intervening changes cover documentation, evaluation snapshot preparation and package versions. The scores below belong to the matched candidate, not a new HEAD run. Read `/tmp/satori-release-xIrR25p5/candidate/{tuning,validation}/results.json`, arm `offline-lateon`, field `qualityCases`. See §2 for identities and matched timing.
+
+| Standard score | First | Ranks 2–5 | Ranks 6–10 | Outside ten | Hit@5 |
+|---|---:|---:|---:|---:|---:|
+| Tuning, Tessera `ff2c57f` | 34 | 8 | 0 | 3 | 42/45 |
+| Validation, Gin and Flask | 18 | 8 | 0 | 4 | 26/30 |
+| Combined | 52 | 16 | 0 | 7 | 68/75 |
+
+A perfect selector limited to the disclosed top five could reach 68/75 on the standard oracle. This says nothing about Stage-1 recall or the attainable gain. The earlier 52/15/8 split and 67/75 ceiling belong to a different run. Do not pool revisions.
+
+| Observed outcome among the 23 misses | Query IDs |
+|---|---|
+| No rerank, retrieval order (2) | `g5` #2, `ts14` #4 (no strict hit) |
+| Rerank applied, ranks 2–5 (14) | `th7`, `th14`, `ts2`, `ts4`, `ts6`, `ts8`, `cl7`, `g1`, `g3`, `g6`, `g14`, `f2`, `f8`, `f14` |
+| Rerank applied, outside ten (7) | `th13`, `th15`, `ts3`, `g4`, `g15`, `f1`, `f12` |
+
+Final order authority was definition fusion for 15, reranker for six and retrieval for two. It identifies neither the damaging operation nor whether an accepted owner reached inference. The number of clean-packet neural failures is unknown. The older ten-case probe at `02b5cffa` includes `cl7` (provider fourth, final fifth). Its `ts8` ended third, whereas the matched run ended fourth. Treat every older transition below as a lead to reproduce.
+
+### Phase 0A — Freeze before fixing
+
+- [ ] Pin the actual source tree, built entry, publications, corpus revisions, queries, scorer, flags, model and tokenizer digests, projection, execution plan and cache state. Store hashes and replay inputs outside the checkout. Keep private source packets local. Verify existing checksums before reuse. If inputs have changed, establish a separately named matched control.
+- [ ] Audit [the 45-query definitions](../../evals/reranker-benchmark/cases.json) separately. Both Tessera revisions define `mergeIncrement` in `packages/ssot/src/merge-kernel.ts` and `parseAiJsonText` in `packages/agent-runtime/src/model-json.ts`. The fixtures name importing files. Matched `ts3` returned `mergeIncrement` first. Matched `ts14` returned `cloud-compiler-provider.ts::postCompile` first. Resolve field updates versus increments and cost estimation versus parsing before attributing a defect. Keep frozen scores and report any adjudicated alternatives separately.
+- [ ] Treat all 75 as regression data. Before tuning, seal independent unseen repositories with pinned revisions, intents, acceptable owners and scoring. Include diverse languages, mixed applications, opposite registration/execution intents, tests, configuration, scripts and schemas. Check React, Polars and FlatBuffers for prior exposure before assigning a role. Keep sealed labels and results out of development. Lock the selector and acceptance criteria before unsealing. Without a clean holdout, report diagnostic results only.
 
 ### Capture the missing decision
 
@@ -267,7 +290,16 @@ Of 75 queries, 52 ranked first, 15 ranked 2–5 and 8 had no acceptable top-ten 
 - [ ] Explain each of the 23 misses or mark it unresolved. Separate absent documents, window loss, ranking, grouping and scoring discrepancies. Use the ten traces as leads. `g4` appeared around rank 62 and missed the rerank window. `th7` entered first and LateOn returned fourth. `ts8` went from raw first to reconstructed second to final third. `f2` went from input third to raw sixth to final third.
 - [ ] Keep global definition fusion and blend weights unchanged. Only `g6` worsened at fusion relative to the reconstructed blend among the ten audited cases. Several improved. Final order authority alone cannot identify the damaging step.
 
-### Experiments in order
+- [ ] Capture ordered Stage-1 pools before truncation, the actual provider slice, skip reason, scores, stable IDs, exact [v6 packets](../../packages/mcp/src/core/search-rerank-document.ts), and the text surviving each tokenizer's truncation. Hash packets individually. For skipped cases freeze a separate forced slice. Record standard and strict owner availability at 10, 24, the actual window and each finalist subset. Require unchanged replay to reproduce all 75 ranks and skip decisions before evaluating interventions. Keep instrumentation out of clean timings.
+- [ ] Attribute each miss to the first demonstrated loss and record recoveries. Separate admission, retrieval, window, skip, projection or truncation, raw scoring, blend, fusion, role preference, grouping and oracle ambiguity. Count a neural error only after confirming the correct owner and distinguishing evidence were visible to the model. Mark residual uncertainty explicitly.
+
+### Phase 0B — Isolate policy and structural effects
+
+[Adaptive local LateOn](../../packages/mcp/src/core/search-adaptive-rerank-policy.ts) can skip, narrow to 14 or use the full v7 D24 budget. A veto prevents skipping. Since November, adaptive blending has changed from equal ranks to weighted reciprocal ranks (k = 10). Provider/slice weights are 0.75/0.25 at a finite top-two margin ≥0.20 and 0.62/0.38 otherwise. Nonadaptive blending retains equal ranks. [Execution](../../packages/mcp/src/core/search-rerank-execution.ts) defaults blending on for LateOn, then passes blended positions into eligible definition fusion. The [fusion rule](../../packages/mcp/src/core/search-definition-discovery.ts) still excludes Voyage rerank-3 and rerank-3-lite. [Role preference](../../packages/mcp/src/core/search-ranking-policy.ts) and subsequent owner ordering can move results again. Compare raw and policy results separately.
+
+Replay a single change at a time against frozen inputs. Keep production behavior unchanged during diagnosis. Test whether `ts14` benefits from forced reranking independently of `g5`. For `g4`, compare the actual window with a wider one and measure cost. Never inject a labeled answer into a scored pool.
+
+
 
 | Experiment | Smallest change and decision rule |
 |---|---|
@@ -276,7 +308,28 @@ Of 75 queries, 52 ranked first, 15 ranked 2–5 and 8 had no acceptable top-ten 
 | `g15` coverage | Gin observed 125 source files but indexed 124. `go.mod` was observed as an analyzer auxiliary. Prove searchable admission improves the actual query. Keep this policy experiment independent of ranking and obtain agreement on migration cost before deployment. |
 | Conditional Ettin | Before integrating another runtime, compute the complementary oracle ceiling from both-win, LateOn-only, Ettin-only and both-lose counts on identical frozen candidates. Test whether a selector can predict unique wins without seeing labels. Compare LateOn alone, always-on top eight and a conditional 2–4 owner subset. Measure unique wins in each direction, both-loss cases, trigger predictability, cold and warm latency, trigger rate and total RSS. Keep the current model unless realizable gains survive sealed evaluation. Defer embedding changes until true recall loss warrants them. |
 
+The identity-first v6 plain-text packet already budgets 3,200 UTF-8 bytes and includes available callers, callees and tests before source. Compare unchanged v6, a deterministic selector, and peer-relative evidence identifying verified edges among finalists. Measure truncation and lost source evidence. Detect contention separately from selecting the answer. A call edge alone cannot decide whether the query wants the wrapper or its callee.
+
+- [ ] Evaluate compact relationship annotations independently in an offline rendering experiment. Show only verified edges with stable result references. Compare initial owner availability, correct direction and intent, unsupported claims, tokens and additional MCP calls to locate the owner. Do not infer delegation from a generic call or change public output in this experiment.
+
 **Manifest compatibility.** [Index policy](../../packages/core/src/config/index-policy.ts) must keep synchronous and asynchronous admission aligned with delta inclusion and prepared-publication verification in the generation workflow. `go.mod` uses exact-name admission and `Cargo.toml` uses extension admission. In both sync and async paths, `isSemanticAuxiliaryFilename` rejects auxiliaries before either admission check. Apply any selective manifest decision consistently at that gate, preserving all other eligibility checks. A blanket auxiliary exception can expand other languages. First enumerate affected manifests. Preserve configured profiles, exclusions, size limits, lockfile behavior and analyzer inputs. Test fresh create, incremental sync and verification for both languages. A changed [policy identity](../../packages/core/src/policy/index-policy-runtime-service.ts) can require existing indexes to be rebuilt. Do not silently reuse incompatible publications or trigger a fleet-wide reindex for one query.
+
+### Phase 0C — Measure the incremental value of Ettin
+
+- [ ] Establish cost before adding inference. The [Node child process](../../packages/mcp/src/server/lateon-reranker-worker.ts) and [Rust worker](../../packages/mcp/native/runtime-transport/src/bin/lateon/rank.rs) cache 64 queries, 64 MiB of document vectors and 4,096 scores. Measure hits, evictions, restarts, packet churn, overlap and encoder time on repeated and distinct queries. Record [actual worker selection](../../packages/mcp/src/server/lateon-execution-plan.ts), including `SATORI_LATEON_NATIVE_WORKER` and `SATORI_LATEON_MODEL_PATH`. Compare Node and Rust LateOn serially under matched conditions. Revisit persistent Q8 only if measured misses warrant it. The [November experiment](offline-reranker-shootout-2026-11-27.md) measured 61.13 ms reopen p50, expensive eager encoding and only 4.16% candidate hits from graph prewarming.
+- [ ] Verify local artifacts and dependencies before implementation. The [registry](../../evals/reranker-benchmark/models.json) pins experimental `ettin-reranker-17m-v1-avx2-full-head` (17,394,101 bytes, cap 512). [Qualification](../../evals/reranker-benchmark/qualify.mjs) checks head receipts. The [runner](../../evals/reranker-benchmark/run.mjs) lacks an Ettin arm. Neither LateOn worker implements joint pair logits. Build an evaluation-only scorer with verified pair tokenization, truncation, exact fused head and reference parity. Report unavailable artifacts or architectures explicitly. No production adapter is needed for this comparison.
+- [ ] Compare both scorers on identical ordered packets for top 20, top eight and two to four distinct finalists. Define selection without labels and report short pools. Keep expanded windows separate from shipped 14/24 decisions. Also evaluate the actual cascade end to end, retaining incumbent answers on nontriggers. Include unchanged LateOn and structural-only controls. Distinguish raw ranking from replay under a common policy. Do not apply LateOn margins to Ettin logits. Fit any calibration only on development data. Per-query normalization alone does not establish calibrated confidence.
+- [ ] Report paired both-win, LateOn-only, Ettin-only and both-lose counts per suite and subset, conditional on availability and across all queries. Include exact IDs, net flips, standard and strict metrics, trigger rate, unique wins captured and incumbent wins lost. Both losing can mean both misranked an available answer. Test margin, Stage-1 disagreement and structural contention independently and together. Compare the attainable label-free result with the oracle ceiling.
+- [ ] Measure model-only and end-to-end cost separately. Follow §4B and §6, including triggered and untriggered p50/p95, idle and peak tree RSS, worker RSS, load and cleanup. Compare with the matched candidate's 66.9 ms validation and 120.5 ms tuning clean p50 under equivalent conditions. An absolute 700–800 ms ceiling alone would allow a major regression. November's 17M and 32M timings do not predict tiny-batch cost.
+
+### Phase 0 decision and later research boundaries
+
+Deliver a reproducible per-query ledger, matched controls, paired ablations, resource measurements and one recommendation per intervention. Keep raw data private and summarize evidence here. Require §6 and a sealed gain before promotion. Stop if the improvement disappears, evidence is missing or cost outweighs the gain. Separate changes to public disclosure, index admission and runtime dependencies require their own decisions.
+
+1. **Policy first.** If losses concentrate in skip, window, postprocessing or insufficient packet evidence, propose the smallest repair at the demonstrated owner. Recheck all incumbent wins. If structural selection captures the gain, prefer it over a second resident model.
+2. **Embedding only on proven recall loss.** The [historical shootout](offline-reranker-shootout-2026-11-27.md) tied Blink and Potion at 19/45 strict Stage-1 Hit@1. Potion admitted 44/45 strict owners and 43/45 inside 24 then. Remeasure on current inputs. If justified, compare independent offline projections over identical chunks, lexical and graph evidence using Recall@10/24, throughput, storage and RSS. Defer publication redesign and reindexing.
+3. **Teacher ceiling only after a separate go decision.** Require residual clean-packet scoring errors, measured complementary wins and acceptable conditional serving cost. On disjoint answerable development groups compare candidate teachers (CoreB, Qwen3 rerankers or GTE ModernBERT) against both incumbents on the same contested subsets and only student-visible evidence. Require ≥10 percentage points of top-one improvement over each, report paired uncertainty and manually exclude leakage. Verify model terms, hardware, availability and spend before any external run. No uploads or Colab use are authorized by this plan.
+4. **Distillation remains a hypothesis.** Only after the teacher gate and explicit approval, split licensed repositories before mining. Exclude TruffleHog, Tessera, Claive, Gin, Flask, React, Polars, FlatBuffers, all sealed repos, forks and duplicate snippets. Use real retrieved competitors, no injected positives, multi-positive labels and separate English replay. Audit language coverage and licensing before using generic negatives. Warm-start all Ettin-17M weights at 512 tokens, preserving CLS → bias-free dense → exact GELU → LayerNorm (1e-5) → scalar head. Test normalized teacher KL plus multi-positive NLL and frozen replay against simpler controls. Verify small-set overfit, FP32 export parity and dynamic U8U8 quantization including embeddings with a floating-point head. Require Node and Rust ORT verification on Linux x64 AVX2 and ARM64, then sealed comparisons against both controls and §6. Training volumes, cloud budgets and latency estimates remain unverified.
 
 ## 6. Release and promotion gates
 
@@ -292,7 +345,9 @@ Compare against the matched qualified baseline in §2. Use raw values before rou
 
 For the current release, skip §5 and qualify the reliability and watcher work. Keep only demonstrated follow-up wins from §4B. If a gate fails, isolate the responsible change, repair or exclude it, then rerun invalidated checks. Never change the frozen oracle to pass.
 
-**Qualification checkpoint at `0cade6e1`.** The installed 0.19.1 runtime remains unchanged. Registry version conflicts block qualification. Section 5 remains deferred.
+**Current checkpoint at `5b45bc9b`.** Core 0.19.0, MCP 0.20.0 and CLI 0.16.2 supersede the versions in the failed registry comparison. Verify a matching post-bump receipt or run `pnpm run release:check` serially before §5. Record the actual commit, versions, exit status, registry graph and packed results. A bump alone does not establish qualification. Do not change versions again, publish, push or replace the installed runtime.
+
+**Historical checkpoint at `0cade6e1`.** The installed 0.19.1 runtime remained unchanged. Registry version conflicts blocked qualification.
 
 - [x] Serial build, repository checks and uncached workspace suite passed. The suite took 8m 21s with 3,906 passes and six skips. The 90-second worker budget that failed on `590e23dc` passed unchanged. See `qualified-build-check.log` and `qualified-test.log`.
 - [x] With `SATORI_STRICT_BACKGROUND=1`, 23 lifecycle and generation tests, four selected snapshot tests and 57 provider and worker tests passed. Forcing strict mode across the entire snapshot file also changes two production-mode diagnostic expectations on the original build. See `strict-*-final.log` and `original-strict.log`.
@@ -320,7 +375,7 @@ For the current release, skip §5 and qualify the reliability and watcher work. 
 
 **Serving costs and freshness.** The packed repeat ran three semantic and three script sessions. Across nine warm calls per route, Git Trace2 recorded two status calls per semantic request (19 ms median combined Git time) and three per script (29 ms). The checkout check before search and revision check after reading protect against dropped events and mid-read changes. Warm medians were 198 and 348 ms, against 176 and 314 ms at baseline. See `packed-cost/clean/`, `packed-git.jsonl` and `recheck/perf-summary.json` for raw timings, p50/p95 and memory. The fault replay injected loss before admission. Overflow and ENOSPC forced comparison and reported index snapshot provenance. Missing, corrupt and failed checkpoint probes reported unverified freshness. Quoted and lexical missed-event results matched forced comparison through concurrent edits, replacement, rename, ignore changes and deletion. See `fault-before.log`, `resume-lexMiss/` and `resume-quotedMiss/`.
 
-**Release run.** The first run failed seven seed tests because reads no longer build snapshots. Commit `0cade6e1` updated evaluation preparation and test setup to write verified snapshots explicitly. All seven passed. The rerun passed the clean build, workspace and script suites, docs, manifest and both packed smokes. The final registry graph exited 1 because Core 0.18.1 and MCP 0.19.1 differ from their published artifacts. See `release-resume.log`. Version changes require approval before rerunning the gate.
+**Release run.** The first run failed seven seed tests because reads no longer build snapshots. Commit `0cade6e1` updated evaluation preparation and test setup to write verified snapshots explicitly. All seven passed. The rerun passed the clean build, workspace and script suites, docs, manifest and both packed smokes. The final registry graph exited 1 because Core 0.18.1 and MCP 0.19.1 differ from their published artifacts. See `release-resume.log`. The subsequent bump is recorded above.
 
 **Isolated packed runtime.** A fresh pack of the same commit matched all tarball hashes in its manifest and all 172 Core and 187 MCP JavaScript files against the clean build. Symbol opens matched the pinned source. On a new fixture, cold, warm and immediately edited literal results and two-target reads matched disk. The probe checked the search warning object's code after correcting its original string assumption. No sampled children survived. See `local-pack.log`, `resume-packed/clean/` and `resume-packed-envelope/`.
 

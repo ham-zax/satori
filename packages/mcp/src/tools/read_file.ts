@@ -483,13 +483,6 @@ function isPathInsideRoot(targetPath: string, rootPath: string): boolean {
 }
 
 /**
- * Module-level changed-files cache for live-path read admission. Mirrors the
- * search lane's cache discipline (same TTL) so read_file does not run `git
- * status` per request while still reusing the authoritative git-status parser.
- */
-const READ_FILE_CHANGED_FILES_CACHE = new Map<string, ChangedFilesCacheEntry>();
-
-/**
  * The published searchable-file manifest for a resolved root is the exact file
  * coverage recorded in the current Publication's source.json. Partial
  * Publication unprocessedPaths are deliberately excluded because those paths
@@ -694,11 +687,12 @@ async function isLivePathAdmittedForRead(
     codebaseRoot: string,
     relativePath: string,
     ctx: ToolContext,
+    changedFilesCache = new Map<string, ChangedFilesCacheEntry>(),
 ): Promise<boolean> {
     const changed = getChangedFilesForCodebase({
         codebasePath: codebaseRoot,
         nowMs: Date.now(),
-        changedFilesCache: READ_FILE_CHANGED_FILES_CACHE,
+        changedFilesCache,
         ttlMs: SEARCH_CHANGED_FILES_CACHE_TTL_MS,
     });
     if (!changed.available || !changed.files.has(relativePath)) {
@@ -931,6 +925,7 @@ async function acquirePlainReadableSource(input: {
     maxBytes: number;
     sourceMeasurement?: Parameters<typeof readAuthorizedPublishedSource>[0]["sourceMeasurement"];
     onPublishedAuthorized?: (codebaseRoot: string) => Promise<void> | void;
+    changedFilesCache?: Map<string, ChangedFilesCacheEntry>;
     ignoreMatcherCache?: Map<string, Promise<(relativePath: string) => boolean>>;
 }): Promise<PlainReadableSource> {
     const { ctx } = input;
@@ -973,7 +968,7 @@ async function acquirePlainReadableSource(input: {
         if (
             rel.length > 0
             && !publishedRelativePaths.has(rel)
-            && await isLivePathAdmittedForRead(publishedRoot, rel, ctx)
+            && await isLivePathAdmittedForRead(publishedRoot, rel, ctx, input.changedFilesCache)
         ) {
             publishedRelativePaths.add(rel);
         }
@@ -1326,6 +1321,8 @@ async function executeBatchedTargets(input: {
             "utf8",
         )
         : 0;
+    // Share one Git observation within this batch only. Admission can change between requests.
+    const changedFilesCache = new Map<string, ChangedFilesCacheEntry>();
     const ignoreMatcherCache = new Map<string, Promise<(relativePath: string) => boolean>>();
     const tryCharge = (bytes: number): boolean => {
         if (chargedBytes + bytes > budgetBytes) {
@@ -1400,6 +1397,7 @@ async function executeBatchedTargets(input: {
                     : {}),
                 workspaceRoot: parentAuth.workspaceRoot,
                 maxBytes,
+                changedFilesCache,
                 ignoreMatcherCache,
             });
             ctx.requestSignal?.throwIfAborted();

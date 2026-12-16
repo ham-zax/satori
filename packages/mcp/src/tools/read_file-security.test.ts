@@ -311,6 +311,28 @@ test("read_file live-path admission fails closed when ignore patterns are missin
     }
 });
 
+test("live-path admission refreshes between single and batched reads", async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-rf-live-")));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    initGitRepo(root);
+    fs.writeFileSync(path.join(root, "published.ts"), "export const ok = 1;\n");
+    execFileSync("git", ["add", "published.ts"], { cwd: root });
+    execFileSync("git", ["commit", "-qm", "init"], { cwd: root });
+    const ctx = makeToolContext(root, ["published.ts"]);
+    const first = path.join(root, "first.ts"), second = path.join(root, "second.ts");
+    fs.writeFileSync(first, "export const first = 1;\n");
+    const single = await readFileTool.execute({ path: first }, ctx);
+    assert.match(single.content[0].text, /export const first = 1;/);
+    fs.writeFileSync(second, "export const second = 2;\n");
+    const batch = await readFileTool.execute({ format: "json", targets: [{ path: first }, { path: second }] }, ctx);
+    const targets = JSON.parse(batch.content[0].text).targets;
+    assert.match(targets[1].slices?.[0].source ?? "", /export const second = 2;/);
+    execFileSync("git", ["add", "first.ts"], { cwd: root });
+    execFileSync("git", ["commit", "-qm", "no longer untracked"], { cwd: root });
+    const denied = await readFileTool.execute({ path: first }, ctx);
+    assert.equal(JSON.parse(denied.content[0].text).code, "FILE_NOT_PUBLISHED");
+});
+
 test("read_file live-path admission respects newly added .satoriignore rules immediately (P1-3)", async (t) => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-rf-satoriignore-")));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));

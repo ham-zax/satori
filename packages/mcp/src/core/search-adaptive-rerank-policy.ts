@@ -72,6 +72,55 @@ export type AdaptiveTier0Decision<T extends AdaptiveCandidateLike> =
         reason: AdaptiveSkipVetoReason;
     };
 
+export type AdaptiveAttachedDeclarationDiagnostics = {
+    firstIsFile: boolean;
+    hasAttachedDeclaration: boolean;
+    matchedTerms: number;
+    coverageRatio: number;
+    queryTokenCount: number;
+    triggered: boolean;
+};
+
+export type AdaptiveRivalDiagnostics = {
+    rank: number;
+    result: SearchResultLike;
+    coverage: ExecutableIdentifierCoverage;
+    hasAttachedDeclaration: boolean;
+    pathCategory: ReturnType<typeof classifyPathCategory>;
+};
+
+export type AdaptiveTier0Diagnostics<T extends AdaptiveCandidateLike = AdaptiveCandidateLike> = {
+    skip: boolean;
+    reason: AdaptiveSkipReason | AdaptiveSkipVetoReason;
+    structuralMeaningfulRival: boolean;
+    attachedDeclarationAligned?: AdaptiveAttachedDeclarationDiagnostics;
+    topCov: ExecutableIdentifierCoverage;
+    queryTokens: string[];
+    vetoDetails?: Record<string, unknown>;
+    top12Rivals: AdaptiveRivalDiagnostics[];
+    order?: T[];
+};
+
+export type AdaptiveBudgetDiagnostics = {
+    maxDocuments: number;
+    tier: Exclude<AdaptiveRerankTier, "skip">;
+    hasStrongRuntimeTop3: boolean;
+    providerMax: number;
+};
+
+export type AdaptiveBlendDiagnostics<T extends BlendableRerankItem = BlendableRerankItem> = {
+    mode: AdaptiveBlendMode;
+    providerWeight: number;
+    sliceWeight: number;
+    top2Margin: number;
+    items: Array<{
+        item: T;
+        sliceRank: number;
+        blendRank: number;
+        blendScore: number;
+    }>;
+};
+
 export function isAdaptiveLocalLateOnEligible(input: {
     provider: string | undefined;
     scope: string;
@@ -91,8 +140,13 @@ export function evaluateStructuralNativePreserve<T extends AdaptiveCandidateLike
     scored: readonly T[];
     semanticQuery: string;
     hasAttachedDeclaration?: (result: SearchResultLike) => boolean;
+    onDiagnostics?: (detail: {
+        structuralMeaningfulRival: boolean;
+        attachedDeclarationAligned?: AdaptiveAttachedDeclarationDiagnostics;
+    }) => void;
 }): { preserve: true; reason: Exclude<AdaptiveSkipReason, "strong_uncontested_owner"> } | { preserve: false; reason: null } {
     if (input.scored.length < 2) {
+        input.onDiagnostics?.({ structuralMeaningfulRival: false });
         return { preserve: false, reason: null };
     }
     const first = input.scored[0]!.result;
@@ -109,6 +163,7 @@ export function evaluateStructuralNativePreserve<T extends AdaptiveCandidateLike
         && classifyPathCategory(first.relativePath) === "adapter"
         && classifyPathCategory(second.relativePath) === "adapter",
     );
+    let structuralMeaningfulRival = false;
     if (firstIsExecutable && (sameOwnerTop2 || duplicateAdapters)) {
         // A same-owner/duplicate top pair is only structural consensus when
         // no different-owner rival also names the query: a rival executable
@@ -126,7 +181,9 @@ export function evaluateStructuralNativePreserve<T extends AdaptiveCandidateLike
             const rivalCoverage = computeExecutableIdentifierCoverage(rival, structuralQueryTokens);
             return rivalCoverage.exec && rivalCoverage.covered >= 2 && rivalCoverage.ratio >= 0.5;
         });
+        structuralMeaningfulRival = hasMeaningfulRival;
         if (!hasMeaningfulRival) {
+            input.onDiagnostics?.({ structuralMeaningfulRival: false });
             return {
                 preserve: true,
                 reason: sameOwnerTop2 ? "same_owner_top2" : "duplicate_adapters",
@@ -140,10 +197,38 @@ export function evaluateStructuralNativePreserve<T extends AdaptiveCandidateLike
             commentTokens.some((commentToken) => adaptiveTokenMatches(queryToken, commentToken))
         )).length;
         const coverageRatio = queryTokens.length > 0 ? matched / queryTokens.length : 0;
-        if (matched >= 2 && coverageRatio >= 0.40) {
+        const triggered = matched >= 2 && coverageRatio >= 0.40;
+        input.onDiagnostics?.({
+            structuralMeaningfulRival,
+            attachedDeclarationAligned: {
+                firstIsFile: true,
+                hasAttachedDeclaration: true,
+                matchedTerms: matched,
+                coverageRatio,
+                queryTokenCount: queryTokens.length,
+                triggered,
+            },
+        });
+        if (triggered) {
             return { preserve: true, reason: "attached_declaration_aligned" };
         }
+        return { preserve: false, reason: null };
     }
+    input.onDiagnostics?.({
+        structuralMeaningfulRival,
+        ...(first.symbolKind === "file"
+            ? {
+                attachedDeclarationAligned: {
+                    firstIsFile: true,
+                    hasAttachedDeclaration: Boolean(input.hasAttachedDeclaration?.(first)),
+                    matchedTerms: 0,
+                    coverageRatio: 0,
+                    queryTokenCount: extractAdaptiveQueryTokens(input.semanticQuery).length,
+                    triggered: false,
+                },
+            }
+            : {}),
+    });
     return { preserve: false, reason: null };
 }
 
@@ -217,12 +302,45 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
     neutralPrefersImplementation?: boolean;
     definitionMetadata?: (result: SearchResultLike) => DefinitionSpanMetadata | undefined;
     hasAttachedDeclaration?: (result: SearchResultLike) => boolean;
+    onDiagnostics?: (diag: AdaptiveTier0Diagnostics<T>) => void;
 }): AdaptiveTier0Decision<T> {
+    let structuralMeaningfulRival = false;
+    let attachedDeclarationAligned: AdaptiveAttachedDeclarationDiagnostics | undefined;
     const structural = evaluateStructuralNativePreserve({
         scored: input.scored,
         semanticQuery: input.semanticQuery,
         hasAttachedDeclaration: input.hasAttachedDeclaration,
+        ...(input.onDiagnostics
+            ? {
+                onDiagnostics: (detail) => {
+                    structuralMeaningfulRival = detail.structuralMeaningfulRival;
+                    attachedDeclarationAligned = detail.attachedDeclarationAligned;
+                },
+            }
+            : {}),
     });
+    const emitDiagnostics = input.onDiagnostics ? (
+        diag: Omit<AdaptiveTier0Diagnostics<T>, "structuralMeaningfulRival" | "attachedDeclarationAligned" | "top12Rivals">,
+        coverageOf?: (result: SearchResultLike) => ExecutableIdentifierCoverage,
+    ): void => {
+        if (!input.onDiagnostics) return;
+        const tokens = diag.queryTokens;
+        const resolveCov = coverageOf
+            ?? ((result: SearchResultLike) => computeExecutableIdentifierCoverage(result, tokens));
+        const top12Rivals: AdaptiveRivalDiagnostics[] = input.scored.slice(0, 12).map((cand, index) => ({
+            rank: index + 1,
+            result: cand.result,
+            coverage: resolveCov(cand.result),
+            hasAttachedDeclaration: Boolean(input.hasAttachedDeclaration?.(cand.result)),
+            pathCategory: classifyPathCategory(cand.result.relativePath),
+        }));
+        input.onDiagnostics({
+            ...diag,
+            structuralMeaningfulRival,
+            ...(attachedDeclarationAligned ? { attachedDeclarationAligned } : {}),
+            top12Rivals,
+        });
+    } : undefined;
     if (structural.preserve) {
         const implOrdered = preferImplementationCandidates({
             candidates: input.scored,
@@ -251,6 +369,20 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
             neutralPrefersImplementation: input.neutralPrefersImplementation,
             definitionMetadata: input.definitionMetadata,
         });
+        if (input.onDiagnostics) {
+            const queryTokens = extractAdaptiveQueryTokens(input.semanticQuery);
+            const topCand = finalOrder[0]?.result;
+            const topCov: ExecutableIdentifierCoverage = topCand
+                ? computeExecutableIdentifierCoverage(topCand, queryTokens)
+                : { exec: false, covered: 0, total: 0, ratio: 0, identifier: "" };
+            emitDiagnostics?.({
+                skip: true,
+                reason: structural.reason,
+                topCov,
+                queryTokens,
+                order: finalOrder,
+            });
+        }
         return {
             skip: true,
             order: finalOrder,
@@ -261,6 +393,13 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
 
     const top = input.zeroInferenceTop;
     if (!top) {
+        emitDiagnostics?.({
+            skip: false,
+            reason: "low_top1_coverage",
+            topCov: { exec: false, covered: 0, total: 0, ratio: 0, identifier: "" },
+            queryTokens: extractAdaptiveQueryTokens(input.semanticQuery),
+            vetoDetails: { cause: "missing_zero_inference_top" },
+        });
         return { skip: false, reason: "low_top1_coverage" };
     }
     const queryTokens = extractAdaptiveQueryTokens(input.semanticQuery);
@@ -276,6 +415,18 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
 
     const topCov = coverageOf(top.result);
     if (!topCov.exec || topCov.covered < 2 || topCov.ratio < ADAPTIVE_UNCONTESTED_OWNER_MIN_RATIO) {
+        emitDiagnostics?.({
+            skip: false,
+            reason: "low_top1_coverage",
+            topCov,
+            queryTokens,
+            vetoDetails: {
+                cause: !topCov.exec ? "non_executable_top" : topCov.covered < 2 ? "covered_below_2" : "ratio_below_0_75",
+                topPath: top.result.relativePath,
+                topLabel: top.result.symbolLabel,
+                topSymbolKind: top.result.symbolKind,
+            },
+        }, coverageOf);
         return { skip: false, reason: "low_top1_coverage" };
     }
 
@@ -289,6 +440,18 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
         if (!rivalId || rivalId === topId) continue;
         const rivalCov = coverageOf(rival.result);
         if (rivalCov.exec && rivalCov.covered >= 2 && rivalCov.ratio > topCov.ratio + 0.05) {
+            emitDiagnostics?.({
+                skip: false,
+                reason: "higher_ratio_rival",
+                topCov,
+                queryTokens,
+                vetoDetails: {
+                    rivalPath: rival.result.relativePath,
+                    rivalLabel: rival.result.symbolLabel,
+                    rivalOwnerInstanceId: rival.result.ownerSymbolInstanceId,
+                    rivalCoverage: rivalCov,
+                },
+            }, coverageOf);
             return { skip: false, reason: "higher_ratio_rival" };
         }
     }
@@ -314,6 +477,18 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
             && (rivalCov.ratio >= topCov.ratio - ADAPTIVE_CROSS_FILE_RIVAL_MAX_RATIO_GAP
                 || rivalCov.covered >= topCov.covered)
         ) {
+            emitDiagnostics?.({
+                skip: false,
+                reason: "cross_file_tie",
+                topCov,
+                queryTokens,
+                vetoDetails: {
+                    rivalPath: rival.result.relativePath,
+                    rivalLabel: rival.result.symbolLabel,
+                    rivalOwnerInstanceId: rival.result.ownerSymbolInstanceId,
+                    rivalCoverage: rivalCov,
+                },
+            }, coverageOf);
             return { skip: false, reason: "cross_file_tie" };
         }
     }
@@ -328,6 +503,18 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
         if (!rivalId || rivalId === topId || rival.result.relativePath !== topFile) continue;
         const rivalCov = coverageOf(rival.result);
         if (rivalCov.exec && rivalCov.covered >= 2 && rivalCov.covered >= topCov.covered) {
+            emitDiagnostics?.({
+                skip: false,
+                reason: "equal_coverage_rival",
+                topCov,
+                queryTokens,
+                vetoDetails: {
+                    rivalPath: rival.result.relativePath,
+                    rivalLabel: rival.result.symbolLabel,
+                    rivalOwnerInstanceId: rival.result.ownerSymbolInstanceId,
+                    rivalCoverage: rivalCov,
+                },
+            }, coverageOf);
             return { skip: false, reason: "equal_coverage_rival" };
         }
     }
@@ -342,6 +529,19 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
             return candidateCov.exec && candidateCov.covered >= 1;
         });
         if (nativeFileRival) {
+            emitDiagnostics?.({
+                skip: false,
+                reason: "native_file_disagreement",
+                topCov,
+                queryTokens,
+                vetoDetails: {
+                    nativeTopFile,
+                    topFile,
+                    rivalPath: nativeFileRival.result.relativePath,
+                    rivalLabel: nativeFileRival.result.symbolLabel,
+                    rivalCoverage: coverageOf(nativeFileRival.result),
+                },
+            }, coverageOf);
             return { skip: false, reason: "native_file_disagreement" };
         }
     }
@@ -352,12 +552,31 @@ export function decideAdaptiveTier0Skip<T extends AdaptiveCandidateLike>(input: 
     // checked after the rival vetoes so their reasons stay specific.
     if (queryTokens.length > 0
         && topCov.covered / queryTokens.length < ADAPTIVE_UNCONTESTED_OWNER_MIN_QUERY_RATIO) {
+        emitDiagnostics?.({
+            skip: false,
+            reason: "low_top1_coverage",
+            topCov,
+            queryTokens,
+            vetoDetails: {
+                cause: "query_token_ratio_below_0_5",
+                covered: topCov.covered,
+                queryTokenCount: queryTokens.length,
+            },
+        }, coverageOf);
         return { skip: false, reason: "low_top1_coverage" };
     }
 
+    const order = [...input.zeroInferenceOrder];
+    emitDiagnostics?.({
+        skip: true,
+        reason: "strong_uncontested_owner",
+        topCov,
+        queryTokens,
+        order,
+    }, coverageOf);
     return {
         skip: true,
-        order: [...input.zeroInferenceOrder],
+        order,
         authority: input.definitionFusionApplied ? "definition_fusion_order" : "retrieval_order",
         reason: "strong_uncontested_owner",
     };
@@ -371,12 +590,19 @@ export function selectAdaptiveRerankDocumentBudget<T extends AdaptiveCandidateLi
     scored: readonly T[];
     semanticQuery: string;
     providerMaximumDocuments?: number;
+    onDiagnostics?: (diag: AdaptiveBudgetDiagnostics) => void;
 }): { maxDocuments: number; tier: Exclude<AdaptiveRerankTier, "skip"> } {
     const providerMax = Number.isSafeInteger(input.providerMaximumDocuments)
         && (input.providerMaximumDocuments as number) > 0
         ? (input.providerMaximumDocuments as number)
         : ADAPTIVE_RERANK_DEFAULT_DOCUMENT_BUDGET;
     if (input.scored.length <= ADAPTIVE_RERANK_NARROW_DOCUMENT_BUDGET) {
+        input.onDiagnostics?.({
+            maxDocuments: providerMax,
+            tier: "full",
+            hasStrongRuntimeTop3: false,
+            providerMax,
+        });
         return { maxDocuments: providerMax, tier: "full" };
     }
     const queryTokens = extractAdaptiveQueryTokens(input.semanticQuery);
@@ -387,11 +613,24 @@ export function selectAdaptiveRerankDocumentBudget<T extends AdaptiveCandidateLi
         return coverage.exec && coverage.covered >= 2 && coverage.ratio >= 0.5;
     });
     if (hasStrongRuntimeTop3) {
+        const maxDocuments = Math.min(providerMax, ADAPTIVE_RERANK_NARROW_DOCUMENT_BUDGET);
+        input.onDiagnostics?.({
+            maxDocuments,
+            tier: "narrow",
+            hasStrongRuntimeTop3: true,
+            providerMax,
+        });
         return {
-            maxDocuments: Math.min(providerMax, ADAPTIVE_RERANK_NARROW_DOCUMENT_BUDGET),
+            maxDocuments,
             tier: "narrow",
         };
     }
+    input.onDiagnostics?.({
+        maxDocuments: providerMax,
+        tier: "full",
+        hasStrongRuntimeTop3: false,
+        providerMax,
+    });
     return { maxDocuments: providerMax, tier: "full" };
 }
 
@@ -402,6 +641,14 @@ export type BlendableRerankItem = {
 };
 
 export type AdaptiveBlendMode = "confidence_rrf" | "balanced_rrf" | "equal_rank";
+
+function validatedScoreMargin(items: readonly BlendableRerankItem[]): number | undefined {
+    const top1Score = items[0]?.relevanceScore;
+    const top2Score = items[1]?.relevanceScore;
+    return items.length >= 2 && Number.isFinite(top1Score) && Number.isFinite(top2Score)
+        ? top1Score! - top2Score!
+        : undefined;
+}
 
 /**
  * Applies reciprocal-rank blending between provider rank and pre-rerank slice
@@ -418,6 +665,7 @@ export type AdaptiveBlendMode = "confidence_rrf" | "balanced_rrf" | "equal_rank"
 export function blendValidatedRerankItems<T extends BlendableRerankItem>(input: {
     items: readonly T[];
     useConfidenceAwareLateOnBlend: boolean;
+    onDiagnostics?: (diag: AdaptiveBlendDiagnostics<T>) => void;
 }): { items: T[]; mode: AdaptiveBlendMode } {
     if (!input.useConfidenceAwareLateOnBlend) {
         const sorted = [...input.items];
@@ -431,17 +679,29 @@ export function blendValidatedRerankItems<T extends BlendableRerankItem>(input: 
             }
             return left.providerRank - right.providerRank;
         });
+        input.onDiagnostics?.({
+            mode: "equal_rank",
+            providerWeight: 0.5,
+            sliceWeight: 0.5,
+            top2Margin: validatedScoreMargin(input.items) ?? 0,
+            items: sorted.map((item, idx) => {
+                const sliceRank = item.originalIndex + 1;
+                return {
+                    item,
+                    sliceRank,
+                    blendRank: idx + 1,
+                    blendScore: 0.5 * item.providerRank + 0.5 * sliceRank,
+                };
+            }),
+        });
         return { items: sorted, mode: "equal_rank" };
     }
 
-    const top1Score = input.items[0]?.relevanceScore;
-    const top2Score = input.items[1]?.relevanceScore;
-    const strongProviderMargin = input.items.length >= 2
-        && Number.isFinite(top1Score)
-        && Number.isFinite(top2Score)
-        && (top1Score! - top2Score!) >= ADAPTIVE_CONFIDENCE_BLEND_MIN_MARGIN;
+    const top2Margin = validatedScoreMargin(input.items) ?? 0;
+    const strongProviderMargin = top2Margin >= ADAPTIVE_CONFIDENCE_BLEND_MIN_MARGIN;
     const providerWeight = strongProviderMargin ? 0.75 : 0.62;
     const sliceWeight = strongProviderMargin ? 0.25 : 0.38;
+    const mode: AdaptiveBlendMode = strongProviderMargin ? "confidence_rrf" : "balanced_rrf";
     const sorted = [...input.items];
     sorted.sort((left, right) => {
         const leftSliceRank = left.originalIndex + 1;
@@ -453,5 +713,20 @@ export function blendValidatedRerankItems<T extends BlendableRerankItem>(input: 
         }
         return left.providerRank - right.providerRank;
     });
-    return { items: sorted, mode: strongProviderMargin ? "confidence_rrf" : "balanced_rrf" };
+    input.onDiagnostics?.({
+        mode,
+        providerWeight,
+        sliceWeight,
+        top2Margin,
+        items: sorted.map((item, idx) => {
+            const sliceRank = item.originalIndex + 1;
+            return {
+                item,
+                sliceRank,
+                blendRank: idx + 1,
+                blendScore: providerWeight / (10 + item.providerRank) + sliceWeight / (10 + sliceRank),
+            };
+        }),
+    });
+    return { items: sorted, mode };
 }

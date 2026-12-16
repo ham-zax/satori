@@ -55,6 +55,7 @@ import type { ExactRegistryLookupDebug } from "./search/exact-registry.js";
 import type { SearchExecutionOutcome } from "./search-execution.js";
 import {
     appendGroupedCandidateStage,
+    searchCandidateIdentity,
     appendSearchCandidateRemoval,
     appendSearchCandidateStage,
 } from "./search-candidate-survival.js";
@@ -64,6 +65,11 @@ import {
     resolveSearchGroupedResultCounts,
 } from "./search-disclosure.js";
 import { WARNING_CODES } from "./warnings.js";
+import {
+    evalDisclosureProbeKey,
+    summarizeEvalDisclosedItem,
+    summarizeEvalGroupEntry,
+} from "./search-eval-capture.js";
 
 type CallGraphUnavailableReason = Extract<CallGraphHint, { supported: false }>["reason"];
 type ChangedFilesState = { available: boolean; files: Set<string> };
@@ -177,6 +183,8 @@ export type FinalizedSearchResults =
         kind: "ok";
         envelope: SearchResponseEnvelope;
         resultSet?: FinalizedSearchResultSet;
+        evalSearchSymbolRegistry?: SymbolRegistry;
+        evalRegistryManifestHash?: string;
     }>
     | Readonly<{
         kind: "page_too_large";
@@ -231,6 +239,7 @@ export async function finalizeSearchResults(
         semanticPassFailures,
         entrypointOwnerEvidence,
     } = input.execution;
+    const evalCapture = input.execution.evalCapture;
     let freshnessSummary = input.freshnessSummary;
 
     let finalizedSearchWarnings = Array.from(new Set([
@@ -557,6 +566,13 @@ export async function finalizeSearchResults(
                 }
             }
         }
+        if (evalCapture && envelope.resultMode === "raw") {
+            evalCapture.record.terminalPath = "raw";
+            evalCapture.record.disclosed = {
+                eligibleResults: rankedRawResults.map((item, idx) => summarizeEvalDisclosedItem(item, idx + 1)),
+                results: envelope.results.map((item, idx) => summarizeEvalDisclosedItem(item, idx + 1)),
+            };
+        }
         return { kind: "ok", envelope };
     }
 
@@ -625,6 +641,30 @@ export async function finalizeSearchResults(
         finalizedSearchWarnings = Array.from(new Set(searchWarnings)).sort();
     }
 
+    const graphUnavailableReasonOverride = input.partialIndexSearchWarnings.includes(
+        "SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE",
+    ) ? "partial_index_navigation_unavailable" as const : undefined;
+    const navigationHelpers = host.getSearchNavigationHelpers();
+    const grouping = evalCapture ? {
+        registryLoaded: Boolean(searchSymbolRegistry),
+        registryUnavailableReason: searchSymbolRegistryUnavailableReason,
+        navigationState: callGraphNavigationState,
+        graphUnavailableReasonOverride,
+        indexedAtMs: Object.create(null) as Record<string, number | null>,
+        outlineStatuses: Object.create(null) as NonNullable<typeof evalCapture.record.grouping>["outlineStatuses"],
+        callGraphLanguages: Object.create(null) as Record<string, boolean>,
+        sanitizedPaths: Object.create(null) as Record<string, string | null>,
+        now: [] as number[],
+        navigationNow: [] as number[],
+    } : undefined;
+    const resolvedOwners = evalCapture
+        ? Object.create(null) as NonNullable<typeof evalCapture.record.resolvedOwnersByCandidateId>
+        : undefined;
+    if (evalCapture) {
+        evalCapture.record.grouping = grouping;
+        evalCapture.record.resolvedOwnersByCandidateId = resolvedOwners;
+    }
+
     const groupedSearchResults = buildVisibleGroupedSearchResultsHelper({
         scored,
         codebaseRoot: input.effectiveRoot,
@@ -638,19 +678,48 @@ export async function finalizeSearchResults(
         registry: searchSymbolRegistry,
         registryUnavailableReason: searchSymbolRegistryUnavailableReason,
         navigationState: callGraphNavigationState,
-        graphUnavailableReasonOverride: input.partialIndexSearchWarnings.includes(
-            "SEARCH_PARTIAL_INDEX_NAVIGATION_UNAVAILABLE",
-        )
-            ? "partial_index_navigation_unavailable"
-            : undefined,
+        graphUnavailableReasonOverride,
         debugMode: input.debugMode,
-        now: host.now,
+        now: grouping ? () => {
+            const now = host.now();
+            grouping.now.push(now);
+            return now;
+        } : host.now,
         previewMaxBytes: SEARCH_GROUP_PREVIEW_MAX_BYTES,
-        navigationHelpers: host.getSearchNavigationHelpers(),
-        parseIndexedAtMs: (indexedAt?: string) => host.parseIndexedAtMs(indexedAt),
-        resolveOwner: (result) => input.navigationAuthority === "valid"
-            ? host.resolveSearchOwnerFromRegistry(result as SearchResultLike, searchSymbolRegistry, input.queryPlan)
-            : {},
+        navigationHelpers: grouping ? {
+            now: () => {
+                const now = navigationHelpers.now();
+                grouping.navigationNow.push(now);
+                return now;
+            },
+            sanitizeIndexedRelativeFilePath: (file) => {
+                const sanitized = navigationHelpers.sanitizeIndexedRelativeFilePath(file);
+                grouping.sanitizedPaths[file] = sanitized ?? null;
+                return sanitized;
+            },
+            isCallGraphLanguageSupported: (language, file) => {
+                const supported = navigationHelpers.isCallGraphLanguageSupported(language, file);
+                grouping.callGraphLanguages[JSON.stringify([language, file])] = supported;
+                return supported;
+            },
+            getOutlineStatusForLanguage: (file) => {
+                const status = navigationHelpers.getOutlineStatusForLanguage(file);
+                grouping.outlineStatuses[file] = status;
+                return status;
+            },
+        } : navigationHelpers,
+        parseIndexedAtMs: (indexedAt?: string) => {
+            const parsed = host.parseIndexedAtMs(indexedAt);
+            if (grouping) grouping.indexedAtMs[JSON.stringify(indexedAt ?? null)] = parsed ?? null;
+            return parsed;
+        },
+        resolveOwner: (result) => {
+            const owner = input.navigationAuthority === "valid"
+                ? host.resolveSearchOwnerFromRegistry(result as SearchResultLike, searchSymbolRegistry, input.queryPlan)
+                : {};
+            if (resolvedOwners) resolvedOwners[searchCandidateIdentity(result).candidateId] = owner;
+            return owner;
+        },
         orderAuthority: input.execution.orderAuthority,
     });
 
@@ -702,6 +771,12 @@ export async function finalizeSearchResults(
         declarationSeeking: input.queryPlan.declarationSeeking,
     };
 
+    const maxResponseBytes = (input.debugMode === "full"
+        ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
+        : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom();
+    const disclosureBudget = evalCapture ? { maxResponseBytes, envelopeOverheadBytes: {} as Record<string, number> } : undefined;
+    if (evalCapture) evalCapture.record.disclosureBudget = disclosureBudget;
+
     const disclosureProjection = projectGroupedDisclosure({
         // The projector needs the complete order to report caller_limit
         // truthfully, while the continuation cache below remains bounded by the
@@ -709,9 +784,7 @@ export async function finalizeSearchResults(
         orderedResults: completeDisclosureOrder,
         callerLimit: frozenCounts.effectiveFrozenTotal,
         disclosureLimit: input.disclosureLimit,
-        maxResponseBytes: (input.debugMode === "full"
-            ? SEARCH_GROUPED_DEBUG_RESPONSE_MAX_UTF8_BYTES
-            : SEARCH_GROUPED_RESPONSE_MAX_UTF8_BYTES) - invocationJsonHeadroom(),
+        maxResponseBytes,
         includeSummary: input.disclosureLimit < frozenCounts.effectiveFrozenTotal
             || completeDisclosureOrder.length > frozenCounts.effectiveFrozenTotal,
         buildEnvelope: (results, disclosure) => {
@@ -766,9 +839,36 @@ export async function finalizeSearchResults(
                 ...(disclosure ? { disclosure } : {}),
                 results: [...results],
             }) as SearchGroupedResponseEnvelope;
-            return paginateSearchEnvelope(envelope, resultCounts);
+            const paginated = paginateSearchEnvelope(envelope, resultCounts);
+            if (disclosureBudget) {
+                // Replay reconstructs the grouped results. Record only the bytes
+                // used by surrounding response metadata for each budget probe.
+                disclosureBudget.envelopeOverheadBytes[evalDisclosureProbeKey(results, disclosure)] =
+                    Buffer.byteLength(JSON.stringify(paginated)) - Buffer.byteLength(JSON.stringify(paginated.results));
+            }
+            return paginated;
         },
     });
+    if (evalCapture) {
+        if (disclosureProjection.status === "page_too_large") evalCapture.record.terminalPath = "page_too_large";
+        evalCapture.record.postGrouping = {
+            rankedResults: groupedSearchResults.rankedResults.map(summarizeEvalGroupEntry),
+            postDiversityOrder: groupedSearchResults.disclosureOrder.map(summarizeEvalGroupEntry),
+            diversityOmissions: groupedSearchResults.diversityOmissions.map((omission) => ({
+                groupId: omission.group.__groupId,
+                path: omission.group.target.file,
+                ...(omission.group.displayLabel ? { symbol: omission.group.displayLabel } : {}),
+                ...(omission.group.__authoritativeRank !== undefined
+                    ? { authoritativeRank: omission.group.__authoritativeRank }
+                    : {}),
+                reason: omission.reason,
+            })),
+        };
+        evalCapture.record.disclosed = {
+            results: disclosureProjection.results.map((item, idx) => summarizeEvalDisclosedItem(item, idx + 1)),
+            eligibleResults: eligibleResults.map((item, idx) => summarizeEvalDisclosedItem(item, idx + 1)),
+        };
+    }
     if (disclosureProjection.status === "page_too_large") {
         const authorityEnvelope = { ...disclosureProjection.envelope };
         delete authorityEnvelope.continuation;
@@ -797,5 +897,11 @@ export async function finalizeSearchResults(
         kind: "ok",
         envelope: disclosureProjection.envelope,
         ...(resultSet ? { resultSet } : {}),
+        ...(evalCapture && searchSymbolRegistry
+            ? {
+                evalSearchSymbolRegistry: searchSymbolRegistry,
+                evalRegistryManifestHash: searchSymbolRegistryManifestHash,
+            }
+            : {}),
     };
 }

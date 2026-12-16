@@ -59,12 +59,22 @@ import type {
 } from "./search-rerank-projection-result.js";
 import { resolveSearchFlags } from "./search-flags.js";
 import { resolveSearchAltTerms } from "./search-expansion-terms.js";
+import {
+    resolveEvalOwnerId,
+    serializeEvalCandidateList,
+    captureEvalDefinitionInputs,
+    sha256Hex,
+    summarizeEvalPolicyOrder,
+    type EvalCapturePostPolicy,
+    type EvalCaptureRerankSink,
+} from "./search-eval-capture.js";
 import type {
     SearchCandidate,
     SearchDiagnostics,
     SearchExecutionHost,
     SearchExecutionInput,
 } from "./search-execution.js";
+import { resolveRerankFamilyKey } from "./search-rerank-policy.js";
 
 export type RerankPhaseResult = {
     rerankerAttempted: boolean;
@@ -164,7 +174,7 @@ function resolveLateOnOperationalReason(error: unknown): SearchRerankerOperation
         : undefined;
 }
 
-function assignAuthoritativeRanks(candidates: SearchCandidate[]): void {
+export function assignAuthoritativeRanks(candidates: SearchCandidate[]): void {
     for (let index = 0; index < candidates.length; index += 1) {
         candidates[index]!.authoritativeRank = index + 1;
     }
@@ -202,8 +212,9 @@ export async function buildRerankInput(args: {
     rerankBoundary: RerankBoundaryDecision;
     candidateSurvival?: SearchCandidateSurvivalDebug;
     adaptiveMaxDocuments?: number;
+    evalCaptureSink?: EvalCaptureRerankSink;
 }): Promise<BuildRerankInputResult> {
-    const { input, host, scored, rerankBoundary, candidateSurvival, adaptiveMaxDocuments } = args;
+    const { input, host, scored, rerankBoundary, candidateSurvival, adaptiveMaxDocuments, evalCaptureSink } = args;
     const rerankInputCandidates = rerankBoundary.kind === "rerank"
         ? scored.slice(rerankBoundary.startIndex)
         : [];
@@ -355,6 +366,32 @@ export async function buildRerankInput(args: {
             }
             rerankerByteBudgetOmittedCandidates = byteSelection.omittedCandidateCount;
             if (!shouldCallRerankerForProjectedCandidateCount(byteSelection.candidates.length)) {
+                if (evalCaptureSink?.onWindowAndPackets) {
+                    evalCaptureSink.onWindowAndPackets({
+                        selectionSelected: selection.selected.map((candidate) => ({
+                            candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                            ownerId: resolveEvalOwnerId(candidate.result),
+                        })),
+                        omittedSupporting: omittedSupporting.map((candidate) => ({
+                            candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                            ownerId: resolveEvalOwnerId(candidate.result),
+                        })),
+                        providerBoundedSelection: providerBoundedSelection.map((candidate) => ({
+                            candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                            ownerId: resolveEvalOwnerId(candidate.result),
+                            familyKey: resolveRerankFamilyKey(candidate),
+                        })),
+                        rerankSlice: [],
+                        byteBudgetOmissions: projectableRows.slice(byteSelection.candidates.length).map((row) => ({
+                            candidateId: searchCandidateIdentity(row.candidate.result).candidateId,
+                            ownerId: resolveEvalOwnerId(row.candidate.result),
+                            utf8Bytes: row.projection.utf8Bytes,
+                            reason: "byte_budget",
+                        })),
+                        packets: [],
+                        enrichedScoredSnapshots: serializeEvalCandidateList(scored),
+                    });
+                }
                 // Fewer than two safe documents remain: skip the provider
                 // and preserve retrieval order without counting a
                 // provider failure.
@@ -379,6 +416,69 @@ export async function buildRerankInput(args: {
             rerankDocuments = [...byteSelection.documents];
             byteBudgetOmittedCandidatesList = projectableRows.slice(rerankSlice.length).map((row) => row.candidate);
             byteSelectionInputBytes = byteSelection.inputBytes;
+            if (evalCaptureSink?.onWindowAndPackets) {
+                evalCaptureSink.onWindowAndPackets({
+                    selectionSelected: selection.selected.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                    })),
+                    omittedSupporting: omittedSupporting.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                    })),
+                    providerBoundedSelection: providerBoundedSelection.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                        familyKey: resolveRerankFamilyKey(candidate),
+                    })),
+                    rerankSlice: rerankSlice.map((candidate, index) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                        sliceRank: index + 1,
+                        relativePath: candidate.result.relativePath,
+                        ...(candidate.result.symbolLabel ? { symbolLabel: candidate.result.symbolLabel } : {}),
+                        ...(candidate.result.symbolKind ? { symbolKind: candidate.result.symbolKind } : {}),
+                        ...(typeof candidate.result.startLine === "number"
+                            ? { startLine: candidate.result.startLine }
+                            : {}),
+                        ...(typeof candidate.result.endLine === "number"
+                            ? { endLine: candidate.result.endLine }
+                            : {}),
+                    })),
+                    byteBudgetOmissions: projectableRows.slice(byteSelection.candidates.length).map((row) => ({
+                        candidateId: searchCandidateIdentity(row.candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(row.candidate.result),
+                        utf8Bytes: row.projection.utf8Bytes,
+                        reason: "byte_budget",
+                    })),
+                    packets: byteSelection.candidates.map((row) => ({
+                        candidateId: searchCandidateIdentity(row.candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(row.candidate.result),
+                        relativePath: row.candidate.result.relativePath,
+                        ...(row.candidate.result.symbolLabel
+                            ? { symbolLabel: row.candidate.result.symbolLabel }
+                            : {}),
+                        ...(row.candidate.result.symbolKind
+                            ? { symbolKind: row.candidate.result.symbolKind }
+                            : {}),
+                        ...(typeof row.candidate.result.startLine === "number"
+                            ? { startLine: row.candidate.result.startLine }
+                            : {}),
+                        ...(typeof row.candidate.result.endLine === "number"
+                            ? { endLine: row.candidate.result.endLine }
+                            : {}),
+                        utf8Bytes: row.projection.utf8Bytes,
+                        sha256: row.projection.sha256,
+                        projectionIdentity: row.projection.projectionIdentity,
+                        candidateRole: row.projection.candidateRole,
+                        ...(row.projection.structuralContextStatus !== undefined
+                            ? { structuralContextStatus: row.projection.structuralContextStatus }
+                            : {}),
+                        text: row.projection.document,
+                    })),
+                    enrichedScoredSnapshots: serializeEvalCandidateList(scored),
+                });
+            }
             rerankInputMetadataMap = new Map(
                 byteSelection.candidates.map((row) => {
                     const { candidate } = row;
@@ -422,6 +522,65 @@ export async function buildRerankInput(args: {
             byteBudgetOmittedCandidatesList = providerBoundedSelection.slice(byteSelection.candidates.length);
             byteSelectionInputBytes = byteSelection.inputBytes;
             rerankerByteBudgetOmittedCandidates = byteSelection.omittedCandidateCount;
+            if (evalCaptureSink?.onWindowAndPackets) {
+                evalCaptureSink.onWindowAndPackets({
+                    selectionSelected: selection.selected.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                    })),
+                    omittedSupporting: omittedSupporting.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                    })),
+                    providerBoundedSelection: providerBoundedSelection.map((candidate) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                        familyKey: resolveRerankFamilyKey(candidate),
+                    })),
+                    rerankSlice: rerankSlice.map((candidate, index) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                        sliceRank: index + 1,
+                        relativePath: candidate.result.relativePath,
+                        ...(candidate.result.symbolLabel ? { symbolLabel: candidate.result.symbolLabel } : {}),
+                        ...(candidate.result.symbolKind ? { symbolKind: candidate.result.symbolKind } : {}),
+                        ...(typeof candidate.result.startLine === "number"
+                            ? { startLine: candidate.result.startLine }
+                            : {}),
+                        ...(typeof candidate.result.endLine === "number"
+                            ? { endLine: candidate.result.endLine }
+                            : {}),
+                    })),
+                    byteBudgetOmissions: byteBudgetOmittedCandidatesList.map((candidate, offset) => ({
+                        candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                        ownerId: resolveEvalOwnerId(candidate.result),
+                        utf8Bytes: Buffer.byteLength(selectedDocuments[byteSelection.candidates.length + offset] ?? "", "utf8"),
+                        reason: "byte_budget",
+                    })),
+                    packets: byteSelection.candidates.map((candidate, index) => {
+                        const text = selectedDocuments[index] ?? "";
+                        return {
+                            candidateId: searchCandidateIdentity(candidate.result).candidateId,
+                            ownerId: resolveEvalOwnerId(candidate.result),
+                            relativePath: candidate.result.relativePath,
+                            ...(candidate.result.symbolLabel ? { symbolLabel: candidate.result.symbolLabel } : {}),
+                            ...(candidate.result.symbolKind ? { symbolKind: candidate.result.symbolKind } : {}),
+                            ...(typeof candidate.result.startLine === "number"
+                                ? { startLine: candidate.result.startLine }
+                                : {}),
+                            ...(typeof candidate.result.endLine === "number"
+                                ? { endLine: candidate.result.endLine }
+                                : {}),
+                            utf8Bytes: Buffer.byteLength(text, "utf8"),
+                            sha256: sha256Hex(text),
+                            projectionIdentity: "native_provider_document",
+                            candidateRole: "implementation",
+                            text,
+                        };
+                    }),
+                    enrichedScoredSnapshots: serializeEvalCandidateList(scored),
+                });
+            }
         }
         return {
             ...stats,
@@ -562,12 +721,19 @@ function isStrongFirstStageOwner(candidate: SearchCandidate, queryPlan: SearchQu
     return covered / components.size >= STRONG_OWNER_QUERY_COVERAGE;
 }
 
-function orderImplementationOwners(
+type ImplOwnerOrderStepCallbacks = {
+    afterPreferImpl?: (candidates: SearchCandidate[]) => void;
+    afterDemoteBodyless?: (candidates: SearchCandidate[]) => void;
+    afterPromoteEnclosing?: (candidates: SearchCandidate[]) => void;
+};
+
+export function orderImplementationOwners(
     candidates: SearchCandidate[],
     input: SearchExecutionInput,
     host: SearchExecutionHost,
     neutralPrefersImplementation: boolean,
     adaptive: boolean,
+    onSteps?: ImplOwnerOrderStepCallbacks,
 ): SearchCandidate[] {
     const policy = {
         answerFocus: input.answerFocus,
@@ -582,16 +748,21 @@ function orderImplementationOwners(
         relativePath: (candidate) => candidate.result.relativePath,
         symbolKind: (candidate) => candidate.result.symbolKind,
     });
+    onSteps?.afterPreferImpl?.(ordered);
     if (!adaptive) return ordered;
-    return promoteCoveringEnclosingOwner({
+    const withoutBodyless = demoteBodylessSignatureCandidates({ ...policy, candidates: ordered });
+    onSteps?.afterDemoteBodyless?.(withoutBodyless);
+    const promoted = promoteCoveringEnclosingOwner({
         ...policy,
-        candidates: demoteBodylessSignatureCandidates({ ...policy, candidates: ordered }),
+        candidates: withoutBodyless,
         semanticQuery: input.semanticQuery,
         definitionMetadata: host.definitionMetadata,
     });
+    onSteps?.afterPromoteEnclosing?.(promoted);
+    return promoted;
 }
 
-function buildZeroInferenceOrder(args: {
+export function buildZeroInferenceOrder(args: {
     input: SearchExecutionInput;
     host: SearchExecutionHost;
     scored: readonly SearchCandidate[];
@@ -699,10 +870,12 @@ export function applyRerankOrder(args: {
     rerankSlice: SearchCandidate[];
     rerankResults: RerankResult[];
     adaptive?: boolean;
+    executionFlags?: ReturnType<typeof resolveSearchFlags>;
     selectedWindowSize?: number;
     candidateSurvival?: SearchCandidateSurvivalDebug;
+    evalCaptureSink?: EvalCaptureRerankSink;
 }): { rerankerApplied: boolean; orderAuthority: SearchOrderAuthority } {
-    const { input, host, scored, rerankSlice, rerankResults, selectedWindowSize, candidateSurvival } = args;
+    const { input, host, scored, rerankSlice, rerankResults, selectedWindowSize, candidateSurvival, evalCaptureSink } = args;
     let rerankerApplied: boolean;
     let orderAuthority: SearchOrderAuthority;
     try {
@@ -717,6 +890,22 @@ export function applyRerankOrder(args: {
             candidateIds: selectedCandidateIds,
             results: rerankResults,
         });
+        if (evalCaptureSink?.onRawProvider) {
+            evalCaptureSink.onRawProvider({
+                modelId: rerankerIdentity(host)?.model,
+                rerankerApplied: validatedItems.length > 0,
+                operationalReason: validatedItems.length > 0 && rerankerIdentity(host)?.provider === "lateon"
+                    ? "lateon_applied"
+                    : undefined,
+                validatedItems: validatedItems.map((item) => ({
+                    candidateId: selectedCandidateIds[item.originalIndex]!,
+                    ownerId: resolveEvalOwnerId(rerankSlice[item.originalIndex]!.result),
+                    originalIndex: item.originalIndex,
+                    providerRank: item.providerRank,
+                    relevanceScore: item.relevanceScore,
+                })),
+            });
+        }
         if (candidateSurvival) {
             // Capture provider evidence before policy fusion changes order. Copies
             // keep diagnostic provider scores out of the published ranking state.
@@ -729,12 +918,13 @@ export function applyRerankOrder(args: {
                 })),
             );
         }
-        const executionFlags = resolveSearchFlags(input.flags, {
+        const executionFlags = args.executionFlags ?? resolveSearchFlags(input.flags, {
             // LateOn is the only provider measured with the blend on. The
             // provider default still loses to SATORI_SEARCH_FLAGS and to an
             // explicit caller value.
             rerankBlend: rerankerIdentity(host)?.provider === "lateon",
         });
+        evalCaptureSink?.onExecutionFlags?.(executionFlags);
         let itemsForPolicy = [...validatedItems];
         if (executionFlags.rerank_blend) {
             // originalIndex indexes rerankSlice, not the full fused pool,
@@ -744,12 +934,50 @@ export function applyRerankOrder(args: {
             // position in the pool it was drawn from. Applying the blend
             // before definition discovery preserves LateOn's first-stage
             // consensus instead of discarding it when definition fusion runs.
-            itemsForPolicy = blendValidatedRerankItems({
+            itemsForPolicy = blendValidatedRerankItems<(typeof itemsForPolicy)[number]>({
                 items: itemsForPolicy,
                 useConfidenceAwareLateOnBlend: args.adaptive === true,
+                ...(evalCaptureSink?.onPostBlend
+                    ? {
+                        onDiagnostics: (diag) => {
+                            evalCaptureSink.onPostBlend?.({
+                                mode: diag.mode,
+                                providerWeight: diag.providerWeight,
+                                sliceWeight: diag.sliceWeight,
+                                top2Margin: diag.top2Margin,
+                                items: diag.items.map((entry) => ({
+                                    candidateId: selectedCandidateIds[entry.item.originalIndex]!,
+                                    ownerId: resolveEvalOwnerId(rerankSlice[entry.item.originalIndex]!.result),
+                                    originalIndex: entry.item.originalIndex,
+                                    providerRank: entry.item.providerRank,
+                                    sliceRank: entry.sliceRank,
+                                    blendRank: entry.blendRank,
+                                    blendScore: entry.blendScore,
+                                })),
+                            });
+                        },
+                    }
+                    : {}),
             }).items;
+        } else if (evalCaptureSink?.onPostBlend) {
+            evalCaptureSink.onPostBlend({
+                mode: "equal_rank",
+                providerWeight: 1,
+                sliceWeight: 0,
+                top2Margin: 0,
+                items: itemsForPolicy.map((item, index) => ({
+                    candidateId: selectedCandidateIds[item.originalIndex]!,
+                    ownerId: resolveEvalOwnerId(rerankSlice[item.originalIndex]!.result),
+                    originalIndex: item.originalIndex,
+                    providerRank: item.providerRank,
+                    sliceRank: item.originalIndex + 1,
+                    blendRank: index + 1,
+                    blendScore: item.relevanceScore,
+                })),
+            });
         }
         let definitionFusionApplied = false;
+        let definitionFusionCaptured = false;
         if (allowsDefinitionDiscovery({
             enabled: executionFlags.definition_discovery === true,
             queryPlan: input.queryPlan,
@@ -763,7 +991,7 @@ export function applyRerankOrder(args: {
             const fusionInputItems = executionFlags.rerank_blend
                 ? itemsForPolicy.map((item, index) => ({ ...item, providerRank: index + 1 }))
                 : itemsForPolicy;
-            const fusion = fuseDefinitionDiscovery({
+            const fusion = fuseDefinitionDiscovery<(typeof fusionInputItems)[number]>({
                 items: fusionInputItems,
                 query: [input.semanticQuery, ...definitionAltTerms].join(" "),
                 metadata: index => host.definitionMetadata!(rerankSlice[index]!.result),
@@ -777,11 +1005,61 @@ export function applyRerankOrder(args: {
                         candidatePath: index => rerankSlice[index]!.result.relativePath,
                     }
                     : {}),
+                ...(evalCaptureSink?.onPostDefinitionFusion
+                    ? {
+                        onDiagnostics: (diag) => {
+                            definitionFusionCaptured = true;
+                            evalCaptureSink.onPostDefinitionFusion?.({
+                                applied: diag.applied,
+                                minMatchedTerms: diag.minMatchedTerms,
+                                totalWindowSize: diag.totalWindowSize,
+                                queryTerms: diag.queryTerms,
+                                metadataByOriginalIndex: diag.metadataByOriginalIndex,
+                                items: diag.items.map((entry) => ({
+                                    candidateId: selectedCandidateIds[entry.item.originalIndex]!,
+                                    ownerId: resolveEvalOwnerId(rerankSlice[entry.item.originalIndex]!.result),
+                                    originalIndex: entry.item.originalIndex,
+                                    providerRank: entry.item.providerRank,
+                                    defRank: entry.defRank,
+                                    bm25Score: entry.bm25Score,
+                                    fusedScore: entry.fusedScore,
+                                    matchedTerms: entry.matchedTerms,
+                                })),
+                            });
+                        },
+                    }
+                    : {}),
             });
             if (fusion.applied) {
                 itemsForPolicy = fusion.items;
             }
             definitionFusionApplied = fusion.applied;
+        }
+        if (evalCaptureSink?.onPostDefinitionFusion && !definitionFusionCaptured) {
+            const metadataByOriginalIndex: Record<number, NonNullable<ReturnType<NonNullable<SearchExecutionHost["definitionMetadata"]>>>> = {};
+            if (host.definitionMetadata) {
+                for (const item of itemsForPolicy) {
+                    const meta = host.definitionMetadata(rerankSlice[item.originalIndex]!.result);
+                    if (meta) metadataByOriginalIndex[item.originalIndex] = meta;
+                }
+            }
+            evalCaptureSink.onPostDefinitionFusion({
+                applied: false,
+                minMatchedTerms: executionFlags.rerank_blend ? 2 : 1,
+                totalWindowSize: selectedWindowSize ?? validatedItems.length,
+                queryTerms: [],
+                metadataByOriginalIndex,
+                items: itemsForPolicy.map((item) => ({
+                    candidateId: selectedCandidateIds[item.originalIndex]!,
+                    ownerId: resolveEvalOwnerId(rerankSlice[item.originalIndex]!.result),
+                    originalIndex: item.originalIndex,
+                    providerRank: item.providerRank,
+                    defRank: 0,
+                    bm25Score: 0,
+                    fusedScore: 0,
+                    matchedTerms: 0,
+                })),
+            });
         }
         if (candidateSurvival) {
             appendSearchCandidateStage(
@@ -810,11 +1088,37 @@ export function applyRerankOrder(args: {
             orderedItems: effectiveRerankItems,
             identify: (candidate) => searchCandidateIdentity(candidate.result).candidateId,
         });
+        const capturedPolicy: Partial<EvalCapturePostPolicy> | undefined = evalCaptureSink?.onPostPolicy
+            ? {
+                afterSlicePreferImpl: summarizeEvalPolicyOrder(
+                    effectiveRerankItems.map((item) => rerankSlice[item.originalIndex]!),
+                    resolveEvalOwnerId,
+                ),
+                afterApplySelectedSlots: summarizeEvalPolicyOrder(slotReordered, resolveEvalOwnerId),
+            }
+            : undefined;
         // Keep the full post-rerank list aligned with implementation role
         // ordering so supporting candidates skipped ahead of reranking never
         // remain ahead of reranked production candidates.
         const reordered = orderImplementationOwners(
-            slotReordered, input, host, executionFlags.neutral_owner_preference === true, args.adaptive === true,
+            slotReordered,
+            input,
+            host,
+            executionFlags.neutral_owner_preference === true,
+            args.adaptive === true,
+            capturedPolicy
+                ? {
+                    afterPreferImpl: (list) => {
+                        capturedPolicy.afterOrderImplOwners_preferImpl = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                    afterDemoteBodyless: (list) => {
+                        capturedPolicy.afterDemoteBodyless = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                    afterPromoteEnclosing: (list) => {
+                        capturedPolicy.afterPromoteEnclosing = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                }
+                : undefined,
         );
         // scored is still in first-stage order here: a pinned top candidate
         // kept its slot above, otherwise the top may have been buried by the
@@ -842,6 +1146,22 @@ export function applyRerankOrder(args: {
             candidate.rerankAdjusted = true;
         }
         scored.splice(0, scored.length, ...reordered);
+        if (capturedPolicy && evalCaptureSink?.onPostPolicy) {
+            const afterFloor = summarizeEvalPolicyOrder(reordered, resolveEvalOwnerId);
+            evalCaptureSink.onPostPolicy({
+                afterSlicePreferImpl: capturedPolicy.afterSlicePreferImpl,
+                afterApplySelectedSlots: capturedPolicy.afterApplySelectedSlots,
+                afterOrderImplOwners_preferImpl: capturedPolicy.afterOrderImplOwners_preferImpl,
+                ...(capturedPolicy.afterDemoteBodyless
+                    ? { afterDemoteBodyless: capturedPolicy.afterDemoteBodyless }
+                    : {}),
+                ...(capturedPolicy.afterPromoteEnclosing
+                    ? { afterPromoteEnclosing: capturedPolicy.afterPromoteEnclosing }
+                    : {}),
+                afterFirstStageOwnerFloor: afterFloor,
+                finalPolicyOrder: afterFloor,
+            });
+        }
         orderAuthority = definitionFusionApplied ? "definition_fusion_order" : "reranker_order";
         rerankerApplied = validatedItems.length > 0;
         if (candidateSurvival) {
@@ -904,24 +1224,37 @@ export async function rerankSearchCandidates(
     // rerank slice.
     const callerAltTerms = (input.resolvedAltTerms ?? resolveSearchAltTerms(input.alt_terms)).termsEmitted;
     const pinEligible = input.repositoryVocabulary === undefined;
+    const evalCapture = input.evalCapture;
+    const forceRerank = evalCapture?.record.forceRerank;
     const resolveBoundary = () => {
         const identifier = scored.length > 0
             ? extractIdentifierFromSymbolLabel(scored[0]!.result.symbolLabel)
             : undefined;
-        return resolveRerankBoundary({
+        const boundary = resolveRerankBoundary({
             candidates: scored,
             exactMatchPinningEnabled: rerankDecision.exactMatchPinningEnabled,
             mustTokenCount: input.parsedOperators.must.length,
             altTermsNameTopOwner: pinEligible && identifier !== undefined && callerAltTerms.includes(identifier),
         });
+        return forceRerank && boundary.reason !== "full_set"
+            ? { kind: "rerank", reason: "full_set", startIndex: 0 } as const
+            : boundary;
     };
     let rerankBoundary = resolveBoundary();
+    if (evalCapture) {
+        evalCapture.record.adaptive.localLateOnEligible = adaptiveLocalLateOn;
+        evalCapture.record.adaptive.initialRerankBoundary = rerankBoundary;
+        evalCapture.record.adaptive.rerankBoundary = rerankBoundary;
+    }
     const publicationOnlyStaleRead = input.freshnessMode === "served_previous_generation";
     let adaptiveSkippedRerank = false;
     // A pinned first result must not compete with the rest of the pool in
     // zero-inference ordering or signature and enclosing-owner promotion.
-    if (adaptiveLocalLateOn && rerankBoundary.reason === "full_set" && scored.length > 0) {
+    if (!forceRerank && adaptiveLocalLateOn && rerankBoundary.reason === "full_set" && scored.length > 0) {
         const adaptiveFlags = resolveSearchFlags(input.flags, { rerankBlend: lateOnProvider });
+        if (evalCapture) {
+            evalCapture.record.adaptive.tier0Inputs = captureEvalDefinitionInputs(scored, host);
+        }
         const hasPathConstraint = input.parsedOperators.path.length > 0
             || input.requestedSubdirectory != null;
         const zeroInference = buildZeroInferenceOrder({
@@ -931,7 +1264,13 @@ export async function rerankSearchCandidates(
             rerankBoundary,
             executionFlags: adaptiveFlags,
         });
-        const tier0 = decideAdaptiveTier0Skip({
+        if (evalCapture) {
+            evalCapture.record.adaptive.zeroInferenceOrderIds = zeroInference.reordered.map(
+                (candidate) => searchCandidateIdentity(candidate.result).candidateId,
+            );
+            evalCapture.record.adaptive.definitionFusionApplied = zeroInference.definitionFusionApplied;
+        }
+        const tier0 = decideAdaptiveTier0Skip<SearchCandidate>({
             scored,
             zeroInferenceOrder: zeroInference.reordered,
             zeroInferenceTop: zeroInference.topCandidate,
@@ -943,6 +1282,49 @@ export async function rerankSearchCandidates(
             definitionMetadata: host.definitionMetadata,
             hasAttachedDeclaration: host.hasAttachedDeclaration,
             neutralPrefersImplementation: adaptiveFlags.neutral_owner_preference === true,
+            ...(evalCapture
+                ? {
+                    onDiagnostics: (diag) => {
+                        evalCapture.record.adaptive.tier0 = {
+                            skip: diag.skip,
+                            ...(diag.skip
+                                ? {
+                                    reason: diag.reason as Exclude<typeof diag.reason, "low_top1_coverage" | "higher_ratio_rival" | "cross_file_tie" | "equal_coverage_rival" | "native_file_disagreement">,
+                                    authoritativeOrderIds: (diag.order ?? []).map(
+                                        (cand) => searchCandidateIdentity(cand.result).candidateId,
+                                    ),
+                                }
+                                : {
+                                    vetoReason: diag.reason,
+                                }),
+                            ...(diag.vetoDetails ? { vetoDetails: diag.vetoDetails } : {}),
+                            topCov: diag.topCov,
+                            queryTokens: diag.queryTokens,
+                            ...(diag.attachedDeclarationAligned
+                                ? { attachedDeclarationAligned: diag.attachedDeclarationAligned }
+                                : {}),
+                            top12Rivals: diag.top12Rivals.map((rival) => ({
+                                rank: rival.rank,
+                                candidateId: searchCandidateIdentity(rival.result).candidateId,
+                                ...(typeof rival.result.ownerSymbolInstanceId === "string"
+                                    ? { ownerSymbolInstanceId: rival.result.ownerSymbolInstanceId }
+                                    : {}),
+                                ...(typeof rival.result.symbolKind === "string"
+                                    ? { symbolKind: rival.result.symbolKind }
+                                    : {}),
+                                ...(typeof rival.result.symbolLabel === "string"
+                                    ? { symbolLabel: rival.result.symbolLabel }
+                                    : {}),
+                                relativePath: rival.result.relativePath,
+                                coverage: rival.coverage.ratio,
+                                matchedTerms: rival.coverage.covered,
+                                hasAttachedDeclaration: rival.hasAttachedDeclaration,
+                                pathCategory: rival.pathCategory,
+                            })),
+                        };
+                    },
+                }
+                : {}),
         });
         if (tier0.skip) {
             scored.splice(0, scored.length, ...tier0.order);
@@ -953,16 +1335,68 @@ export async function rerankSearchCandidates(
     if (!adaptiveSkippedRerank && host.runDeferredEnrichment && rerankBoundary.kind !== "skip" && !publicationOnlyStaleRead) {
         await host.runDeferredEnrichment();
         rerankBoundary = resolveBoundary();
+        if (evalCapture) {
+            evalCapture.record.adaptive.rerankBoundary = rerankBoundary;
+        }
     }
     const skippedByExactPin = rerankBoundary.kind === "skip";
     const adaptive = adaptiveLocalLateOn && rerankBoundary.reason === "full_set";
+    if (evalCapture) {
+        evalCapture.record.provider = rerankerProviderIdentity ?? null;
+        evalCapture.record.adaptive.rerankPolicyAdaptive = adaptive;
+        evalCapture.record.definitionAltTerms = callerAltTerms;
+        if (evalCapture.record.adaptive.deferredEnrichment.ran) {
+            evalCapture.record.adaptive.prePolicyScored = serializeEvalCandidateList(scored);
+        }
+    }
     const rerankerCandidatesIn = scored.length;
-    const adaptiveMaxDocuments = adaptive && !adaptiveSkippedRerank && scored.length > 0
-        ? selectAdaptiveRerankDocumentBudget({
-            scored,
-            semanticQuery: input.semanticQuery,
-            providerMaximumDocuments: host.reranker?.getMaxDocuments?.(),
-        }).maxDocuments
+    let adaptiveMaxDocuments: number | undefined;
+    if (adaptive && !adaptiveSkippedRerank && scored.length > 0) {
+        if (forceRerank === "full24") {
+            adaptiveMaxDocuments = host.reranker?.getMaxDocuments?.();
+            if (evalCapture && adaptiveMaxDocuments !== undefined) {
+                evalCapture.record.adaptive.adaptiveBudget = { tier: "full", maxDocuments: adaptiveMaxDocuments };
+            }
+        } else {
+            adaptiveMaxDocuments = selectAdaptiveRerankDocumentBudget({
+                scored,
+                semanticQuery: input.semanticQuery,
+                providerMaximumDocuments: host.reranker?.getMaxDocuments?.(),
+                ...(evalCapture
+                    ? {
+                        onDiagnostics: (diag) => {
+                            evalCapture.record.adaptive.adaptiveBudget = {
+                                tier: diag.tier,
+                                maxDocuments: diag.maxDocuments,
+                            };
+                        },
+                    }
+                    : {}),
+            }).maxDocuments;
+        }
+    }
+
+    const liveEvalSink: EvalCaptureRerankSink | undefined = evalCapture
+        ? {
+            onWindowAndPackets: (data) => {
+                evalCapture.record.windowAndPackets = data;
+            },
+            onRawProvider: (data) => {
+                evalCapture.record.rawProvider = data;
+            },
+            onExecutionFlags: (flags) => {
+                evalCapture.record.executionFlags = flags;
+            },
+            onPostBlend: (data) => {
+                evalCapture.record.postBlend = data;
+            },
+            onPostDefinitionFusion: (data) => {
+                evalCapture.record.postDefinitionFusion = data;
+            },
+            onPostPolicy: (data) => {
+                evalCapture.record.postPolicy = data;
+            },
+        }
         : undefined;
 
     if (!adaptiveSkippedRerank && rerankDecision.enabled && scored.length > 0 && host.reranker && !skippedByExactPin && !publicationOnlyStaleRead) {
@@ -974,6 +1408,7 @@ export async function rerankSearchCandidates(
                 rerankBoundary,
                 candidateSurvival,
                 adaptiveMaxDocuments,
+                ...(liveEvalSink ? { evalCaptureSink: liveEvalSink } : {}),
             });
             rerankerFamilyCount = build.rerankerFamilyCount;
             rerankerSupplementalCandidates = build.rerankerSupplementalCandidates;
@@ -1015,6 +1450,9 @@ export async function rerankSearchCandidates(
                         byteSelectionInputBytes: build.ready.byteSelectionInputBytes,
                         searchDiagnostics,
                     });
+                    if (evalCapture) {
+                        Object.assign(evalCapture.record, captureEvalDefinitionInputs(scored, host));
+                    }
                     const applied = applyRerankOrder({
                         adaptive,
                         input,
@@ -1024,6 +1462,7 @@ export async function rerankSearchCandidates(
                         rerankResults,
                         selectedWindowSize: build.ready.selectedWindowSize,
                         candidateSurvival,
+                        ...(liveEvalSink ? { evalCaptureSink: liveEvalSink } : {}),
                     });
                     rerankerApplied = applied.rerankerApplied;
                     orderAuthority = applied.orderAuthority;
@@ -1065,6 +1504,9 @@ export async function rerankSearchCandidates(
         }
     }
 
+    if (evalCapture && !evalCapture.record.definitionMetadataByCandidateId) {
+        Object.assign(evalCapture.record, captureEvalDefinitionInputs(scored, host));
+    }
     if (!adaptiveSkippedRerank && !rerankerApplied && !skippedByExactPin && scored.length > 1) {
         // Apply the same in-memory answer-focus role ordering when reranking
         // did not run (e.g. served_previous_generation during active sync, no
@@ -1073,13 +1515,52 @@ export async function rerankSearchCandidates(
         const executionFlags = resolveSearchFlags(input.flags, {
             rerankBlend: rerankerProviderIdentity?.provider === "lateon",
         });
+        if (evalCapture) evalCapture.record.executionFlags = executionFlags;
+        const capturedUnreranked: Partial<EvalCapturePostPolicy> | undefined = evalCapture
+            ? {}
+            : undefined;
         const reordered = orderImplementationOwners(
-            scored, input, host, executionFlags.neutral_owner_preference === true, adaptive,
+            scored,
+            input,
+            host,
+            executionFlags.neutral_owner_preference === true,
+            adaptive,
+            capturedUnreranked
+                ? {
+                    afterPreferImpl: (list) => {
+                        capturedUnreranked.afterOrderImplOwners_preferImpl = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                    afterDemoteBodyless: (list) => {
+                        capturedUnreranked.afterDemoteBodyless = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                    afterPromoteEnclosing: (list) => {
+                        capturedUnreranked.afterPromoteEnclosing = summarizeEvalPolicyOrder(list, resolveEvalOwnerId);
+                    },
+                }
+                : undefined,
         );
         scored.splice(0, scored.length, ...reordered);
+        if (evalCapture && capturedUnreranked) {
+            evalCapture.record.postPolicy = {
+                ...capturedUnreranked,
+                finalPolicyOrder: summarizeEvalPolicyOrder(scored, resolveEvalOwnerId),
+            };
+        }
     }
 
     assignAuthoritativeRanks(scored);
+    if (evalCapture) {
+        evalCapture.record.rerankApplied = rerankerApplied;
+        evalCapture.record.rerankerFailurePhase = failurePhase;
+        evalCapture.record.executionFlags ??= resolveSearchFlags(input.flags, { rerankBlend: lateOnProvider });
+        evalCapture.record.adaptive.orderAuthority = orderAuthority;
+        const finalOrder = summarizeEvalPolicyOrder(scored, resolveEvalOwnerId);
+        if (evalCapture.record.postPolicy) {
+            evalCapture.record.postPolicy.finalPolicyOrder = finalOrder;
+        } else {
+            evalCapture.record.postPolicy = { finalPolicyOrder: finalOrder };
+        }
+    }
     const permanentHttpFailureWarning = searchDiagnostics.rerankerFailureKind === 'permanent_http'
         && rerankerProviderIdentity?.provider === 'voyage'
         && searchDiagnostics.rerankerFailureStatus !== undefined

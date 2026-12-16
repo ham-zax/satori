@@ -96,6 +96,7 @@ export function parseBenchmarkArgs(argv, env = process.env) {
   if (!Number.isSafeInteger(setupTimeoutMs) || setupTimeoutMs < 1) {
     throw new Error('--setup-timeout-ms must be a positive integer.');
   }
+  const evalCaptureDirRaw = opt('eval-capture-dir', null);
 
   return {
     casesPath: path.resolve(SATORI_REPO, opt('cases', 'evals/reranker-benchmark/cases.json')),
@@ -111,6 +112,7 @@ export function parseBenchmarkArgs(argv, env = process.env) {
     wantedArms: opt('arms', null)?.split(',').filter(Boolean) ?? null,
     cleanTimingRepeats,
     setupTimeoutMs,
+    evalCaptureDir: evalCaptureDirRaw ? path.resolve(evalCaptureDirRaw) : null,
   };
 }
 
@@ -395,6 +397,8 @@ export function buildSessionEnvironment({
   runtimeMode,
   localArtifacts,
   installedManagedEnv,
+  evalCaptureDir = null,
+  evalForceRerank = null,
   baseProcessEnv = process.env,
 }) {
   if (!FRESHNESS_MODES.includes(freshnessMode)) {
@@ -451,6 +455,14 @@ export function buildSessionEnvironment({
     delete env.SATORI_LATEON_ACTIVATION_POLICY;
   }
 
+  delete env.SATORI_EVAL_FORCE_RERANK;
+  if (evalCaptureDir) {
+    env.SATORI_EVAL_CAPTURE_DIR = evalCaptureDir;
+    if (evalForceRerank) env.SATORI_EVAL_FORCE_RERANK = evalForceRerank;
+  } else {
+    delete env.SATORI_EVAL_CAPTURE_DIR;
+  }
+
   return env;
 }
 
@@ -489,6 +501,7 @@ export async function runQualificationQuery({
   queryCase,
   expectedPublicationId,
   classifyPathCategory,
+  debugCandidateLimit = 80,
   now = () => performance.now(),
 }) {
   const requestId = `qual-${queryCase.id}-${crypto.randomUUID().slice(0, 8)}`;
@@ -500,7 +513,7 @@ export async function runQualificationQuery({
       query: queryCase.query,
       limit: 10,
       debugMode: 'full',
-      debugCandidateLimit: 80,
+      debugCandidateLimit,
     });
   } catch (err) {
     return {
@@ -589,6 +602,7 @@ export async function runQualificationQuery({
     failed,
     failureReason,
     score,
+    disclosed: hits.map(({ rank, path, symbol, granularity }) => ({ rank, path, symbol, granularity })),
     instrumentedFullDebugMs,
     rerankMs: typeof pt.rerank === 'number' ? pt.rerank : null,
     rerankApplied: rk.applied === true,
@@ -603,6 +617,40 @@ export async function runQualificationQuery({
       granularity: h.granularity,
     })),
   };
+}
+
+export async function captureQualificationQuery(captureDir, runQuery) {
+  fs.mkdirSync(captureDir, { recursive: true });
+  const before = new Set(fs.readdirSync(captureDir));
+  const row = await runQuery();
+  const added = fs.readdirSync(captureDir).filter((name) => name.endsWith('.json') && !before.has(name));
+  return { row, captureFile: added.length === 1 ? path.join(captureDir, added[0]) : null };
+}
+
+export async function captureForcedQueries({ repo, pinnedPublicationId, qualityRows, manifestCases, openSession, classifyPathCategory }) {
+  const skipped = new Set(qualityRows.filter((row) => row.rerankApplied === false).map((row) => row.id));
+  const lifecycle = [];
+  if (skipped.size === 0) return lifecycle;
+  const byId = new Map(manifestCases.map((entry) => [entry.id, entry]));
+  for (const [mode, field] of [['adaptive', 'forcedAdaptiveFile'], ['full24', 'forcedFull24File']]) {
+    const { dir, open } = openSession(mode);
+    const { processLifecycle } = await runWithManagedSession(open, async (session) => {
+      for (const queryCase of repo.queries) {
+        if (!skipped.has(queryCase.id)) continue;
+        const { row, captureFile } = await captureQualificationQuery(dir, () => runQualificationQuery({
+          session,
+          repoPath: repo.path,
+          queryCase,
+          expectedPublicationId: pinnedPublicationId,
+          classifyPathCategory,
+          debugCandidateLimit: 160,
+        }));
+        byId.get(queryCase.id)[field] = !row.failed && captureFile ? path.relative(path.dirname(dir), captureFile) : null;
+      }
+    });
+    lifecycle.push(processLifecycle);
+  }
+  return lifecycle;
 }
 
 const median = (values) => {
@@ -693,6 +741,8 @@ async function openLiveSession({
   runtimeMode,
   localArtifacts,
   installedManagedEnv,
+  evalCaptureDir = null,
+  evalForceRerank = null,
 }) {
   fs.mkdirSync(stateRoot, { recursive: true });
   if (runtimeMode === 'installed') {
@@ -709,6 +759,8 @@ async function openLiveSession({
     runtimeMode,
     localArtifacts,
     installedManagedEnv,
+    evalCaptureDir,
+    evalForceRerank,
   });
 
   const mcpRequire = createRequire(path.join(SATORI_REPO, 'packages/mcp/package.json'));
@@ -809,6 +861,12 @@ async function main() {
 
     for (const repo of repos) {
       const repoStateRoot = path.join(config.stateRootBase, repo.name);
+      const repoEvalCaptureDir = config.evalCaptureDir
+        ? path.join(config.evalCaptureDir, arm.id, repo.name)
+        : null;
+      const liveCaptureDir = repoEvalCaptureDir ? path.join(repoEvalCaptureDir, 'live') : null;
+      const manifestCases = [];
+      const runCleanTimingsInSession = !liveCaptureDir;
       const { result, processLifecycle } = await runWithManagedSession(
         () => openLiveSession({
           stateRoot: repoStateRoot,
@@ -819,6 +877,7 @@ async function main() {
           runtimeMode: config.runtimeMode,
           localArtifacts,
           installedManagedEnv,
+          evalCaptureDir: liveCaptureDir,
         }),
         async (session) => {
           recordedSettings = session.recordedSettings;
@@ -828,13 +887,26 @@ async function main() {
 
           const qRows = [];
           for (const q of repo.queries) {
-            const row = await runQualificationQuery({
+            const runQuery = () => runQualificationQuery({
               session,
               repoPath: repo.path,
               queryCase: q,
               expectedPublicationId: pinnedPublicationId,
               classifyPathCategory,
+              debugCandidateLimit: liveCaptureDir ? 160 : 80,
             });
+            let row;
+            if (liveCaptureDir) {
+              const captured = await captureQualificationQuery(liveCaptureDir, runQuery);
+              row = captured.row;
+              manifestCases.push({
+                id: q.id,
+                query: q.query,
+                liveCaptureFile: captured.captureFile ? path.relative(repoEvalCaptureDir, captured.captureFile) : null,
+              });
+            } else {
+              row = await runQuery();
+            }
             qRows.push(row);
             log(
               `  ${q.id} rank=${row.score.rank ?? '-'} strict=${row.score.strictRank ?? '-'} `
@@ -843,20 +915,22 @@ async function main() {
           }
 
           const cleanTimingObservations = [];
-          for (let repeat = 0; repeat < config.cleanTimingRepeats; repeat += 1) {
-            for (const q of repo.queries) {
-              const t0 = performance.now();
-              const cleanResp = await session.call('search_codebase', {
-                path: repo.path,
-                query: q.query,
-                limit: 10,
-              });
-              cleanTimingObservations.push({
-                id: q.id,
-                repeat,
-                cleanServingMs: performance.now() - t0,
-                ok: !cleanResp.isError && cleanResp.json?.status === 'ok',
-              });
+          if (runCleanTimingsInSession) {
+            for (let repeat = 0; repeat < config.cleanTimingRepeats; repeat += 1) {
+              for (const q of repo.queries) {
+                const t0 = performance.now();
+                const cleanResp = await session.call('search_codebase', {
+                  path: repo.path,
+                  query: q.query,
+                  limit: 10,
+                });
+                cleanTimingObservations.push({
+                  id: q.id,
+                  repeat,
+                  cleanServingMs: performance.now() - t0,
+                  ok: !cleanResp.isError && cleanResp.json?.status === 'ok',
+                });
+              }
             }
           }
 
@@ -869,10 +943,92 @@ async function main() {
           };
         },
       );
-      repoRows[repo.name] = result;
       allOwned.push(...processLifecycle.ownedPids);
       allExited.push(...processLifecycle.exitedPids);
       allRemaining.push(...processLifecycle.remainingPids);
+
+      if (!runCleanTimingsInSession && config.cleanTimingRepeats > 0) {
+        const cleanRun = await runWithManagedSession(
+          () => openLiveSession({
+            stateRoot: repoStateRoot,
+            roots: [repo.path],
+            armEnv: arm.env,
+            mcpEntry,
+            freshnessMode: config.freshnessMode,
+            runtimeMode: config.runtimeMode,
+            localArtifacts,
+            installedManagedEnv,
+            evalCaptureDir: null,
+          }),
+          async (session) => {
+            await ensureIndexed(session, repo.path, { timeoutMs: config.setupTimeoutMs });
+            await settleSync(session, repo.path, { timeoutMs: config.setupTimeoutMs });
+            const obs = [];
+            for (let repeat = 0; repeat < config.cleanTimingRepeats; repeat += 1) {
+              for (const q of repo.queries) {
+                const t0 = performance.now();
+                const cleanResp = await session.call('search_codebase', {
+                  path: repo.path,
+                  query: q.query,
+                  limit: 10,
+                });
+                obs.push({
+                  id: q.id,
+                  repeat,
+                  cleanServingMs: performance.now() - t0,
+                  ok: !cleanResp.isError && cleanResp.json?.status === 'ok',
+                });
+              }
+            }
+            return obs;
+          },
+        );
+        result.cleanTimingObservations.push(...cleanRun.result);
+        allOwned.push(...cleanRun.processLifecycle.ownedPids);
+        allExited.push(...cleanRun.processLifecycle.exitedPids);
+        allRemaining.push(...cleanRun.processLifecycle.remainingPids);
+      }
+
+      if (repoEvalCaptureDir) {
+        const forcedLifecycle = await captureForcedQueries({
+          repo,
+          pinnedPublicationId: result.pinnedPublicationId,
+          qualityRows: result.queries,
+          manifestCases,
+          classifyPathCategory,
+          openSession: (mode) => {
+            const dir = path.join(repoEvalCaptureDir, `forced-${mode}`);
+            return {
+              dir,
+              open: () => openLiveSession({
+                stateRoot: repoStateRoot,
+                roots: [repo.path],
+                armEnv: arm.env,
+                mcpEntry,
+                freshnessMode: config.freshnessMode,
+                runtimeMode: config.runtimeMode,
+                localArtifacts,
+                installedManagedEnv,
+                evalCaptureDir: dir,
+                evalForceRerank: mode,
+              }),
+            };
+          },
+        });
+        for (const lifecycle of forcedLifecycle) {
+          allOwned.push(...lifecycle.ownedPids);
+          allExited.push(...lifecycle.exitedPids);
+          allRemaining.push(...lifecycle.remainingPids);
+        }
+        fs.writeFileSync(path.join(repoEvalCaptureDir, 'capture-manifest.json'), `${JSON.stringify({
+          armId: arm.id,
+          repoName: repo.name,
+          publicationId: result.pinnedPublicationId,
+          cases: manifestCases,
+        }, null, 2)}\n`);
+      }
+
+      repoRows[repo.name] = result;
     }
 
     const allQueries = Object.values(repoRows).flatMap((r) => r.queries);

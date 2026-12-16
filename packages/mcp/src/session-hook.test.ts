@@ -281,3 +281,43 @@ test("Codex adds only context at startup, compaction, subagent start, and native
     }) + "\n");
     assert.equal(buildCodexHookOutput(shell, { stateRoot }), null);
 });
+
+test("Codex recognizes prior Satori and literal shell calls inside exec records by kind", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const search = () => buildCodexHookOutput(event, { stateRoot });
+    const read = () => buildCodexHookOutput({
+        ...event, tool_input: { command: "sed -n '1,8p' 'src/entry file.ts'" },
+    }, { stateRoot });
+
+    fs.appendFileSync(event.transcript_path, codexExecRecord("active-cell", 'await tools.exec_command({command: "rg entry src"});', false));
+    assert.ok(search());
+    fs.writeFileSync(event.transcript_path, codexExecRecord("prior", 'await tools.mcp__satori__search_codebase({query: "entry"});'));
+    assert.equal(search(), null);
+    assert.ok(read());
+    fs.appendFileSync(event.transcript_path, codexExecRecord("older-shell", `await tools.exec_command({workdir: "/workspace", command: "sed -n '2,6p' src/entry.ts"});`));
+    assert.equal(read(), null);
+    fs.writeFileSync(event.transcript_path, codexExecRecord("unrelated", 'await tools.exec_command({command: "git status"});'));
+    assert.ok(search());
+    assert.ok(read());
+    fs.appendFileSync(event.transcript_path, codexExecRecord("quoted", 'const text = "tools.mcp__satori__read_file({})"; // tools.mcp__satori__search_codebase({})'));
+    assert.ok(search());
+    assert.ok(read());
+    fs.appendFileSync(event.transcript_path, codexExecRecord("unsupported", String.raw`await tools.exec_command({command: "\x72g entry src"});`));
+    assert.ok(read());
+});
+
+function codexExecRecord(call_id: string, input: string, completed = true): string {
+    const line = (payload: Record<string, string>) => JSON.stringify({ type: "response_item", payload }) + "\n";
+    const call = line({ type: "custom_tool_call", name: "exec", call_id, input });
+    return completed ? call + line({ type: "custom_tool_call_output", call_id, output: "result" }) : call;
+}
+
+test("Codex scans complete records in the bounded tail of a transcript larger than 256 KiB", (t) => {
+    const { event, stateRoot } = navigationFixture(t);
+    const oversized = JSON.stringify({ type: "response_item", payload: "π".repeat(150_000) }) + "\n";
+    fs.writeFileSync(event.transcript_path, oversized + JSON.stringify({ type: "session_meta" }) + "\n");
+    assert.ok(buildCodexHookOutput(event, { stateRoot }));
+    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    fs.appendFileSync(event.transcript_path, codexExecRecord("prior", 'await tools.exec_command({command: "rg entry src"});'));
+    assert.equal(buildCodexHookOutput(event, { stateRoot }), null);
+});

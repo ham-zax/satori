@@ -29,8 +29,13 @@ function sessionGuide(cwd) {
     return runHook({ event: "session", cwd });
 }
 
-function isNavigationTool(tool) {
-    return tool === "bash" || tool === "grep";
+// Cheap candidate check. The shim owns shell syntax and workspace validation.
+function candidateKind(tool, input) {
+    if (tool === "grep") return typeof input?.pattern === "string" && input.pattern ? "search" : undefined;
+    if (tool !== "bash" || typeof input?.command !== "string" || input.command.length > 4096) return;
+    const match = input.command.match(/^[ \t]*(?:(["'])(rg|grep|sed)\\1|(rg|grep|sed))(?=[ \t]|$)/);
+    const command = match?.[2] ?? match?.[3];
+    if (command) return command === "sed" ? "read" : "search";
 }
 
 function satoriToolKind(tool) {
@@ -51,40 +56,37 @@ function guidanceFor(directory) {
     const sessions = new Map();
     let guide;
 
-    async function noteTool(sessionID, tool, input) {
+    async function hintFor(sessionID, tool, input, hasTextResult) {
         const satoriKind = satoriToolKind(tool);
-        if (typeof sessionID !== "string" || (!satoriKind && !isNavigationTool(tool))) return;
-        let session = sessions.get(sessionID);
-        if (!session) {
+        const kind = satoriKind ?? (hasTextResult ? candidateKind(tool, input) : undefined);
+        if (typeof sessionID !== "string" || !kind) return;
+        let seen = sessions.get(sessionID);
+        if (!seen) {
             if (sessions.size === 128) return;
-            session = { seen: new Set(), pending: new Map() };
-            sessions.set(sessionID, session);
+            seen = new Set();
+            sessions.set(sessionID, seen);
         }
         if (satoriKind) {
-            session.seen.add(satoriKind);
-            session.pending.delete(satoriKind);
+            seen.add(kind);
             return;
         }
-        if (session.seen.size === 2 || (tool === "grep" && session.seen.has("search"))) return;
+        if (seen.has(kind)) return;
         const hint = await navigationGuide(directory, tool, input);
-        if (!hint || (hint.kind !== "read" && hint.kind !== "search") || session.seen.has(hint.kind)) return;
-        session.seen.add(hint.kind);
-        session.pending.set(hint.kind, hint.additionalContext);
+        if (hint?.kind !== kind || sessions.get(sessionID) !== seen || seen.has(kind)) return;
+        seen.add(kind);
+        return hint.additionalContext;
     }
 
-    async function context(sessionID) {
+    async function context() {
         const result = await (guide ??= sessionGuide(directory));
-        const session = sessions.get(sessionID);
-        const pending = session ? [...session.pending.values()] : [];
-        session?.pending.clear();
-        return result ? [result.additionalContext, ...pending] : pending;
+        return result?.additionalContext;
     }
 
     async function compact() {
-        const result = await (guide = sessionGuide(directory));
+        const result = await sessionGuide(directory);
         return result?.additionalContext;
     }
-    return { noteTool, context, compact, forget: (sessionID) => sessions.delete(sessionID) };
+    return { hintFor, context, compact, forget: (sessionID) => sessions.delete(sessionID) };
 }
 
 export default {
@@ -93,15 +95,23 @@ export default {
         const navigation = guidanceFor(ctx.location.directory);
         await ctx.session.hook("context", async (event) => {
             if (!Array.isArray(event.system)) return;
-            for (const text of await navigation.context(event.sessionID)) {
-                event.system.push({ type: "text", text });
-            }
+            const text = await navigation.context();
+            if (text) event.system.push({ type: "text", text });
         });
         await ctx.session.hook("compaction", async (event) => {
             const text = await navigation.compact();
             if (text && Array.isArray(event.system)) event.system.push({ type: "text", text });
         });
-        await ctx.tool.hook("execute.before", (event) => navigation.noteTool(event.sessionID, event.tool, event.input));
+        await ctx.tool.hook("execute.after", async (event) => {
+            const content = event.status === "completed" ? event.result?.content : undefined;
+            const text = await navigation.hintFor(event.sessionID, event.tool, event.input,
+                typeof content === "string" || Array.isArray(content));
+            if (!text) return;
+            event.result = {
+                ...event.result,
+                content: typeof content === "string" ? content + "\\n\\n" + text : [...content, { type: "text", text }],
+            };
+        });
     },
     async server({ directory }) {
         const navigation = guidanceFor(directory);
@@ -109,14 +119,19 @@ export default {
             async event({ event }) {
                 if (event.type === "session.deleted") navigation.forget(event.properties.info.id);
             },
-            async "experimental.chat.system.transform"(input, output) {
-                if (Array.isArray(output.system)) output.system.push(...await navigation.context(input.sessionID));
+            async "experimental.chat.system.transform"(_input, output) {
+                if (!Array.isArray(output.system)) return;
+                const text = await navigation.context();
+                if (text) output.system.push(text);
             },
             async "experimental.session.compacting"(_input, output) {
                 const text = await navigation.compact();
                 if (text && Array.isArray(output.context)) output.context.push(text);
             },
-            "tool.execute.before": (input, output) => navigation.noteTool(input.sessionID, input.tool, output.args),
+            async "tool.execute.after"(input, output) {
+                const text = await navigation.hintFor(input.sessionID, input.tool, input.args, typeof output.output === "string");
+                if (text) output.output += "\\n\\n" + text;
+            },
         };
     },
 };
@@ -149,11 +164,11 @@ export default function (pi) {
             seen.add(satoriKind);
             return;
         }
-        if (!isNavigationTool(event.toolName) || event.isError || !Array.isArray(event.content)
-            || seen.size === 2 || (event.toolName === "grep" && seen.has("search"))) return;
+        const kind = candidateKind(event.toolName, event.input);
+        if (!kind || seen.has(kind) || event.isError || !Array.isArray(event.content)) return;
         const hint = await navigationGuide(ctx.cwd, event.toolName, event.input);
-        if (!hint || seen !== sessionSeen || (hint.kind !== "read" && hint.kind !== "search") || seen.has(hint.kind)) return;
-        seen.add(hint.kind);
+        if (hint?.kind !== kind || seen !== sessionSeen || seen.has(kind)) return;
+        seen.add(kind);
         return {
             content: [...event.content, { type: "text", text: hint.additionalContext }],
             structuredContent: event.structuredContent,

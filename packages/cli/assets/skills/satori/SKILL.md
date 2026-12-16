@@ -10,17 +10,35 @@ description: "Satori MCP workflow for repository code intelligence: finding wher
 The Satori MCP server already sends its short tool guidance at session start.
 This skill adds the working procedure for multi-step investigations.
 
-## When to use native tools instead
+## Explore the current workspace
 
-Use the host's own edit, git, build/test, or targeted file-read tools when the
-exact file and line range are already known or the change is small and local.
-Use Satori when ownership, behavior location, structure, callers, or exact
-quoted strings/diagnostics across the repository are needed.
+With one workspace root, omit the repository path on search and navigation.
+Use relative file names. These independent examples use Satori's own tree.
+In `run_script`, return just the result you need. Direct calls take the same arguments.
+
+```js
+text(await tools.search_codebase({ query: '"readFileTargetSchema"', format: "text", limit: 1 }))
+// After locating the file, read just the relevant ranges.
+return await tools.read_file({
+  targets: [
+    { path: "packages/mcp/src/tools/read_file.ts", ranges: [[115, 121], [139, 142]] },
+    { path: "packages/mcp/src/codemode/settings.ts", ranges: [[1, 6]] }
+  ],
+  max_tokens: 1500
+})
+```
+
+For exact text, quote the literal inside the query. For behavior, use plain
+language. Use the returned file and line spans for reads. The text footer's
+`#0` identifies the first result. Pass its file and line range to `read_file`. Use `format: "json"`
+when code needs `recommendedNextAction.args`. For symbol reads use a single
+`path` with `open_symbol`. Keep native tools for edits, Git, commands and fallback.
 
 ## Investigation loop
 
-1. Pass the absolute path the user asked about. When work moves to another
-   repository, search its path on the same MCP connection. Automatic mode can
+1. With multiple roots or another checkout, pass its absolute `path` on
+   search and navigation, and `codebaseRoot` for relative reads. An explicit
+   path does not switch the session default. Automatic mode can
    admit Git repositories under the local home directory and index them on demand
    within the existing limits, even when they are absent from `list_codebases`.
    If Satori resolves an indexed parent, keep the requested subdirectory as the
@@ -62,7 +80,7 @@ to discover indexed repositories. Keep index mutations in direct `manage_index` 
 - `file_outline`: indexed symbols of one published file, with `call_graph`
   jump handles when available.
 - `call_graph`: only when a grouped result has `navigation.graph="ready"`; pass
-  its `target` as `symbolRef` and `codebaseRoot` as `path`.
+  its `target` as `symbolRef`. Specify `path` for another root or narrower scope.
 - `trace_path`: one bounded path between two known symbol IDs.
 - `find_references`: exact textual occurrences, independent of ranking.
 - `detect_changes`: symbols and bounded callers affected by a Git diff.

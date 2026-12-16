@@ -1548,7 +1548,7 @@ async function executeBatchedTargets(input: {
 export const readFileTool: McpTool = {
     name: "read_file",
     description: () =>
-        "Read exact source in a current Publication (plain reads may fall back to authorized unindexed files). open_symbol / symbol_context: bounded symbol source with continuation-aware excerpts. start_line/end_line: exact requested source range; presentation=\"full\" raw multiline source. targets[] batches up to 12 files/ranges.",
+        "Read exact source in a current Publication (plain reads may fall back to authorized unindexed files). open_symbol / symbol_context: bounded symbol source with continuation-aware excerpts. start_line/end_line: exact requested source range; presentation=\"full\" raw multiline source. Batch up to 12 targets: [{path,ranges:[[start,end]]}], max_tokens optional. Relative files use the sole workspace root or explicit codebaseRoot.",
     inputSchemaZod: () => readFileInputSchema,
     advertisedInputSchemaZod: () => z.strictObject({
         ...readFileInputSchema.shape,

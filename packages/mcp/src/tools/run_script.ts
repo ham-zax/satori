@@ -18,7 +18,7 @@ const description = "Chain tool calls in bounded JavaScript. Use return or text(
 export const runScriptTool: McpTool = {
     name: "run_script",
     description: (ctx) => ctx.codeMode?.compact
-        ? `${description} Example code is 'return await tools.list_codebases({});'. ${specialistCalls} Supply absolute paths.`
+        ? `${description} Example code is 'return await tools.list_codebases({});'. ${specialistCalls} Omit path for the sole workspace root. Otherwise use absolute paths.`
         : description,
     inputSchemaZod: () => inputSchema,
     async execute(args, ctx) {

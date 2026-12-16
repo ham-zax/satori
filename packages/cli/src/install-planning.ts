@@ -58,7 +58,7 @@ export function prepareInstallClientMutation(
     clientCommand: ManagedRuntimeCommand,
 ): PreparedMutation {
     const hookPath = target.client === "claude" ? target.navigationHookPath : undefined;
-    const unsafeHook = hookPath && (inspectManagedDirectory(path.dirname(hookPath))
+    const unsafeHook = hookPath && (inspectManagedDirectory(path.dirname(hookPath), target.navigationHookGitRoots)
         || readManagedText(hookPath) === "unsafe");
     return prepareMutation(unsafeHook ? {
         ...target,
@@ -100,7 +100,7 @@ export function createInstallPlan(
                 ),
             })),
     );
-    const navigationHooks = prepareNavigationHooks(command, prepared, allTargets, clientCommand);
+    const navigationHooks = prepareNavigationHooks(command, prepared, allTargets, clientCommand, homeDir);
 
     // Snapshot only the application-relevant option fields so application is
     // bound to the plan that was created, not to the caller's mutable object.

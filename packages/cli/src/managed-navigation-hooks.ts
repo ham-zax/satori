@@ -54,8 +54,11 @@ function isOwnedArtifact(content: string): boolean {
         && sha256(content.slice(0, start) + content.slice(start + proof[0].length)) === proof[1];
 }
 
-function snapshot(filePath: string): { current: ManagedFileSnapshot | undefined } | { reason: UnsafeUserPath } {
-    const unsafe = inspectManagedDirectory(path.dirname(filePath));
+function snapshot(
+    filePath: string,
+    gitRoots?: readonly string[],
+): { current: ManagedFileSnapshot | undefined } | { reason: UnsafeUserPath } {
+    const unsafe = inspectManagedDirectory(path.dirname(filePath), gitRoots);
     if (unsafe) return { reason: unsafe };
     const current = readManagedText(filePath);
     if (current === "unsafe") return { reason: "unsafe-path" };
@@ -64,11 +67,6 @@ function snapshot(filePath: string): { current: ManagedFileSnapshot | undefined 
 
 function getHookPath(target: ClientTarget): string | undefined {
     return target.navigationHookPath ?? target.companions.find(({ kind }) => kind === "session-hook")?.path;
-}
-
-function referencesShim(filePath: string): boolean {
-    const state = snapshot(filePath);
-    return "reason" in state || (state.current?.content.includes(MANAGED_SESSION_HOOK_FILE) ?? false);
 }
 
 function skipped(filePath: string, reason: SkipReason, client?: HookClient): NavigationHookMutation {
@@ -83,13 +81,14 @@ function fileMutation(
     current: ManagedFileSnapshot | undefined,
     next: string | undefined,
     install: boolean,
+    gitRoots?: readonly string[],
     client?: NativeHookClient,
     guardRemoval?: () => boolean,
 ): NavigationHookMutation {
     const changed = current?.content !== next;
     const action = !changed ? "unchanged" : !install ? "remove" : current ? "update" : "create";
     const assertUnchanged = () => {
-        const actual = snapshot(filePath);
+        const actual = snapshot(filePath, gitRoots);
         if (!("reason" in actual) && sameManagedFile(actual.current, current)) return;
         throw new CliError("E_INSTALL_PLAN_STALE", `Navigation hook changed after planning: ${filePath}`, 1);
     };
@@ -118,30 +117,33 @@ function prepareNativeHook(
     shimPath: string,
     nodeCommand: string,
     install: boolean,
+    gitRoots?: readonly string[],
 ): NavigationHookMutation {
-    const state = snapshot(filePath);
+    const state = snapshot(filePath, gitRoots);
     if ("reason" in state) return skipped(filePath, state.reason, client);
     const { current } = state;
     if (client === "codex") {
         const result = updateCodexHookConfig(current?.content, shimPath, nodeCommand, install);
         return "reason" in result ? skipped(filePath, result.reason, client)
-            : fileMutation(filePath, current, result.content, install, client);
+            : fileMutation(filePath, current, result.content, install, gitRoots, client);
     }
     if (current && !isOwnedArtifact(current.content)) return skipped(filePath, "conflicting-hook", client);
     const build = client === "pi" ? buildPiHookExtension : buildOpenCodeHookPlugin;
     const next = install ? sealArtifact(build(shimPath, nodeCommand)) : undefined;
-    return fileMutation(filePath, current, next, install, client);
+    return fileMutation(filePath, current, next, install, gitRoots, client);
 }
 
-function prepareSharedShim(shimPath: string, install: boolean, protectInUse: () => boolean): NavigationHookMutation {
-    const state = snapshot(shimPath);
+function prepareSharedShim(
+    shimPath: string, install: boolean, gitRoots: readonly string[], protectInUse: () => boolean,
+): NavigationHookMutation {
+    const state = snapshot(shimPath, gitRoots);
     if ("reason" in state) return skipped(shimPath, state.reason);
     const { current } = state;
     const generated = buildSessionHookShimScript();
     if (current && !isOwnedArtifact(current.content) && current.content !== generated
         && sha256(current.content) !== LEGACY_SHIM_DIGEST) return skipped(shimPath, "conflicting-hook");
     const next = install ? sealArtifact(generated) : undefined;
-    return fileMutation(shimPath, current, next, install, undefined, protectInUse);
+    return fileMutation(shimPath, current, next, install, gitRoots, undefined, protectInUse);
 }
 
 export function prepareNavigationHooks(
@@ -149,6 +151,7 @@ export function prepareNavigationHooks(
     prepared: readonly PreparedMutation[],
     allTargets: readonly ClientTarget[],
     clientCommand: ManagedRuntimeCommand,
+    homeDir: string,
 ): { readonly beforeClients: readonly NavigationHookMutation[]; readonly afterClients: readonly NavigationHookMutation[] } {
     const shimPath = path.join(path.dirname(clientCommand.args[0]), MANAGED_SESSION_HOOK_FILE);
     const nodeCommand = clientCommand.command;
@@ -156,13 +159,13 @@ export function prepareNavigationHooks(
     const manageNative = command.kind === "uninstall" || command.navigationHints !== undefined;
     const hooks: NavigationHookMutation[] = [];
     for (const { target, companionMutations } of prepared) {
-        const { client, navigationHookPath } = target;
+        const { client, navigationHookPath, navigationHookGitRoots } = target;
         if (client === "claude") {
             const hook = companionMutations.find(({ companion }) => companion.kind === "session-hook");
             const filePath = getHookPath(target);
             if (!filePath) continue;
             if (!hook) {
-                const state = snapshot(filePath);
+                const state = snapshot(filePath, navigationHookGitRoots);
                 if ("reason" in state) hooks.push(skipped(filePath, state.reason, client));
                 continue;
             }
@@ -178,26 +181,29 @@ export function prepareNavigationHooks(
                 retainsShim: hook.retainsNavigationShim ?? install,
             });
         } else if (manageNative && navigationHookPath && (client === "codex" || client === "pi" || client === "opencode")) {
-            hooks.push(prepareNativeHook(client, navigationHookPath, shimPath, nodeCommand, install));
+            hooks.push(prepareNativeHook(client, navigationHookPath, shimPath, nodeCommand, install, navigationHookGitRoots));
         }
     }
     if (hooks.length === 0) return { beforeClients: [], afterClients: [] };
     if (install) {
         if (hooks.every(({ outcome }) => outcome.action === "skipped")) return { beforeClients: [], afterClients: hooks };
-        const shim = prepareSharedShim(shimPath, true, () => true);
+        const shim = prepareSharedShim(shimPath, true, [homeDir], () => true);
         if (shim.outcome.action === "skipped") {
             throw new CliError("E_USAGE", `Refusing to write ${shimPath}: it is not managed by Satori or the path is unsafe.`, 2);
         }
         return { beforeClients: [shim], afterClients: hooks };
     }
-    const knownPaths = allTargets.flatMap((target) => {
+    const referencesShim = (target: ClientTarget) => {
         const hookPath = getHookPath(target);
-        return hookPath === undefined ? [] : [hookPath];
-    });
-    const retainsShim = knownPaths.some((hookPath) => hooks.find(({ outcome }) => outcome.path === hookPath)?.retainsShim
-        ?? referencesShim(hookPath));
+        if (!hookPath) return false;
+        const state = snapshot(hookPath, target.navigationHookGitRoots);
+        return "reason" in state || (state.current?.content.includes(MANAGED_SESSION_HOOK_FILE) ?? false);
+    };
+    const retainsShim = allTargets.some((target) => (
+        hooks.find(({ outcome }) => outcome.path === getHookPath(target))?.retainsShim ?? referencesShim(target)
+    ));
     if (!retainsShim) {
-        hooks.push(prepareSharedShim(shimPath, false, () => !knownPaths.some(referencesShim)));
+        hooks.push(prepareSharedShim(shimPath, false, [homeDir], () => !allTargets.some(referencesShim)));
     }
     return { beforeClients: [], afterClients: hooks };
 }

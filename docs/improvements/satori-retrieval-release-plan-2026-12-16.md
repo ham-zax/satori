@@ -1,6 +1,6 @@
 # Satori retrieval, reliability and release plan
 
-16 December 2026 · Reliability fixes under verification · Release on hold
+16 December 2026 · Candidate `21af284f` · Matched quality passed · Release on hold
 
 **Release track.** Recover the live index (§1), freeze the matched quality and performance baseline (§2), repair snapshot shutdown (§3), and prove literal-first watcher continuity (§4). Reprofile before retaining further optimizations. Go directly to §6 for packed qualification. Keep H5 and the current ranking defaults.
 
@@ -49,7 +49,7 @@ Owners include `packages/core/src/embedding/potion-embedding{,-pool}.ts`, `langu
 The tuning runs used different Tessera revisions. The saved quality runs used full debug and did not sample RSS. An earlier Wave B candidate scored 0.6939 on Gin and Flask. Moving one query from rank 2 to 3 costs 0.00556 over 30 queries, enough to explain the observed gap. Reproduce the paired `f2` change and isolate skip vetoes before attributing the difference.
 
 - [x] Freeze the baseline runtime, inputs, policy, scorer and measurements before implementation. Preserve the separate Tessera `df1ea55` result.
-- [ ] Record the final candidate identity, repeat both suites and verify all paired results and hashes against the frozen arm.
+- [x] Record the final candidate identity, repeat both suites and verify all paired results and hashes against the frozen arm.
 
 **Matched baseline.** HEAD `5209ae88` matches `ffe63bd3` outside documentation. Node 24.19.0, MCP 0.19.1, watcher enabled and Tessera `ff2c57f` were used. Private evidence is under `/tmp/satori-release-xIrR25p5/`. Check `baseline.sha256` before reuse. Historical scores above used different inputs.
 
@@ -57,6 +57,13 @@ The tuning runs used different Tessera revisions. The saved quality runs used fu
 |---|---:|---:|---:|---|---|
 | Validation | 18/30 | 26/30 | 0.688333 | 18 / 26 / 0.688333 | 67.8 / 100.3 (90 samples) |
 | Tuning | 34/45 | 42/45 | 0.815556 | 34 / 40 / 0.805767 | 114.6 / 156.3 (135 samples) |
+
+**Matched candidate.** Commit `21af284fec036016b9c1f50e2c01d69ad5fab1b8`, tree `17c723dbb1a209aa96fd2a1cb740f9cd43c8a85c`, includes implementation through `225e28f6`. Every ordinary and strict rank matched across all 75 cases. Neither gap widened. There were zero failed, stale or unknown-freshness reads, reranker failures, timeouts or remaining benchmark workers. Corpus revisions, policy, scorer, models and baseline checksums passed verification. See `candidate-quality.log`, `candidate/runtime.txt` and both `candidate/*/paired.json` files under the private evidence root.
+
+| Suite | Candidate clean p50 / p95 in ms | Peak service KiB, baseline → candidate | Peak inference KiB, baseline → candidate | Candidate load, start → end |
+|---|---:|---:|---:|---:|
+| Validation, 90 samples | 66.9 / 108.2 | 1,027,396 → 1,029,548 | 681,684 → 680,204 | 1.83 → 3.08 |
+| Tuning, 135 samples | 120.5 / 159.1 | 2,148,868 → 2,140,912 | 851,332 → 852,956 | 3.08 → 7.31 |
 
 ### Freeze inputs once before source changes
 
@@ -285,7 +292,27 @@ Compare against the matched qualified baseline in §2. Use raw values before rou
 
 For the current release, skip §5 and qualify the reliability and watcher work. Keep only demonstrated follow-up wins from §4B. If a gate fails, isolate the responsible change, repair or exclude it, then rerun invalidated checks. Never change the frozen oracle to pass.
 
-**Qualification checkpoint.** Build and check passed on `590e23dc`. The uncached suite passed 3,889 tests with six skips, but exited nonzero because `index-equivalence-sync-scripted-cold-workers.test.ts` took 105 seconds against the 90-second budget. The installed indexer ran concurrently. Repeat all invalidated gates on the combined candidate without changing timing limits. Packed reads and matched candidate scoring remain open.
+**Qualification checkpoint at `21af284f`.** The installed 0.19.1 runtime remains unchanged. Keep the candidate frozen while investigating the serving control below. Section 5 remains deferred.
+
+- [x] Serial build, repository checks and uncached workspace suite passed. The suite took 8m 21s with 3,906 passes and six skips. The 90-second worker budget that failed on `590e23dc` passed unchanged. See `qualified-build-check.log` and `qualified-test.log`.
+- [x] With `SATORI_STRICT_BACKGROUND=1`, 23 lifecycle and generation tests, four selected snapshot tests and 57 provider and worker tests passed. Forcing strict mode across the entire snapshot file also changes two production-mode diagnostic expectations on the original build. See `strict-*-final.log` and `original-strict.log`.
+- [x] Matched quality and paired regression accounting passed (§2). Replaying dropped events on lexical, quoted and semantic routes agreed with forced comparison for deletion, restore, edit and revert. Three two-root trials retained 70 watches across promotion and zero on detach. See `qualified/replay.log` and `qualified/watch-*.json`.
+- [ ] Resolve the separate semantic serving discrepancy and account for latency changes before promotion. Run `pnpm run release:check` serially and verify fresh packed symbol, literal and batched reads. No version change, push, publication or installed runtime replacement is authorized.
+
+**First candidate serving run.** The clone stayed at `02b5cffa` on publication `24e645d2-f1af-4b91-86c9-c84fe522200e`. Each route had three fresh sessions and nine warm requests. The separate five-call traces showed one whole-tree comparison for quoted and lexical search, five with watchers disabled and no embedding initialization for literal-only sessions. These are descriptive medians. Higher load coincided with slower cold calls and does not establish their cause.
+
+| Route | Cold ms, baseline → candidate | Warm ms, baseline → candidate | Peak / idle MiB, candidate | Median load, baseline → candidate |
+|---|---:|---:|---:|---:|
+| Quoted | 1,590 → 1,765 | 821 → 184 | 332 / 331 | 2.62 → 5.32 |
+| Lexical | 1,335 → 1,492 | 666 → 53 | 323 / 321 | 2.57 → 4.98 |
+| Watcher disabled | 1,450 → 1,462 | 685 → 683 | 411 / 405 | 2.83 → 4.66 |
+| Semantic | 2,556 → 3,018 | 176 → 211 | 1,147 / 1,140 | 2.42 → 5.83 |
+| Symbol open | 377 → 470 | 34 → 43 | 252 / 244 | 2.62 → 7.78 |
+| Single read | 67 → 80 | 18 → 20 | 148 / 146 | 2.87 → 7.51 |
+| Batch | 95 → 79 | 27 → 25 | 147 / 147 | 2.77 → 6.91 |
+| Script | 3,045 → 3,410 | 314 → 382 | 1,114 / 1,105 | 2.77 → 6.91 |
+
+**Open evidence.** The unchanged `perf-summary.mjs qualified` comparison failed. In `qualified/clean/semantic-1.json`, the cold call took 12.1 seconds and all four calls put `search-adaptive-rerank-policy.ts:404` first instead of `config.ts:383`. Both other sessions matched. This query is separate from the frozen 75. Keep the original failure and compare the diagnostic repeat in `recheck/` and `recheck.err` against the same baseline. A passing repeat alone cannot explain the discrepancy.
 
 - [ ] Reuse the qualified baseline only while its inputs match. After source changes, run affected checks and qualify the final combined candidate serially with `pnpm run build`, `pnpm run check`, `pnpm run test:no-cache`, strict snapshot checks and `pnpm run release:check`. Verify the packed runtime opens the expected source and preserves fresh literal and batched reads from a fresh session. Confirm a clean intended diff and no unfinished workers.
 - [ ] Require verified live reads, preserved ignore and freshness behavior, snapshot drains, matched quality evidence and clean latency plus memory measurements. Report unresolved regressions. A broader manifest migration or new neural model can remain outside this release.

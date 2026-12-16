@@ -59,3 +59,10 @@ test("reranker help documents provider selection, models, and verification contr
     assert.match(text, /Existing keys.*skip the prompt/);
     assert.match(text, /Without a terminal/);
 });
+
+test("install help keeps descriptions readable on an 80-column terminal", () => {
+    const text = formatCommandHelpText("install", 80);
+    assert.equal(text.split("\n").every((line) => line.length <= 80), true);
+    assert.match(text, /--client <[^>]+>\n {4}Clients to configure/);
+    assert.match(text, /--dry-run\s+Show what would change/);
+});

@@ -251,6 +251,8 @@ test("runCli defaults to human help and preserves structured help on request", a
     assert.match(io.read().stdout, /terminate\s+Stop all running Satori MCP servers/);
     assert.match(io.read().stdout, /reranker use/);
     assert.match(io.read().stdout, /--no-verify/);
+    assert.match(io.read().stdout, /index list\s+Show visible indexes/);
+    assert.match(io.read().stdout, /satori help <command>/);
     assert.doesNotMatch(io.read().stdout, /legacy/i);
     assert.equal(io.read().stderr, "");
 
@@ -265,6 +267,9 @@ test("runCli defaults to human help and preserves structured help on request", a
     assert.equal(help.usage, "satori <command>");
     assert.ok(help.commands.includes("version (-v, --version)"));
     assert.ok(help.commands.includes("terminate"));
+    assert.ok(help.commands.includes("status [--json]"));
+    assert.ok(help.commands.includes("storage"));
+    assert.ok(help.commands.includes("index rebuild [path]"));
     assert.ok(help.commands.some((command: string) => command.includes("reranker use") && command.includes("--no-verify")));
     const installHelp = help.commands.find((command: string) => command.startsWith("install "));
     assert.ok(installHelp);
@@ -1865,6 +1870,7 @@ test("runCli prints per-command help with usage, options, and examples", async (
         [["install", "--help"], "satori install [options]", "--dry-run"],
         [["uninstall", "-h"], "satori uninstall [options]", "--purge"],
         [["doctor", "--help"], "satori doctor [options]", "--verbose"],
+        [["help", "index", "status"], "satori index status [path]", "--format"],
         [["tool", "call", "--help"], "satori tool call <toolName>", "--args-json"],
     ] as const) {
         const io = captureIo();
@@ -1882,6 +1888,171 @@ test("runCli prints per-command help with usage, options, and examples", async (
         assert.equal(stdout.includes(usage), true, `${argv.join(" ")} usage`);
         assert.equal(stdout.includes(option), true, `${argv.join(" ")} option`);
         assert.match(stdout, /Examples:/);
+    }
+});
+
+test("runCli status reports Doctor problems and actions and preserves its JSON result", async () => {
+    const result = {
+        status: "error" as const,
+        packageVersions: [{ name: "@satori-code/cli", version: "1.0.0", source: "/private/package.json" }],
+        packageVersionNote: "",
+        checks: [{ name: "managed_launcher", status: "error" as const, message: "Launcher missing." }],
+        nextSteps: ["Run satori install."],
+        managedRuntime: null,
+        localDiagnostics: {
+            schemaVersion: "v1" as const, storage: "local_only" as const, privacy: "",
+            eventsRead: 0, malformedEventsSkipped: 0, totalDurationMs: 0,
+            toolCalls: [], warningCodes: [], fallbackUses: 0, lifecycleOutcomes: [],
+        },
+    };
+    for (const flags of [[], ["--json"], ["--format", "json"]]) {
+        const io = captureIo();
+        const exitCode = await runCli(["status", ...flags], {
+            ...io,
+            doctorRunner: () => result,
+            connectSession: async () => assert.fail("status must not connect to MCP"),
+        });
+        const { stdout, stderr } = io.read();
+        assert.equal(exitCode, 1);
+        assert.equal(stderr, "");
+        if (flags.length) {
+            assert.deepEqual(JSON.parse(stdout), result);
+        } else {
+            assert.match(stdout, /^Satori status: Problems found/);
+            assert.match(stdout, /managed launcher/);
+            assert.match(stdout, /Run satori install/);
+            assert.doesNotMatch(stdout, /private\/package|localDiagnostics/);
+        }
+    }
+});
+
+test("runCli storage passes only dry-run maintenance to GC", async (t) => {
+    const homeDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-cli-storage-"));
+    t.after(() => fs.rmSync(homeDir, { recursive: true, force: true }));
+    const io = captureIo();
+    const { runGcCommand } = await import("./gc.js");
+    const exitCode = await runCli(["storage", "--format", "json"], {
+        ...io,
+        env: { HOME: homeDir },
+        connectSession: async () => assert.fail("storage must not connect to MCP"),
+        gcRunner: (options) => {
+            assert.equal(options.dryRun, true);
+            return runGcCommand(options);
+        },
+    });
+    assert.equal(exitCode, 0);
+    assert.equal(io.read().stderr, "");
+    assert.equal(JSON.parse(io.read().stdout).dryRun, true);
+    assert.deepEqual(fs.readdirSync(homeDir), []);
+});
+
+test("runCli index list uses full tools for its session without broadening scope", async () => {
+    const io = captureIo();
+    const roots = JSON.stringify(["/approved"]);
+    const result = { content: [{ type: "text" as const, text: "Total tracked: 0" }] };
+    let closed = false;
+    const exitCode = await runCli(["index", "list", "--format", "json"], {
+        ...io,
+        env: { SATORI_TOOL_PROFILE: "compact", SATORI_SESSION_ROOTS_JSON: roots, SATORI_AUTO_INDEX_WORKSPACE: "true" },
+        serverCommand: process.execPath,
+        connectSession: async ({ env }) => {
+            assert.equal(env.SATORI_TOOL_PROFILE, "full");
+            assert.equal(env.SATORI_SESSION_ROOTS_JSON, roots);
+            assert.equal(env.SATORI_AUTO_INDEX_WORKSPACE, "false");
+            return {
+                async listTools() { assert.fail("list_codebases can be called directly in full profile"); },
+                async callTool(name, args) {
+                    assert.equal(name, "list_codebases");
+                    assert.deepEqual(args, {});
+                    return result;
+                },
+                async close() { closed = true; },
+            };
+        },
+    });
+    assert.equal(exitCode, 0);
+    assert.deepEqual(JSON.parse(io.read().stdout), result);
+    assert.equal(io.read().stderr, "");
+    assert.equal(closed, true);
+});
+
+test("runCli index uses absolute paths and polls only create and rebuild", async (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "satori-cli-index-"));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    const repo = path.join(cwd, "repo");
+    fs.mkdirSync(repo);
+    for (const [argv, expectedPath, actions] of [
+        [[], cwd, ["create", "status"]],
+        [["status", "repo"], repo, ["status"]],
+        [["rebuild", repo], repo, ["reindex", "status"]],
+    ] as const) {
+        const io = captureIo();
+        const calls: unknown[] = [];
+        const exitCode = await runCli(["index", ...argv], {
+            ...io,
+            cwd,
+            env: {},
+            serverCommand: process.execPath,
+            connectSession: async ({ env }) => {
+                assert.equal(env.SATORI_SESSION_ROOTS_JSON, undefined);
+                return {
+                    async listTools() { assert.fail("index calls manage_index directly"); },
+                    async callTool(name, args) {
+                        calls.push([name, args]);
+                        return { content: [{ type: "text", text: JSON.stringify({
+                            status: "ok",
+                            operation: { phase: "completed" },
+                            humanText: "Status: indexed",
+                        }) }] };
+                    },
+                    async close() {},
+                };
+            },
+        });
+        assert.equal(exitCode, 0);
+        assert.deepEqual(calls, actions.map((action) => ["manage_index", { action, path: expectedPath }]));
+        assert.equal(io.read().stderr, "");
+        assert.equal(io.read().stdout, "Status: indexed\n");
+    }
+});
+
+test("index uses the same sibling repository scope as explicit tool paths and respects pinned roots", async (t) => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "satori-index-scope-"));
+    t.after(() => fs.rmSync(parent, { recursive: true, force: true }));
+    const cwd = path.join(parent, "first");
+    const target = path.join(parent, "second");
+    for (const dir of [cwd, target]) fs.mkdirSync(path.join(dir, ".git"), { recursive: true });
+    for (const pinned of [undefined, JSON.stringify([cwd])]) {
+        const io = captureIo();
+        const code = await runCli(["index", "status", "../second"], {
+            ...io, cwd, env: { HOME: parent, SATORI_SESSION_ROOTS_JSON: pinned },
+            serverCommand: process.execPath,
+            connectSession: async ({ env }) => {
+                assert.equal(env.SATORI_SESSION_ROOTS_JSON, pinned ?? JSON.stringify([target, cwd]));
+                return {
+                    async listTools() { assert.fail(); },
+                    async callTool() { return { content: [] }; },
+                    async close() {},
+                };
+            },
+        });
+        assert.equal(code, 0, io.read().stderr);
+    }
+});
+
+test("runCli index rejects a typo and non-directory rebuild target before starting MCP", async (t) => {
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), "satori-cli-index-"));
+    t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(cwd, "file"), "");
+    for (const args of [["rebiuld"], ["rebuild", "file"]]) {
+        const io = captureIo();
+        const exitCode = await runCli(["index", ...args], {
+            ...io,
+            cwd,
+            connectSession: async () => assert.fail("invalid index target must not start MCP"),
+        });
+        assert.equal(exitCode, 2);
+        assert.match(io.read().stderr, /E_USAGE.*existing directory/);
     }
 });
 

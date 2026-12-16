@@ -305,9 +305,22 @@ function appendRuntimeConfigurationChecks(
         addCheck(checks, name, status, message);
         for (const { context, check } of contextualChecks) {
             if (check.status !== "error" || !check.nextStep) continue;
+            let nextStep = check.nextStep;
+            const installCommand = `${SATORI_CLI_NPX_COMMAND} install`;
+            const mentionsInstall = nextStep.includes(installCommand) || nextStep.startsWith("Re-run install ");
+            if (context.client && mentionsInstall) {
+                if (context.usesManagedLauncher) {
+                    const clientInstallCommand = `${installCommand} --client ${context.client}`;
+                    nextStep = nextStep.startsWith("Re-run install ")
+                        ? nextStep.replace("Re-run install ", `Re-run ${clientInstallCommand} `)
+                        : nextStep.replace(installCommand, clientInstallCommand);
+                } else {
+                    nextStep = "Correct the reported runtime settings in the custom Satori entry or its inherited environment.";
+                }
+            }
             nextSteps.push(context.client
-                ? `${clientLabel(context.client)}: ${check.nextStep}`
-                : check.nextStep);
+                ? `${clientLabel(context.client)}: ${nextStep}`
+                : nextStep);
         }
     }
     return evaluated;
@@ -703,6 +716,10 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     const managedClientProofs = options.inspectManagedClients
         ? options.inspectManagedClients(homeDir)
         : inspectManagedClientConfigurations(homeDir, env);
+    const launcherClient = managedClientProofs.find((proof) => proof.usesManagedLauncher === true)?.client;
+    const launcherInstallCommand = launcherClient
+        ? `${SATORI_CLI_NPX_COMMAND} install --client ${launcherClient}`
+        : managedClientProofs.length === 0 ? `${SATORI_CLI_NPX_COMMAND} install` : null;
     const authoritativeClientProofs = managedClientProofs.filter((proof) => (
         clientProofProvidesRuntimeAuthority(proof, managedLauncherIsUsable)
     ));
@@ -773,7 +790,9 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
                 "error",
                 `Active managed MCP ${activeManagedRuntime.mcpVersion} could not resolve @satori-code/core inside its managed generation.`,
             );
-            nextSteps.push(`Rerun ${SATORI_CLI_NPX_COMMAND} install so the managed runtime closure includes a matching @satori-code/core.`);
+            if (launcherInstallCommand) {
+                nextSteps.push(`Rerun ${launcherInstallCommand} so the managed runtime closure includes a matching @satori-code/core.`);
+            }
         }
     }
 
@@ -803,12 +822,14 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     const installedLateOnContract = activeManagedRuntime?.status === "active"
         ? resolveInstalledPackageLateOnContract(activeManagedRuntime.mcpPackageRoot)
         : null;
+    const earlierStepCount = nextSteps.length;
     const evaluatedRuntimeContexts = appendRuntimeConfigurationChecks(
         checks,
         nextSteps,
         runtimeContexts,
         installedLateOnContract,
     );
+    const runtimeConfigurationNeedsChanges = nextSteps.length > earlierStepCount;
     const runtimeConfigurations = buildRuntimeConfigurationRows(
         managedClientProofs,
         evaluatedRuntimeContexts,
@@ -889,7 +910,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
     }
 
     if (managedLauncherPath) {
-        appendManagedLauncherCheck(checks, nextSteps, activeManagedRuntime, notInstalled);
+        appendManagedLauncherCheck(checks, nextSteps, activeManagedRuntime, launcherClient, launcherInstallCommand);
     }
 
     appendManagedClientChecks(
@@ -899,7 +920,7 @@ export async function runDoctor(options: DoctorOptions = {}): Promise<DoctorResu
         notInstalled ? { launcherStatus: activeManagedRuntime?.status ?? "missing" } : null,
     );
 
-    if (nextSteps.length > 0 && !notInstalled) {
+    if (runtimeConfigurationNeedsChanges) {
         nextSteps.push("Restart your MCP client after changing Satori environment variables.");
     }
 
@@ -948,15 +969,17 @@ function appendManagedClientChecks(
         "managed_client_configuration",
         failures.length > 0 ? "error" : "ok",
         failures.length > 0
-            ? failures.map((proof) => proof.message).join(" ")
+            ? failures.map((proof) => proof.usesManagedLauncher === false
+                ? `${proof.client} config uses a custom Satori entry in '${proof.configPath}'.`
+                : proof.message).join(" ")
             : `${proofs.length} configured MCP client${proofs.length === 1 ? "" : "s"} point exactly to the managed launcher.`,
     );
-    if (failures.length > 0) {
-        for (const failure of failures) {
-            nextSteps.push(
-                `Run ${SATORI_CLI_NPX_COMMAND} install --client ${failure.client}, then restart ${clientLabel(failure.client)}.`,
-            );
-        }
+    for (const failure of failures) {
+        const client = clientLabel(failure.client);
+        const command = `${SATORI_CLI_NPX_COMMAND} install --client ${failure.client}`;
+        nextSteps.push(failure.usesManagedLauncher === true
+            ? `Run ${command}, then restart ${client}.`
+            : `${client}: To keep your setup, check the Satori command or URL in the client config. To switch to managed Satori, back up the config and remove only its Satori entry before running ${command}. After either change, restart ${client}.`);
     }
 }
 
@@ -1263,15 +1286,16 @@ function appendManagedLauncherCheck(
     checks: DoctorCheck[],
     nextSteps: string[],
     activeManagedRuntime: ActiveManagedRuntimeResolution | null,
-    notInstalled: boolean,
+    launcherClient: ManagedClientConfigProof["client"] | undefined,
+    installCommand: string | null,
 ): void {
     const resolution = activeManagedRuntime;
-    const status = resolution?.status ?? "missing";
-    if (status === "missing" || !resolution) {
-        // The not-installed problem already says this and carries the single install step.
-        if (notInstalled) return;
-        addCheck(checks, "managed_launcher", "warning", `Managed Satori launcher is missing at ${resolution?.launcherPath || ""}.`);
-        nextSteps.push(`Run ${SATORI_CLI_NPX_COMMAND} install to create the stable managed launcher.`);
+    if (!resolution) return;
+    const { status } = resolution;
+    if (status === "missing") {
+        if (!launcherClient || !installCommand) return;
+        addCheck(checks, "managed_launcher", "error", `${clientLabel(launcherClient)} is configured to use the managed Satori launcher, but it is missing at '${resolution.launcherPath}'.`);
+        nextSteps.push(`Run ${installCommand} to restore the managed launcher, then restart affected MCP clients.`);
         return;
     }
     if (status === "active") {
@@ -1285,12 +1309,12 @@ function appendManagedLauncherCheck(
     }
     if (status === "malformed") {
         addCheck(checks, "managed_launcher", "error", `Managed Satori launcher is malformed at ${resolution.launcherPath}.`);
-        nextSteps.push(`Rerun ${SATORI_CLI_NPX_COMMAND} install to replace the managed launcher with the current generated form.`);
+        if (installCommand) nextSteps.push(`Rerun ${installCommand} to replace the managed launcher with the current generated form.`);
         return;
     }
     if (status === "missing_target") {
         addCheck(checks, "managed_launcher", "error", `Managed Satori launcher target does not exist: ${resolution.target}.`);
-        nextSteps.push(`Rerun ${SATORI_CLI_NPX_COMMAND} install to install the resident MCP runtime and refresh its launcher target.`);
+        if (installCommand) nextSteps.push(`Rerun ${installCommand} to install the resident MCP runtime and refresh its launcher target.`);
         return;
     }
     if (status === "outside_store") {
@@ -1300,7 +1324,9 @@ function appendManagedLauncherCheck(
             "warning",
             `Managed Satori launcher target is outside the managed runtime store: ${resolution.target}.`,
         );
-        nextSteps.push(`Inspect the custom launcher target, then rerun ${SATORI_CLI_NPX_COMMAND} install to restore the managed runtime.`);
+        nextSteps.push(installCommand
+            ? `Inspect the custom launcher target, then rerun ${installCommand} to restore the managed runtime.`
+            : "Inspect the custom launcher target to confirm it still points to the runtime you intend to use.");
         return;
     }
     // custom: the launcher does not use the installer-generated Node form.
@@ -1310,5 +1336,5 @@ function appendManagedLauncherCheck(
         "warning",
         `Managed Satori launcher does not use the expected Node launcher form: ${resolution.launcherPath}.`,
     );
-    nextSteps.push(`Rerun ${SATORI_CLI_NPX_COMMAND} install to replace the managed launcher with the current generated form.`);
+    if (installCommand) nextSteps.push(`Rerun ${installCommand} to replace the managed launcher with the current generated form.`);
 }

@@ -136,6 +136,12 @@ Without the global command, replace `satori` with `npx -y @satori-code/cli@lates
 | Command | Purpose |
 | --- | --- |
 | `satori install` | Configure clients and install the managed runtime. |
+| `satori status` | Check installation health and see what needs attention. |
+| `satori storage` | Inspect disk usage without deleting anything. Active sessions can prevent a reclaim estimate. |
+| `satori index list` | List indexed repositories even with the compact tool profile. |
+| `satori index [path]` | Index a repository. The path defaults to the current directory. |
+| `satori index status [path]` | Inspect repository indexing progress and freshness. |
+| `satori index rebuild [path]` | Request a fresh index for the repository. |
 | `satori -v` | Print installed CLI, MCP, and Core versions. |
 | `satori doctor --verbose` | Show launcher, runtime, and client configuration checks. Use `--json` for automation. |
 | `satori upgrade` | Stage and verify a matched MCP and Core release before switching the managed launcher. |

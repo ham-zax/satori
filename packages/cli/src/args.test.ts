@@ -96,6 +96,31 @@ test("parseCliArgs selects per-command help and keeps top-level help topic-free"
     assert.deepEqual(parseCliArgs(["help"]).command, { kind: "help" });
 });
 
+test("parseCliArgs discovers workflow help in either form", () => {
+    for (const topic of ["status", "storage", "index"]) {
+        assert.deepEqual(parseCliArgs(["help", topic]).command, { kind: "help", topic });
+        assert.deepEqual(parseCliArgs([topic, "--help"]).command, { kind: "help", topic });
+    }
+});
+
+test("parseCliArgs rejects ambiguous index arguments and storage mutation flags", () => {
+    for (const argv of [
+        ["index", "list", "."],
+        ["index", "rebuild", "--force"],
+        ["index", "rebuild", ""],
+        ["index", "rebuild", "bad\0path"],
+        ["index", "stauts", "."],
+        ["storage", "--apply"],
+    ]) {
+        assert.throws(() => parseCliArgs(argv), { token: "E_USAGE" });
+    }
+    const parsed = parseCliArgs(["index", "rebuild", "--format", "json", "./repo", "--call-timeout-ms", "45000"]);
+    assert.deepEqual(parsed.command, { kind: "index", action: "reindex", path: "./repo" });
+    assert.equal(parsed.globals.formatExplicit, true);
+    assert.equal(parsed.globals.format, "json");
+    assert.equal(parsed.globals.callTimeoutMs, 45000);
+});
+
 test("parseCliArgs defaults install to offline Potion", () => {
     const parsed = parseCliArgs(["install", "--client", "codex", "--dry-run"]);
     assert.equal(parsed.command.kind, "install");

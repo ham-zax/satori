@@ -46,6 +46,10 @@ test("satori gc inspects without authority, fails closed on apply, and reclaims 
     const env = { ...process.env, HOME: tmp, SATORI_STATE_ROOT: stateRoot };
     const dryResult = await runGcCommand({ homeDir: tmp, env, dryRun: true });
     assert.equal(dryResult.soleOwner, true);
+    const busy = formatGcText({ ...dryResult, soleOwner: false, liveOwnerCount: 2 });
+    assert.match(busy, /Reclaimable space is unknown/);
+    assert.doesNotMatch(busy, /Would reclaim: 0 B/);
+    assert.match(busy, /satori gc --dry-run/);
     assert.match(formatGcText(dryResult), /Satori Storage GC \(dry-run\)/);
     assert.equal(fs.existsSync(genDir), true);
 

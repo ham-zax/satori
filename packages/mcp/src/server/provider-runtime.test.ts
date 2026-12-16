@@ -18,6 +18,10 @@ import {
     summarizeIndexFingerprint,
 } from "../config.js";
 import type { ToolContext } from "../tools/types.js";
+import type {
+    SourceObservationDriver,
+    SourceObservationSnapshot,
+} from "../core/source-observation-driver.js";
 import { WorkspaceAuthorizationError } from "../core/session-workspace-policy.js";
 import {
     UNBOUND_WORKSPACE_POLICY,
@@ -144,13 +148,13 @@ function startupFixture(t: TestContext, injectCoordinator = true) {
             close: async () => { cleanup("reranker"); },
         };
     });
-    t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
+    const background = t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
     t.mock.method(SyncManager.prototype, "stopBackgroundSync", () => {});
-    t.mock.method(SyncManager.prototype, "startWatcherMode", async () => {
+    const startWatch = t.mock.method(SyncManager.prototype, "startWatcherMode", async () => {
         if (state.failStartup) throw startupError;
     });
-    t.mock.method(SyncManager.prototype, "stopWatcherMode", async () => {});
-    t.mock.method(SyncManager.prototype, "stopAndDrainLifecycle", async () => {
+    const stopWatch = t.mock.method(SyncManager.prototype, "stopWatcherMode", async () => {});
+    const drainWatch = t.mock.method(SyncManager.prototype, "stopAndDrainLifecycle", async () => {
         events.push("drain_start");
         await state.drain();
         cleanup("drain_end");
@@ -173,7 +177,7 @@ function startupFixture(t: TestContext, injectCoordinator = true) {
         assert.equal(internals.activeEmbeddings.size, 0);
         assert.equal(internals.activeRerankers.size, 0);
     };
-    return { runtime, events, state, startupError, owners, assertUnowned };
+    return { runtime, events, state, startupError, owners, assertUnowned, startWatch, stopWatch, drainWatch, background };
 }
 
 test("sync-only runtime reuses its context without search or reranker ownership", async (t) => {
@@ -305,7 +309,7 @@ test("sync-only startup leaves default search ownership lazy while full contexts
 test("watcher readiness and edits keep sync workers dormant until a mutation starts", { skip: process.platform !== "linux" }, async (t) => {
     const startWatcherMode = SyncManager.prototype.startWatcherMode;
     const stopWatcherMode = SyncManager.prototype.stopWatcherMode;
-    const { runtime, state } = startupFixture(t);
+    const { runtime, state, startWatch } = startupFixture(t);
     state.failStartup = false;
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-watch-no-standby-"));
     const publication = { publicationId: "publication-1", publication: { canonicalRoot: root } };
@@ -315,7 +319,7 @@ test("watcher readiness and edits keep sync workers dormant until a mutation sta
     t.mock.method(Context.prototype, "getCurrentPublication", () => publication as never);
     t.mock.method(Context.prototype, "getActiveIgnorePatterns", () => []);
     t.mock.method(chokidar, "watch", () => watcher as never);
-    t.mock.method(SyncManager.prototype, "startWatcherMode", startWatcherMode);
+    startWatch.mock.mockImplementation(startWatcherMode);
     let forks = 0;
     const fork = t.mock.method(childProcess, "fork", () => {
         forks += 1;
@@ -922,7 +926,7 @@ test("local publication validation accepts the exact legacy plain-shard format",
 
 for (const survivorState of ["in-flight", "active"] as const) {
     test(`failed vector-only startup preserves the shared backend of an ${survivorState} embedding context`, async (t) => {
-        const { runtime, events, state, startupError } = startupFixture(t);
+        const { runtime, events, state, startupError, startWatch } = startupFixture(t);
         const vectorDraining = deferred();
         const finishVectorDrain = deferred();
         const embeddingWatching = deferred();
@@ -935,7 +939,7 @@ for (const survivorState of ["in-flight", "active"] as const) {
             if (!embeddingCapable) throw startupError;
             return null;
         });
-        t.mock.method(SyncManager.prototype, "startWatcherMode", async () => {
+        startWatch.mock.mockImplementation(async () => {
             embeddingWatching.resolve();
             await finishEmbeddingWatcher.promise;
         });
@@ -972,10 +976,10 @@ for (const survivorState of ["in-flight", "active"] as const) {
 }
 
 test("ProviderRuntime.shutdown waits for an in-flight bootstrap and cleans up acquired resources", async (t) => {
-    const { runtime, events } = startupFixture(t);
+    const { runtime, events, startWatch } = startupFixture(t);
     const watching = deferred();
     const finishWatcher = deferred();
-    t.mock.method(SyncManager.prototype, "startWatcherMode", async () => {
+    startWatch.mock.mockImplementation(async () => {
         watching.resolve();
         await finishWatcher.promise;
     });
@@ -1078,7 +1082,7 @@ for (const failHandoff of [false, true]) {
         const start = SyncManager.prototype.startWatcherMode;
         const stop = SyncManager.prototype.stopAndDrainLifecycle;
         const stopWatcher = SyncManager.prototype.stopWatcherMode;
-        const { runtime, state, startupError } = startupFixture(t);
+        const { runtime, state, startupError, startWatch, stopWatch, drainWatch, background } = startupFixture(t);
         const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-literal-first-"));
         t.after(() => fs.rmSync(root, { recursive: true, force: true }));
         const roots = ["one", "two"].map(name => path.join(root, name));
@@ -1095,10 +1099,9 @@ for (const failHandoff of [false, true]) {
                 close: async () => { closed.push(p); },
             }) as never;
         });
-        const background = t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
-        t.mock.method(SyncManager.prototype, "startWatcherMode", start);
-        t.mock.method(SyncManager.prototype, "stopWatcherMode", stopWatcher);
-        t.mock.method(SyncManager.prototype, "stopAndDrainLifecycle", stop);
+        startWatch.mock.mockImplementation(start);
+        stopWatch.mock.mockImplementation(stopWatcher);
+        drainWatch.mock.mockImplementation(stop);
         try {
             const metadata = await runtime.requireToolContext("vector_only");
             assert.ok("context" in metadata);
@@ -1143,11 +1146,10 @@ for (const failHandoff of [false, true]) {
 }
 
 test("shutdown during watcher handoff cannot activate a new sync provider", async t => {
-    const { runtime, events } = startupFixture(t);
+    const { runtime, events, background } = startupFixture(t);
     const metadata = await runtime.requireToolContext("vector_only");
     assert.ok("context" in metadata);
     const started = deferred(), release = deferred();
-    const background = t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
     t.mock.method(metadata.syncManager, "refreshWatchersFromWatchList", async () => {
         started.resolve();
         await release.promise;
@@ -1160,4 +1162,218 @@ test("shutdown during watcher handoff cannot activate a new sync provider", asyn
     await assert.rejects(handoff, /shut down during bootstrap/);
     assert.equal(background.mock.calls.length, 0);
     assert.equal(events.filter(event => event === "drain_start").length, 1);
+});
+
+function nativeObservationRuntime(t: TestContext, sourceObservation: SourceObservationDriver): ProviderRuntime {
+    const config = baseConfig({
+        potionHelperPath: process.execPath,
+        potionModelPath: os.tmpdir(),
+        vectorDbPath: "/tmp/satori-native",
+    });
+    const runtime = new ProviderRuntime({
+        config,
+        runtimeFingerprint: buildRuntimeIndexFingerprint(config, 256),
+        capabilities: new CapabilityResolver(config),
+        readFileMaxLines: 1000,
+        watchSyncEnabled: true,
+        startSyncLifecycle: true,
+        sourceObservation,
+    });
+    const internals = runtime as unknown as {
+        createEmbeddingProvider(): Promise<Embedding>;
+        createVectorBackend(): Promise<VectorDatabase>;
+        createReranker(): Reranker | null;
+    };
+    t.mock.method(internals, "createEmbeddingProvider", async () => new StartupTestEmbedding());
+    t.mock.method(internals, "createVectorBackend", async () => ({
+        getBackendInfo: () => undefined,
+        close: () => {},
+    } as unknown as VectorDatabase));
+    t.mock.method(internals, "createReranker", () => null);
+    return runtime;
+}
+
+test("native source observation restore succeeds across shared tool roles regardless of startup order", async t => {
+    for (const [firstRole, secondRole] of [
+        ["vector_only", "embedding_vector"],
+        ["embedding_vector", "vector_only"],
+    ] as const) {
+        await t.test(`${firstRole} then ${secondRole}`, async t => {
+            const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-native-role-restore-"));
+            t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+            const publication = {
+                publicationId: "publication-1",
+                publication: { status: "complete", canonicalRoot: root, policy: {} },
+            };
+            let sourceComparisons = 0;
+            t.mock.method(Context.prototype, "listCurrentPublications", () => [publication] as never);
+            t.mock.method(Context.prototype, "getCurrentPublication", () => publication as never);
+            t.mock.method(Context.prototype, "getActiveIgnorePatterns", () => []);
+            t.mock.method(Context.prototype, "inspectSourceFreshnessCheckpoint", async () => ({
+                status: "valid",
+                observationToken: "checkpoint-observation",
+                publicationId: "publication-1",
+            }) as never);
+            t.mock.method(Context.prototype, "getCurrentPublicationSourceObservation", () => "checkpoint-observation");
+            t.mock.method(Context.prototype, "compareSourceObservationToFreshnessCheckpoint", async () => {
+                sourceComparisons += 1;
+                return { status: "matches", changedFiles: [] } as never;
+            });
+            t.mock.method(SyncManager.prototype, "startBackgroundSync", () => {});
+            t.mock.method(SyncManager.prototype, "stopBackgroundSync", () => {});
+            t.mock.method(chokidar, "watch", () => {
+                throw new Error("native source observation must not construct Chokidar");
+            });
+
+            let state: SourceObservationSnapshot = {
+                generation: 1,
+                dirtyEpoch: 10,
+                coverageLost: true,
+                ready: true,
+            };
+            const driver: SourceObservationDriver = {
+                watch: async () => ({
+                    getSnapshot: () => state,
+                    acknowledge: async captured => {
+                        const accepted = captured.generation === state.generation
+                            && captured.dirtyEpoch === state.dirtyEpoch;
+                        if (accepted) state = { ...state, coverageLost: false };
+                        return { accepted, observation: state };
+                    },
+                    close: async () => {},
+                }),
+            };
+
+            const runtime1 = nativeObservationRuntime(t, driver);
+            let exported;
+            try {
+                const first = await runtime1.requireToolContext(firstRole);
+                assert.ok("context" in first);
+                if (firstRole === "vector_only") {
+                    await first.syncManager.touchWatchedCodebase(root, { search: true });
+                }
+                await first.syncManager.assessReadFreshness(root, 60_000, { preparedPublication: publication as never });
+                assert.equal(first.syncManager.getPreparedReadObservation(root).available, true);
+
+                const second = secondRole === "vector_only"
+                    ? await runtime1.requireToolContext(secondRole, { exactCapability: true })
+                    : await runtime1.requireToolContext(secondRole);
+                assert.ok("context" in second);
+                assert.equal(second.syncManager, first.syncManager);
+
+                exported = runtime1.exportNativeSourceObservations();
+            } finally {
+                await runtime1.shutdown();
+            }
+
+            const runtime2 = nativeObservationRuntime(t, driver);
+            try {
+                runtime2.stageNativeSourceObservations(exported);
+                sourceComparisons = 0;
+                const restarted = await runtime2.requireToolContext(secondRole);
+                assert.ok("context" in restarted);
+                if (secondRole === "vector_only") {
+                    await restarted.syncManager.touchWatchedCodebase(root, { search: true });
+                }
+                assert.equal(restarted.syncManager.getPreparedReadObservation(root).available, true);
+                await restarted.syncManager.assessReadFreshness(root, 60_000, { preparedPublication: publication as never });
+                assert.equal(sourceComparisons, 0);
+            } finally {
+                await runtime2.shutdown();
+            }
+        });
+    }
+});
+
+test("partial failed watchCurrentPublications during promotion keeps requested watchers and drops unrequested ones", async t => {
+    const start = SyncManager.prototype.startWatcherMode;
+    const stop = SyncManager.prototype.stopAndDrainLifecycle;
+    const stopWatcher = SyncManager.prototype.stopWatcherMode;
+    const { runtime, state, startupError, startWatch, stopWatch, drainWatch, background } = startupFixture(t);
+    state.failStartup = false;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-partial-promotion-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const roots = ["one", "two", "three", "four"].map(name => path.join(root, name));
+    for (const directory of roots) fs.mkdirSync(directory);
+    const publications = roots.map(canonicalRoot => ({ publication: { canonicalRoot } }));
+    t.mock.method(Context.prototype, "listCurrentPublications", () => publications as never);
+    t.mock.method(Context.prototype, "getCurrentPublication", (p: string) => publications[roots.indexOf(p)] as never);
+    t.mock.method(Context.prototype, "getActiveIgnorePatterns", () => []);
+    const openWatchers = new Set<string>();
+    const closed: string[] = [];
+    const watcher0 = new EventEmitter();
+    t.mock.method(chokidar, "watch", (p: string) => {
+        openWatchers.add(p);
+        return Object.assign(p === roots[0] ? watcher0 : new EventEmitter(), {
+            close: async () => {
+                closed.push(p);
+                openWatchers.delete(p);
+            },
+        }) as never;
+    });
+    startWatch.mock.mockImplementation(start);
+    stopWatch.mock.mockImplementation(stopWatcher);
+    drainWatch.mock.mockImplementation(stop);
+    try {
+        const metadata = await runtime.requireToolContext("vector_only");
+        assert.ok("context" in metadata);
+        const manager = metadata.syncManager;
+        await manager.touchWatchedCodebase(roots[0], { search: true });
+        assert.deepEqual([...openWatchers], [roots[0]]);
+        watcher0.emit("ready");
+        watcher0.emit("change", path.join(roots[0], "edit.ts"));
+        const before = manager.getWatcherObservation(roots[0]);
+        assert.equal(before.coverage, "ready");
+        assert.ok(before.observedEventEpoch > 0);
+
+        const register = manager.registerCodebaseWatcher.bind(manager);
+        let failFourthOnce = true;
+        t.mock.method(manager, "registerCodebaseWatcher", async (codebasePath: string) => {
+            if (failFourthOnce && path.resolve(codebasePath) === roots[3]) {
+                failFourthOnce = false;
+                await manager.touchWatchedCodebase(roots[2], { search: true });
+                throw startupError;
+            }
+            return register(codebasePath);
+        });
+
+        await assert.rejects(runtime.requireToolContext("embedding_vector"), startupError);
+        assert.equal(background.mock.calls.length, 0);
+        assert.equal(closed.includes(roots[0]), false);
+        assert.deepEqual([...openWatchers], [roots[0], roots[2]]);
+        assert.deepEqual(manager.getWatcherObservation(roots[0]), before);
+
+        await manager.refreshWatchersFromWatchList();
+        assert.deepEqual([...openWatchers], [roots[0], roots[2]]);
+    } finally {
+        await runtime.shutdown();
+    }
+    assert.equal(openWatchers.size, 0);
+});
+
+test("second provider role reuses the active sync manager without redundant publication scans", async t => {
+    for (const [firstRole, secondRole, expectedSecondCalls] of [
+        ["embedding_vector", "vector_only", 0],
+        ["vector_only", "embedding_vector", 1],
+    ] as const) {
+        await t.test(`${firstRole} then ${secondRole}`, async t => {
+            const { runtime, state } = startupFixture(t);
+            state.failStartup = false;
+            const listPublications = t.mock.method(Context.prototype, "listCurrentPublications", () => []);
+            try {
+                const first = await runtime.requireToolContext(firstRole);
+                assert.ok("context" in first);
+                const callsBeforeSecondRole = listPublications.mock.callCount();
+
+                const second = secondRole === "vector_only"
+                    ? await runtime.requireToolContext(secondRole, { exactCapability: true })
+                    : await runtime.requireToolContext(secondRole);
+                assert.ok("context" in second);
+                assert.equal(second.syncManager, first.syncManager);
+                assert.equal(listPublications.mock.callCount() - callsBeforeSecondRole, expectedSecondCalls);
+            } finally {
+                await runtime.shutdown();
+            }
+        });
+    }
 });

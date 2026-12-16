@@ -620,7 +620,12 @@ export class ProviderRuntime {
                 navigationStore: this.navigationStore,
                 ...(this.publicationRuntime ? { publicationRuntime: this.publicationRuntime } : {}),
             } satisfies ContextConfig);
-            syncManager = new SyncManager(context, {
+            const shareToolLifecycle = withTools && this.startSyncLifecycle && this.watchSyncEnabled;
+            const currentToolOwner = () => this.activeContexts.find(candidate => "toolHandlers" in candidate);
+            // A settled owner already holds the publication list and watcher leases.
+            const existing = shareToolLifecycle ? currentToolOwner() : undefined;
+            sharingLifecycle = !!existing;
+            syncManager = existing?.syncManager ?? new SyncManager(context, {
                 watchEnabled: this.watchSyncEnabled,
                 sourceObservation: this.sourceObservation,
                 onSyncCompleted: this.createSyncCompletionHook(context),
@@ -648,12 +653,13 @@ export class ProviderRuntime {
                     );
                 }
                 const { ToolHandlers, SearchContinuationCoordinator } = await import("../core/handlers.js");
-                if (this.startSyncLifecycle && this.watchSyncEnabled) {
+                if (shareToolLifecycle) {
                     // Serialize only the final attachment. Provider construction and
                     // model initialization must not block metadata-only requests.
                     while (this.toolLifecycleSetup) await this.toolLifecycleSetup;
                     this.toolLifecycleSetup = new Promise(resolve => { releaseSetup = resolve; });
-                    const owner = this.activeContexts.find(candidate => "toolHandlers" in candidate);
+                    // Another provider can finish bootstrap during reranker initialization.
+                    const owner = currentToolOwner();
                     if (owner) {
                         syncManager = owner.syncManager;
                         sharingLifecycle = true;
@@ -693,11 +699,12 @@ export class ProviderRuntime {
                 watcherEnabled: this.watchSyncEnabled,
             }));
             const observationRole = withTools ? (requireEmbedding ? "embedding_vector" : "vector_only") : "sync";
-            const restoredObservations = this.restoredSourceObservations[observationRole];
-            if (restoredObservations) {
-                await syncManager.restoreSourceObservations(restoredObservations);
-                delete this.restoredSourceObservations[observationRole];
-            }
+            // A shared manager exports once, under whichever tool role started first.
+            const restoreRole = shareToolLifecycle && !sharingLifecycle && !this.restoredSourceObservations[observationRole]
+                ? (requireEmbedding ? "vector_only" : "embedding_vector")
+                : observationRole;
+            const restoredObservations = this.restoredSourceObservations[restoreRole];
+            if (restoredObservations) await syncManager.restoreSourceObservations(restoredObservations);
             if (sharingLifecycle && bootstrap.embeddingCapable) {
                 await syncManager.watchCurrentPublications();
             }
@@ -734,6 +741,7 @@ export class ProviderRuntime {
             }
             this.activeEmbeddings.add(embedding);
             if (reranker) this.activeRerankers.add(reranker);
+            if (restoredObservations) delete this.restoredSourceObservations[restoreRole];
             this.activeContexts.push(toolContext);
             return toolContext;
         } catch (error) {
@@ -748,6 +756,7 @@ export class ProviderRuntime {
                 }
             };
             if (!sharingLifecycle) await cleanup(() => syncManager?.stopAndDrainLifecycle());
+            else if (bootstrap.embeddingCapable) await cleanup(() => syncManager?.rollbackReadObservationPromotion());
             await cleanup(() => toolHandlers?.releaseSearchContinuationOwnership());
             if (vectorDatabase) {
                 let remainingInFlight = this.inFlightVectorBackendConsumers.get(vectorDatabase) ?? 0;

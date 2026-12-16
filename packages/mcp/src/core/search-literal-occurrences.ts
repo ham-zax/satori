@@ -315,6 +315,7 @@ export function resolveLiteralRequest(query: string, prefixBlockChars: number): 
 }
 
 export type LiteralOccurrence = {
+    matchCount?: number;
     file: string;
     language: string;
     span: SearchSpan;
@@ -414,6 +415,7 @@ export async function findSearchLiteralOccurrences(input: {
     request: LiteralRequest;
     publicationId: string;
     limit: number;
+    literalOutput?: "count" | "files";
     groupBy?: "file" | "symbol";
     registry?: SymbolRegistry;
     publishedSource: ReadonlyMap<string, string> | ((file: PublishedFile) => boolean);
@@ -1243,6 +1245,9 @@ export async function findSearchLiteralOccurrences(input: {
     }
     const invalidatedFiles = invalidated.size;
     const retained = occurrences.filter(hit => !invalidated.has(hit.file));
+    if (input.literalOutput) {
+        for (const hit of retained) hit.matchCount = matchedByFile.get(hit.file);
+    }
     const totalEligibleFiles = allEligibleFiles.length;
     const totalInspectedFiles = inspectedFiles + preEliminatedFiles;
     const inspectionStatus = totalInspectedFiles === totalEligibleFiles && invalidatedFiles === 0

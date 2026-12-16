@@ -7,6 +7,7 @@ import type { SearchResponseCommonInput } from "./search-response-envelopes.js";
 import { WARNING_CODES } from "./warnings.js";
 
 export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
+    literalOutput?: "count" | "files";
     scan: LiteralScan;
     navigationState: SearchNavigationState;
     navigationHelpers: SearchNavigationHelpers;
@@ -49,6 +50,14 @@ export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
                 };
             });
             envelope = buildGroupedSearchEnvelope({ ...common, results });
+            if (input.literalOutput) {
+                for (const [index, result] of envelope.results.entries()) {
+                    if (!("preview" in result)) continue;
+                    result.preview = "";
+                    delete result.literalEvidence;
+                    if (input.literalOutput === "count") result.matchCount = occurrences[index].matchCount;
+                }
+            }
         } else {
             const results: SearchChunkResult[] = occurrences.map(hit => ({
                 kind: "chunk", file: hit.file, span: hit.span, language: hit.language,
@@ -57,9 +66,12 @@ export function buildLiteralSearchResponse(input: SearchResponseCommonInput & {
             }));
             envelope = buildRawSearchEnvelope({ ...common, results });
         }
-        const coverage = literalCoverageForDelivery(input.scan.coverage, occurrences.length);
+        const represented = input.literalOutput
+            ? occurrences.reduce((sum, hit) => sum + (hit.matchCount ?? 0), 0) : occurrences.length;
+        const coverage = literalCoverageForDelivery(input.scan.coverage, represented);
         return {
             ...envelope,
+            ...(input.literalOutput ? { literalOutput: input.literalOutput } : {}),
             hints: { ...envelope.hints, version: 1, literalCoverage: coverage },
             ...(coverage.status === "partial" ? {
                 message: coverage.unavailableReason

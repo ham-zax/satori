@@ -1,3 +1,4 @@
+import { renderSearchResponseText } from "./search-text-renderer.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -151,4 +152,22 @@ test("runSearchFrontDoor blocks with anti-poll recovery guidance during incompat
         assert.equal(initialCreate.payload.retryAfterMs, DEFAULT_MANAGE_RETRY_AFTER_MS);
         assert.equal(initialCreate.payload.indexingOperation?.action, "create");
     }
+});
+
+test("unindexed search preserves index creation and offers immediate text recovery", async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-search-unindexed-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const host = buildFrontDoorHost(root, { state: "not_indexed" });
+    const result = await runSearchFrontDoor({
+        path: root, query: "owner", scope: "runtime", groupBy: "symbol", resultMode: "grouped", limit: 5,
+    }, {
+        ...host,
+        buildManageIndexRecommendedAction: (action, path, reason) => ({ tool: "manage_index", args: { action, path }, reason }),
+    });
+    assert.equal(result.kind, "blocked");
+    if (result.kind !== "blocked") return;
+    assert.equal(result.payload.recommendedNextAction?.args.action, "create");
+    assert.match(result.payload.message ?? "", /read_file/);
+    assert.match(result.payload.message ?? "", /rg -n/);
+    assert.match(renderSearchResponseText(result.payload), /read_file.*rg -n/);
 });

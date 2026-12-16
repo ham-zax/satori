@@ -1,3 +1,4 @@
+import { buildSourceIgnoreMatcher } from "./source-ignore.js";
 import * as path from "path";
 import crypto from "node:crypto";
 import {
@@ -487,6 +488,7 @@ export class ToolHandlers {
             prepareNavigationRead: this.prepareNavigationRead.bind(this),
             acquirePublicationLease: this.acquirePublicationLease.bind(this),
             isPublicationAdmitted: (publication) => this.context.isPublicationReadAdmitted(publication),
+            buildSourceIgnoreMatcher: root => buildSourceIgnoreMatcher(root, () => this.getContextActiveIgnorePatterns(root)),
             getPublicationPackageOwnership: (publication) => this.context.getPublicationPackageOwnership(publication),
             getPublicationNavigationAddress: (publication) => this.context.getPublicationNavigationAddress(publication),
             getPublicationNavigationStatus: (publication) => this.context.getPublicationNavigationStatus(publication),

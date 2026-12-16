@@ -1,3 +1,4 @@
+import { SEARCH_SOURCE_RECOVERY } from "./search-recovery.js";
 import { DEFAULT_MANAGE_RETRY_AFTER_MS } from "../config.js";
 import type { VectorBackendDiagnostic } from "./backend-diagnostics.js";
 import type { CallGraphDirection, CallGraphSymbolRef } from "./search-types.js";
@@ -494,7 +495,7 @@ export class ToolResponseBuilders {
             groupBy: searchContext.groupBy,
             resultMode: searchContext.resultMode,
             limit: searchContext.limit,
-            message: diagnostic.message,
+            message: diagnostic.message + SEARCH_SOURCE_RECOVERY,
             hints: diagnostic.hints,
             results: [],
         } as SearchResponseEnvelope;
@@ -515,7 +516,7 @@ export class ToolResponseBuilders {
             groupBy: searchContext.groupBy,
             resultMode: searchContext.resultMode,
             limit: searchContext.limit,
-            message: diagnostic.message,
+            message: diagnostic.message + SEARCH_SOURCE_RECOVERY,
             hints: diagnostic.hints,
             results: [],
         } as SearchResponseEnvelope;
@@ -555,7 +556,7 @@ export class ToolResponseBuilders {
             file,
             outline: null,
             hasMore: false,
-            message: `Codebase '${codebasePath}' is currently indexing. Wait for indexing to complete, then retry file outline.`,
+            message: `Codebase '${codebasePath}' is currently indexing. Retry file_outline after indexing finishes.`,
             hints: {
                 status: this.host.buildStatusHint(codebasePath),
                 debugIndexing: {
@@ -666,7 +667,7 @@ export class ToolResponseBuilders {
             nodes: [],
             edges: [],
             notes: [],
-            message: `Codebase '${codebasePath}' is currently indexing. Wait for indexing to complete, then retry.`,
+            message: `Codebase '${codebasePath}' is currently indexing. Retry after indexing finishes.`,
             hints: {
                 status: this.host.buildStatusHint(codebasePath),
                 debugIndexing: {

@@ -44,7 +44,7 @@
   },
   "satoriManagedRuntime": {
     "mcp": "0.20.2",
-    "core": "0.19.1",
+    "core": "0.19.2",
     "cbmExtractors": "0.1.0",
     "languageRuntime": "0.1.0",
     "nativeLinuxX64": "0.1.0",

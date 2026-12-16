@@ -35,7 +35,7 @@
     "fix:bin-perms": "node -e \"const fs=require('fs');try{fs.chmodSync('dist/index.js',0o755);}catch(e){console.error(e);process.exit(1);}\"",
     "prepublishOnly": "pnpm build",
     "test": "pnpm --filter @satori-code/mcp run build:runtime:incremental && pnpm run build:incremental && pnpm run test:raw",
-    "test:raw": "node --import tsx --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=8 \"src/**/*.test.ts\""
+    "test:raw": "node --import tsx --import ./scripts/test-client-env.mjs --test --test-reporter=../../scripts/satori-test-reporter.mjs --test-concurrency=8 \"src/**/*.test.ts\""
   },
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0",

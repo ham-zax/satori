@@ -314,6 +314,7 @@ async function runMcpSuite({ inherit = false, concurrency = computeNormalConcurr
 async function runCliSuite({ inherit = false, concurrency = Math.min(8, computeNormalConcurrency()) } = {}) {
   const args = [
     '--import', 'tsx',
+    '--import', './scripts/test-client-env.mjs',
     '--test',
     '--test-reporter=../../scripts/satori-test-reporter.mjs',
     `--test-concurrency=${concurrency}`,

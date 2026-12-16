@@ -1402,6 +1402,50 @@ test('resolvePythonRelationships breaks cyclic field-origin flows without losing
     assert.deepEqual(callsFromRun, ['Worker.execute']);
 });
 
+test('resolvePythonRelationships follows an unvisited sibling field when another receiver type is active', async () => {
+    const { registry, analysisByFile } = await buildAnalyzedPythonRegistry({
+        'pkg/multi_receiver_fields.py': [
+            'class WorkerB:',
+            '    def execute(self):',
+            '        return 2',
+            'class Base:',
+            '    def copy_handler_to(self, child: "ChildA"):',
+            '        bind(child, self)',
+            'class ChildA(Base): pass',
+            'class ChildB(Base):',
+            '    def __init__(self):',
+            '        self.handler = WorkerB()',
+            'def bind(child: ChildA, peer):',
+            '    child.handler = peer.handler',
+            'def run_child_a(a: ChildA):',
+            '    a.handler.execute()',
+        ].join('\n'),
+    });
+    const result = resolvePythonRelationships({ registry, analysisByFile });
+    const symbolsById = registry.symbolsByInstanceId;
+    const callsFromChildA = result.records
+        .filter((record) => (
+            record.type === 'CALLS'
+            && symbolsById.get(record.sourceInstanceId ?? '')?.qualifiedName === 'run_child_a'
+        ))
+        .map((record) => symbolsById.get(record.targetInstanceId ?? '')?.qualifiedName);
+    // The outer lookup starts at ChildA alone. The self argument from Base
+    // re-enters handler with both the active ChildA and the unvisited ChildB.
+    assert.deepEqual(callsFromChildA, ['WorkerB.execute']);
+    const childAClaim = [...(result.claimsByFile.get('pkg/multi_receiver_fields.py') ?? [])].find((claim) => (
+        symbolsById.get(claim.sourceInstanceId ?? '')?.qualifiedName === 'run_child_a'
+    ));
+    assert.ok(childAClaim);
+    assert.equal(childAClaim.decision, 'resolved');
+    assert.equal(childAClaim.targetSymbol, 'WorkerB.execute');
+    assert.deepEqual(childAClaim.proofSteps
+        .filter((step) => step.kind === 'field_origin')
+        .map((step) => [step.subject, step.span?.startLine]), [
+        ['self.handler', 10],
+        ['child.handler', 12],
+    ]);
+});
+
 test('resolvePythonRelationships preserves independent field origins across multiple receiver types', async () => {
     const { registry, analysisByFile } = await buildAnalyzedPythonRegistry({
         'pkg/multi_receiver_fields.py': [
@@ -1443,4 +1487,31 @@ test('resolvePythonRelationships preserves independent field origins across mult
     ));
     assert.equal(childAClaim?.decision, 'resolved');
     assert.equal(childAClaim?.targetSymbol, 'WorkerB.execute');
+});
+
+test('resolvePythonRelationships retains competing field origins reached through a parameter', async () => {
+    const file = 'pkg/competing.py';
+    const { registry, analysisByFile } = await buildAnalyzedPythonRegistry({
+        [file]: [
+            'class Later:',
+            '    def execute(self): pass',
+            'class First:',
+            '    def __init__(self):',
+            '        self.next_worker = Later()',
+            '    def execute(self): pass',
+            'class Node:',
+            '    def __init__(self):',
+            '        self.handler = First()',
+            'def assign(node: Node, worker):',
+            '    node.handler = worker',
+            'def advance(a: Node):',
+            '    assign(a, a.handler.next_worker)',
+            'def run(a: Node):',
+            '    a.handler.execute()',
+        ].join('\n'),
+    });
+    const result = resolvePythonRelationships({ registry, analysisByFile });
+    const claims = (result.claimsByFile.get(file) ?? []).filter((claim) =>
+        registry.symbolsByInstanceId.get(claim.sourceInstanceId ?? '')?.qualifiedName === 'run');
+    assert.deepEqual(claims.map((claim) => claim.decision), ['ambiguous']);
 });

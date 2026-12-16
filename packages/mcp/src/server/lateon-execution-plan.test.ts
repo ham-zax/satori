@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { planLateOnExecution, planNativeLateOnExecution, planSharedLateOnExecution } from "./lateon-execution-plan.js";
+import { resolveSingleSessionLateOnExecutionPlan, planLateOnExecution, planNativeLateOnExecution, planSharedLateOnExecution } from "./lateon-execution-plan.js";
 
 const GIB = 1024 * 1024 * 1024;
 
@@ -73,5 +73,26 @@ test("shared LateOn caps concurrent callers by affinity with one CPU session", (
         assert.deepEqual(planSharedLateOnExecution(affinityCpuCount), {
             encoderSessions: 1, intraOpThreads: 1, concurrentCallers, affinityCpuCount, cpuMemArena: true,
         });
+    }
+});
+
+test("single-session hosts select native only for supported local models or an explicit request", () => {
+    const model = { SATORI_LATEON_MODEL_PATH: "/models/lateon" };
+    for (const [platform, arch, supported] of [
+        ["linux", "x64", true], ["linux", "arm64", true], ["darwin", "arm64", false],
+        ["win32", "x64", false], ["linux", "riscv64", false],
+    ] as const) {
+        for (const cpus of [1, 3, 16]) {
+            const select = (env: NodeJS.ProcessEnv) =>
+                resolveSingleSessionLateOnExecutionPlan(env, cpus, platform, arch);
+            const node = planNativeLateOnExecution(cpus);
+            const rust = planSharedLateOnExecution(cpus);
+            assert.deepEqual(select(model), supported ? rust : node);
+            assert.deepEqual(select({}), node);
+            assert.deepEqual(select({ SATORI_LATEON_MODEL_PATH: " " }), node);
+            assert.deepEqual(select({ ...model, SATORI_LATEON_NATIVE_WORKER: "0" }), node);
+            // Forced native selection must reach native asset validation even on unsupported hosts.
+            assert.deepEqual(select({ SATORI_LATEON_NATIVE_WORKER: "1" }), rust);
+        }
     }
 });

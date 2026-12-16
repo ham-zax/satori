@@ -47,6 +47,7 @@ import {
 } from "../core/session-workspace-roots.js";
 import { SyncManager, type SyncSourceObservationCheckpoint } from "../core/sync.js";
 import type { SourceObservationDriver } from "../core/source-observation-driver.js";
+import { resolveSingleSessionLateOnExecutionPlan } from "./lateon-execution-plan.js";
 import type { LateOnExecutionPlanObservation } from "./lateon-reranker.js";
 import { getMcpToolList, isDirectMcpToolEnabled, resolveMcpTool, toolRegistry } from "../tools/registry.js";
 import { normalizeToolArgumentsForTool } from "../tools/input-normalization.js";
@@ -349,7 +350,8 @@ export class SharedRuntimeHost {
             startSyncLifecycle: runMode === "mcp" || runMode === "host",
             sourceObservation: native?.sourceObservation,
             onExecutionPlanSelected: native?.onExecutionPlanSelected,
-            lateOnExecutionPlan: native?.lateOnExecutionPlan,
+            lateOnExecutionPlan: native?.lateOnExecutionPlan
+                ?? resolveSingleSessionLateOnExecutionPlan(process.env, os.availableParallelism()),
             runtimeOwnerGate: this.runtimeOwnerRegistry,
             mutationRuntime: this.mutationRuntime,
             publicationRuntime: this.publicationRuntime,

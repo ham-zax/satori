@@ -168,6 +168,112 @@ test("probeRepositoryScale measures untracked and modified working-tree files an
     assert.equal(minimalProfileProbe.eligibleFiles, 3);
 });
 
+test("probeRepositoryScale honors a linked worktree's shared info/exclude", (t) => {
+    // Linked worktrees keep `.git` as a pointer file and share the primary
+    // repository's info/exclude through `commondir`. The probe must measure the
+    // same population the indexing pipeline sees, or a large ignored file
+    // inflates the size gate and blocks auto-indexing.
+    const container = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-scale-worktree-")));
+    t.after(() => fs.rmSync(container, { recursive: true, force: true }));
+    const write = (base: string, relativePath: string, content: string): void => {
+        const filePath = path.join(base, relativePath);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, content);
+    };
+    const root = path.join(container, "wt");
+    const gitDir = path.join(container, "main", ".git", "worktrees", "wt");
+    const commonGitDir = path.join(container, "main", ".git");
+    const keepContent = "export const keep = 1;\n";
+    const excludedContent = "export const huge = '" + "x".repeat(200_000) + "';\n";
+    fs.mkdirSync(root, { recursive: true });
+    write(root, ".git", `gitdir: ${path.relative(root, gitDir)}\n`);
+    write(gitDir, "commondir", "../..\n");
+    write(commonGitDir, "info/exclude", "*.gen.ts\n");
+    write(root, "keep.ts", keepContent);
+    write(root, "generated.gen.ts", excludedContent);
+
+    const probe = probeRepositoryScale(root);
+    assert.equal(probe.status, "complete");
+    assert.equal(probe.isGitRepository, true);
+    assert.equal(probe.eligibleFiles, 1);
+    assert.equal(probe.eligibleBytes, Buffer.byteLength(keepContent));
+
+    // The same layout with a primary `.git` directory keeps working.
+    const primaryRoot = path.join(container, "primary");
+    write(primaryRoot, ".git/info/exclude", "*.gen.ts\n");
+    write(primaryRoot, "keep.ts", keepContent);
+    write(primaryRoot, "generated.gen.ts", excludedContent);
+    const primaryProbe = probeRepositoryScale(primaryRoot);
+    assert.equal(primaryProbe.status, "complete");
+    assert.equal(primaryProbe.eligibleFiles, 1);
+});
+
+test("probeRepositoryScale never follows a symlinked .git, commondir, or info/exclude", (t) => {
+    const container = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-scale-symlink-")));
+    t.after(() => fs.rmSync(container, { recursive: true, force: true }));
+    const write = (base: string, relativePath: string, content: string): void => {
+        const filePath = path.join(base, relativePath);
+        fs.mkdirSync(path.dirname(filePath), { recursive: true });
+        fs.writeFileSync(filePath, content);
+    };
+    const keepContent = "export const keep = 1;\n";
+    const excludedContent = "export const huge = '" + "x".repeat(200_000) + "';\n";
+    const probeRoot = (name: string): string => {
+        const root = path.join(container, name);
+        write(root, "keep.ts", keepContent);
+        write(root, "generated.gen.ts", excludedContent);
+        return root;
+    };
+    // Every case must stay a completed measurement that simply did not read the
+    // exclude file; the large file is counted, so the size gate still fails closed.
+    const assertIgnoredNotFollowed = (root: string) => {
+        const probe = probeRepositoryScale(root);
+        assert.equal(probe.status, "complete");
+        assert.equal(probe.capped, false);
+        assert.equal(probe.eligibleFiles, 2);
+        assert.equal(probe.eligibleBytes, Buffer.byteLength(keepContent) + Buffer.byteLength(excludedContent));
+    };
+
+    // 1. `.git` itself is a symlink to a real git directory.
+    const symlinkDotGitRoot = probeRoot("symlink-dot-git");
+    const realGitDir = path.join(container, "real-git");
+    write(realGitDir, "info/exclude", "*.gen.ts\n");
+    fs.symlinkSync(realGitDir, path.join(symlinkDotGitRoot, ".git"));
+    assertIgnoredNotFollowed(symlinkDotGitRoot);
+
+    // 2. `commondir` is a symlink to the shared git directory.
+    const symlinkCommonDirRoot = probeRoot("symlink-commondir");
+    const symlinkCommonGitDir = path.join(container, "common-git");
+    write(symlinkCommonGitDir, "info/exclude", "*.gen.ts\n");
+    const commondirGitDir = path.join(container, "symlink-commondir-git");
+    fs.mkdirSync(commondirGitDir, { recursive: true });
+    fs.symlinkSync(symlinkCommonGitDir, path.join(commondirGitDir, "commondir"));
+    write(symlinkCommonDirRoot, ".git", `gitdir: ${path.relative(symlinkCommonDirRoot, commondirGitDir)}\n`);
+    assertIgnoredNotFollowed(symlinkCommonDirRoot);
+
+    // 3. `info/exclude` itself is a symlink.
+    const symlinkExcludeRoot = probeRoot("symlink-exclude");
+    const excludeGitDir = path.join(container, "exclude-git", "worktrees", "wt");
+    write(excludeGitDir, "commondir", "../..\n");
+    write(container, "exclude-git/info/real-exclude", "*.gen.ts\n");
+    fs.symlinkSync(
+        path.join(container, "exclude-git/info/real-exclude"),
+        path.join(container, "exclude-git/info/exclude"),
+    );
+    write(symlinkExcludeRoot, ".git", `gitdir: ${path.relative(symlinkExcludeRoot, excludeGitDir)}\n`);
+    assertIgnoredNotFollowed(symlinkExcludeRoot);
+
+    // 4. A primary repository whose info/exclude is a symlink matches the
+    // indexing pipeline's ignore owner: not followed, still a completed probe.
+    const symlinkPrimaryRoot = probeRoot("symlink-primary-exclude");
+    write(symlinkPrimaryRoot, ".git/info/real-exclude", "*.gen.ts\n");
+    fs.symlinkSync(
+        path.join(symlinkPrimaryRoot, ".git/info/real-exclude"),
+        path.join(symlinkPrimaryRoot, ".git/info/exclude"),
+    );
+    assertIgnoredNotFollowed(symlinkPrimaryRoot);
+});
+
 test("evaluateAutoIndexPolicy never fails open when measurement is incomplete or deadline expires", (t) => {
     const simulatedIncomplete = {
         rootPath: "/repo/test",

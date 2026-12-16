@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatDoctorText } from "./doctor-format.js";
+import { formatDoctorText, formatStatusText } from "./doctor-format.js";
 import type { DoctorResult } from "./doctor.js";
 import { LATEON_PROFILE_ID } from "./local-runtime-contract.js";
 
@@ -106,6 +106,11 @@ test("Doctor renders effective configuration for every supported client as a tab
             },
         ],
     };
+
+    const summary = formatStatusText(result, 80);
+    assert.match(summary, /^Codex {12}potion-code · LateOn · Native/m);
+    assert.match(summary, /OpenCode +Needs repair/);
+    assert.doesNotMatch(summary, /Antigravity|Claude Code/);
 
     const text = formatDoctorText(result, { verbose: false });
     assert.match(text, /Applied runtime configuration:/);
@@ -250,4 +255,12 @@ test("Doctor renders Cursor, VS Code, Windsurf, and Pi in runtime table and expa
     assert.match(text, /Windsurf is not using the managed Satori launcher\./);
     assert.match(text, /Pi is not using the managed Satori launcher\./);
     assert.doesNotMatch(text, /Restart your MCP client after changing Satori environment variables\./);
+
+    const narrow = formatDoctorText(result, { verbose: false, width: 60 });
+    assert.ok(narrow.indexOf("Next steps") < narrow.indexOf("Applied runtime configuration:"));
+    assert.match(narrow, /^ {2}Cursor: Needs repair/m);
+    assert.match(narrow, /^ {2}VS Code: Configured/m);
+    assert.match(narrow, /^ {4}Embedding: Potion \/ potion-code/m);
+    assert.doesNotMatch(narrow, /Windsurf: Not configured|Client\s+\| Status/);
+    assert.ok(narrow.split("\n").every((line) => line.length <= 60));
 });

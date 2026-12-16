@@ -157,7 +157,9 @@ export function formatUpgradeText(result: SatoriUpgradeResult): string {
         versionLine("MCP runtime", result.fromMcpVersion, result.toMcpVersion),
         versionLine("Core", result.fromCoreVersion, result.toCoreVersion),
         "",
-        "Verification: passed",
+        result.restartRequired
+            ? "Verification: passed"
+            : "Runtime packages match. Run `satori doctor` to check client configuration.",
     ];
     if (result.restartRequired) {
         lines.push("", restartLine(result.configuredClients));

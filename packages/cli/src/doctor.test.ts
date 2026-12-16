@@ -11,6 +11,7 @@ import {
     runDoctor,
 } from "./doctor.js";
 import { formatDoctorText } from "./doctor-format.js";
+import { runCli } from "./index.js";
 import type { ManagedClientConfigProof } from "./install.js";
 import { buildLauncherScript } from "./managed-launcher-script.mjs";
 import { LATEON_ACTIVATION_POLICY, LATEON_PROFILE_ID } from "./local-runtime-contract.js";
@@ -1775,7 +1776,7 @@ test("runDoctor compares live runtime owners against the active launcher version
     }
 });
 
-test("runDoctor reports a missing managed launcher as a warning", async () => {
+test("runDoctor fails on explicit proof of a missing managed launcher", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-launcher-absent-"));
     try {
         const launcherPath = path.join(tempDir, ".satori", "bin", "satori-mcp.js");
@@ -1787,9 +1788,89 @@ test("runDoctor reports a missing managed launcher as a warning", async () => {
         assert.equal(result.managedRuntime?.status, "missing");
         assert.equal(result.managedRuntime?.launcherPath, null);
         const check = result.checks.find((entry) => entry.name === "managed_launcher");
-        assert.equal(check?.status, "warning");
+        assert.equal(check?.status, "error");
         assert.match(check?.message || "", /missing/);
         assertManagedRuntimeSelectionUnavailable(result);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor fails when a configured managed client points to a missing launcher", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-launcher-absent-"));
+    try {
+        const launcherPath = path.join(tempDir, ".satori", "bin", "satori-mcp.js");
+        const configPath = path.join(tempDir, ".claude.json");
+        const config = JSON.stringify({ mcpServers: { satori: { command: process.execPath, args: [launcherPath] } } });
+        fs.writeFileSync(configPath, config);
+        const options = baseDoctorOptions({
+            env: { HOME: tempDir },
+            managedLauncherPath: launcherPath,
+            inspectManagedClients: undefined,
+        });
+        let stdout = "";
+        const exitCode = await runCli(["doctor", "--json"], {
+            env: options.env,
+            doctorRunner: () => runDoctor(options),
+            writeStdout: (chunk) => { stdout += chunk; },
+            writeStderr: (chunk) => assert.fail(chunk),
+        });
+        assert.equal(exitCode, 1);
+        const result: DoctorResult = JSON.parse(stdout);
+        assert.equal(result.status, "error");
+        assert.equal(result.managedRuntime?.status, "missing");
+        assert.equal(result.managedRuntime?.launcherPath, null);
+        const check = result.checks.find((entry) => entry.name === "managed_launcher");
+        assert.equal(check?.status, "error");
+        assert.match(check?.message || "", /missing/);
+        assertManagedRuntimeSelectionUnavailable(result, "claude");
+        assert.ok(result.nextSteps.some((step) => step.includes("install --client claude")));
+        assert.equal(fs.readFileSync(configPath, "utf8"), config);
+        assert.equal(fs.existsSync(launcherPath), false);
+    } finally {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+});
+
+test("runDoctor gives safe migration guidance for a custom client launcher", async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-custom-client-"));
+    try {
+        const configPath = path.join(tempDir, ".claude.json");
+        const openCodeConfigPath = path.join(tempDir, "opencode.json");
+        const launcherPath = path.join(tempDir, ".satori", "bin", "satori-mcp.js");
+        const config = JSON.stringify({ mcpServers: { satori: {
+            command: process.execPath,
+            args: [path.join(path.dirname(launcherPath), "missing-satori-mcp.js")],
+        } } });
+        fs.writeFileSync(configPath, config);
+
+        const options = baseDoctorOptions({
+            env: { HOME: tempDir, OPENCODE_CONFIG: openCodeConfigPath },
+            managedLauncherPath: launcherPath,
+            inspectManagedClients: undefined,
+        });
+        const result = await runDoctor(options);
+        assert.equal(result.checks.some((check) => check.name === "managed_launcher"), false);
+        assert.match(result.checks.find((check) => check.name === "managed_client_configuration")?.message ?? "", /custom Satori entry/);
+        const migration = result.nextSteps.find((step) => step.includes("install --client claude"));
+        assert.ok(migration);
+        assert.match(migration, /back up.*remove only.*before running.*install --client claude/i);
+        for (const verbose of [false, true]) {
+            const output = formatDoctorText(result, { verbose });
+            assert.match(output, /custom Satori entry/);
+            assert.equal(output.match(/install --client claude/g)?.length, 1);
+        }
+
+        fs.writeFileSync(openCodeConfigPath, JSON.stringify({ mcp: { satori: {
+            type: "local",
+            command: [process.execPath, launcherPath],
+        } } }));
+        const mixed = await runDoctor(options);
+        assert.equal(mixed.checks.find((check) => check.name === "managed_launcher")?.status, "error");
+        assert.ok(mixed.nextSteps.some((step) => /install --client opencode to restore the managed launcher/.test(step)));
+        assert.ok(mixed.nextSteps.includes(migration));
+        assert.doesNotMatch(mixed.nextSteps.join("\n"), /@latest install(?! --client)/);
+        assert.equal(fs.readFileSync(configPath, "utf8"), config);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }

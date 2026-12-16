@@ -1,3 +1,4 @@
+import { wrapLine } from "./format.js";
 import {
     COMMAND_OPTION_SPECS,
     GLOBAL_OPTION_SPECS,
@@ -36,6 +37,32 @@ const COMMAND_HELP: Readonly<Record<HelpTopic, CommandHelp>> = {
             "satori doctor",
             "satori doctor --verbose",
         ],
+    },
+    status: {
+        usage: ["satori status [--json]"],
+        summary: "Summarize runtime health, configuration problems, and next steps.",
+        examples: ["satori status", "satori status --json"],
+        notes: ["Use satori doctor --verbose for the full diagnostics."],
+    },
+    storage: {
+        usage: ["satori storage"],
+        summary: "Show Satori disk usage and estimate reclaimable space without deleting anything.",
+        examples: ["satori storage", "satori storage --format json"],
+    },
+    index: {
+        usage: [
+            "satori index [path]",
+            "satori index list",
+            "satori index status [path]",
+            "satori index rebuild [path]",
+        ],
+        summary: "Create, inspect, or rebuild repository indexes.",
+        notes: [
+            "With no path, use the current directory. Relative paths resolve from that directory.",
+            "Create and rebuild require an existing directory and follow workspace access policy.",
+            "Use a path such as ./status for a directory named after an index subcommand.",
+        ],
+        examples: ["satori index", "satori index list", "satori index status ../repo", "satori index rebuild ./repo"],
     },
     gc: {
         usage: ["satori gc [options]"],
@@ -129,7 +156,7 @@ function optionLabel(option: CommandOptionSpec): string {
     return option.value ? `${option.flag} <${option.value}>` : option.flag;
 }
 
-export function formatCommandHelpText(topic: HelpTopic): string {
+export function formatCommandHelpText(topic: HelpTopic, columns = Infinity): string {
     const help = COMMAND_HELP[topic];
     const commandOptions = [
         ...COMMAND_OPTION_SPECS[topic],
@@ -137,15 +164,20 @@ export function formatCommandHelpText(topic: HelpTopic): string {
     ];
     // Align both option groups to one column so they read as a single table.
     const all = [...commandOptions, ...GLOBAL_OPTION_SPECS];
-    const width = Math.max(...all.map((option) => optionLabel(option).length));
-    const render = (options: readonly CommandOptionSpec[]) => options
-        .map((option) => `  ${optionLabel(option).padEnd(width)}  ${option.description}`);
+    const labels = all.map((option) => optionLabel(option).length);
+    const width = Math.max(0, ...labels.filter((length) => length <= columns / 3));
+    const render = (options: readonly CommandOptionSpec[]) => options.flatMap((option) => {
+        const label = optionLabel(option);
+        const line = `  ${label.padEnd(width)}  ${option.description}`;
+        if (line.length <= columns) return [line];
+        return [`  ${label}`, ...wrapLine(`    ${option.description}`, columns)];
+    });
     return [
-        help.summary,
+        ...wrapLine(help.summary, columns),
         "",
         "Usage:",
         ...help.usage.map((line) => `  ${line}`),
-        ...(help.notes ? ["", ...help.notes] : []),
+        ...(help.notes ? ["", ...help.notes.flatMap((line) => wrapLine(line, columns))] : []),
         "",
         "Options:",
         ...render(commandOptions),

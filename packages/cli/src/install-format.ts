@@ -59,7 +59,9 @@ function rerankerSummary(result: InstallCommandResult): string | null {
 }
 
 function clientLabels(result: InstallCommandResult): string[] {
-    return result.results.map((entry) => CLIENT_LABELS[entry.client]);
+    return result.results
+        .filter((entry) => result.action === "install" || entry.configChanged)
+        .map((entry) => CLIENT_LABELS[entry.client]);
 }
 
 function plannedChangeLabel(change: PlannedChange): string {

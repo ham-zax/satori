@@ -379,22 +379,28 @@ export function formatGcText(result: GcResult): string {
         "",
     ];
 
-    if (result.liveOwnerCount > 0) {
+    if (!result.soleOwner) {
+        lines.push(result.liveOwnerCount > 0
+            ? `Index cleanup blocked. Active runtime owners: ${result.liveOwnerCount}.`
+            : "Index cleanup blocked because exclusive access could not be verified.");
+        if (result.dryRun) {
+            lines.push("Reclaimable space is unknown while cleanup is blocked.");
+        } else {
+            lines.push(`Old managed runtimes removed: ${result.removedManagedRuntimes.length}`);
+        }
+        if (result.liveOwnerCount > 0) {
+            lines.push("Close active sessions or run `satori terminate`, then retry `satori gc --dry-run`.");
+        }
+    } else {
         lines.push(
-            `Note: ${result.liveOwnerCount} live Satori server(s) detected; publication cleanup requires exclusive ownership.`,
-            "Run `satori terminate` before applying publication cleanup.",
-            "",
+            `${verb}: ${formatBytes(result.reclaimedBytes)}`,
+            `  publications removed    ${result.removedRoots.length}`,
+            `  retired generations     ${result.removedRetiredGenerations.length}`,
+            `  orphan vector tables    ${result.removedOrphanCollections.length}`,
+            `  ts-resolution files     ${result.removedTypescriptResolutionFiles}`,
+            `  old managed runtimes    ${result.removedManagedRuntimes.length}`,
         );
     }
-
-    lines.push(
-        `${verb}: ${formatBytes(result.reclaimedBytes)}`,
-        `  publications removed    ${result.removedRoots.length}`,
-        `  retired generations     ${result.removedRetiredGenerations.length}`,
-        `  orphan vector tables    ${result.removedOrphanCollections.length}`,
-        `  ts-resolution files     ${result.removedTypescriptResolutionFiles}`,
-        `  old managed runtimes    ${result.removedManagedRuntimes.length}`,
-    );
 
     if (result.removedRoots.length > 0) {
         lines.push("", result.dryRun ? "Eligible publications:" : "Removed publications:");

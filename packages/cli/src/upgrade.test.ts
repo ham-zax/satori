@@ -161,4 +161,6 @@ test("combineUpgradeResult reports no-op closure without restart guidance", () =
 
     assert.equal(result.status, "up_to_date");
     assert.doesNotMatch(formatUpgradeText(result), /Restart/);
+    assert.match(formatUpgradeText(result), /satori doctor/);
+    assert.doesNotMatch(formatUpgradeText(result), /Verification: passed/);
 });

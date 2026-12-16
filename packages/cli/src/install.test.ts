@@ -4334,6 +4334,8 @@ test("uninstall --dry-run says it would remove or modify the paths it lists", as
         );
         const text = formatInstallText(preview);
         assert.match(text, /^Would remove or modify:$/m);
+        assert.match(text, /^Client: Codex$/m);
+        assert.doesNotMatch(text, /Claude Code|Antigravity/);
         assert.doesNotMatch(text, /Would create or modify:/);
         assert.match(text, /Codex configuration\s+\S+config\.toml/);
 

@@ -23,6 +23,23 @@ export function emitError(writers: CliWriters, token: string, message: string): 
 
 export const DEFAULT_TEXT_WIDTH = 100;
 
+export function wrapLine(line: string, width: number): string[] {
+    if (line.length <= width) return [line];
+    const indent = line.match(/^\s*(?:\d+\. )?/)?.[0] ?? "";
+    const continuation = " ".repeat(indent.length);
+    const lines: string[] = [];
+    let current = indent;
+    for (const word of line.slice(indent.length).trim().split(/\s+/)) {
+        if (current.length > indent.length && current.length + word.length + 1 > width) {
+            lines.push(current);
+            current = continuation;
+        }
+        current += (current.length === indent.length ? "" : " ") + word;
+    }
+    lines.push(current);
+    return lines;
+}
+
 function collapseWhitespace(value: string): string {
     return value.replace(/\s+/g, " ").trim();
 }

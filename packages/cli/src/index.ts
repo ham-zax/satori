@@ -44,7 +44,7 @@ import {
 import { verifyManagedPackageInstallability } from "./package-installability.js";
 import { resolveInstalledPackageVersions, resolveRuntimeVersionState, runDoctor } from "./doctor.js";
 import type { DoctorPackageVersion, DoctorResult, RuntimeVersionState } from "./doctor.js";
-import { emitDoctorText } from "./doctor-format.js";
+import { emitDoctorText, formatStatusText } from "./doctor-format.js";
 import { emitInstallText } from "./install-format.js";
 import { executeManagedRerankerCommand, formatRerankerText } from "./runtime-reranker.js";
 import { promptHiddenApiKey } from "./voyage-api-key.js";
@@ -342,11 +342,17 @@ function resolveCliSessionRootsEnv(
     env: NodeJS.ProcessEnv,
     homeDir: string,
     cwd: string | undefined,
+    indexPath?: string,
 ): Record<string, string> {
     if (env.SATORI_SESSION_ROOTS_JSON !== undefined && env.SATORI_SESSION_ROOTS_JSON !== "") {
         return {};
     }
     const candidates: string[] = [];
+    const effectiveCwd = path.resolve(cwd ?? process.cwd());
+    if (indexPath && fs.statSync(indexPath, { throwIfNoEntry: false })?.isDirectory()) {
+        const relative = path.relative(effectiveCwd, indexPath);
+        if (relative === ".." || relative.startsWith(`..${path.sep}`)) candidates.push(indexPath);
+    }
     if (command.kind === "wrapper") {
         for (let i = 0; i < command.wrapperArgs.length - 1; i += 1) {
             const flag = command.wrapperArgs[i];
@@ -389,7 +395,6 @@ function resolveCliSessionRootsEnv(
     }
     if (roots.size === 0) return {};
 
-    const effectiveCwd = path.resolve(cwd ?? process.cwd());
     try {
         if (fs.statSync(effectiveCwd).isDirectory() && !isBroad(effectiveCwd)) {
             roots.add(effectiveCwd);
@@ -429,6 +434,12 @@ function buildHelpPayload() {
             "policy [status|mode <automatic|approved_only>|approve <path...>|revoke <path...>] (inspect or restrict implicit local workspace access)",
             "uninstall [--client auto|all|codex|claude|opencode|cursor|vscode|windsurf|agy] [--dry-run] [--purge] (default: all supported clients; --purge also stops servers and deletes the runtime, models, and indexes)",
             "doctor [--verbose] [--json]",
+            "status [--json]",
+            "storage",
+            "index [path]",
+            "index list",
+            "index status [path]",
+            "index rebuild [path]",
             "gc [--dry-run] [--older-than <days>] [--worktree-days <days>] [--max-size <gib>]",
             "tools list",
             "tool call <toolName> --args-json '<json>'",
@@ -456,41 +467,49 @@ function formatHelpText(): string {
         "",
         "Get started (no global install required):",
         `  ${satoriCliCommand("install")}`,
-        `  ${satoriCliCommand("doctor")}`,
-        "  Restart your coding agent, then ask a codebase question — Satori indexes automatically,",
+        `  ${satoriCliCommand("status")}`,
+        "  Restart your agent. Satori indexes automatically in eligible repositories.",
         `  or run \`${satoriCliCommand("install --index")}\` inside a repository.`,
         "",
         "Optional persistent command:",
         "  npm install -g @satori-code/cli@latest",
         "",
-        "Commands:",
-        "  install       Install Satori for detected clients; use --client all to force all supported clients",
+        "Everyday commands:",
+        "  install       Set up Satori for detected clients",
+        "  status        Check runtime health and see what needs attention",
+        "  index [path]  Index a repository (defaults to the current directory)",
+        "  index list    Show visible indexes and active builds",
+        "  index status  Check a repository's index",
+        "  index rebuild Rebuild a repository's index",
+        "  storage       Check disk usage and estimate reclaimable space",
+        "",
+        "Runtime and maintenance:",
         "  version       Show installed CLI, MCP, and Core versions",
         "  upgrade       Update the CLI and its compatible MCP/Core runtime",
         "  terminate     Stop all running Satori MCP servers",
         "  reranker      Select or show reranking for the installed runtime",
-        "  policy        Inspect or restrict implicit local workspace access (automatic or approved_only)",
+        "  policy        Inspect or restrict local workspace access",
         "  doctor        Check installation, runtime, and client configuration",
-        "  gc            Inspect Satori disk usage and reclaim orphaned or idle index storage",
-        "  uninstall     Remove Satori-managed client configuration; add --purge to delete all Satori data",
-        "  tools list    List the available MCP tools (JSON by default; --format text for summary)",
+        "  gc            Reclaim index storage (preview with --dry-run)",
+        "  uninstall     Remove client configuration. Add --purge to delete all data.",
+        "",
+        "MCP tools:",
+        "  tools list    List MCP tools (use --format text for a summary)",
         "  tool call     Call an MCP tool from the terminal",
         "  <toolName>    Call an MCP tool directly with schema-driven --<flag> options",
         "",
-        "Common runtime changes:",
-        `  ${satoriCliCommand("reranker use voyage")}  Select Voyage (paid API; prompts for a missing key and saves to ~/.satori/.env)`,
-        "  --model <name> selects a Voyage model; Enter at the hidden key prompt cancels.",
-        `  ${satoriCliCommand("reranker use voyage --no-verify")}  Skip the Voyage reranker test call`,
-        `  ${satoriCliCommand("reranker disable")}  Disable LateOn (add --purge to delete its model)`,
-        `  ${satoriCliCommand("reranker enable")}  Enable LateOn`,
-        "  Restart configured clients after changing the runtime.",
+        "Reranking:",
+        "  satori reranker enable       Use local LateOn",
+        "  satori reranker disable      Turn off reranking",
+        "  satori reranker use voyage   Use a paid API that receives code excerpts",
+        "  Run `satori help reranker` for keys, models and --no-verify.",
         "",
         "Options:",
         "  -v, --version     Show installed CLI, MCP, and Core versions",
         "  --format json     Print structured output",
         "  --debug           Show MCP startup details",
         "",
-        "Run `satori <command> --help` for a command's options and examples.",
+        "Run `satori help <command>` or `satori <command> --help` for options and examples.",
         `Run \`${SATORI_CLI_NPX_COMMAND} --format json --help\` for complete command syntax.`,
         "",
     ].join("\n");
@@ -707,7 +726,7 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                 emitJson(writers, buildHelpPayload());
             } else {
                 writers.writeStdout(parsed.command.topic
-                    ? formatCommandHelpText(parsed.command.topic)
+                    ? formatCommandHelpText(parsed.command.topic, terminalWidth())
                     : formatHelpText());
             }
             return 0;
@@ -728,7 +747,7 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
             return 0;
         }
 
-        if (parsed.command.kind === "doctor") {
+        if (parsed.command.kind === "doctor" || parsed.command.kind === "status") {
             const result = await (options.doctorRunner || ((doctorOptions: { env: NodeJS.ProcessEnv }) => runDoctor({ env: doctorOptions.env })))({
                 env: effectiveEnv,
             });
@@ -736,20 +755,24 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                 || (parsed.globals.formatExplicit && parsed.globals.format === "json");
             if (wantsJson) {
                 emitJson(writers, result);
+            } else if (parsed.command.kind === "status") {
+                writers.writeStdout(formatStatusText(result, terminalWidth()));
             } else {
                 emitDoctorText(writers, result, { verbose: parsed.command.verbose });
             }
             return result.status === "error" ? 1 : 0;
         }
 
-        if (parsed.command.kind === "gc") {
+        if (parsed.command.kind === "gc" || parsed.command.kind === "storage") {
             const result = await (options.gcRunner ?? runGcCommand)({
                 homeDir,
                 env: effectiveEnv,
-                dryRun: parsed.command.dryRun,
-                olderThanDays: parsed.command.olderThanDays,
-                worktreeDays: parsed.command.worktreeDays,
-                maxSizeGib: parsed.command.maxSizeGib,
+                ...(parsed.command.kind === "storage" ? { dryRun: true } : {
+                    dryRun: parsed.command.dryRun,
+                    olderThanDays: parsed.command.olderThanDays,
+                    worktreeDays: parsed.command.worktreeDays,
+                    maxSizeGib: parsed.command.maxSizeGib,
+                }),
                 nowMs: options.nowMs?.(),
             });
             if (parsed.globals.formatExplicit && parsed.globals.format === "json") {
@@ -1053,6 +1076,13 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
             return 0;
         }
 
+        const indexPath = parsed.command.kind === "index" && parsed.command.action !== "list"
+            ? path.resolve(options.cwd ?? process.cwd(), parsed.command.path ?? ".")
+            : undefined;
+        if (indexPath && parsed.command.kind === "index" && parsed.command.action !== "status"
+            && !fs.statSync(indexPath, { throwIfNoEntry: false })?.isDirectory()) {
+            throw new CliError("E_USAGE", `Index target must be an existing directory: ${sanitizeTerminalText(indexPath)}`, 2);
+        }
         const defaultServer = options.serverCommand
             ? { command: options.serverCommand, args: options.serverArgs ?? [] }
             : resolveDefaultServerInvocation(homeDir);
@@ -1061,6 +1091,7 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
             { ...effectiveEnv, ...options.serverEnv },
             homeDir,
             options.cwd,
+            indexPath,
         );
         const session = await (options.connectSession || connectCliMcpSession)({
             command: defaultServer.command,
@@ -1070,6 +1101,11 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
                 ...sessionRootsEnv,
                 ...options.serverEnv,
                 SATORI_RUN_MODE: "cli",
+                // The explicit index command owns any mutation in this session.
+                ...(parsed.command.kind === "index" ? { SATORI_AUTO_INDEX_WORKSPACE: "false" } : {}),
+                ...(parsed.command.kind === "index" && parsed.command.action === "list"
+                    ? { SATORI_TOOL_PROFILE: "full" }
+                    : {}),
             },
             cwd: options.cwd,
             startupTimeoutMs,
@@ -1078,6 +1114,14 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
         });
 
         try {
+            if (parsed.command.kind === "index") {
+                const format = parsed.globals.formatExplicit ? parsed.globals.format : "text";
+                const action = parsed.command.action;
+                const toolName = action === "list" ? "list_codebases" : "manage_index";
+                const args = action === "list" ? {} : { action, path: indexPath };
+                return await invokeTool(toolName, args, session, DEFAULT_MANAGE_INDEX_POLL_INTERVAL_MS, writers, format, diagnostics);
+            }
+
             if (parsed.command.kind === "tools-list") {
                 const result = await session.listTools();
                 if (parsed.globals.format === "text") {
@@ -1124,7 +1168,8 @@ export async function runCli(argv: string[], options: RunCliOptions = {}): Promi
             : cliError.message;
         if (
             parsedFormat === "json"
-            && (parsedCommandKind === "tool-call" || parsedCommandKind === "wrapper")
+            && (parsedCommandKind === "tool-call" || parsedCommandKind === "wrapper"
+                || (parsedCommandKind === "index" && parsedFormatExplicit))
         ) {
             emitJson(writers, {
                 isError: true,

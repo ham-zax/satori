@@ -21,6 +21,9 @@ export type HelpTopic =
     | "install"
     | "uninstall"
     | "doctor"
+    | "status"
+    | "storage"
+    | "index"
     | "gc"
     | "upgrade"
     | "terminate"
@@ -34,6 +37,10 @@ export type ParsedCommand =
     | { kind: "help"; topic?: HelpTopic }
     | { kind: "version" }
     | { kind: "doctor"; json: boolean; verbose: boolean }
+    | { kind: "status"; json: boolean }
+    | { kind: "storage" }
+    | { kind: "index"; action: "list" }
+    | { kind: "index"; action: "status" | "create" | "reindex"; path?: string }
     | { kind: "gc"; dryRun: boolean; olderThanDays?: number; worktreeDays?: number; maxSizeGib?: number }
     | { kind: "upgrade" }
     | { kind: "terminate" }
@@ -114,6 +121,11 @@ export const COMMAND_OPTION_SPECS: Readonly<Record<HelpTopic, readonly CommandOp
         { flag: "--verbose", description: "Include paths, every check, and local diagnostics" },
         { flag: "--json", description: "Print the machine-readable result (same as --format json)" },
     ],
+    status: [
+        { flag: "--json", description: "Print the machine-readable Doctor result (same as --format json)" },
+    ],
+    storage: [],
+    index: [],
     gc: [
         { flag: "--dry-run", description: "Report storage breakdown and reclaimable items without deleting" },
         { flag: "--older-than", value: "days", description: "Evict idle repository publications unused for at least this many days" },
@@ -140,6 +152,9 @@ const HELP_TOPIC_BY_COMMAND: Readonly<Record<string, HelpTopic>> = {
     install: "install",
     uninstall: "uninstall",
     doctor: "doctor",
+    status: "status",
+    storage: "storage",
+    index: "index",
     gc: "gc",
     upgrade: "upgrade",
     terminate: "terminate",
@@ -156,6 +171,9 @@ const RESERVED_SUBCOMMANDS = new Set([
     "help",
     "version",
     "doctor",
+    "status",
+    "storage",
+    "index",
     "gc",
     "install",
     "uninstall",
@@ -489,7 +507,8 @@ function parseInstallCommand(kind: "install" | "uninstall", args: string[]): Par
 export function parseCliArgs(argv: string[]): ParsedCliInput {
     const { globals, rest } = parseGlobalOptions(argv);
     if (rest.length === 0 || rest[0] === "help" || rest.includes("--help") || rest.includes("-h")) {
-        const topic = rest.length > 0 && rest[0] !== "help" ? HELP_TOPIC_BY_COMMAND[rest[0]] : undefined;
+        const name = rest[0] === "help" ? rest[1] : rest[0];
+        const topic = Object.hasOwn(HELP_TOPIC_BY_COMMAND, name) ? HELP_TOPIC_BY_COMMAND[name] : undefined;
         return {
             globals,
             command: topic ? { kind: "help", topic } : { kind: "help" }
@@ -525,6 +544,36 @@ export function parseCliArgs(argv: string[]): ParsedCliInput {
             globals,
             command: { kind: "doctor", json, verbose }
         };
+    }
+
+    if (rest[0] === "status") {
+        if (rest.slice(1).some((token) => token !== "--json")) {
+            throw new CliError("E_USAGE", "Usage: satori status [--json]", 2);
+        }
+        return { globals, command: { kind: "status", json: rest.includes("--json") } };
+    }
+
+    if (rest[0] === "storage") {
+        if (rest.length !== 1) {
+            throw new CliError("E_USAGE", "Usage: satori storage", 2);
+        }
+        return { globals, command: { kind: "storage" } };
+    }
+
+    if (rest[0] === "index") {
+        const [, first, second] = rest;
+        if (first === "list" && rest.length === 2) {
+            return { globals, command: { kind: "index", action: "list" } };
+        }
+        const action = first === "rebuild" ? "reindex" : first === "status" ? "status" : "create";
+        const target = action === "create" ? first : second;
+        const maxLength = action === "create" ? 2 : 3;
+        if (rest.length > maxLength || (target !== undefined && (
+            !target.trim() || target.startsWith("-") || target.includes("\0")
+        ))) {
+            throw new CliError("E_USAGE", "Invalid index arguments. Run satori index --help for usage.", 2);
+        }
+        return { globals, command: { kind: "index", action, ...(target !== undefined ? { path: target } : {}) } };
     }
 
     if (rest[0] === "install") {

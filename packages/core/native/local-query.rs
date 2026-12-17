@@ -33,6 +33,7 @@ fn try_main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let bin = args.first().map(String::as_str).unwrap_or("rust-bin");
     match args.get(1).map(String::as_str) {
+        Some("query-index") if args.len() == 2 => query_index(),
         Some("pack-navigation") if args.len() == 3 => pack_navigation(Path::new(&args[2])),
         Some("build") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), None),
         Some("fork") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), Some(Path::new("/proc/self/fd/3"))),
@@ -193,7 +194,7 @@ fn pack_navigation(path: &Path) -> Result<(), String> {
     write_navigation(io::stdin().lock(), path, None)
 }
 
-fn write_navigation(mut input: impl Read, path: &Path, mut base: Option<File>) -> Result<(), String> {
+fn write_navigation(mut input: impl Read, path: &Path, base: Option<File>) -> Result<(), String> {
     let mut prefix = [0; 12];
     input.read_exact(&mut prefix).map_err(|e| e.to_string())?;
     let count = get_u32(&prefix, 8);
@@ -203,6 +204,9 @@ fn write_navigation(mut input: impl Read, path: &Path, mut base: Option<File>) -
     let mut directory = Vec::new();
     let mut payload = Vec::new();
     let mut keys = std::collections::HashSet::new();
+    let buffered = |file| BufReader::with_capacity(256 * 1024, file);
+    let mut base = base.map(buffered);
+    let mut next_offset = None;
     for _ in 0..count {
         // Kind + 128-bit path/hash key, length, SHA-256, source offset.
         let mut row = [0; 61];
@@ -223,22 +227,20 @@ fn write_navigation(mut input: impl Read, path: &Path, mut base: Option<File>) -
                 return Err("truncated navigation contribution".into());
             }
         } else {
-            let file = match &base {
-                Some(file) => file,
-                None => base.insert(File::open("/proc/self/fd/3").map_err(|e| e.to_string())?),
+            let reader = match &mut base {
+                Some(reader) => reader,
+                None => base.insert(buffered(File::open("/proc/self/fd/3").map_err(|e| e.to_string())?)),
             };
             payload.clear();
             if offset < 8 || offset.checked_add(size as u64).is_none() {
                 return Err("invalid navigation extent".into());
             }
-            let mut reader = file;
-            reader
-                .seek(SeekFrom::Start(offset))
-                .map_err(|e| e.to_string())?;
-            reader
-                .take(size as u64)
-                .read_to_end(&mut payload)
-                .map_err(|e| e.to_string())?;
+            // Keep read-ahead across consecutive contributions, but authenticate each one.
+            if next_offset != Some(offset) {
+                reader.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+            }
+            next_offset = Some(offset + size as u64);
+            reader.take(size as u64).read_to_end(&mut payload).map_err(|e| e.to_string())?;
             if payload.len() != size {
                 return Err("truncated navigation source".into());
             }
@@ -262,6 +264,31 @@ fn write_navigation(mut input: impl Read, path: &Path, mut base: Option<File>) -
 struct ForkSource {
     file: File,
     header: Header,
+}
+
+// Expand only the ordinal stream. Fresh document payloads stay on disk.
+fn expand_runs(text: &str, count: u32) -> Result<String, String> {
+    use std::fmt::Write;
+    let mut result = String::new();
+    let mut remaining = count;
+    let parse = |v: &str| v.parse::<u32>().map_err(|_| "invalid fork run");
+    for line in text.lines() {
+        if let Some(run) = line.strip_prefix('@') {
+            let (start, length) = run.split_once(':').ok_or("missing fork run length")?;
+            let (start, length) = (parse(start)?, parse(length)?);
+            if length == 0 || length > remaining || start > count - length {
+                return Err("invalid fork run bounds".into());
+            }
+            remaining -= length;
+            for id in start..start + length {
+                writeln!(result, "@{id}").unwrap();
+            }
+        } else {
+            result.push_str(line);
+            result.push('\n');
+        }
+    }
+    Ok(result)
 }
 
 fn parse_fork_row_sources(terms_text: &str, max_old: u32) -> Result<Vec<Option<u32>>, String> {
@@ -325,6 +352,15 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
 
     let terms_text = fs::read_to_string(&terms_path).map_err(|e| e.to_string())?;
 
+    let mut runs = None;
+    let terms_text = match (&fork_source, terms_text.strip_prefix("!runs\n")) {
+        (Some(src), Some(body)) => {
+            let expanded = expand_runs(body, src.header.num_docs)?;
+            runs = Some(parse_fork_row_sources(&expanded, src.header.num_docs)?);
+            expanded
+        }
+        _ => terms_text,
+    };
     let (db_file, pending) = create_pending_db(db_path)?;
     let mut out = BufWriter::with_capacity(1 << 20, db_file);
     let mut cursor: u64 = HEADER_SIZE as u64;
@@ -335,8 +371,15 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
     let vectors_offset = cursor;
     let (num_docs, inv_norms) = match fork_source.as_mut() {
         Some(src) => {
-            let row_sources = parse_fork_row_sources(&terms_text, src.header.num_docs)?;
-            stream_vectors_fork(&vec_path, src, &row_sources, &mut out, &mut cursor)?
+            let ordinary;
+            let row_sources = match &runs {
+                Some(rows) => rows,
+                None => {
+                    ordinary = parse_fork_row_sources(&terms_text, src.header.num_docs)?;
+                    &ordinary
+                }
+            };
+            stream_vectors_fork(&vec_path, src, row_sources, &mut out, &mut cursor)?
         }
         None => stream_vectors(&vec_path, &mut out, &mut cursor)?,
     };
@@ -402,7 +445,7 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
 
     // 3. Selective navigation: stream raw payloads to DB, then write compact sorted key index
     let nav_payloads_offset = cursor;
-    let nav_built = stream_nav(&nav_path, fork_source.as_mut(), &mut out, &mut cursor)?;
+    let nav_built = stream_nav(&nav_path, runs.as_deref(), fork_source.as_mut(), &mut out, &mut cursor)?;
     let nav_index_offset = cursor;
     for &v in &nav_built.key_ends {
         out.write_all(&v.to_le_bytes())
@@ -794,8 +837,43 @@ impl NavPayloads {
     }
 }
 
+// Parent metadata has already been decoded and verified by openArtifact. Copy
+// its exact serialized fields; a quote within a JSON string is always escaped.
+fn fork_metadata(
+    src: &ForkSource, index: &NavPayloads, rows: &[Option<u32>],
+    reader: &mut impl BufRead, line: &mut Vec<u8>,
+) -> Result<(), String> {
+    if !line.ends_with(b"\"fields\":[\n") { return Err("invalid fork metadata prefix".into()); }
+    line.pop();
+    let count = src.header.num_docs as usize;
+    let (off, len) = index.get(count)?;
+    let mut bytes = vec![0; len as usize];
+    src.file.read_exact_at(&mut bytes, off).map_err(|e| e.to_string())?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid parent metadata")?;
+    let fields = text.split_once("\"fields\":[").and_then(|(_, s)| s.strip_suffix("]}"))
+        .ok_or("invalid parent fields")?;
+    let mut starts = vec![0];
+    starts.extend(fields.match_indices("},{\"id\":").map(|(i, _)| i + 2));
+    if count == 0 && fields.is_empty() { starts.clear(); }
+    if starts.len() != count { return Err("invalid parent field count".into()); }
+    starts.push(fields.len() + 1);
+    for (i, row) in rows.iter().enumerate() {
+        if i > 0 { line.push(b','); }
+        if let Some(id) = row {
+            let j = *id as usize;
+            line.extend_from_slice(&fields.as_bytes()[starts[j]..starts[j + 1] - 1]);
+        } else {
+            if reader.read_until(b'\n', line).map_err(|e| e.to_string())? == 0
+                || line.pop() != Some(b'\n') { return Err("missing fresh fork field".into()); }
+        }
+    }
+    line.extend_from_slice(b"]}");
+    Ok(())
+}
+
 fn stream_nav(
     nav_path: &Path,
+    runs: Option<&[Option<u32>]>,
     mut source: Option<&mut ForkSource>,
     out: &mut BufWriter<File>,
     cursor: &mut u64,
@@ -839,11 +917,28 @@ fn stream_nav(
     let mut line_buf = Vec::with_capacity(4096);
     loop {
         line_buf.clear();
-        let n = reader
-            .read_until(b'\n', &mut line_buf)
-            .map_err(|e| format!("read {}: {e}", nav_path.display()))?;
-        if n == 0 {
+        let ordinal = key_ends.len();
+        if let Some(Some(old)) = runs.and_then(|rows| rows.get(ordinal)) {
+            write!(line_buf, "{ordinal:010}\t@{old}").unwrap();
+        } else if reader.read_until(b'\n', &mut line_buf).map_err(|e| e.to_string())? == 0 {
+            if runs.is_some_and(|rows| ordinal != rows.len() + 1) {
+                return Err("incomplete fork navigation".into());
+            }
             break;
+        }
+        if let Some(src) = source.as_deref_mut() {
+            if fork_nav.is_none() && (runs.is_some() || line_buf.windows(2).any(|p| p == b"\t@")) {
+                let start = src.header.nav_index_offset.checked_add(u64::from(src.header.num_nav) * 4)
+                    .ok_or("invalid fork nav index offset")?;
+                src.file.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+                copy_buf.resize(COPY_BUF_MAX, 0);
+                fork_nav = Some(NavPayloads::read(&mut src.file, &src.header)?);
+            }
+            if let Some(rows) = runs {
+                if ordinal == rows.len() {
+                    fork_metadata(src, fork_nav.as_ref().unwrap(), rows, &mut reader, &mut line_buf)?;
+                }
+            }
         }
         let mut line = line_buf.as_slice();
         if let Some(stripped) = line.strip_suffix(b"\n") {
@@ -880,19 +975,7 @@ fn stream_nav(
                 .map_err(|_| "invalid fork nav ordinal".to_string())?
                 .parse::<usize>()
                 .map_err(|_| "invalid fork nav ordinal".to_string())?;
-            // A fork with only fresh payloads needs neither the old index nor a copy buffer.
-            let index = match &fork_nav {
-                Some(index) => index,
-                None => {
-                    let start = src.header.nav_index_offset
-                        .checked_add(u64::from(src.header.num_nav) * 4)
-                        .ok_or("invalid fork nav index offset")?;
-                    src.file.seek(SeekFrom::Start(start))
-                        .map_err(|e| format!("seek fork nav index: {e}"))?;
-                    copy_buf.resize(COPY_BUF_MAX, 0);
-                    fork_nav.insert(NavPayloads::read(&mut src.file, &src.header)?)
-                }
-            };
+            let index = fork_nav.as_ref().ok_or("missing fork index")?;
             let (src_off, plen) = index.get(old).map_err(|e| format!("fork {e}"))?;
             let plen_usize = plen as usize;
             payload_offsets.push(*cursor);
@@ -1950,59 +2033,128 @@ impl LitResult {
     }
 }
 
+const K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,ssse3")]
+unsafe fn sha_block_x86(h: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::x86_64::*;
+    // SHA256RNDS2 takes ABEF and CDGH in high-to-low lane order.
+    let mut abef = _mm_set_epi32(h[0] as i32, h[1] as i32, h[4] as i32, h[5] as i32);
+    let mut cdgh = _mm_set_epi32(h[2] as i32, h[3] as i32, h[6] as i32, h[7] as i32);
+    let swap = _mm_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
+    let mut w = [_mm_setzero_si128(); 4];
+    for i in 0..16 {
+        let j = i % 4;
+        w[j] = if i < 4 {
+            _mm_shuffle_epi8(_mm_loadu_si128(block.as_ptr().add(i * 16).cast()), swap)
+        } else {
+            let a = _mm_sha256msg1_epu32(w[j], w[(j + 1) % 4]);
+            let last = w[(j + 3) % 4];
+            let b = _mm_alignr_epi8::<4>(last, w[(j + 2) % 4]);
+            _mm_sha256msg2_epu32(_mm_add_epi32(a, b), last)
+        };
+        let wk = _mm_add_epi32(w[j], _mm_loadu_si128(K.as_ptr().add(i * 4).cast()));
+        cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+        abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(wk));
+    }
+    let [f,e,b,a]: [u32; 4] = std::mem::transmute(abef);
+    let [hh,g,d,c]: [u32; 4] = std::mem::transmute(cdgh);
+    for (word, value) in h.iter_mut().zip([a,b,c,d,e,f,g,hh]) {
+        *word = word.wrapping_add(value);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn sha_block_arm(h: &mut [u32; 8], block: &[u8; 64]) {
+    use std::arch::aarch64::*;
+    let mut a = vld1q_u32(h.as_ptr());
+    let mut e = vld1q_u32(h.as_ptr().add(4));
+    let mut w = [vdupq_n_u32(0); 4];
+    for i in 0..16 {
+        let j = i % 4;
+        w[j] = if i < 4 {
+            vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(block.as_ptr().add(i * 16))))
+        } else {
+            let t = vsha256su0q_u32(w[j], w[(j + 1) % 4]);
+            vsha256su1q_u32(t, w[(j + 2) % 4], w[(j + 3) % 4])
+        };
+        let wk = vaddq_u32(w[j], vld1q_u32(K.as_ptr().add(i * 4)));
+        let previous = a;
+        a = vsha256hq_u32(a, e, wk);
+        e = vsha256h2q_u32(e, previous, wk);
+    }
+    vst1q_u32(h.as_mut_ptr(), vaddq_u32(a, vld1q_u32(h.as_ptr())));
+    vst1q_u32(h.as_mut_ptr().add(4), vaddq_u32(e, vld1q_u32(h.as_ptr().add(4))));
+}
+
+fn sha_block_portable(h: &mut [u32; 8], block: &[u8; 64]) {
+let mut w = [0u32; 64];
+    for i in 0..16 {
+        let j = i * 4;
+        w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let t2 = s0.wrapping_add(maj);
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(t1);
+        d = c;
+        c = b;
+        b = a;
+        a = t1.wrapping_add(t2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 fn lit_sha256(data: &[u8]) -> [u8; 32] {
-    const K: [u32; 64] = [
-        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-    ];
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("sha") && std::is_x86_feature_detected!("ssse3") {
+        // SAFETY: checked both instruction sets above.
+        return sha256(data, |h, b| unsafe { sha_block_x86(h, b) });
+    }
+    #[cfg(target_arch = "aarch64")]
+    if std::arch::is_aarch64_feature_detected!("sha2") {
+        return sha256(data, |h, b| unsafe { sha_block_arm(h, b) });
+    }
+    sha256(data, sha_block_portable)
+}
+
+fn sha256(data: &[u8], compress: impl Fn(&mut [u32; 8], &[u8; 64])) -> [u8; 32] {
     let mut h: [u32; 8] = [
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
         0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let compress = |h: &mut [u32; 8], block: &[u8; 64]| {
-        let mut w = [0u32; 64];
-        for i in 0..16 {
-            let j = i * 4;
-            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = hh.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
-    };
     let mut chunks = data.chunks_exact(64);
     for chunk in &mut chunks {
         let block: &[u8; 64] = chunk.try_into().unwrap();
@@ -2025,6 +2177,107 @@ fn lit_sha256(data: &[u8]) -> [u8; 32] {
         out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
     }
     out
+}
+
+// Merge the two posting directories without decoding symbol or edge JSON.
+// Maps are old/local ordinal -> published ordinal; MAX removes a replaced row.
+fn query_index() -> Result<(), String> {
+    let mut bytes = Vec::new();
+    io::stdin().take(1 << 31).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    let mut input = LitCursor { buf: &bytes, pos: 0 };
+    let idfs = input.len_bytes()?;
+    let average = input.take(8)?;
+    let mut out = BufWriter::new(io::stdout().lock());
+    for claims in [true, false] {
+        let mut entries: HashMap<&[u8], Vec<u8>> = HashMap::new();
+        for _ in 0..2 {
+            let symbols = input.len_bytes()?;
+            let edges = input.len_bytes()?;
+            let data = input.len_bytes()?;
+            if data.is_empty() { continue; }
+            let word = |b: &[u8], i: usize| -> Result<usize, String> {
+                Ok(u32::from_le_bytes(b.get(i..i+4).ok_or("bad index offset")?.try_into().unwrap()) as usize)
+            };
+            let count = word(data, 0)?;
+            for i in 0..count {
+                let start = word(data, 4+i*4)?;
+                let end = word(data, 8+i*4)?;
+                let row = data.get(start..end).ok_or("bad index row")?;
+                let n = word(row, 0)?;
+                let key = row.get(4..4+n).ok_or("bad posting key")?;
+                let term = !claims && key.starts_with(b"term:");
+                let map = if !claims && (key.starts_with(b"in:") || key.starts_with(b"out:")) { edges } else { symbols };
+                let payload = row.get(4+n+if term {16} else {0}..).ok_or("bad posting")?;
+                let width = if term {16} else {4};
+                if payload.len() % width != 0 { return Err("invalid posting size".into()); }
+                let values = entries.entry(key).or_default();
+                for item in payload.chunks_exact(width) {
+                    let id = word(item, 0)?;
+                    let next = if map.is_empty() { id } else { word(map, id*4)? };
+                    if next == u32::MAX as usize { continue; }
+                    values.extend_from_slice(&(next as u32).to_le_bytes());
+                    values.extend_from_slice(&item[4..]);
+                }
+            }
+        }
+        entries.retain(|_, v| !v.is_empty());
+        let mut rows: Vec<_> = entries.into_iter().collect();
+        rows.sort_unstable_by_key(|(key, _)| *key);
+        let mut ties = HashMap::new();
+        if !claims && !idfs.is_empty() {
+            let mut ids = Vec::new();
+            for (key, values) in &rows {
+                if let Some(name) = key.strip_prefix(b"id:") {
+                    if values.len() != 4 { return Err("duplicate symbol id".into()); }
+                    ids.push((std::str::from_utf8(name).map_err(|e| e.to_string())?, values[..4].try_into().unwrap()));
+                }
+            }
+            ids.sort_unstable_by(|a,b| a.0.encode_utf16().cmp(b.0.encode_utf16()));
+            // Only named non-file documents participate in ranking ties.
+            let docs = input.len_bytes()?;
+            for (_, id) in ids {
+                let ord = u32::from_le_bytes(id) as usize;
+                if *docs.get(ord).ok_or("bad document ordinal")? != 0 {
+                    ties.insert(id, ties.len() as u32);
+                }
+            }
+            if (ties.len()+1)*8 != idfs.len() { return Err("invalid document count".into()); }
+        }
+        let mut result = vec![0; 8 + 4*rows.len()];
+        result[..4].copy_from_slice(&(rows.len() as u32).to_le_bytes());
+        for (i, (key, mut values)) in rows.into_iter().enumerate() {
+            let offset = u32::try_from(result.len()).map_err(|e| e.to_string())?;
+            result[4+i*4..8+i*4].copy_from_slice(&offset.to_le_bytes());
+            result.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            result.extend_from_slice(key);
+            if !claims && key.starts_with(b"term:") {
+                let mut postings: Vec<[u8;16]> = values.chunks_exact(16).map(|p| p.try_into().unwrap()).collect();
+                postings.sort_unstable_by_key(|p| u32::from_le_bytes(p[..4].try_into().unwrap()));
+                let start = postings.len()*8;
+                result.extend_from_slice(idfs.get(start..start+8).ok_or("bad term frequency")?);
+                result.extend_from_slice(average);
+                for mut p in postings {
+                    let id: [u8;4] = p[..4].try_into().unwrap();
+                    p[4..8].copy_from_slice(&ties.get(&id).ok_or("unknown document")?.to_le_bytes());
+                    result.extend_from_slice(&p);
+                }
+            } else {
+                if values.len() > 4 {
+                    let mut ids: Vec<_> = values.chunks_exact(4).map(|v| u32::from_le_bytes(v.try_into().unwrap())).collect();
+                    ids.sort_unstable();
+                    values.clear();
+                    for id in ids { values.extend_from_slice(&id.to_le_bytes()); }
+                }
+                result.extend_from_slice(&values);
+            }
+        }
+        let end = u32::try_from(result.len()).map_err(|e| e.to_string())?;
+        let last = 4 + 4*u32::from_le_bytes(result[..4].try_into().unwrap()) as usize;
+        result[last..last+4].copy_from_slice(&end.to_le_bytes());
+        out.write_all(&end.to_le_bytes()).and_then(|_| out.write_all(&result)).map_err(|e| e.to_string())?;
+    }
+    input.finish()?;
+    out.flush().map_err(|e| e.to_string())
 }
 
 struct LitCursor<'a> {
@@ -2450,6 +2703,14 @@ fn cmd_serve_literal() -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dispatched_digest_matches_portable_across_padding_boundaries() {
+        let data: Vec<u8> = (0..4096).map(|i| (i * 17) as u8).collect();
+        for n in (0..260).chain([4095, 4096]) {
+            assert_eq!(lit_sha256(&data[..n]), sha256(&data[..n], sha_block_portable));
+        }
+    }
 
     #[test]
     fn navigation_rejects_invalid_frames_and_reuse() {

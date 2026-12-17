@@ -6,6 +6,7 @@ export {
     MAX_INDEXED_SOURCE_FILE_BYTES,
     classifyFilePathByPolicy,
     isIndexableFileByPolicySync,
+    isIndexableFileObservationByPolicySync,
     normalizeSupportedExtensions,
 } from './config/index-policy';
 export {

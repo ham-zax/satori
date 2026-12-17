@@ -186,6 +186,8 @@ export interface ResolutionProjectInput {
     readonly language: string;
     readonly registry: SymbolRegistry;
     readonly previousRegistry?: SymbolRegistry;
+    /** Complete retained claim lists of owners with a target in the single edited TS file. */
+    readonly previousTargetClaims?: ReadonlyMap<string, readonly ResolutionClaim[]>;
     readonly changedFiles?: ReadonlySet<string>;
 }
 
@@ -212,6 +214,16 @@ export interface ResolutionProjectEvidence {
     readonly sourceControlFiles?: readonly string[];
     /** Truthful provider coverage for capability/status projection. */
     readonly coverage?: SemanticProviderCoverage;
+}
+
+/**
+ * Project discovery does not consult symbol rows. Keep it independent of
+ * registry lookup views so callers can send it across worker boundaries.
+ */
+export interface ResolutionProjectDiscoveryInput {
+    readonly rootPath: string;
+    readonly language: string;
+    readonly manifest: SymbolRegistry['manifest'];
 }
 
 export interface ResolutionProjectAnalyzer {

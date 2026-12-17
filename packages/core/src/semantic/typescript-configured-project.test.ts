@@ -5,9 +5,11 @@ import path from 'node:path';
 import test from 'node:test';
 
 import * as ts from './typescript-api';
+import { TypeScriptFsBoundary } from './typescript-fs-boundary';
 
 import {
     TypeScriptLanguageServiceSession,
+    TypeScriptConfigBatch,
     TypeScriptConfigReadError,
     TypeScriptSourceBudgetTracker,
     loadTypeScriptConfiguredProject,
@@ -795,4 +797,37 @@ test('idle cleanup releases reference proofs even without language-service sessi
         t.mock.timers.reset();
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('batched project discovery rechecks extends, directory membership and negative probes', t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-config-proof-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const base = path.join(root, 'base.json');
+    const configs = ['a', 'b'].map(dir => path.join(root, dir, 'tsconfig.json'));
+    writeJson(base, { compilerOptions: { strict: true, types: [] } });
+    for (const config of configs) {
+        writeJson(config, { extends: '../base', include: ['*.ts'] });
+        write(path.join(path.dirname(config), 'file.ts'), 'export const n = 1;');
+    }
+    let previous: TypeScriptConfigBatch['verified'] | undefined;
+    const parse = () => {
+        const boundary = new TypeScriptFsBoundary(root);
+        const batch = new TypeScriptConfigBatch(boundary, previous);
+        try {
+            const parsed = configs.map(config => loadTypeScriptConfiguredProject(config, { boundary, batch }));
+            for (const [i, project] of parsed.entries()) {
+                assert.deepEqual(project, loadTypeScriptConfiguredProject(configs[i], { boundary }));
+            }
+            previous = batch.verified;
+            return parsed;
+        } finally { batch.close(); }
+    };
+    const first = parse();
+    assert.equal(parse()[0], first[0]);
+    write(path.join(root, 'a/added.ts'), 'export const added = 1;');
+    assert.equal(parse()[0].fileNames.length, 2);
+    writeJson(base, { compilerOptions: { strict: false, types: [] } });
+    assert.ok(parse().every(project => project.options.strict === false));
+    write(path.join(root, 'base'), '{"compilerOptions":{"noLib":true}}');
+    parse();
 });

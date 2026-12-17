@@ -1,3 +1,7 @@
+import {
+    canonicalizeRelationshipAnalysisEvidence,
+    compareRelationshipRecords as compareShardRecords,
+} from './shard-format';
 import { drainResolutionWork, drainResolutionWorkAsync, type RelationshipResolutionWork, type RelationshipResolutionWorkOptions } from './resolution-work';
 import { isLanguageCapabilitySupportedForLanguage } from '../language';
 import type { LanguageAnalysisResult } from '../language-analysis';
@@ -67,7 +71,6 @@ export interface BuildRelationshipDeltaResult {
 }
 
 function relationshipJson(value: unknown): string {
-    // Key order is not normalized: a representation-only difference reports "changed" and rewrites the shard.
     return JSON.stringify(value) ?? 'undefined';
 }
 
@@ -87,18 +90,8 @@ function relationshipRecordsJsonByFile(
     }
     return new Map([...recordsByFile].map(([file, fileRecords]) => [
         file,
-        relationshipJson(fileRecords.sort(compareRelationshipRecords)),
+        relationshipJson(fileRecords.sort(compareShardRecords)),
     ]));
-}
-
-function getFileOwners(symbols: readonly SymbolRecord[]): Map<string, SymbolRecord> {
-    const fileOwners = new Map<string, SymbolRecord>();
-    for (const symbol of symbols) {
-        if (symbol.kind === 'file') {
-            fileOwners.set(symbol.file, symbol);
-        }
-    }
-    return fileOwners;
 }
 
 function resolveUniqueLocalSymbol(
@@ -399,14 +392,16 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
 
 
 function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForRegistryInput): RelationshipRecord[] {
-    const fileOwners = getFileOwners(input.registry.symbols);
+    const sources = input.sourceFiles
+        ? [...input.sourceFiles].flatMap(file => input.registry.symbolsByFile.get(file) ?? [])
+        : input.registry.symbols;
     const tsModuleTargets = resolutionEvidence(input, 'typescript')?.moduleTargetsByFile;
     const jsModuleTargets = resolutionEvidence(input, 'javascript')?.moduleTargetsByFile;
     const symbolsByFile = input.registry.symbolsByFile;
     const availableFiles = new Set(input.registry.manifest.files.map((file) => file.path));
     const recordsByKey = new Map<string, RelationshipRecord>();
 
-    for (const source of input.registry.symbols.filter((symbol) => symbol.kind === 'file')) {
+    for (const source of sources.filter((symbol) => symbol.kind === 'file')) {
         if (input.sourceFiles && !input.sourceFiles.has(source.file)) continue;
         const evidence = getEvidence(input.analysisByFile, source.file);
         if (!evidence) continue;
@@ -434,7 +429,7 @@ function buildImportExportRelationshipsForRegistry(input: BuildRelationshipsForR
                             availableFiles,
                         )
                     : undefined);
-                const target = targetPath ? fileOwners.get(targetPath) : undefined;
+                const target = targetPath ? symbolsByFile.get(targetPath)?.filter(symbol => symbol.kind === 'file').at(-1) : undefined;
                 if (!target) continue;
                 const record: RelationshipRecord = {
                     sourceKey: source.symbolKey,
@@ -509,28 +504,37 @@ export function buildRelationshipDeltaAsync(
 
 function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): RelationshipResolutionWork<BuildRelationshipDeltaResult> {
     const affectedFiles = new Set(input.changedFiles);
-    const changedTargetNames = new Set<string>();
+    const changedTargetNames = new Map<string, Set<string>>();
+    const noteTarget = (symbol: SymbolRecord) => {
+        if (symbol.kind === 'file') return;
+        const languages = changedTargetNames.get(symbol.name) ?? new Set<string>();
+        languages.add(symbol.language);
+        changedTargetNames.set(symbol.name, languages);
+    };
+    const strategies = input.strategyRegistry ?? (input.semanticRegistry
+        ? new DefaultLanguageResolutionStrategyRegistry(undefined, input.semanticRegistry)
+        : defaultResolutionStrategyRegistry);
     const previousFilesByPath = new Map(
         input.previousRegistry.manifest.files.map((file) => [file.path, file]),
     );
     const previousAvailableFiles = new Set(previousFilesByPath.keys());
     const availableFiles = new Set(input.registry.manifest.files.map((file) => file.path));
-    const changedPreviousTargetInstanceIds = new Set(
-        input.previousRegistry.symbols
-            .filter((symbol) => symbol.kind !== 'file' && input.changedFiles.has(symbol.file))
-            .map((symbol) => symbol.symbolInstanceId),
-    );
+    const changedPreviousTargetInstanceIds = new Set<string>();
+    for (const file of input.changedFiles) {
+        for (const symbol of input.previousRegistry.symbolsByFile.get(file) ?? []) {
+            if (symbol.kind === 'file') continue;
+            changedPreviousTargetInstanceIds.add(symbol.symbolInstanceId);
+            noteTarget(symbol);
+        }
+        for (const symbol of input.registry.symbolsByFile.get(file) ?? []) {
+            noteTarget(symbol);
+        }
+    }
     for (const record of input.existingRecords) {
         if (record.targetInstanceId && changedPreviousTargetInstanceIds.has(record.targetInstanceId)) {
             affectedFiles.add(record.file);
         }
     }
-    for (const symbol of [...input.previousRegistry.symbols, ...input.registry.symbols]) {
-        if (symbol.kind !== 'file' && input.changedFiles.has(symbol.file)) {
-            changedTargetNames.add(symbol.name);
-        }
-    }
-
     if (input.previousAnalysisByFile && input.changedFiles.size > 0) {
         const changedFilesList = [...input.changedFiles];
         const hasColonInChanged = changedFilesList.some((file) => file.includes(':'));
@@ -559,7 +563,12 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         if (affectedFiles.has(file.path)) continue;
         const evidence = getEvidence(input.analysisByFile, file.path);
         if (!evidence) continue;
-        if (evidence.callSites.some((call) => changedTargetNames.has(call.calleeName))) {
+        // CBM resolves within one language. An unrelated namesake must not
+        // rebuild an untouched owner without its provider's evidence.
+        if (evidence.callSites.some(({ calleeName }) => {
+            const languages = changedTargetNames.get(calleeName);
+            return languages && (languages.has(file.language) || strategies.strategyForLanguage(file.language) !== 'cbm_semantic');
+        })) {
             affectedFiles.add(file.path);
             continue;
         }
@@ -609,7 +618,11 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         const entries = input.semanticEvidenceByLanguage instanceof Map
             ? [...input.semanticEvidenceByLanguage.entries()]
             : Object.entries(input.semanticEvidenceByLanguage);
-        for (const [lang] of entries) {
+        for (const [lang, evidence] of entries) {
+            if (evidence.affectedSourceFiles) {
+                for (const file of evidence.affectedSourceFiles) affectedFiles.add(file);
+                continue;
+            }
             for (const file of input.registry.manifest.files) {
                 if (file.language === lang) {
                     affectedFiles.add(file.path);
@@ -637,10 +650,13 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
             binding.moduleSpecifier && !binding.moduleSpecifier.startsWith('.')
             && binding.span.startByte === record.span?.startByte && binding.span.endByte === record.span.endByte) ?? false;
     });
+    // Snapshot the persisted form before rebuilding replaces claims on affected owners.
     const existingEvidenceByFile = new Map<string, string>();
     for (const file of affectedFiles) {
         if (!input.changedFiles.has(file)) {
-            existingEvidenceByFile.set(file, relationshipJson(getEvidence(input.previousAnalysisByFile, file)));
+            existingEvidenceByFile.set(file, relationshipJson(canonicalizeRelationshipAnalysisEvidence(
+                getEvidence(input.previousAnalysisByFile, file),
+            )));
         }
     }
     const rebuilt = yield* buildRelationshipsForRegistryWork({
@@ -677,7 +693,7 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
     const filesToRewrite = [...affectedFiles].filter((file) => (
         input.changedFiles.has(file)
         || (finalRecordsByFile.get(file) ?? '[]') !== (existingRecordsByFile.get(file) ?? '[]')
-        || relationshipJson(getEvidence(input.analysisByFile, file)) !== existingEvidenceByFile.get(file)
+        || relationshipJson(canonicalizeRelationshipAnalysisEvidence(getEvidence(input.analysisByFile, file))) !== existingEvidenceByFile.get(file)
     )).sort(compareStrings);
     return {
         records,

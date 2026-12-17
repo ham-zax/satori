@@ -4,7 +4,7 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import test, { type TestContext } from 'node:test';
 
-import type { SemanticProjectInput } from '../semantic/contracts';
+import type { SemanticSourceFile } from '../semantic/contracts';
 import { ThreadedWasmSemanticProjectAnalyzer } from '../semantic/wasm/wasm-threaded-analyzer';
 import {
     POLYGLOT,
@@ -75,16 +75,17 @@ export async function assertPrewarmedSyncMatchesFullIndex(
     initial: EquivalenceFiles = prewarmedInitial(),
     edits: ReadonlyArray<EquivalenceEdit> = PREWARMED_EDITS,
 ): Promise<void> {
-    const original = ThreadedWasmSemanticProjectAnalyzer.prototype.prepareSourceTrees;
+    const original = ThreadedWasmSemanticProjectAnalyzer.prototype.prepareSourceTreesLazy;
     let preparations = 0;
-    t.mock.method(ThreadedWasmSemanticProjectAnalyzer.prototype, 'prepareSourceTrees', function (
-        this: ThreadedWasmSemanticProjectAnalyzer, input: SemanticProjectInput, signal?: AbortSignal,
+    t.mock.method(ThreadedWasmSemanticProjectAnalyzer.prototype, 'prepareSourceTreesLazy', function (
+        this: ThreadedWasmSemanticProjectAnalyzer,
+        language: string, load: () => readonly SemanticSourceFile[], signal?: AbortSignal,
     ) {
         preparations++;
-        return original.call(this, input, signal);
+        return original.call(this, language, load, signal);
     });
     await assertSyncMatchesFullIndex(name, initial, edits, true, true, settings);
-    assert.ok(preparations > 0, 'the fixture must prepare native sources');
+    assert.ok(preparations > 0, 'the fixture must warm the semantic worker');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === path.resolve(__filename)) {

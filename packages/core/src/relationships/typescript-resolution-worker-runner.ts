@@ -1,16 +1,17 @@
+import { overlayRegistry, registryLookupView, reopenWorkerSymbols, type WorkerSymbolIndex } from '../navigation/snapshot-index';
 import { parentPort, workerData } from 'node:worker_threads';
-import { TypeScriptSemanticProjectAnalyzer, TypeScriptShardsRequired } from './typescript-semantic-analyzer';
-import type { ResolutionProjectInput } from './resolution';
+import { type DiscoveredPlans, TypeScriptSemanticProjectAnalyzer, TypeScriptShardsRequired } from './typescript-semantic-analyzer';
+import type { ResolutionProjectDiscoveryInput, ResolutionProjectInput } from './resolution';
 import type { TypeScriptResourceFailureRank } from './typescript-resolution-shards';
 
 export type TypeScriptResolutionWorkerRequest =
-    | { id: number; method: 'analyze'; input: ResolutionProjectInput; unsharded?: boolean }
-    | { id: number; method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
+    | { id: number; method: 'analyze'; parent?: WorkerSymbolIndex; input: ResolutionProjectInput; unsharded?: boolean; plans?: DiscoveredPlans }
+    | { id: number; method: 'getProjectJobs'; input: ResolutionProjectDiscoveryInput; shardCount: number }
     | { id: number; method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { id: number; method: 'getProviderMetadata'; language: string }
     | { id: number; method: 'getSourceControlFiles'; input: { rootPath: string; language: string; sourceFiles: readonly string[] } }
     | { id: number; method: 'getSourceControlFilesForLanguages'; input: { rootPath: string; requests: readonly { language: string; sourceFiles: readonly string[] }[] } }
-    | { id: number; method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
+    | { id: number; method: 'getOwnedSourceFiles'; input: ResolutionProjectDiscoveryInput };
 
 export type TypeScriptResolutionWorkerResponse =
     | { id: number; ok: true; value: unknown }
@@ -36,11 +37,14 @@ if (parentPort) {
             let value: unknown;
             switch (request.method) {
                 case 'analyze': {
+                    const previous = request.parent && reopenWorkerSymbols(request.parent);
                     const result = await analyzer.analyzeShard(
-                        request.input,
-                        request.unsharded ? { unsharded: true } : undefined,
+                        previous ? { ...request.input, previousRegistry: registryLookupView(previous),
+                            registry: overlayRegistry(previous, request.input.registry, request.input.changedFiles!),
+                        } : request.input,
+                        { unsharded: request.unsharded, plans: request.plans },
                     ).catch(error => {
-                        if (request.unsharded && error instanceof TypeScriptShardsRequired) return null;
+                        if (request.unsharded && error instanceof TypeScriptShardsRequired) return { plans: error.plans };
                         throw error;
                     });
                     value = options.projectKey === undefined ? result : {
@@ -53,7 +57,7 @@ if (parentPort) {
                 case 'getProviderMetadata': value = analyzer.getProviderMetadata(request.language); break;
                 case 'getSourceControlFiles': value = await analyzer.getSourceControlFiles(request.input); break;
                 case 'getSourceControlFilesForLanguages': value = await analyzer.getSourceControlFilesForLanguages(request.input); break;
-                case 'getOwnedSourceFiles': value = analyzer.getOwnedSourceFiles(request.input); break;
+                case 'getOwnedSourceFiles': value = analyzer.discoverOwnedSourceFiles(request.input); break;
             }
             port.postMessage({ id: request.id, ok: true, value } satisfies TypeScriptResolutionWorkerResponse);
         } catch (error) {

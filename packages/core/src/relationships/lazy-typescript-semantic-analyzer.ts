@@ -1,8 +1,12 @@
+import { indexForks } from '../navigation/query-index';
+import { prepareWorkerSymbolIndex } from '../navigation/snapshot-index';
+import type { DiscoveredPlans } from './typescript-semantic-analyzer';
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { filterWorkerExecArgv, resolveWorkerScriptPath } from '../utils/worker-threads';
 import type {
     ResolutionProjectAnalyzer,
+    ResolutionProjectDiscoveryInput,
     ResolutionProjectEvidence,
     ResolutionProjectInput,
 } from './resolution';
@@ -32,13 +36,13 @@ type SourceControlLanguagesInput = {
 };
 
 type WorkerRequestBody =
-    | { method: 'analyze'; input: ResolutionProjectInput; unsharded?: boolean }
-    | { method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
+    | { method: 'analyze'; input: ResolutionProjectInput; unsharded?: boolean; plans?: DiscoveredPlans }
+    | { method: 'getProjectJobs'; input: ResolutionProjectDiscoveryInput; shardCount: number }
     | { method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { method: 'getProviderMetadata'; language: string }
     | { method: 'getSourceControlFiles'; input: SourceControlInput }
     | { method: 'getSourceControlFilesForLanguages'; input: SourceControlLanguagesInput }
-    | { method: 'getOwnedSourceFiles'; input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'> };
+    | { method: 'getOwnedSourceFiles'; input: ResolutionProjectDiscoveryInput };
 
 /**
  * Runs the TypeScript compiler analyzer on its own worker thread. Compiler work
@@ -65,15 +69,15 @@ class WorkerTypeScriptResolutionAnalyzer {
         return this.worker !== undefined;
     }
 
-    analyzeShard(input: ResolutionProjectInput): Promise<ProjectJobEvidence> {
-        return this.request({ method: 'analyze', input }) as Promise<ProjectJobEvidence>;
+    analyzeShard(input: ResolutionProjectInput, plans?: DiscoveredPlans): Promise<ProjectJobEvidence> {
+        return this.request({ method: 'analyze', input, plans }) as Promise<ProjectJobEvidence>;
     }
 
-    analyzeUnsharded(input: ResolutionProjectInput): Promise<ProjectJobEvidence | null> {
-        return this.request({ method: 'analyze', input, unsharded: true }) as Promise<ProjectJobEvidence | null>;
+    analyzeUnsharded(input: ResolutionProjectInput): Promise<ProjectJobEvidence | { plans?: DiscoveredPlans }> {
+        return this.request({ method: 'analyze', input, unsharded: true }) as Promise<ProjectJobEvidence | { plans?: DiscoveredPlans }>;
     }
 
-    getProjectJobs(input: ResolutionProjectInput, shardCount: number) {
+    getProjectJobs(input: ResolutionProjectDiscoveryInput, shardCount: number) {
         return this.request({ method: 'getProjectJobs', input, shardCount }) as Promise<readonly { key: string; shardIndex: number }[]>;
     }
 
@@ -100,7 +104,8 @@ class WorkerTypeScriptResolutionAnalyzer {
     getOwnedSourceFiles(
         input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
     ): Promise<ReadonlySet<string> | undefined> {
-        return this.request({ method: 'getOwnedSourceFiles', input }) as Promise<ReadonlySet<string> | undefined>;
+        const { rootPath, language, registry: { manifest } } = input;
+        return this.request({ method: 'getOwnedSourceFiles', input: { rootPath, language, manifest } }) as Promise<ReadonlySet<string> | undefined>;
     }
 
     async dispose(): Promise<void> {
@@ -162,6 +167,17 @@ class WorkerTypeScriptResolutionAnalyzer {
                 reject: (error) => { reject(error); settle(); },
             });
             try {
+                if (body.method === 'analyze') {
+                    const fork = indexForks.get(body.input.registry);
+                    if (fork) {
+                        const { index, transfer } = prepareWorkerSymbolIndex(fork.parent);
+                        worker.postMessage({
+                            ...body, id, input: { ...body.input, registry: fork.replacement, previousRegistry: undefined },
+                            parent: index,
+                        } satisfies TypeScriptResolutionWorkerRequest, transfer);
+                        return;
+                    }
+                }
                 worker.postMessage({ id, ...body } as TypeScriptResolutionWorkerRequest);
             } catch (error) {
                 // An uncloneable input never reaches the worker; do not leave it pending.
@@ -219,7 +235,8 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     private async analyzeFullIndex(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
         await Promise.all(this.shards.map((shard) => shard.releaseWorker()));
         await this.getProviderMetadata(input.language);
-        const jobs = await this.shards[0].getProjectJobs(input, this.shards.length);
+        const { rootPath, language, registry: { manifest } } = input;
+        const jobs = await this.shards[0].getProjectJobs({ rootPath, language, manifest }, this.shards.length);
         // An empty input still gets the established empty-provider evidence.
         const keys: readonly (string | undefined)[] = jobs.length ? jobs.map((job) => job.key) : [undefined];
         const settled: PromiseSettledResult<ProjectJobEvidence>[] = new Array(keys.length);
@@ -278,6 +295,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     }
 
     private async analyzeWarm(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
+        let plans: DiscoveredPlans | undefined;
         // In a cold disposable sync worker, only shards[0] has been warmed (by
         // source-control discovery). Spawning extra TypeScript isolates just to
         // discover projects for a small delta costs more than running the delta
@@ -288,11 +306,12 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
             && this.shards.slice(1).every((shard) => !shard.isRunning())
         ) {
             const single = await this.shards[0].analyzeUnsharded(input);
-            if (single) return single.evidence;
+            if ('evidence' in single) return single.evidence;
+            plans = single.plans;
         }
         // Wait for every shard, even after one fails, so no worker is still
         // analyzing when this returns.
-        const settled = await Promise.allSettled(this.shards.map((shard) => shard.analyzeShard(input)));
+        const settled = await Promise.allSettled(this.shards.map((shard) => shard.analyzeShard(input, plans)));
         const failed = settled.find((result): result is PromiseRejectedResult => result.status === 'rejected');
         if (failed) throw failed.reason;
         return mergeTypeScriptShardEvidence(settled.map((result) => (

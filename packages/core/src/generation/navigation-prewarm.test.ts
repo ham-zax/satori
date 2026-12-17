@@ -67,6 +67,39 @@ test('prewarm prepares the one supported semantic language', async () => fixture
     assert.ok(instance.resolveReusableNavigationDeltaState(root, publicationId, navigationRoot));
 }, [go]));
 
+test('a native-capable analyzer can warm without reading code, while a fallback still verifies it', async () => fixture(
+    async ({ root, publicationId, navigationRoot }) => {
+        let warmups = 0;
+        let shouldReadSources = false;
+        let sourceError: unknown;
+        const analyzer: SemanticProjectAnalyzer = {
+            ...semantic(async () => assert.fail('the lazy preparation method was not used')),
+            async prepareSourceTreesLazy(language, load) {
+                warmups++;
+                assert.equal(language, 'go');
+                if (shouldReadSources) {
+                    try {
+                        load();
+                    } catch (error) {
+                        sourceError = error;
+                        throw error;
+                    }
+                }
+            },
+        };
+        fs.writeFileSync(path.join(root, go.path), `${go.source}// changed\n`);
+        const instance = workflow(() => 'token', analyzer);
+        assert.equal(await instance.prewarmNavigationDeltaState(root, publicationId, navigationRoot), true);
+        assert.ok(instance.resolveReusableNavigationDeltaState(root, publicationId, navigationRoot));
+        shouldReadSources = true;
+        assert.equal(await instance.prewarmNavigationDeltaState(root, publicationId, navigationRoot), true);
+        assert.ok(instance.resolveReusableNavigationDeltaState(root, publicationId, navigationRoot));
+        assert.equal(warmups, 2);
+        assert.match(String(sourceError), /Semantic source hash mismatch/);
+    },
+    [go],
+));
+
 test('prewarm skips source preparation for multiple semantic languages', async () => fixture(async ({ root, publicationId, navigationRoot }) => {
     let calls = 0;
     const instance = workflow(() => 'token', semantic(async () => { calls++; }));

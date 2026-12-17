@@ -115,7 +115,7 @@ function receiverTextForCall(occurrence: TypeScriptCallEvidence): string | undef
     return undefined;
 }
 
-function sourceSpanForSymbol(symbol: SymbolRecord): SourceSpan | undefined {
+export function sourceSpanForSymbol(symbol: SymbolRecord): SourceSpan | undefined {
     if (
         symbol.span.startByte === undefined
         || symbol.span.endByte === undefined
@@ -308,4 +308,21 @@ export function buildTypeScriptResolutionClaims(input: {
     }
 
     return claimsByFile;
+}
+
+/** Send only owners that need rebinding, including unresolved candidate dependencies. */
+export function previousTypeScriptTargetClaims(
+    files: ReadonlySet<string>,
+    analysis: ReadonlyMap<string, { readonly resolutionClaims?: readonly ResolutionClaim[] }>,
+): ReadonlyMap<string, readonly ResolutionClaim[]> | undefined {
+    if (files.size !== 1) return undefined;
+    const [file] = files;
+    const prefix = `typescript-target:${file}:`;
+    const result = new Map<string, readonly ResolutionClaim[]>();
+    for (const [owner, evidence] of analysis) {
+        if (owner === file) continue;
+        const claims = evidence.resolutionClaims;
+        if (claims?.some(claim => claim.dependencyKeys.some(key => key.startsWith(prefix)))) result.set(owner, claims);
+    }
+    return result;
 }

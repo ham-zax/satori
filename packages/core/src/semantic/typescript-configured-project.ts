@@ -144,9 +144,73 @@ export class TypeScriptConfigReadError extends Error {
 const MAX_TYPESCRIPT_CONFIG_BYTES = TYPESCRIPT_METADATA_FILE_BYTES;
 const MAX_TYPESCRIPT_CONFIG_READS = 64;
 
+type ConfigProbe = 'fileExists' | 'directoryExists' | 'getAccessibleEntries' | 'realpath' | 'stat' | 'isAllowedPath' | 'isInsideRepoRoot';
+type ConfigProof = {
+    project: TypeScriptConfiguredProject;
+    probes: [ConfigProbe, string, string | undefined][];
+    reads: Map<string, string | undefined>;
+};
+
+/** One compiler per discovery. Retain parsed data only, never a compiler across calls. */
+export class TypeScriptConfigBatch {
+    private api?: InstanceType<typeof ts.API>;
+    private read?: (file: string) => string | undefined;
+    private probes: ConfigProof['probes'] = [];
+    readonly verified = new Map<string, ConfigProof>();
+
+    constructor(
+        private readonly boundary: TypeScriptFsBoundary,
+        private readonly previous?: ReadonlyMap<string, ConfigProof>,
+    ) {}
+
+    lookup(file: string, read: (file: string) => string | undefined): TypeScriptConfiguredProject | undefined {
+        const proof = this.previous?.get(file);
+        if (!proof || proof.probes.some(([kind, name, value]) => JSON.stringify(this.boundary[kind](name)) !== value)) return;
+        for (const [name, digest] of proof.reads) {
+            const content = read(name);
+            if ((content === undefined ? undefined : hash(content)) !== digest) return;
+        }
+        this.verified.set(file, proof);
+        return proof.project;
+    }
+
+    begin(read: (file: string) => string | undefined): InstanceType<typeof ts.API> {
+        this.read = read;
+        this.probes = [];
+        // Replay the actual resolver answers, including negative probes and
+        // filtered directory listings. A config's stat alone misses new members.
+        const observe = <T>(kind: ConfigProbe, name: string, value: T): T => {
+            this.probes.push([kind, name, JSON.stringify(value)]);
+            return value;
+        };
+        const boundary = this.boundary;
+        return this.api ??= new ts.API({ runExternalCode: false, fs: {
+            writeFile: serverFS.noop, removeFile: serverFS.noop,
+            readFile: file => observe('isAllowedPath', file, boundary.isAllowedPath(file)) ? this.read!(file) : undefined,
+            fileExists: file => observe('fileExists', file, boundary.fileExists(file)),
+            directoryExists: dir => observe('directoryExists', dir, boundary.directoryExists(dir)),
+            getAccessibleEntries: dir => observe('getAccessibleEntries', dir, boundary.getAccessibleEntries(dir)),
+            realpath: file => observe('realpath', file, boundary.realpath(file)),
+            stat: file => observe('stat', file, boundary.stat(file)),
+        } });
+    }
+
+    remember(project: TypeScriptConfiguredProject, reads: Map<string, string | undefined>, rawFiles: readonly string[]): void {
+        if (project.errors.length || rawFiles.length !== project.fileNames.length) return;
+        for (const name of rawFiles) this.probes.push(['isAllowedPath', name, 'true']);
+        for (const ref of project.projectReferences ?? []) this.probes.push(['isInsideRepoRoot', ref.path, 'true']);
+        this.verified.set(project.configPath, {
+            project, probes: this.probes,
+            reads: new Map([...reads].map(([name, text]) => [name, text === undefined ? undefined : hash(text)])),
+        });
+    }
+
+    close(): void { this.api?.close(); }
+}
+
 export function loadTypeScriptConfiguredProject(
     configPath: string,
-    options?: { readonly boundary?: TypeScriptFsBoundary },
+    options?: { readonly boundary?: TypeScriptFsBoundary; readonly batch?: TypeScriptConfigBatch },
 ): TypeScriptConfiguredProject {
     const boundary = options?.boundary;
     const absoluteConfigPath = normalizedPath(configPath);
@@ -182,9 +246,16 @@ export function loadTypeScriptConfiguredProject(
             return undefined;
         }
     };
+    if (options?.batch) {
+        const cached = options.batch.lookup(absoluteConfigPath, readFile);
+        if (cached && !readFailure) return cached;
+        configReads.clear();
+        reads = 0;
+        readFailure = undefined;
+    }
     readFile(absoluteConfigPath);
     if (readFailure) throw new TypeScriptConfigReadError(readFailure);
-    const api = new ts.API({
+    const api = options?.batch?.begin(readFile) ?? new ts.API({
         runExternalCode: false,
         fs: boundary
             ? boundary.createConfigFileSystemCallbacks(readFile)
@@ -229,7 +300,7 @@ export function loadTypeScriptConfiguredProject(
             projectReferences: referenceIdentity,
         };
 
-        return {
+        const project: TypeScriptConfiguredProject = {
             configPath: absoluteConfigPath,
             configFiles: [...configReads.keys()].map(normalizedPath).sort(),
             fileNames,
@@ -245,7 +316,11 @@ export function loadTypeScriptConfiguredProject(
                 projectHash: hash(identityInput),
             },
         };
-    } finally { api.close(); }
+        if (parsed.projectReferences?.length === projectReferences?.length) {
+            options?.batch?.remember(project, configReads, rawFileNames);
+        }
+        return project;
+    } finally { if (!options?.batch) api.close(); }
 }
 
 export class TypeScriptLanguageServiceSession {

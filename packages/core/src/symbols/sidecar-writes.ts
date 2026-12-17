@@ -1,3 +1,5 @@
+import { indexForks } from '../navigation/query-index';
+import { canonicalizeRelationshipAnalysisEvidence } from '../relationships/shard-format';
 import { NavigationPackWriter } from './navigation-pack';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -28,16 +30,7 @@ import type { RelationshipAnalysisEvidence } from '../relationships';
 import type {
     SymbolIndexFileEntry,
 } from './sidecar-validators';
-import type {
-    PythonFlowFact,
-    SourceSpan,
-} from '../language-analysis';
 import type { SemanticProviderCoverage } from '../semantic/contracts';
-import type {
-    ResolutionCallObservation,
-    ResolutionClaim,
-    ResolutionProofStep,
-} from '../relationships/resolution';
 import {
     RELATIONSHIPS_DIR_NAME,
     SHARD_GZIP_THRESHOLD_BYTES,
@@ -303,12 +296,16 @@ async function writeSymbolRegistrySidecarInternal(
     const pack = stagingPack ?? new NavigationPackWriter();
     // The persisted manifest carries per-file nonFileSymbolCounts so status
     // readers can derive symbol quality without materializing all symbols.
-    const manifest = withNonFileSymbolCounts(input.registry.manifest, input.registry.symbols);
+    const fork = indexForks.get(input.registry);
+    const rows = fork?.replacement.symbols ?? input.registry.symbols;
+    const manifest = withNonFileSymbolCounts(input.registry.manifest, rows);
+    if (fork) manifest.files = manifest.files.map((file, i) =>
+        fork.changed.has(file.path) ? file : input.registry.manifest.files[i]);
     const manifestHash = computeSymbolRegistryManifestHash(manifest);
     const groupedSymbols = groupSymbolsByFile(
         reuse
-            ? input.registry.symbols.filter((symbol) => reuse.filesToRewrite.has(symbol.file))
-            : input.registry.symbols,
+            ? rows.filter((symbol) => reuse.filesToRewrite.has(symbol.file))
+            : rows,
     );
 
     try {
@@ -385,7 +382,7 @@ async function writeSymbolRegistrySidecarInternal(
         manifestHash,
         manifest,
         fileShardCount: input.registry.manifest.files.length,
-        symbolCount: input.registry.symbols.length,
+        symbolCount: manifest.files.reduce((n, f) => n + f.symbolCount, 0),
     };
 }
 
@@ -471,143 +468,6 @@ function getRelationshipAnalysisEvidencePaths(
     return analysisByFile instanceof Map
         ? [...analysisByFile.keys()]
         : Object.keys(analysisByFile);
-}
-
-function canonicalizeSourceSpan(span: SourceSpan): SourceSpan {
-    return { ...span };
-}
-
-function canonicalizePythonFlowFact(fact: PythonFlowFact): PythonFlowFact {
-    if (fact.kind === 'assignment_origin') {
-        return {
-            kind: fact.kind,
-            targetText: fact.targetText,
-            valueText: fact.valueText,
-            valueKind: fact.valueKind,
-            ...(fact.constructorTypeName === undefined ? {} : { constructorTypeName: fact.constructorTypeName }),
-            ...(fact.calleeName === undefined ? {} : { calleeName: fact.calleeName }),
-            ...(fact.globalRebind === undefined ? {} : { globalRebind: fact.globalRebind }),
-            span: canonicalizeSourceSpan(fact.span),
-            contextSpan: canonicalizeSourceSpan(fact.contextSpan),
-        };
-    }
-    if (fact.kind === 'call_argument') {
-        return {
-            kind: fact.kind,
-            calleeText: fact.calleeText,
-            ...(fact.argumentName === undefined ? {} : { argumentName: fact.argumentName }),
-            ...(fact.argumentIndex === undefined ? {} : { argumentIndex: fact.argumentIndex }),
-            valueText: fact.valueText,
-            span: canonicalizeSourceSpan(fact.span),
-            contextSpan: canonicalizeSourceSpan(fact.contextSpan),
-        };
-    }
-    if (fact.kind === 'callable_signature') {
-        return {
-            kind: fact.kind,
-            callableName: fact.callableName,
-            parameterNames: [...fact.parameterNames],
-            positionalExact: fact.positionalExact,
-            decorated: fact.decorated,
-            ...(fact.overload === undefined ? {} : { overload: fact.overload }),
-            span: canonicalizeSourceSpan(fact.span),
-            contextSpan: canonicalizeSourceSpan(fact.contextSpan),
-        };
-    }
-    return {
-        kind: fact.kind,
-        className: fact.className,
-        baseNames: [...fact.baseNames],
-        span: canonicalizeSourceSpan(fact.span),
-        contextSpan: canonicalizeSourceSpan(fact.contextSpan),
-    };
-}
-
-function compareResolutionClaims(left: ResolutionClaim, right: ResolutionClaim): number {
-    if (left.sourceFile !== right.sourceFile) return compareStrings(left.sourceFile, right.sourceFile);
-    if (left.callSpan.startByte !== right.callSpan.startByte) return left.callSpan.startByte - right.callSpan.startByte;
-    if (left.callSpan.endByte !== right.callSpan.endByte) return left.callSpan.endByte - right.callSpan.endByte;
-    if (left.decision !== right.decision) return compareStrings(left.decision, right.decision);
-    return compareStrings(left.targetSymbol ?? '', right.targetSymbol ?? '');
-}
-
-function canonicalizeResolutionProofStep(step: ResolutionProofStep): ResolutionProofStep {
-    return {
-        kind: step.kind,
-        subject: step.subject,
-        ...(step.detail === undefined ? {} : { detail: step.detail }),
-        ...(step.span === undefined ? {} : { span: canonicalizeSourceSpan(step.span) }),
-        ...(step.hop === undefined ? {} : { hop: step.hop }),
-    };
-}
-
-function canonicalizeResolutionCallObservation(
-    observation: ResolutionCallObservation,
-): ResolutionCallObservation {
-    return {
-        kind: 'call',
-        calleeName: observation.calleeName,
-        calleeText: observation.calleeText,
-        ...(observation.receiverText === undefined ? {} : { receiverText: observation.receiverText }),
-        ...(observation.receiverType === undefined ? {} : { receiverType: observation.receiverType }),
-        construct: observation.construct,
-        candidates: [...observation.candidates]
-            .map((candidate) => ({
-                file: candidate.file,
-                span: canonicalizeSourceSpan(candidate.span),
-                name: candidate.name,
-                ...(candidate.qualifiedName === undefined ? {} : { qualifiedName: candidate.qualifiedName }),
-                ...(candidate.symbolInstanceId === undefined ? {} : { symbolInstanceId: candidate.symbolInstanceId }),
-            }))
-            .sort((left, right) => (
-                compareStrings(left.file, right.file)
-                || left.span.startByte - right.span.startByte
-                || left.span.endByte - right.span.endByte
-                || compareStrings(left.name, right.name)
-                || compareStrings(left.symbolInstanceId ?? '', right.symbolInstanceId ?? '')
-            )),
-    };
-}
-
-function canonicalizeResolutionClaim(claim: ResolutionClaim): ResolutionClaim {
-    return {
-        providerId: claim.providerId,
-        providerVersion: claim.providerVersion,
-        environmentConfigId: claim.environmentConfigId,
-        sourceFile: claim.sourceFile,
-        ...(claim.sourceInstanceId === undefined ? {} : { sourceInstanceId: claim.sourceInstanceId }),
-        ...(claim.targetInstanceId === undefined ? {} : { targetInstanceId: claim.targetInstanceId }),
-        ...(claim.targetSymbol === undefined ? {} : { targetSymbol: claim.targetSymbol }),
-        callSpan: canonicalizeSourceSpan(claim.callSpan),
-        observation: canonicalizeResolutionCallObservation(claim.observation),
-        decision: claim.decision,
-        relationshipType: claim.relationshipType,
-        resolutionAuthority: claim.resolutionAuthority,
-        proofSteps: claim.proofSteps.map((step) => canonicalizeResolutionProofStep(step)),
-        dependencyKeys: [...claim.dependencyKeys].sort(compareStrings),
-        flowHops: claim.flowHops,
-    };
-}
-
-function canonicalizeRelationshipAnalysisEvidence(
-    evidence: RelationshipAnalysisEvidence | undefined,
-): RelationshipAnalysisEvidence | undefined {
-    if (!evidence) return undefined;
-    return {
-        moduleBindings: [...evidence.moduleBindings],
-        callSites: [...evidence.callSites],
-        receiverTypeBindings: [...(evidence.receiverTypeBindings ?? [])],
-        ...(evidence.pythonFlowFacts && evidence.pythonFlowFacts.length > 0
-            ? { pythonFlowFacts: evidence.pythonFlowFacts.map((fact) => canonicalizePythonFlowFact(fact)) }
-            : {}),
-        ...(evidence.resolutionClaims === undefined
-            ? {}
-            : {
-                resolutionClaims: [...evidence.resolutionClaims]
-                    .sort(compareResolutionClaims)
-                    .map((claim) => canonicalizeResolutionClaim(claim)),
-            }),
-    };
 }
 
 export type SymbolShardReuse = Readonly<{
@@ -749,7 +609,7 @@ async function writeRelationshipSidecarInternal(
         manifestHash,
         manifest,
         fileShardCount: shardPaths.size,
-        relationshipCount: input.records.length,
+        relationshipCount: manifest.files.reduce((n, f) => n + f.relationshipCount, 0),
     };
 }
 

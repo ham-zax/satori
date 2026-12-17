@@ -1,3 +1,5 @@
+import { indexForks } from '../navigation/query-index';
+import { dependencyKeys } from '../navigation/delta-dependencies';
 import { NavigationPackWriter } from './navigation-pack';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
@@ -69,6 +71,7 @@ export class PublicationNavigationStagingCleanupError extends Error {
 }
 
 export interface StagePublicationNavigationInput {
+    semanticKeys?: ReadonlyMap<string, string>;
     repositoryVocabularyEnabled?: boolean;
     publicationId: string;
     navigationRoot: string;
@@ -80,6 +83,7 @@ export interface StagePublicationNavigationInput {
     identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>;
     providerCoverage?: readonly SemanticProviderCoverage[];
     deltaReuse?: {
+        retainedKeys?: ReadonlyMap<string, string[]>;
         basePublicationId: string;
         baseNavigationRoot: string;
         symbolFilesToRewrite: readonly string[];
@@ -106,6 +110,8 @@ export interface StagedPublicationNavigation extends WriteSymbolRegistrySidecarR
 }
 
 export interface PublicationNavigationSnapshotInput {
+    semanticKeys?: ReadonlyMap<string, string>;
+    retainedKeys?: ReadonlyMap<string, string[]>;
     publicationId: string;
     navigationRoot: string;
     normalizedRootPath: string;
@@ -136,12 +142,29 @@ export async function writePublicationNavigationSnapshot(
         file => getRelationshipAnalysisEvidence(input.analysisByFile, file)?.resolutionClaims,
     );
 
+    const paths = new Set(input.symbolManifest.files.map(file => file.path));
+    for (const { path: file, language } of input.symbolManifest.files) {
+        const shard = edgeShards.get(file);
+        if (!shard) continue;
+        const evidence = getRelationshipAnalysisEvidence(input.analysisByFile, file);
+        if (evidence) {
+            shard.claimKeys = shard.claimKeys.concat(dependencyKeys(file, language, evidence, input.registry, paths));
+            const semanticKey = input.semanticKeys?.get(file);
+            if (semanticKey) shard.claimKeys.push(semanticKey);
+        } else {
+            shard.claimKeys = input.retainedKeys?.get(file) ?? [];
+        }
+    }
+
+    const fork = indexForks.get(input.registry);
+    const snapshotRegistry = { ...(fork?.replacement ?? input.registry), manifest: input.symbolManifest };
+    if (fork) indexForks.set(snapshotRegistry, fork);
     const registry: SnapshotRegistryOk = {
         status: 'ok',
         rootPath: navigationRoot,
         manifestHash: input.symbolRegistryManifestHash,
         registryManifestHash: input.symbolRegistryManifestHash,
-        registry: { ...input.registry, manifest: input.symbolManifest },
+        registry: snapshotRegistry,
         warnings: input.registry.warnings,
     };
     const verification: SnapshotVerificationOk = {
@@ -158,7 +181,10 @@ export async function writePublicationNavigationSnapshot(
         // The sidecar projection reports no warnings; the validated count is
         // the records actually packed above (per manifest file), not the
         // caller's input count, which may hold records no shard encodes.
-        adjacency: { recordCount, validatedRecordCount },
+        adjacency: fork ? {
+            recordCount: fork.parent.adjacency.adjacency.recordCount - fork.removedExact + recordCount,
+            validatedRecordCount: input.relationshipManifest.files.reduce((n, file) => n + file.relationshipCount, 0),
+        } : { recordCount, validatedRecordCount },
         warnings: [],
     };
     return writeNavigationSnapshot({
@@ -384,7 +410,9 @@ export async function stagePublicationNavigation(
     if (path.basename(path.dirname(navigationRoot)) !== input.publicationId) {
         throw new Error(`Publication '${input.publicationId}' navigation path does not belong to that Publication.`);
     }
+    const rewritten = new Set(input.deltaReuse?.relationshipFilesToRewrite);
     for (const file of input.registry.manifest.files) {
+        if (!rewritten.has(file.path) && input.deltaReuse?.retainedKeys?.has(file.path)) continue;
         if (!getRelationshipAnalysisEvidence(input.analysisByFile, file.path)) {
             throw new Error(`Relationship analysis evidence is missing for manifest file '${file.path}'.`);
         }
@@ -496,6 +524,8 @@ export async function stagePublicationNavigation(
         const snapshotStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         try {
             await writePublicationNavigationSnapshot({
+                semanticKeys: input.semanticKeys,
+                retainedKeys: input.deltaReuse?.retainedKeys,
                 publicationId: input.publicationId,
                 navigationRoot,
                 normalizedRootPath: input.registry.manifest.normalizedRootPath,

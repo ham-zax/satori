@@ -1,3 +1,6 @@
+import { previousTypeScriptTargetClaims } from './typescript-resolution';
+import { analyzeWithOxc } from '../language-analysis/oxc-adapter';
+import { buildSymbolRecordsForFile } from '../symbols/registry';
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -732,6 +735,57 @@ test('two project deltas agree across sharded, warm unsharded and cold sharded t
             const states = fs.readdirSync(actual).map(name => fs.statSync(path.join(actual, name)).ino);
             assert.equal(new Set(states).size, 1, 'a complete state needs only one physical copy');
         }
+        previousRegistry = registry;
+    }
+});
+
+test('referenced consumer retains dependents only across typed method and arrow body edits', async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-reference-method-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const write = writerFor(root);
+    writeReferencedFixture(write);
+    emitDeclarations(write);
+    const file = 'app/src/main.ts';
+    const caller = 'app/src/caller.ts';
+    const client = 'app/src/client.ts';
+    write(client, 'import { value } from "./caller"; export const result = value;');
+    function current() {
+        const { manifest } = registryFor(root, [file, caller, client]);
+        return buildSymbolRegistry({ manifest, symbols: manifest.files.flatMap(({ path: relativePath, hash }) => {
+            const content = fs.readFileSync(path.join(root, relativePath), 'utf8');
+            return buildSymbolRecordsForFile({ relativePath, language: 'typescript', content, fileHash: hash,
+                extractorVersion: 'test', chunks: [], extractedSymbols: analyzeWithOxc({ content, language: 'typescript', relativePath }).symbols });
+        }) });
+    }
+    write(caller, 'import { Counter } from "./main"; export const value = new Counter().count();');
+    const save = (body: string, arrow: string, type = 'number') => write(file,
+        'import { add } from "../../lib/src/index"; const base = 3; ' +
+        'const inc = (n: number): number => ' + arrow + '; ' +
+        'export class Counter { count(): ' + type + ' { ' + body + ' } }');
+    const analyzer = new TypeScriptSemanticProjectAnalyzer();
+    t.after(() => analyzer.dispose());
+    const project = { rootPath: root, language: 'typescript' };
+    save('return inc(base);', 'n + 1');
+    let previousRegistry = current();
+    let prior = await analyzer.analyze({ ...project, registry: previousRegistry });
+    for (const [body, arrow, type] of [
+        ['const a = inc(base); return a + 1;', 'n + 1', 'number'],
+        ['const a = inc(base); return a + 1;', 'n + 2', 'number'],
+        ['return String(base);', 'n + 2', 'string'],
+    ]) {
+        save(body, arrow, type);
+        const registry = current();
+        const changedFiles = new Set([file]);
+        const delta = await analyzer.analyze({ ...project, registry, previousRegistry, changedFiles,
+            previousTargetClaims: previousTypeScriptTargetClaims(changedFiles,
+                new Map([...prior.claimsByFile].map(([path, resolutionClaims]) => [path, { resolutionClaims }]))) });
+        const fresh = new TypeScriptSemanticProjectAnalyzer();
+        try {
+            const full = await fresh.analyze({ ...project, registry });
+            assert.deepEqual(new Map([...prior.claimsByFile, ...delta.claimsByFile]), full.claimsByFile);
+            assert.equal(delta.affectedSourceFiles?.has(client), type === 'string');
+            prior = full;
+        } finally { await fresh.dispose(); }
         previousRegistry = registry;
     }
 });

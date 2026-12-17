@@ -44,7 +44,11 @@ test('Packed @satori-code/core excludes semantic engine assets (owned by languag
         const packedManifest = JSON.parse(fs.readFileSync(path.join(packageRoot, 'package.json'), 'utf8')) as {
             dependencies?: Record<string, string>;
         };
-        assert.equal(packedManifest.dependencies?.['@satori-code/language-runtime'], '0.1.0');
+        const runtimeManifest = JSON.parse(fs.readFileSync(
+            path.resolve(corePkgDir, '../language-runtime/package.json'), 'utf8',
+        )) as { version: string };
+        assert.match(runtimeManifest.version, /^\d+\.\d+\.\d+$/);
+        assert.equal(packedManifest.dependencies?.['@satori-code/language-runtime'], runtimeManifest.version);
 
         // Link core's node_modules so packed require can resolve production dependencies
         fs.symlinkSync(path.join(corePkgDir, 'node_modules'), path.join(packageRoot, 'node_modules'), 'junction');

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
@@ -34,7 +35,8 @@ function dirSizeBytes(dir) {
   return total;
 }
 
-function inspectPublicationArtifacts(seedDir) {
+function inspectPublicationArtifacts(seedDir, coreEntry) {
+  const { NAVIGATION_SNAPSHOT_FILE_NAME } = createRequire(coreEntry)('./navigation/snapshot.js');
   const pubRoot = path.join(seedDir, 'publications');
   const vecRoot = path.join(seedDir, 'vector', 'native');
   const tsRoot = path.join(seedDir, 'typescript-resolution');
@@ -59,7 +61,7 @@ function inspectPublicationArtifacts(seedDir) {
           totalChunks = pub.vector?.totalChunks ?? pub.totalChunks ?? pub.stats?.totalChunks ?? pub.manifest?.totalChunks ?? null;
           collectionName = pub.vector?.collectionName ?? pub.collectionName ?? null;
         }
-        const snapPath = path.join(generationDir, 'navigation-snapshot.v1.bin');
+        const snapPath = path.join(generationDir, NAVIGATION_SNAPSHOT_FILE_NAME);
         if (fs.existsSync(snapPath)) snapshotBytes = fs.statSync(snapPath).size;
         const navDir = path.join(generationDir, 'navigation');
         if (fs.existsSync(navDir)) navBytes = dirSizeBytes(navDir);
@@ -177,7 +179,7 @@ async function seedRepo({ manifest, repoName, repoPath, seedDir, firstQuery }) {
       indexingPeak: byPhasePeak('indexing'),
       afterIndexSettled: roleBreakdown(afterIndexSample),
       afterFirstSearch: roleBreakdown(afterSearchSample),
-      artifacts: inspectPublicationArtifacts(seedDir),
+      artifacts: inspectPublicationArtifacts(seedDir, manifest.coreEntry),
     };
   } catch (err) {
     if (sampler) sampler.stop();

@@ -1,3 +1,4 @@
+import { NavigationPack } from './navigation-pack';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -32,12 +33,8 @@ export const NAVIGATION_DIR_NAME = 'navigation';
 export const SYMBOLS_DIR_NAME = 'symbols';
 export const RELATIONSHIPS_DIR_NAME = 'relationships';
 export const SYMBOL_FILE_CONTRIBUTION_SCHEMA_VERSION = 'symbol_file_contribution_v1';
-export const NAVIGATION_SHARD_ENCODING = 'gzip_v1' as const;
-/**
- * Shards smaller than 2 KiB already fit in a single 4 KiB filesystem block, so
- * skipping gzip avoids compression CPU with zero disk-block penalty while
- * multi-block shards compress ~6-9x.
- */
+export { NAVIGATION_SHARD_ENCODING } from '../runtime-contract';
+// Small contributions stay inline to avoid gzip framing and CPU overhead.
 export const SHARD_GZIP_THRESHOLD_BYTES = 2048;
 
 // Shard reads are batched by bytes as well as count so one oversized shard
@@ -94,11 +91,8 @@ export interface ReadRelationshipSidecarInput {
 }
 
 /**
- * Per-shard reuse across Publications. Publications hardlink unchanged shards,
- * so an unchanged shard keeps its reuse key. The key covers every parse input:
- * the manifest contribution schema, the manifest file entry, and the shard
- * file's stat witness (device, inode, size, mtime). ctime is excluded because
- * each new hardlink changes it.
+ * Reuse depends on every parse input: the contribution schema, manifest
+ * entry and verified content digest. A fork always has a new inode.
  */
 export interface RelationshipShardReuse {
     /**
@@ -343,54 +337,75 @@ export async function readJson(filePath: string): Promise<unknown> {
     return JSON.parse(await fs.promises.readFile(filePath, 'utf8'));
 }
 
-type ShardBatchVisitor<T> = (item: T, serialized: string, stats: fs.BigIntStats) => ReadShardVisitResult;
+type ShardBatchVisitor<T> = (item: T, serialized: string, digest: string) => ReadShardVisitResult;
 type ReadShardVisitResult = { status: 'ok' } | { status: 'incompatible'; reason: string };
 type ShardReadSkip<T, R> = {
-    /** Pure lookup; a defined result skips the read of that shard. */
-    lookup: (item: T, stats: fs.BigIntStats) => R | undefined;
-    visit: (item: T, reused: R, stats: fs.BigIntStats) => ReadShardVisitResult;
+    /** A verified content digest allows reuse without decompressing or parsing. */
+    lookup: (item: T, digest: string) => R | undefined;
+    visit: (item: T, reused: R, digest: string) => ReadShardVisitResult;
 };
+
+function sameShardSet<T>(pack: NavigationPack, kind: 'symbols' | 'relationships', items: readonly T[], key: (item: T) => string): boolean {
+    const names = new Set(pack.keys(kind));
+    return names.size === items.length && items.every(item => names.delete(key(item)));
+}
+
+function* shardBatches<T>(pack: NavigationPack, items: readonly T[], shardPathOf: (item: T) => string) {
+    for (let offset = 0; offset < items.length;) {
+        const batch: T[] = [];
+        let size = 0;
+        while (offset < items.length && batch.length < SHARD_READ_MAX_FILES_PER_BATCH) {
+            const item = items[offset];
+            const entry = pack.extent(shardPathOf(item));
+            if (batch.length && size + entry.length > SHARD_READ_MAX_BYTES_PER_BATCH) break;
+            size += entry.length;
+            batch.push(item);
+            offset++;
+        }
+        yield batch;
+    }
+}
 
 /**
  * Reads shards in order, in batches bounded by file count and total bytes, and
  * hands each serialized shard to `visit` before the next batch is read. Stops at
- * the first rejected shard. Shards that `skip.lookup` resolves are not read and
+ * the first rejected shard. Shards that `skip.lookup` resolves skip decoding and
  * go to `skip.visit` at their position in the order.
  */
 async function visitShardsInByteBudget<T, R = never>(
     readableRoot: string,
+    kind: 'symbols' | 'relationships' | undefined,
     items: readonly T[],
     shardPathOf: (item: T) => string,
     visit: ShardBatchVisitor<T>,
     skip?: ShardReadSkip<T, R>,
 ): Promise<ReadShardVisitResult> {
-    let offset = 0;
-    while (offset < items.length) {
-        const batch: { item: T; filePath: string; stats: fs.BigIntStats; reused: R | undefined }[] = [];
-        let batchBytes = 0;
-        while (offset < items.length && batch.length < SHARD_READ_MAX_FILES_PER_BATCH) {
-            const item = items[offset]!;
-            const filePath = path.join(readableRoot, shardPathOf(item));
-            const stats = await fs.promises.stat(filePath, { bigint: true });
-            const reused = skip?.lookup(item, stats);
-            const size = reused === undefined ? Number(stats.size) : 0;
-            if (batch.length > 0 && batchBytes + size > SHARD_READ_MAX_BYTES_PER_BATCH) break;
-            batch.push({ item, filePath, stats, reused });
-            batchBytes += size;
-            offset += 1;
+    const pack = await NavigationPack.open(readableRoot);
+    try {
+        if (kind && !sameShardSet(pack, kind, items, shardPathOf)) {
+            return { status: 'incompatible', reason: kind === 'symbols'
+                ? 'symbol registry shard set does not exactly match the manifest index'
+                : 'relationship shard set does not exactly match the relationship manifest' };
         }
-        const rawShards = await Promise.all(batch.map((entry) => (
-            entry.reused === undefined ? fs.promises.readFile(entry.filePath) : undefined
-        )));
-        for (let index = 0; index < batch.length; index += 1) {
-            const entry = batch[index]!;
-            const result = entry.reused === undefined
-                ? visit(entry.item, decodeShardBuffer(rawShards[index]!), entry.stats)
-                : skip!.visit(entry.item, entry.reused, entry.stats);
-            if (result.status !== 'ok') return result;
+        for (const batch of shardBatches(pack, items, shardPathOf)) {
+            const cached = batch.map(item => skip?.lookup(item, pack.extent(shardPathOf(item)).hash));
+            const reads = await Promise.allSettled(batch.map((item, i) => cached[i] === undefined
+                ? pack.read(shardPathOf(item)) : pack.verify(shardPathOf(item))));
+            for (const [i, item] of batch.entries()) {
+                const raw = reads[i];
+                if (raw.status === 'rejected') throw raw.reason;
+                const hash = pack.extent(shardPathOf(item)).hash;
+                const reused = cached[i];
+                const result = raw.value !== undefined
+                    ? visit(item, decodeShardBuffer(raw.value), hash)
+                    : skip!.visit(item, reused!, hash);
+                if (result.status !== 'ok') return result;
+            }
         }
+        return { status: 'ok' };
+    } finally {
+        await pack.file.close();
     }
-    return { status: 'ok' };
 }
 
 function publicationNavigationPathMatchesIdentity(navigationRoot: string, publicationId: string): boolean {
@@ -470,27 +485,10 @@ export async function readSymbolRegistrySidecar(input: ReadSymbolRegistrySidecar
     }
 
     try {
-        const expectedShardNames = indexFile.files
-            .map((file) => path.basename(file.shardPath))
-            .sort(compareStrings);
-        const actualShardNames = (await fs.promises.readdir(path.join(readableRoot, SYMBOLS_DIR_NAME, 'by-file'), { withFileTypes: true }))
-            .filter((entry) => entry.isFile() && (entry.name.endsWith('.json.gz') || entry.name.endsWith('.json')))
-            .map((entry) => entry.name)
-            .sort(compareStrings);
-        if (
-            actualShardNames.length !== expectedShardNames.length
-            || actualShardNames.some((name, index) => name !== expectedShardNames[index])
-        ) {
-            return {
-                status: 'incompatible',
-                rootPath,
-                reason: 'symbol registry shard set does not exactly match the manifest index',
-            };
-        }
         const symbols: SymbolRecord[] = [];
         const manifestFilesByPath = new Map(manifest.files.map((file) => [file.path, file]));
         const shardResult = await visitShardsInByteBudget(
-            readableRoot,
+            readableRoot, 'symbols',
             indexFile.files,
             (file) => file.shardPath,
             (file, serializedShard): ReadShardVisitResult => {
@@ -766,6 +764,28 @@ export async function readPublicationManifestsLight(
 
 // Relationship reads
 export async function readRelationshipManifestSidecar(
+    input: Parameters<typeof readRelationshipMetadata>[0],
+): Promise<ReadRelationshipManifestSidecarResult> {
+    const result = await readRelationshipMetadata(input);
+    if (result.status !== 'ok') return result;
+    const { rootPath, manifest } = result;
+    try {
+        const pack = await NavigationPack.open(rootPath);
+        try {
+            if (!sameShardSet(pack, 'relationships', manifest.files, file => file.shardPath)) {
+                return { status: 'incompatible', rootPath, reason: 'relationship shard set does not exactly match the relationship manifest' };
+            }
+            return result;
+        } finally {
+            await pack.file.close();
+        }
+    } catch (error) {
+        return { status: isCorruptShardError(error) ? 'corrupt' : 'incompatible', rootPath,
+            reason: error instanceof Error ? error.message : String(error) };
+    }
+}
+
+async function readRelationshipMetadata(
     input: Pick<
         ReadRelationshipSidecarInput,
         'normalizedRootPath' | 'expectedSymbolRegistryManifestHash' | 'publicationId' | 'navigationRoot'
@@ -782,7 +802,6 @@ export async function readRelationshipManifestSidecar(
     const readableRoot = rootPath;
     const relationshipsRoot = path.join(readableRoot, RELATIONSHIPS_DIR_NAME);
     const manifestPath = path.join(relationshipsRoot, 'manifest.json');
-    const byFileDir = path.join(relationshipsRoot, 'by-file');
 
     try {
         await fs.promises.access(manifestPath, fs.constants.R_OK);
@@ -861,30 +880,6 @@ export async function readRelationshipManifestSidecar(
         }
     }
 
-    try {
-        const expectedShardNames = manifest.files.map((file) => path.basename(file.shardPath)).sort(compareStrings);
-        const actualShardNames = (await fs.promises.readdir(byFileDir, { withFileTypes: true }))
-            .filter((entry) => entry.isFile() && (entry.name.endsWith('.json.gz') || entry.name.endsWith('.json')))
-            .map((entry) => entry.name)
-            .sort(compareStrings);
-        if (
-            actualShardNames.length !== expectedShardNames.length
-            || actualShardNames.some((name, index) => name !== expectedShardNames[index])
-        ) {
-            return {
-                status: 'incompatible',
-                rootPath,
-                reason: 'relationship shard set does not exactly match the relationship manifest',
-            };
-        }
-    } catch (error) {
-        return {
-            status: isCorruptShardError(error) ? 'corrupt' : 'incompatible',
-            rootPath,
-            reason: error instanceof Error ? error.message : String(error),
-        };
-    }
-
     return {
         status: 'ok',
         rootPath,
@@ -893,34 +888,10 @@ export async function readRelationshipManifestSidecar(
     };
 }
 
-export async function hashFileStream(filePath: string): Promise<{ bytes: number; sha256: string }> {
-    return new Promise((resolve, reject) => {
-        const hash = crypto.createHash('sha256');
-        let bytes = 0;
-        const stream = fs.createReadStream(filePath);
-        stream.on('data', (chunk: Buffer | string) => {
-            const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
-            bytes += buf.length;
-            hash.update(buf);
-        });
-        stream.on('error', reject);
-        stream.on('end', () => {
-            resolve({ bytes, sha256: hash.digest('hex') });
-        });
-    });
-}
-
-function isMissingShardError(error: unknown): boolean {
-    return typeof error === 'object'
-        && error !== null
-        && 'code' in error
-        && (error as NodeJS.ErrnoException).code === 'ENOENT';
-}
-
 export async function verifyRelationshipSidecarChecksums(
     input: VerifyRelationshipSidecarChecksumsInput,
 ): Promise<VerifyRelationshipSidecarChecksumsResult> {
-    const manifestLayout = await readRelationshipManifestSidecar(input);
+    const manifestLayout = await readRelationshipMetadata(input);
     if (manifestLayout.status !== 'ok') {
         return manifestLayout;
     }
@@ -944,104 +915,31 @@ export async function verifyRelationshipSidecarChecksums(
         };
     }
 
-    let offset = 0;
-    while (offset < files.length) {
-        const firstFile = files[offset]!;
-        const expectedFirstBytes = firstFile.shardBytes!;
-        if (expectedFirstBytes > SHARD_READ_MAX_BYTES_PER_BATCH) {
-            const shardFilePath = path.join(rootPath, firstFile.shardPath);
-            try {
-                const stat = await fs.promises.stat(shardFilePath);
-                if (!stat.isFile() || stat.size !== expectedFirstBytes) {
-                    return {
-                        status: 'corrupt',
-                        rootPath,
-                        reason: `relationship shard byte length mismatch for '${firstFile.path}'`,
-                    };
-                }
-                const { bytes, sha256 } = await hashFileStream(shardFilePath);
-                if (bytes !== expectedFirstBytes || sha256 !== firstFile.shardSha256) {
-                    return {
-                        status: 'corrupt',
-                        rootPath,
-                        reason: `relationship shard checksum mismatch for '${firstFile.path}'`,
-                    };
-                }
-            } catch (error) {
-                return {
-                    status: isMissingShardError(error) ? 'corrupt' : 'incompatible',
-                    rootPath,
-                    reason: error instanceof Error ? error.message : String(error),
-                };
-            }
-            offset += 1;
-            continue;
-        }
-
-        const batch: typeof files = [];
-        let batchBytes = 0;
-        while (offset < files.length && batch.length < SHARD_READ_MAX_FILES_PER_BATCH) {
-            const file = files[offset]!;
-            const declaredBytes = file.shardBytes!;
-            if (declaredBytes > SHARD_READ_MAX_BYTES_PER_BATCH) break;
-            if (batch.length > 0 && batchBytes + declaredBytes > SHARD_READ_MAX_BYTES_PER_BATCH) break;
-            batch.push(file);
-            batchBytes += declaredBytes;
-            offset += 1;
-        }
-
-        const shardPaths = batch.map((file) => path.join(rootPath, file.shardPath));
-        let stats: fs.Stats[];
+    try {
+        const pack = await NavigationPack.open(rootPath);
         try {
-            stats = await Promise.all(shardPaths.map((shardFilePath) => fs.promises.stat(shardFilePath)));
-        } catch (error) {
-            return {
-                status: isMissingShardError(error) ? 'corrupt' : 'incompatible',
-                rootPath,
-                reason: error instanceof Error ? error.message : String(error),
-            };
-        }
-        for (let index = 0; index < batch.length; index += 1) {
-            const file = batch[index]!;
-            if (!stats[index]!.isFile() || stats[index]!.size !== file.shardBytes) {
-                return {
-                    status: 'corrupt',
-                    rootPath,
-                    reason: `relationship shard byte length mismatch for '${file.path}'`,
-                };
+            if (!sameShardSet(pack, 'relationships', files, file => file.shardPath)) {
+                return { status: 'incompatible', rootPath, reason: 'relationship shard set does not exactly match the relationship manifest' };
             }
-        }
-
-        let buffers: Buffer[];
-        try {
-            buffers = await Promise.all(shardPaths.map((shardFilePath) => fs.promises.readFile(shardFilePath)));
-        } catch (error) {
-            return {
-                status: isMissingShardError(error) ? 'corrupt' : 'incompatible',
-                rootPath,
-                reason: error instanceof Error ? error.message : String(error),
-            };
-        }
-
-        for (let index = 0; index < batch.length; index += 1) {
-            const file = batch[index]!;
-            const buf = buffers[index]!;
-            if (buf.length !== file.shardBytes) {
-                return {
-                    status: 'corrupt',
-                    rootPath,
-                    reason: `relationship shard byte length mismatch for '${file.path}'`,
-                };
+            for (const batch of shardBatches(pack, files, file => file.shardPath)) {
+                for (const file of batch) {
+                    const extent = pack.extent(file.shardPath);
+                    if (extent.length !== file.shardBytes || extent.hash !== file.shardSha256) {
+                        return { status: 'corrupt', rootPath, reason: `relationship shard checksum mismatch for '${file.path}'` };
+                    }
+                }
+                const results = await Promise.allSettled(batch.map(file => pack.verify(file.shardPath)));
+                for (const result of results) if (result.status === 'rejected') throw result.reason;
             }
-            const actualSha256 = crypto.createHash('sha256').update(buf).digest('hex');
-            if (actualSha256 !== file.shardSha256) {
-                return {
-                    status: 'corrupt',
-                    rootPath,
-                    reason: `relationship shard checksum mismatch for '${file.path}'`,
-                };
-            }
+        } finally {
+            await pack.file.close();
         }
+    } catch (error) {
+        return {
+            status: isCorruptShardError(error) ? 'corrupt' : 'incompatible',
+            rootPath,
+            reason: error instanceof Error ? error.message : String(error),
+        };
     }
 
     return {
@@ -1053,7 +951,7 @@ export async function verifyRelationshipSidecarChecksums(
 }
 
 export async function readRelationshipSidecar(input: ReadRelationshipSidecarInput): Promise<ReadRelationshipSidecarResult> {
-    const manifestLayout = await readRelationshipManifestSidecar(input);
+    const manifestLayout = await readRelationshipMetadata(input);
     if (manifestLayout.status !== 'ok') {
         return manifestLayout;
     }
@@ -1066,10 +964,10 @@ export async function readRelationshipSidecar(input: ReadRelationshipSidecarInpu
     try {
         const shardReuse = input.shardReuse;
         const shardResult = await visitShardsInByteBudget(
-            readableRoot,
+            readableRoot, 'relationships',
             manifest.files,
             (file) => file.shardPath,
-            (file, serializedShard, stats) => {
+            (file, serializedShard, digest) => {
                 const parsed = parseRelationshipShard(
                     manifest,
                     file,
@@ -1084,15 +982,15 @@ export async function readRelationshipSidecar(input: ReadRelationshipSidecarInpu
                         analysisByFile.set(file.path, parsed.analysisEvidence);
                     }
                 }
-                shardReuse?.visitShard(file.path, relationshipShardReuseKey(manifest, file, stats), parsed.records, false);
+                shardReuse?.visitShard(file.path, relationshipShardReuseKey(manifest, file, digest), parsed.records, false);
                 return { status: 'ok' };
             },
             shardReuse
                 ? {
-                    lookup: (file, stats) => shardReuse.lookup(relationshipShardReuseKey(manifest, file, stats)),
-                    visit: (file, reusedRecords, stats) => {
+                    lookup: (file, digest) => shardReuse.lookup(relationshipShardReuseKey(manifest, file, digest)),
+                    visit: (file, reusedRecords, digest) => {
                         for (const record of reusedRecords) records.push(record);
-                        shardReuse.visitShard(file.path, relationshipShardReuseKey(manifest, file, stats), reusedRecords, true);
+                        shardReuse.visitShard(file.path, relationshipShardReuseKey(manifest, file, digest), reusedRecords, true);
                         return { status: 'ok' };
                     },
                 }
@@ -1129,12 +1027,12 @@ export async function readRelationshipSidecar(input: ReadRelationshipSidecarInpu
 export async function readRelationshipSidecarProjection(
     input: ReadRelationshipSidecarProjectionInput,
 ): Promise<ReadRelationshipSidecarProjectionResult> {
-    const manifestLayout = await readRelationshipManifestSidecar(input);
+    const manifestLayout = await readRelationshipMetadata(input);
     if (manifestLayout.status !== 'ok') return manifestLayout;
     const { rootPath, manifest, manifestHash } = manifestLayout;
     try {
         const shardResult = await visitShardsInByteBudget(
-            rootPath,
+            rootPath, 'relationships',
             manifest.files,
             (file) => file.shardPath,
             (file, serializedShard) => {
@@ -1160,7 +1058,7 @@ export async function readRelationshipSidecarProjection(
 function relationshipShardReuseKey(
     manifest: RelationshipManifest,
     file: RelationshipManifest['files'][number],
-    stats: fs.BigIntStats,
+    digest: string,
 ): string {
     return JSON.stringify([
         manifest.fileContributionSchemaVersion ?? null,
@@ -1169,10 +1067,7 @@ function relationshipShardReuseKey(
         file.shardPath,
         file.relationshipCount,
         file.analysisEvidencePresent,
-        String(stats.dev),
-        String(stats.ino),
-        String(stats.size),
-        String(stats.mtimeNs),
+        digest,
     ]);
 }
 
@@ -1275,7 +1170,7 @@ export async function readRelationshipAnalysisEvidence(
     const analysisByFile = new Map<string, RelationshipAnalysisEvidence>();
     try {
         const shardResult = await visitShardsInByteBudget(
-            rootPath,
+            rootPath, undefined,
             files,
             (file) => file.shardPath,
             (file, serializedShard) => {

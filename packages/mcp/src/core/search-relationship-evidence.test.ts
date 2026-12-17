@@ -1,3 +1,4 @@
+import { NAVIGATION_PACK, writeRelationshipSidecar } from "@satori-code/core/integration";
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -90,56 +91,22 @@ function makeRegistry(symbols: SymbolRecord[]): SymbolRegistry {
     };
 }
 
-function writeNavFixture(input: {
+async function writeNavFixture(input: {
     root: string;
     manifestHash: string;
     records: RelationshipRecord[];
-}): { navigationRoot: string; publicationId: string; store: JsonNavigationStore; firstShardPath: string } {
+}) {
     const publicationId = "pub-rel-test";
     const navigationRoot = path.join(input.root, ".nav", publicationId, "navigation");
-    const relRoot = path.join(navigationRoot, "relationships");
-    const byFileDir = path.join(relRoot, "by-file");
-    fs.mkdirSync(byFileDir, { recursive: true });
-    const recordsByFile = new Map<string, RelationshipRecord[]>();
-    for (const record of input.records) {
-        recordsByFile.set(record.file, [...(recordsByFile.get(record.file) ?? []), record]);
-    }
-    const manifestFiles: RelationshipManifest["files"] = [];
-    let firstShardPath = "";
-    for (const [filePath, fileRecords] of [...recordsByFile.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
-        const fileHash = sha256(filePath);
-        const shardName = `${sha256(`${filePath}\0${fileHash}`).slice(0, 32)}.json`;
-        const shardRelPath = path.posix.join("relationships", "by-file", shardName);
-        const shardAbsPath = path.join(byFileDir, shardName);
-        if (!firstShardPath) firstShardPath = shardAbsPath;
-        const shardBody = JSON.stringify({
-            schemaVersion: "relationship_file_contribution_v5",
-            path: filePath,
-            hash: fileHash,
-            relationships: fileRecords,
-        });
-        fs.writeFileSync(shardAbsPath, shardBody, "utf8");
-        manifestFiles.push({
-            path: filePath,
-            hash: fileHash,
-            shardPath: shardRelPath,
-            relationshipCount: fileRecords.length,
-            analysisEvidencePresent: false,
-            shardBytes: Buffer.byteLength(shardBody, "utf8"),
-            shardSha256: sha256(shardBody),
-        });
-    }
-    const manifest: RelationshipManifest = {
-        schemaVersion: "relationship_v5",
-        fileContributionSchemaVersion: "relationship_file_contribution_v5",
+    await writeRelationshipSidecar({
+        navigationRoot,
+        normalizedRootPath: input.root,
         symbolRegistryManifestHash: input.manifestHash,
         relationshipVersion: "rel-v1",
         builtAt: "2026-12-13T00:00:00.000Z",
-        providerCoverage: [],
-        files: manifestFiles,
-    };
-    fs.writeFileSync(path.join(relRoot, "manifest.json"), JSON.stringify(manifest), "utf8");
-    return { navigationRoot, publicationId, store: new JsonNavigationStore(), firstShardPath };
+        records: input.records,
+    });
+    return { navigationRoot, publicationId, store: new JsonNavigationStore() };
 }
 
 function makeFastPathInput(
@@ -336,7 +303,7 @@ test("explicit caller/callee/test queries attach verified compact graph evidence
                 confidence: "high", strategy: "rule", resolutionAuthority: "direct_binding",
             },
         ];
-        const nav = writeNavFixture({ root, manifestHash, records });
+        const nav = await writeNavFixture({ root, manifestHash, records });
 
         let navStoreCalls = 0;
         const makeHostWithNav = (overrides: Partial<SearchExactFastPathHost> = {}): SearchExactFastPathHost => ({
@@ -586,7 +553,7 @@ test("queryFastReferencePeers falls back on Python suppressed low-confidence edg
         };
         const registry = makeRegistry([symTarget, symCaller]);
         const manifestHash = "man-py-1";
-        const nav = writeNavFixture({
+        const nav = await writeNavFixture({
             root,
             manifestHash,
             records: [{
@@ -618,7 +585,7 @@ test("queryFastReferencePeers falls back on Python suppressed low-confidence edg
         assert.equal(pyRes, null);
 
         // Corrupting the shard must fail closed (return null).
-        fs.writeFileSync(nav.firstShardPath, "{corrupt json", "utf8");
+        fs.writeFileSync(path.join(nav.navigationRoot, NAVIGATION_PACK), "{corrupt json", "utf8");
         const corruptRes = await queryFastReferencePeers({
             codebaseRoot: root,
             publicationId: nav.publicationId,

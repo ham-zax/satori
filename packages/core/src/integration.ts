@@ -1,3 +1,5 @@
+export { NAVIGATION_PACK } from './symbols/navigation-pack';
+export { writeRelationshipSidecar } from './symbols/sidecar-writes';
 export { buildReadOnlyGitArgs, GIT_COMMIT_PATTERN, observeGitCheckout, type GitCheckout } from './generation/git-checkout';
 export {
     resolveRuntimeOwnerStateDir,

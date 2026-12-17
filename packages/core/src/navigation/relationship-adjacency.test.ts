@@ -1,3 +1,5 @@
+import { contribution } from '../symbols/navigation-pack-fixture';
+import { NavigationPack } from '../symbols/navigation-pack';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -47,16 +49,16 @@ function manifestAt(input: Input): { file: string; value: RelationshipManifest }
     const file = path.join(input.navigationRoot, 'relationships/manifest.json');
     return { file, value: JSON.parse(fs.readFileSync(file, 'utf8')) as RelationshipManifest };
 }
-function rewriteShard(input: Input, file: string, mutate: (value: Record<string, unknown>) => void, raw?: string): void {
+async function rewriteShard(input: Input, file: string, mutate: (value: Record<string, unknown>) => void, raw?: string) {
     const manifest = manifestAt(input);
     const entry = manifest.value.files.find(row => row.path === file)!;
-    const shardPath = path.join(input.navigationRoot, entry.shardPath);
-    const bytes = fs.readFileSync(shardPath);
+    const target = await contribution(input.navigationRoot, entry.shardPath);
+    const bytes = target.bytes;
     const decoded = bytes[0] === 0x1f && bytes[1] === 0x8b ? zlib.gunzipSync(bytes) : bytes;
     const shard = JSON.parse(decoded.toString('utf8')) as Record<string, unknown>;
     mutate(shard);
     const replacement = Buffer.from(raw ?? JSON.stringify(shard), 'utf8');
-    fs.writeFileSync(shardPath, replacement);
+    await target.replace(replacement);
     entry.shardBytes = replacement.length;
     entry.shardSha256 = crypto.createHash('sha256').update(replacement).digest('hex');
     fs.writeFileSync(manifest.file, JSON.stringify(manifest.value));
@@ -100,7 +102,7 @@ test('shared indexes exactly match full canonical order across unsorted manifest
     assert.equal(full.status, 'ok');
     if (full.status !== 'ok') return;
     const store = new JsonNavigationStore();
-    const read = t.mock.method(fs.promises, 'readFile');
+    const read = t.mock.method(NavigationPack.prototype, 'read');
     const [first, second] = await Promise.all([
         store.getRelationshipAdjacency(input), store.getRelationshipAdjacency(input),
     ]);
@@ -137,13 +139,13 @@ test('selected analysis reuses compact full-validation proof without retaining o
     assert.equal(store.hasResidentRelationshipAdjacency(input), true);
     const manifest = manifestAt(input).value;
     const unrelated = manifest.files.find(row => row.path === 'z.ts')!;
-    fs.rmSync(path.join(input.navigationRoot, unrelated.shardPath));
-    const read = t.mock.method(fs.promises, 'readFile');
+    await (await contribution(input.navigationRoot, unrelated.shardPath)).replace();
+    const read = t.mock.method(NavigationPack.prototype, 'read');
     const repeated = await store.getAnalysisEvidenceForFiles({ ...input, files: ['a.ts'] });
     assert.deepEqual(repeated, selected);
     const shardReads = read.mock.calls.map(call => String(call.arguments[0])).filter(file => file.includes('/by-file/'));
     assert.equal(shardReads.length, 1);
-    assert.equal(shardReads[0], path.join(input.navigationRoot, manifest.files.find(row => row.path === 'a.ts')!.shardPath));
+    assert.equal(shardReads[0], manifest.files.find(row => row.path === 'a.ts')!.shardPath);
 });
 
 const invalidShards: Array<[string, (shard: Record<string, unknown>) => void, string?]> = [
@@ -172,7 +174,7 @@ const invalidShards: Array<[string, (shard: Record<string, unknown>) => void, st
 for (const [name, mutate, raw] of invalidShards) {
     test('unselected ' + name + ' remains a full semantic validation failure with self-consistent checksums', async t => {
         const input = await publication(rootFor(t), 'publication-a', [edge(), edge({ file: 'z.ts' })]);
-        rewriteShard(input, 'z.ts', mutate, raw);
+        await rewriteShard(input, 'z.ts', mutate, raw);
         const manifest = manifestAt(input);
         const checksum = await verifyRelationshipSidecarChecksums({
             ...input, expectedRelationshipManifestHash: crypto.createHash('sha256').update(fs.readFileSync(manifest.file)).digest('hex'),
@@ -193,8 +195,8 @@ for (const [name, mutate, raw] of invalidShards) {
 
 test('semantic failure precedence follows manifest order, not final adjacency file order', async t => {
     const input = await publication(rootFor(t), 'publication-a', [edge(), edge({ file: 'z.ts' })]);
-    rewriteShard(input, 'a.ts', shard => { shard.schemaVersion = 'unsupported'; });
-    rewriteShard(input, 'z.ts', () => {}, '{');
+    await rewriteShard(input, 'a.ts', shard => { shard.schemaVersion = 'unsupported'; });
+    await rewriteShard(input, 'z.ts', () => {}, '{');
     const manifest = manifestAt(input);
     manifest.value.files.sort((a, b) => b.path.localeCompare(a.path));
     fs.writeFileSync(manifest.file, JSON.stringify(manifest.value));
@@ -260,10 +262,10 @@ test('a completed old projection cannot reinsert itself over a newer publication
     let started!: () => void;
     const blocked = new Promise<void>(resolve => { release = resolve; });
     const observed = new Promise<void>(resolve => { started = resolve; });
-    const originalStat = fs.promises.stat.bind(fs.promises);
+    const originalStat = NavigationPack.open.bind(NavigationPack);
     let intercepted = false;
-    t.mock.method(fs.promises, 'stat', async (...args: Parameters<typeof fs.promises.stat>) => {
-        if (!intercepted && String(args[0]).startsWith(first.navigationRoot) && String(args[0]).includes('/by-file/')) {
+    t.mock.method(NavigationPack, 'open', async (...args: Parameters<typeof NavigationPack.open>) => {
+        if (!intercepted && String(args[0]).startsWith(first.navigationRoot)) {
             intercepted = true;
             started();
             await blocked;
@@ -286,7 +288,7 @@ test('the explicit projection reader visits validated shards before reading the 
     const root = rootFor(t);
     const files = Array.from({ length: 70 }, (_, index) => String(index).padStart(3, '0') + '.ts');
     const input = await publication(root, 'publication-a', files.map(file => edge({ file })), files);
-    const read = t.mock.method(fs.promises, 'readFile');
+    const read = t.mock.method(NavigationPack.prototype, 'read');
     const observations: Array<{ file: string; reads: number; count: number }> = [];
     const result = await readRelationshipSidecarProjection({
         ...input,

@@ -1,4 +1,3 @@
-import v8 from 'node:v8';
 import { loadAddon, resolveNativeProjectionAddonPath } from '../core/native-search-projections';
 import type { RelationshipRecord, SymbolRecord, SymbolRegistry } from '../symbols';
 import { indexSortedSymbols } from '../symbols/registry';
@@ -124,9 +123,8 @@ function symbolReader({ offsets, bytes, shapes, extractorVersion }: PackedSnapsh
     return (id: number): SymbolRecord => {
         const start = offsets[id];
         const end = offsets[id + 1];
-        // JSON tuples start with '['. Exceptional rows retain V8's binary header.
-        if (bytes[start] !== 0x5b) return v8.deserialize(bytes.subarray(start, end));
         const values = JSON.parse(bytes.toString('utf8', start, end));
+        if (!Array.isArray(values)) return values;
         const keys = shapes[values[0]];
         if (!keys || keys.length + 1 !== values.length) throw Error('Invalid symbol tuple');
         const row: Record<string, unknown> = {};
@@ -164,7 +162,7 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
     }
     const readSymbol = symbolReader(symbols);
     const readEdge = (id: number): RelationshipRecord =>
-        v8.deserialize(edges.bytes.subarray(edges.offsets[id], edges.offsets[id + 1]));
+        JSON.parse(edges.bytes.toString('utf8', edges.offsets[id], edges.offsets[id + 1]));
     const reg = registry.registry;
     const graph = adjacency.adjacency;
     if (graph.validatedRecordCount !== edges.offsets.length - 1) throw Error('Invalid relationship count');

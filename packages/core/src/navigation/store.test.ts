@@ -1,3 +1,5 @@
+import { contribution } from '../symbols/navigation-pack-fixture';
+import { NavigationPack } from '../symbols/navigation-pack';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as fs from 'node:fs';
@@ -139,7 +141,7 @@ test('resident relationship state excludes analysis evidence and evidence querie
 
         // Resident state was validated at load. Removing an unrelated shard
         // proves target queries no longer rescan every shard.
-        fs.rmSync(path.join(input.navigationRoot, 'relationships', 'by-file', fileShardName('c.ts', symbolRegistryManifestHash)));
+        await (await contribution(input.navigationRoot, path.join('relationships', 'by-file', fileShardName('c.ts', symbolRegistryManifestHash)))).replace();
         const inbound = await store.getResolutionEvidence({ ...input, symbolInstanceId: 'target' });
         assert.equal(inbound.status, 'ok');
         if (inbound.status !== 'ok') return;
@@ -198,8 +200,8 @@ async function writeShardPublication(
     });
     for (const file of linkedFrom?.files ?? []) {
         const shard = path.join('relationships', 'by-file', fileShardName(file, symbolRegistryManifestHash));
-        fs.rmSync(path.join(navigationRoot, shard));
-        fs.linkSync(path.join(linkedFrom!.navigationRoot, shard), path.join(navigationRoot, shard));
+        const original = await contribution(linkedFrom!.navigationRoot, shard);
+        assert.deepEqual((await contribution(navigationRoot, shard)).bytes, original.bytes);
     }
     return { normalizedRootPath: root, publicationId, navigationRoot, expectedSymbolRegistryManifestHash: symbolRegistryManifestHash };
 }
@@ -231,7 +233,7 @@ test('relationship shard reuse equals a cold load and reads only shards that cha
     );
     const warm = new JsonNavigationStore();
     assert.equal((await warm.getRelationships(first)).status, 'ok');
-    const readFile = t.mock.method(fs.promises, 'readFile');
+    const readFile = t.mock.method(NavigationPack.prototype, 'read');
     assert.equal((await warm.getRelationships(second)).status, 'ok');
     const shardReads = readFile.mock.calls
         .map((call) => String(call.arguments[0]))
@@ -257,7 +259,7 @@ test('a rewritten shard under an unchanged manifest entry is not reused', async 
         { navigationRoot: first.navigationRoot, files: ['b.ts'] },
     );
     const shard = path.join('relationships', 'by-file', fileShardName('a.ts', symbolRegistryManifestHash));
-    assert.equal(fs.statSync(path.join(first.navigationRoot, shard)).size, fs.statSync(path.join(second.navigationRoot, shard)).size);
+    assert.equal((await contribution(first.navigationRoot, shard)).bytes.length, (await contribution(second.navigationRoot, shard)).bytes.length);
 
     const warm = new JsonNavigationStore();
     assert.equal((await warm.getRelationships(first)).status, 'ok');
@@ -279,11 +281,11 @@ test('shard reuse retention expiry between batch stat awaits still matches a col
     const firstLoaded = await warm.getRelationships(first);
     assert.equal(firstLoaded.status, 'ok');
 
-    const originalStat = fs.promises.stat.bind(fs.promises);
+    const originalStat = NavigationPack.open.bind(NavigationPack);
     let delayedOnce = false;
-    t.mock.method(fs.promises, 'stat', async (...args: Parameters<typeof fs.promises.stat>) => {
+    t.mock.method(NavigationPack, 'open', async (...args: Parameters<typeof NavigationPack.open>) => {
         const result = await originalStat(...args);
-        if (!delayedOnce && String(args[0]).includes(`${path.sep}by-file${path.sep}`)) {
+        if (!delayedOnce && args[0] === second.navigationRoot) {
             delayedOnce = true;
             await new Promise((resolve) => setTimeout(resolve, 40));
         }
@@ -302,7 +304,7 @@ test('shard reuse retention expiry between batch stat awaits still matches a col
         root, 'publication-c', { 'a.ts': 'target', 'b.ts': 'moved1', 'c.ts': 'moved1' },
         { navigationRoot: second.navigationRoot, files: ['a.ts', 'b.ts', 'c.ts'] },
     );
-    const readFile = t.mock.method(fs.promises, 'readFile');
+    const readFile = t.mock.method(NavigationPack.prototype, 'read');
     assert.equal((await warm.getRelationships(third)).status, 'ok');
     const shardReads = readFile.mock.calls
         .map((call) => String(call.arguments[0]))
@@ -392,17 +394,13 @@ test('getRelationshipManifest validates layout without reading shard bodies and 
     assert.equal(manifestMismatch.status, 'incompatible');
 
     // Differential check: missing shard file in by-file must be rejected as incompatible.
-    const byFileDir = path.join(input.navigationRoot, 'relationships', 'by-file');
-    const shardNames = fs.readdirSync(byFileDir);
-    assert.ok(shardNames.length > 0);
-    const removedShardPath = path.join(byFileDir, shardNames[0]!);
-    const removedShardBytes = fs.readFileSync(removedShardPath);
-    fs.unlinkSync(removedShardPath);
+    const removed = await contribution(input.navigationRoot);
+    await removed.replace();
     const missingShardManifest = await new JsonNavigationStore().getRelationshipManifest(input);
     const missingShardFull = await new JsonNavigationStore().getRelationships(input);
     assert.equal(missingShardManifest.status, missingShardFull.status);
     assert.equal(missingShardManifest.status, 'incompatible');
-    fs.writeFileSync(removedShardPath, removedShardBytes);
+    await removed.replace(removed.bytes);
 
     // Differential check: corrupt manifest.json must report corrupt sourceStatus.
     const manifestPath = path.join(input.navigationRoot, 'relationships', 'manifest.json');
@@ -478,28 +476,26 @@ test('verifyRelationships validates publication-bound shard checksums lazily wit
     }
 
     // Rejects same-size shard byte flip.
-    const byFileDir = path.join(navigationRoot, 'relationships', 'by-file');
-    const shardNames = fs.readdirSync(byFileDir);
-    const targetShardPath = path.join(byFileDir, shardNames[0]!);
-    const originalShard = fs.readFileSync(targetShardPath);
+    const target = await contribution(navigationRoot);
+    const originalShard = target.bytes;
     const flippedShard = Buffer.from(originalShard);
     flippedShard[0] = flippedShard[0]! ^ 0x01;
-    fs.writeFileSync(targetShardPath, flippedShard);
+    target.overwrite(flippedShard);
     const flippedResult = await new JsonNavigationStore().verifyRelationships(baseInput);
     assert.equal(flippedResult.status, 'incompatible');
     assert.equal(flippedResult.sourceStatus, 'corrupt');
 
     // Rejects size-mismatch shard.
-    fs.writeFileSync(targetShardPath, Buffer.concat([originalShard, Buffer.from([0x20])]));
+    await target.replace(Buffer.concat([originalShard, Buffer.from([0x20])]));
     const sizeMismatchResult = await new JsonNavigationStore().verifyRelationships(baseInput);
     assert.equal(sizeMismatchResult.status, 'incompatible');
     assert.equal(sizeMismatchResult.sourceStatus, 'corrupt');
 
     // Rejects missing shard.
-    fs.unlinkSync(targetShardPath);
+    await target.replace();
     const missingShardResult = await new JsonNavigationStore().verifyRelationships(baseInput);
     assert.equal(missingShardResult.status, 'incompatible');
-    fs.writeFileSync(targetShardPath, originalShard);
+    await target.replace(originalShard);
 
     // Falls back to full parse when expectedRelationshipManifestHash is absent.
     const fallbackNoHashStore = new JsonNavigationStore();
@@ -568,12 +564,11 @@ test('verifyRelationships verifies multi-batch (>64) shards and rejects bloated 
     assert.equal(store.hasResidentRelationships(baseInput), false);
 
     // Bloated shard on disk (in batch 1) must fail at stat size check before readFile buffers it.
-    const byFileDir = path.join(navigationRoot, 'relationships', 'by-file');
-    const targetShardPath = path.join(byFileDir, fileShardName('src/f000.ts', 'h0'));
-    const originalShard = fs.readFileSync(targetShardPath);
-    fs.writeFileSync(targetShardPath, Buffer.concat([originalShard, Buffer.alloc(4096, 0x20)]));
+    const target = await contribution(navigationRoot, path.join('relationships', 'by-file', fileShardName('src/f000.ts', 'h0')));
+    const originalShard = target.bytes;
+    await target.replace(Buffer.concat([originalShard, Buffer.alloc(4096, 0x20)]));
 
-    const readSpy = t.mock.method(fs.promises, 'readFile');
+    const readSpy = t.mock.method(NavigationPack.prototype, 'read');
     const bloated = await new JsonNavigationStore().verifyRelationships(baseInput);
     const shardReads = readSpy.mock.calls.filter((call) => String(call.arguments[0]).includes(path.join('relationships', 'by-file')));
     readSpy.mock.restore();

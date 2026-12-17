@@ -1,3 +1,4 @@
+import { writeNavigationReceipt } from '../navigation/snapshot';
 import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingMemoryStatus, type IndexingProgress } from '../indexing/resources';
 /**
  * Phase 4.5 — Core index generation workflow.
@@ -62,7 +63,6 @@ import { PublicationActivationError } from './publication-store';
 import {
     recordSnapshotPersistenceFailure,
     stagePublicationNavigation,
-    writePublicationNavigationSnapshot,
 } from '../symbols/sidecar-lifecycle';
 import type { SatoriRepoConfig } from '../config/repo-config';
 import { validateRepositoryRelativePath, type RepositoryRelativePath } from '../paths/repository-path';
@@ -384,21 +384,15 @@ export class IndexGenerationWorkflow {
     private startPendingDeltaSnapshot(
         canonicalRoot: string,
         preparedNavigation: StagedPublicationNavigation,
-        state: CachedNavigationDeltaState,
     ): void {
         const promise = (async () => {
             try {
-                await perfSpan('navigation.sync.snapshot', () => writePublicationNavigationSnapshot({
+                await perfSpan('navigation.sync.snapshot', () => writeNavigationReceipt({
                     publicationId: preparedNavigation.publicationId,
                     navigationRoot: preparedNavigation.navigationRoot,
                     normalizedRootPath: preparedNavigation.normalizedRootPath,
                     symbolRegistryManifestHash: preparedNavigation.manifestHash,
-                    symbolManifest: preparedNavigation.manifest,
-                    registry: state.registry,
-                    records: state.records,
-                    analysisByFile: state.analysisByFile,
                     relationshipManifestHash: preparedNavigation.relationshipManifestHash,
-                    relationshipManifest: preparedNavigation.relationshipManifest,
                 }));
             } catch (snapshotError) {
                 // Strict mode rethrows here and rejects the tracked promise;
@@ -1866,21 +1860,9 @@ export class IndexGenerationWorkflow {
                     `[Context] Publication GC after sync activation retained retryable historical state for '${input.canonicalRoot}': ${gcError instanceof Error ? gcError.message : String(gcError)}`,
                 );
             }
-            // Delta staging hard-links unchanged shards from the base
-            // generation, and collecting that generation changes their ctime,
-            // so the packed snapshot is only witnessed after GC. Packing here
-            // (never in staging) keeps the next process from rebuilding it
-            // from every shard on its first read. The pack is deferred to the
-            // tracked workflow-owned promise instead of blocking this sync on
-            // a full-repo repack; it is drained at the next sync for this root.
-            // Concurrent-reader trap: if GC did not actually unlink the
-            // predecessor (an active reader lease, or runtime reader
-            // coordination disabled), this pack binds the shared shards'
-            // nlink=2 ctime, and a later GC unlink invalidates that witness.
-            // That is safe only because packing is witness-guarded and the
-            // read side falls back to the sidecars on any witness mismatch,
-            // so a stale snapshot can never serve wrong data.
-            this.startPendingDeltaSnapshot(input.canonicalRoot, preparedNavigation, preparedNavigationState);
+            // Only the small filesystem receipt is deferred. The query index
+            // is already immutable and independent of the parent generation.
+            this.startPendingDeltaSnapshot(input.canonicalRoot, preparedNavigation);
 
             return {
                 added: added.length,
@@ -2036,24 +2018,30 @@ export class IndexGenerationWorkflow {
         progressCallback?.({ phase: 'Checking for file changes...', current: 0, total: 100, percentage: 0 });
         const initialGit = await observeGitCheckout(canonicalRoot);
         let preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges());
-        const nextResolutionSourcePaths = new Set(currentSynchronizer.getTrackedRelativePaths());
-        for (const filePath of preparedChanges.changes.removed) nextResolutionSourcePaths.delete(filePath);
-        for (const filePath of preparedChanges.changes.added) nextResolutionSourcePaths.add(filePath);
-        const {
-            resolutionSourceControls: nextResolutionSourceControls,
-            packageOwnershipSourceControls: nextPackageOwnershipSourceControls,
-            publicationSourceControls: nextPublicationSourceControls,
-        } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
-            canonicalRoot,
-            [...nextResolutionSourcePaths],
-            this.ports.resolutionAnalyzer,
-        ));
-        if (JSON.stringify(nextPublicationSourceControls) !== JSON.stringify(publicationSourceControls)) {
-            resolutionSourceControls = nextResolutionSourceControls;
-            packageOwnershipSourceControls = nextPackageOwnershipSourceControls;
-            publicationSourceControls = nextPublicationSourceControls;
-            currentSynchronizer.setAdditionalObservablePaths(publicationSourceControls);
-            preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges(), { retry: true });
+        const initialControlSet = new Set(publicationSourceControls);
+        const controlsMayHaveChanged = preparedChanges.changes.added.length > 0
+            || preparedChanges.changes.removed.length > 0
+            || preparedChanges.changes.modified.some((filePath) => initialControlSet.has(filePath));
+        if (controlsMayHaveChanged) {
+            const nextResolutionSourcePaths = new Set(currentSynchronizer.getTrackedRelativePaths());
+            for (const filePath of preparedChanges.changes.removed) nextResolutionSourcePaths.delete(filePath);
+            for (const filePath of preparedChanges.changes.added) nextResolutionSourcePaths.add(filePath);
+            const {
+                resolutionSourceControls: nextResolutionSourceControls,
+                packageOwnershipSourceControls: nextPackageOwnershipSourceControls,
+                publicationSourceControls: nextPublicationSourceControls,
+            } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
+                canonicalRoot,
+                [...nextResolutionSourcePaths],
+                this.ports.resolutionAnalyzer,
+            ));
+            if (JSON.stringify(nextPublicationSourceControls) !== JSON.stringify(publicationSourceControls)) {
+                resolutionSourceControls = nextResolutionSourceControls;
+                packageOwnershipSourceControls = nextPackageOwnershipSourceControls;
+                publicationSourceControls = nextPublicationSourceControls;
+                currentSynchronizer.setAdditionalObservablePaths(publicationSourceControls);
+                preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges(), { retry: true });
+            }
         }
         const { added, removed, modified } = preparedChanges.changes;
         const totalChanges = added.length + removed.length + modified.length;
@@ -2344,8 +2332,17 @@ export class IndexGenerationWorkflow {
 
             const resolutionEvidenceByLanguage = new Map<string, ResolutionProjectEvidence>();
             if (this.ports.resolutionAnalyzer) {
+                // When the base publication had no JS-configured projects and every
+                // changed path is a TypeScript source file, JS project membership
+                // and resolution cannot change.
+                const existingJsCoverage = inheritedProviderCoverage.find(
+                    (coverage) => coverage.language === 'javascript',
+                );
+                const jsCouldBeAffected = existingJsCoverage !== undefined
+                    || [...replacedPaths].some((filePath) => !/\.(?:ts|tsx|mts|cts)$/i.test(filePath));
                 for (const language of new Set(mergedManifestFiles.map((file) => file.language))) {
                     if (!this.ports.resolutionAnalyzer.supportsLanguage(language)) continue;
+                    if (language === 'javascript' && !jsCouldBeAffected) continue;
                     const languageFiles = mergedManifestFiles
                         .filter((file) => file.language === language)
                         .map((file) => file.path);

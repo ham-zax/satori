@@ -20,7 +20,7 @@ const {
   writeRelationshipSidecar,
   writeSymbolRegistrySidecar,
 } = require(path.join(CORE_DIST, 'symbols', 'index.js'));
-const { readNavigationSnapshot, captureNavigationDirectoryWitness, writeNavigationSnapshot } = require(path.join(CORE_DIST, 'navigation', 'snapshot.js'));
+const { NAVIGATION_SNAPSHOT_FILE_NAME, readNavigationSnapshot, captureNavigationDirectoryWitness, writeNavigationSnapshot } = require(path.join(CORE_DIST, 'navigation', 'snapshot.js'));
 
 function sha256(value) {
   return crypto.createHash('sha256').update(value).digest('hex');
@@ -176,7 +176,7 @@ async function createSeedRoot(stateRoot, repoRoot, {
   fs.writeFileSync(path.join(pubRootDir, 'current.json'), JSON.stringify(pointer, null, 2) + '\n');
   fs.writeFileSync(path.join(generationDir, 'publication.json'), JSON.stringify(publication, null, 2) + '\n');
 
-  const snapshotPath = path.join(generationDir, 'navigation-snapshot.v1.bin');
+  const snapshotPath = path.join(generationDir, NAVIGATION_SNAPSHOT_FILE_NAME);
   const navInput = { normalizedRootPath: repoRoot, publicationId, navigationRoot };
 
   if (prepareSnapshot) {
@@ -271,8 +271,8 @@ test('moved seed copies are rejected before preparation and only invalid roots a
   // Copy seeds to an isolated destination just like copyIndexSeeds() does.
   const movedState = path.join(tmp, 'moved-state');
   fs.cpSync(path.join(sourceState, 'publications'), path.join(movedState, 'publications'), { recursive: true });
-  const movedSnapA = path.join(movedState, 'publications', fxA.rootHash, 'generations', fxA.publicationId, 'navigation-snapshot.v1.bin');
-  const movedSnapB = path.join(movedState, 'publications', fxB.rootHash, 'generations', fxB.publicationId, 'navigation-snapshot.v1.bin');
+  const movedSnapA = path.join(movedState, 'publications', fxA.rootHash, 'generations', fxA.publicationId, NAVIGATION_SNAPSHOT_FILE_NAME);
+  const movedSnapB = path.join(movedState, 'publications', fxB.rootHash, 'generations', fxB.publicationId, NAVIGATION_SNAPSHOT_FILE_NAME);
   const invalidWitnessA = 'invalid:' + statIdentity(movedSnapA);
   const invalidWitnessB = 'invalid:' + statIdentity(movedSnapB);
 
@@ -290,8 +290,8 @@ test('moved seed copies are rejected before preparation and only invalid roots a
   // Prepare only repoA first, leaving repoB moved/invalid.
   const partialPrepState = path.join(tmp, 'mixed-state');
   fs.cpSync(path.join(sourceState, 'publications'), path.join(partialPrepState, 'publications'), { recursive: true });
-  const snapAInMixed = path.join(partialPrepState, 'publications', fxA.rootHash, 'generations', fxA.publicationId, 'navigation-snapshot.v1.bin');
-  const snapBInMixed = path.join(partialPrepState, 'publications', fxB.rootHash, 'generations', fxB.publicationId, 'navigation-snapshot.v1.bin');
+  const snapAInMixed = path.join(partialPrepState, 'publications', fxA.rootHash, 'generations', fxA.publicationId, NAVIGATION_SNAPSHOT_FILE_NAME);
+  const snapBInMixed = path.join(partialPrepState, 'publications', fxB.rootHash, 'generations', fxB.publicationId, NAVIGATION_SNAPSHOT_FILE_NAME);
   // Rebuild only repoA via a valid single-root state or rebuild mixed after removing B temporarily:
   fs.rmSync(path.join(partialPrepState, 'publications', fxB.rootHash), { recursive: true, force: true });
   const prepA = await inspectSeedSnapshots({
@@ -418,7 +418,7 @@ test('interrupted rebuild leaves no partial snapshot accepted and recovers clean
 
   // Simulate leftover partial temp file from a prior crashed rebuild,
   // and verify partial/truncated snapshot files are never accepted.
-  const staleTempPath = path.join(fx.generationDir, '.navigation-snapshot.v1.bin.99999.deadbeef.tmp');
+  const staleTempPath = path.join(fx.generationDir, '.' + NAVIGATION_SNAPSHOT_FILE_NAME + '.99999.deadbeef.tmp');
   fs.writeFileSync(staleTempPath, Buffer.from('SATNAV01\x10\x00\x00\x00partial'));
 
   const before = await inspectSeedSnapshots({
@@ -432,7 +432,7 @@ test('interrupted rebuild leaves no partial snapshot accepted and recovers clean
   ]);
 
   // Create a deterministic interrupting Core wrapper that writes a partial temp file and aborts
-  // during rebuild before any atomic rename can publish navigation-snapshot.v1.bin.
+  // during rebuild before any atomic rename can publish the navigation receipt.
   const shimDir = path.join(tmp, 'interrupt-core');
   fs.mkdirSync(path.join(shimDir, 'navigation'), { recursive: true });
   fs.mkdirSync(path.join(shimDir, 'generation'), { recursive: true });
@@ -460,7 +460,7 @@ class InterruptingNavigationStore extends realStore.JsonNavigationStore {
     if (this._persistent && input && input.navigationRoot) {
       const genDir = path.dirname(input.navigationRoot);
       fs.writeFileSync(
-        path.join(genDir, '.navigation-snapshot.v1.bin.12345.interrupted.tmp'),
+        path.join(genDir, '.' + ${JSON.stringify(NAVIGATION_SNAPSHOT_FILE_NAME)} + '.12345.interrupted.tmp'),
         Buffer.from('SATNAV01-truncated'),
       );
       throw new Error('Injected mid-rebuild interruption before atomic rename');

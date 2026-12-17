@@ -1,3 +1,5 @@
+import { contribution } from './navigation-pack-fixture';
+import { NavigationPack, NavigationPackWriter } from './navigation-pack';
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
 import * as fs from 'node:fs';
@@ -116,20 +118,10 @@ function installShardWriteFault(
     const gate = new Promise<void>((resolve) => { releaseGate = resolve; });
     let reportFailure = (): void => undefined;
     const failureInjected = new Promise<void>((resolve) => { reportFailure = resolve; });
-    const originalWriteFile = fs.promises.writeFile;
+    const add = NavigationPackWriter.prototype.add;
     const originalRm = fs.promises.rm;
-
-    t.mock.method(fs.promises, 'writeFile', async (
-        file: Parameters<typeof fs.promises.writeFile>[0],
-        data: Parameters<typeof fs.promises.writeFile>[1],
-        options?: Parameters<typeof fs.promises.writeFile>[2],
-    ): Promise<void> => {
-        const target = typeof file === 'string'
-            ? file
-            : file instanceof URL
-                ? file.pathname
-                : undefined;
-        const shard = target === undefined ? '' : path.basename(target);
+    t.mock.method(NavigationPackWriter.prototype, 'add', async function(this: NavigationPackWriter, key: string, data: Buffer) {
+        const shard = path.basename(key);
         if (shard === fault.immediateFailureShard) {
             reportFailure();
             throw new Error(IMMEDIATE_SHARD_FAILURE);
@@ -141,8 +133,9 @@ function installShardWriteFault(
         if (shard === fault.gatedWriteShard) {
             await gate;
         }
-        await originalWriteFile(file, data, options);
+        const hash = await add.call(this, key, data);
         events.push(`write:${shard}`);
+        return hash;
     });
 
     t.mock.method(fs.promises, 'rm', async (
@@ -314,8 +307,8 @@ test('large navigation shards are gzip-compressed on disk and corrupt gzip shard
         ],
     });
 
-    const shardPath = path.join(navigationRoot, 'relationships', 'by-file', fileShardName('big.ts', 'hash-big'));
-    const raw = fs.readFileSync(shardPath);
+    const shard = await contribution(navigationRoot, path.join('relationships', 'by-file', fileShardName('big.ts', 'hash-big')));
+    const raw = shard.bytes;
     assert.equal(raw[0], 0x1f, 'large shard begins with gzip magic byte 0');
     assert.equal(raw[1], 0x8b, 'large shard begins with gzip magic byte 1');
 
@@ -331,7 +324,7 @@ test('large navigation shards are gzip-compressed on disk and corrupt gzip shard
     }
 
     // Corrupt gzip payload must be classified as corrupt rather than throwing.
-    fs.writeFileSync(shardPath, Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff]));
+    await shard.replace(Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0xff, 0xff, 0xff]));
     const corruptRead = await readRelationshipSidecar({
         normalizedRootPath: root,
         expectedSymbolRegistryManifestHash: symbolRegistryManifestHash,
@@ -385,7 +378,7 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
     if (baseManifestRead.status !== 'ok') return;
 
     for (const entry of baseManifestRead.manifest.files) {
-        const diskBytes = fs.readFileSync(path.join(baseNavRoot, entry.shardPath));
+        const diskBytes = (await contribution(baseNavRoot, entry.shardPath)).bytes;
         assert.equal(entry.shardBytes, diskBytes.length);
         assert.equal(
             entry.shardSha256,
@@ -413,7 +406,6 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
             sourceRoot: baseNavRoot,
             filesByPath: new Map(baseManifestRead.manifest.files.map((entry) => [entry.path, entry])),
             filesToRewrite: new Set<string>(),
-            sharedFileSizes: new Map<string, number>(),
         },
     );
     const reuseManifestRead = await readRelationshipManifestSidecar({
@@ -448,7 +440,6 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
             sourceRoot: baseNavRoot,
             filesByPath: new Map(legacyBaseFiles.map((entry) => [entry.path, entry])),
             filesToRewrite: new Set<string>(),
-            sharedFileSizes: new Map<string, number>(),
         },
     );
     const legacyManifestRead = await readRelationshipManifestSidecar({
@@ -467,10 +458,10 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
 
     // Same-size byte flip in a reused base shard must fail staging loudly.
     const smallEntry = baseManifestRead.manifest.files.find((entry) => entry.path === smallFile)!;
-    const smallDiskPath = path.join(baseNavRoot, smallEntry.shardPath);
-    const smallBuf = fs.readFileSync(smallDiskPath);
+    const small = await contribution(baseNavRoot, smallEntry.shardPath);
+    const smallBuf = small.bytes;
     smallBuf[0] = smallBuf[0]! ^ 0x01;
-    fs.writeFileSync(smallDiskPath, smallBuf);
+    small.overwrite(smallBuf);
     await assert.rejects(
         writeRelationshipSidecarInternal(
             {
@@ -489,7 +480,6 @@ test('relationship sidecar records accurate on-disk shardBytes and shardSha256 a
                 sourceRoot: baseNavRoot,
                 filesByPath: new Map(baseManifestRead.manifest.files.map((entry) => [entry.path, entry])),
                 filesToRewrite: new Set<string>(),
-                sharedFileSizes: new Map<string, number>(),
             },
         ),
         /checksum mismatch/,
@@ -601,7 +591,7 @@ test('light manifest read ignores shard corruption that the full read rejects', 
     const { readPublicationManifestsLight, readSymbolRegistrySidecar } = await import('./sidecar-reads.js');
     const fx = await stageLightFixture(t);
     const shardName = fileShardName('a.ts', 'ha');
-    fs.writeFileSync(path.join(fx.navigationRoot, 'symbols', 'by-file', shardName), 'not json at all');
+    await (await contribution(fx.navigationRoot, path.join('symbols', 'by-file', shardName))).replace(Buffer.from('not json at all'));
     const light = await readPublicationManifestsLight({
         normalizedRootPath: fx.root,
         publicationId: fx.publicationId,
@@ -696,4 +686,47 @@ test('legacy disk manifest without nonFileSymbolCount stays readable and reports
         navigationRoot: fx.navigationRoot,
     });
     assert.equal(full.status, 'ok', full.status === 'ok' ? '' : full.reason);
+});
+
+test('a failed shard read waits for sibling reads to settle', async t => {
+    const { readSymbolRegistrySidecar } = await import('./sidecar-reads.js');
+    const fx = await stageLightFixture(t);
+    const original = NavigationPack.prototype.read;
+    let settled = false;
+    t.mock.method(NavigationPack.prototype, 'read', async function(this: NavigationPack, ...args: Parameters<typeof original>) {
+        const name = path.basename(String(args[0]));
+        if (name === fileShardName('a.ts', 'ha')) throw new Error('injected read failure');
+        if (name === fileShardName('b.ts', 'hb')) {
+            await new Promise<void>(resolve => setImmediate(resolve));
+            settled = true;
+            throw new Error('later failure');
+        }
+        return original.call(this, ...args);
+    });
+    const result = await readSymbolRegistrySidecar({
+        normalizedRootPath: fx.root, publicationId: fx.publicationId, navigationRoot: fx.navigationRoot,
+    });
+    assert.ok(result.status !== 'ok');
+    assert.match(result.reason, /injected read failure/);
+    assert.equal(settled, true);
+});
+
+test('failed standalone pack publication restores the symbol manifest and index', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-symbol-rollback-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const navigationRoot = path.join(root, 'fixture', 'navigation');
+    const publish = (indexPolicyHash: string) => writeSymbolRegistrySidecar({
+        navigationRoot,
+        registry: buildSymbolRegistry({ manifest: {
+            schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION, normalizedRootPath: root, rootFingerprint: 'root',
+            indexPolicyHash, languageRouterVersion: 'router', extractorVersion: 'extractor',
+            relationshipVersion: 'relationship', builtAt: new Date(0).toISOString(), files: [],
+        }, symbols: [] }),
+    });
+    await publish('first');
+    const state = () => ['manifest.json', 'symbols/index.json'].map(file => fs.readFileSync(path.join(navigationRoot, file), 'utf8'));
+    const initial = state();
+    t.mock.method(NavigationPackWriter.prototype, 'publish', async () => { throw new Error('pack failed'); });
+    await assert.rejects(publish('second'), /pack failed/);
+    assert.deepEqual(state(), initial);
 });

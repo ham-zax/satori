@@ -1,18 +1,20 @@
+import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { openSnapshotIndex, snapshotSymbols } from './snapshot-index';
-import { packSnapshot, type EdgeShards } from './snapshot-writer';
+import { readRelationshipSidecar } from '../symbols/sidecar-reads';
+import { encodePublicationEdges, packSnapshot, type EdgeShards } from './snapshot-writer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
-import v8 from 'node:v8';
+import { decodeSnapshot, encodeSnapshot } from './snapshot-codec';
+import { NAVIGATION_PACK, NavigationPack, NavigationPackWriter, QUERY_INDEX } from '../symbols/navigation-pack';
 import { SATORI_NAVIGATION_SNAPSHOT_VERSION } from '../runtime-contract';
 import { recordBackgroundError } from '../runtime/background-diagnostics';
 import type { RelationshipManifest, SymbolRegistry } from '../symbols';
 import type { RelationshipAdjacency } from './relationship-adjacency';
 
-export const NAVIGATION_SNAPSHOT_FILE_NAME = 'navigation-snapshot.v1.bin';
+export const NAVIGATION_SNAPSHOT_FILE_NAME = 'navigation-snapshot.receipt';
 
-const SNAPSHOT_MAGIC = Buffer.from('SATNAV01', 'ascii');
+const SNAPSHOT_MAGIC = Buffer.from('SATRCPT1', 'ascii');
 const SNAPSHOT_PREFIX_BYTES = SNAPSHOT_MAGIC.byteLength + 4;
 const MAX_SNAPSHOT_HEADER_BYTES = 16 * 1024 * 1024;
 const MAX_SNAPSHOT_BYTES = 128 * 1024 * 1024;
@@ -59,9 +61,12 @@ export interface SnapshotAdjacencyOk {
     warnings: string[];
 }
 
+export type SnapshotAdjacencyInput = Omit<SnapshotAdjacencyOk, 'adjacency'> & {
+    adjacency: Pick<RelationshipAdjacency, 'recordCount' | 'validatedRecordCount'>;
+};
+
 export interface NavigationSnapshotHeader {
     version: typeof SATORI_NAVIGATION_SNAPSHOT_VERSION;
-    v8Version: string;
     publicationId: string;
     normalizedRootPath: string;
     navigationRoot: string;
@@ -251,13 +256,11 @@ function parseSnapshotHeader(
         publicationId: string;
         normalizedRootPath: string;
         navigationRoot: string;
-        payloadLength: number;
     },
 ): NavigationSnapshotHeader | null {
     if (!isRecord(raw)) return null;
     if (
         raw.version !== SATORI_NAVIGATION_SNAPSHOT_VERSION
-        || raw.v8Version !== process.versions.v8
         || raw.publicationId !== expected.publicationId
         || raw.normalizedRootPath !== expected.normalizedRootPath
         || raw.navigationRoot !== expected.navigationRoot
@@ -265,7 +268,8 @@ function parseSnapshotHeader(
         || !SYMBOL_MANIFEST_HASH_RE.test(raw.symbolRegistryManifestHash)
         || typeof raw.relationshipManifestHash !== 'string'
         || !SHA256_HEX_RE.test(raw.relationshipManifestHash)
-        || raw.payloadLength !== expected.payloadLength
+        || typeof raw.payloadLength !== 'number'
+        || raw.payloadLength <= 0 || raw.payloadLength > MAX_SNAPSHOT_BYTES
         || typeof raw.payloadSha256 !== 'string'
         || !SHA256_HEX_RE.test(raw.payloadSha256)
         || !Array.isArray(raw.files)
@@ -355,24 +359,6 @@ function validateDecodedPayload(
     };
 }
 
-/** Elapsed-time budget between event-loop yields while hashing a payload. */
-const HASH_YIELD_BUDGET_MS = 6;
-const HASH_SLICE_BYTES = 4 * 1024 * 1024;
-
-/** SHA-256 fed in slices so hashing a multi-megabyte payload never stalls the event loop for its full duration. */
-async function sha256Hex(buffer: Buffer): Promise<string> {
-    const hash = crypto.createHash('sha256');
-    let budgetStart = performance.now();
-    for (let offset = 0; offset < buffer.byteLength; offset += HASH_SLICE_BYTES) {
-        hash.update(buffer.subarray(offset, Math.min(buffer.byteLength, offset + HASH_SLICE_BYTES)));
-        if (performance.now() - budgetStart >= HASH_YIELD_BUDGET_MS) {
-            await yieldToEventLoop();
-            budgetStart = performance.now();
-        }
-    }
-    return hash.digest('hex');
-}
-
 function isExpectedSnapshotPersistenceSkip(error: unknown): boolean {
     if (typeof error !== 'object' || error === null) return false;
     const record = error as { code?: unknown; cause?: unknown; name?: unknown };
@@ -406,20 +392,14 @@ export function warnSnapshotPersistenceOnce(publicationId: string, phase: string
  */
 async function packNavigationSnapshotPayload(input: {
     publicationId: string;
-    packed: boolean;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
-    adjacency: SnapshotAdjacencyOk;
+    adjacency: SnapshotAdjacencyInput;
 }): Promise<Buffer | null> {
     try {
-        if (!input.packed) {
-            return v8.serialize([input.registry, input.verification, input.adjacency]);
-        }
-        // The packed format is the indexed snapshot; a packed request without
-        // edge shards cannot be built, so it fails closed to no snapshot.
         if (!input.edgeShards) return null;
-        return v8.serialize(await packSnapshot(
+        return encodeSnapshot(await packSnapshot(
             input.registry,
             input.verification,
             input.adjacency,
@@ -458,7 +438,7 @@ export async function readNavigationSnapshot(input: {
         const before = await handle.stat({ bigint: true });
         if (!before.isFile()) return null;
         const size = Number(before.size);
-        if (!Number.isSafeInteger(size) || size <= SNAPSHOT_PREFIX_BYTES || size > MAX_SNAPSHOT_BYTES) {
+        if (!Number.isSafeInteger(size) || size <= SNAPSHOT_PREFIX_BYTES || size > MAX_SNAPSHOT_HEADER_BYTES + SNAPSHOT_PREFIX_BYTES) {
             return null;
         }
         const buffer = Buffer.allocUnsafe(size);
@@ -486,13 +466,12 @@ export async function readNavigationSnapshot(input: {
     if (
         headerLength === 0
         || headerLength > MAX_SNAPSHOT_HEADER_BYTES
-        || SNAPSHOT_PREFIX_BYTES + headerLength >= rawBytes.byteLength
+        || SNAPSHOT_PREFIX_BYTES + headerLength !== rawBytes.byteLength
     ) {
         return null;
     }
 
     const headerSlice = rawBytes.subarray(SNAPSHOT_PREFIX_BYTES, SNAPSHOT_PREFIX_BYTES + headerLength);
-    const payloadSlice = rawBytes.subarray(SNAPSHOT_PREFIX_BYTES + headerLength);
     let parsedHeader: unknown;
     try {
         parsedHeader = JSON.parse(headerSlice.toString('utf8'));
@@ -504,10 +483,8 @@ export async function readNavigationSnapshot(input: {
         publicationId: input.publicationId,
         normalizedRootPath: normalizeRootPath(input.normalizedRootPath),
         navigationRoot: resolvedNavRoot,
-        payloadLength: payloadSlice.byteLength,
     });
     if (!header) return null;
-    if (await sha256Hex(payloadSlice) !== header.payloadSha256) return null;
 
     const witnessOk = await verifyNavigationDirectoryWitness(
         resolvedNavRoot,
@@ -518,8 +495,18 @@ export async function readNavigationSnapshot(input: {
 
     let decoded: unknown;
     try {
-        const payload = v8.deserialize(payloadSlice);
-        decoded = Array.isArray(payload) ? payload : openSnapshotIndex(payload);
+        const pack = await NavigationPack.open(resolvedNavRoot);
+        try {
+            const entry = pack.extent(QUERY_INDEX);
+            if (entry.length !== header.payloadLength || entry.hash !== header.payloadSha256) return null;
+            const witness = header.witnesses[header.files.indexOf(NAVIGATION_PACK)];
+            if (!witness || !sameFileWitness(statWitness(pack.stat), witness)) return null;
+            const bytes = await pack.read(QUERY_INDEX);
+            if (!sameFileWitness(statWitness(await pack.file.stat({ bigint: true })), witness)) return null;
+            decoded = openSnapshotIndex(decodeSnapshot(bytes));
+        } finally {
+            await pack.file.close();
+        }
     } catch {
         return null;
     }
@@ -548,11 +535,12 @@ export async function writeNavigationSnapshot(input: {
     normalizedRootPath: string;
     publicationId: string;
     navigationRoot: string;
-    initialWitness: NavigationDirectoryWitness;
+    initialWitness?: NavigationDirectoryWitness;
+    pack?: NavigationPackWriter;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
-    adjacency: SnapshotAdjacencyOk;
+    adjacency: SnapshotAdjacencyInput;
 }): Promise<boolean> {
     const resolvedNavRoot = path.resolve(input.navigationRoot);
     const snapshotPath = resolveNavigationSnapshotPath(resolvedNavRoot, input.publicationId);
@@ -567,39 +555,81 @@ export async function writeNavigationSnapshot(input: {
         return false;
     }
 
-    const finalWitness = await captureNavigationDirectoryWitness(resolvedNavRoot);
-    if (!finalWitness || !sameNavigationDirectoryWitness(input.initialWitness, finalWitness)) {
-        return false;
+    let edgeShards = input.edgeShards;
+    if (!input.pack && !edgeShards) {
+        // Offline seed preparation has only a validated adjacency. Rebuild
+        // its exact rows and claim locators from the authoritative pack.
+        const existing = await fs.promises.lstat(snapshotPath).catch((error: NodeJS.ErrnoException) => {
+            if (error.code !== 'ENOENT') throw error;
+        });
+        if (existing && !existing.isFile()) return false;
+        const source = await readRelationshipSidecar({
+            ...input, expectedSymbolRegistryManifestHash: input.registry.manifestHash,
+        });
+        if (source.status !== 'ok' || source.manifestHash !== input.verification.manifestHash) return false;
+        ({ edgeShards } = await encodePublicationEdges(
+            source.records, source.manifest, file => source.analysisByFile.get(file)?.resolutionClaims,
+        ));
+    }
+    const payload = await packNavigationSnapshotPayload({ ...input, edgeShards });
+    if (!payload || payload.length > MAX_SNAPSHOT_BYTES) return false;
+    if (input.pack) {
+        await input.pack.add(QUERY_INDEX, payload);
+        return true;
     }
 
-    const payloadBytes = await packNavigationSnapshotPayload({
-        publicationId: input.publicationId,
-        packed: input.edgeShards !== undefined,
-        edgeShards: input.edgeShards,
-        registry: input.registry,
-        verification: input.verification,
-        adjacency: input.adjacency,
+    // Direct writers assemble a private publication from already written contributions.
+    const current = await captureNavigationDirectoryWitness(resolvedNavRoot);
+    if (!current || !input.initialWitness || !sameNavigationDirectoryWitness(input.initialWitness, current)) return false;
+    const source = await NavigationPack.open(resolvedNavRoot);
+    const writer = new NavigationPackWriter();
+    try {
+        for (const kind of ['symbols', 'relationships'] as const) {
+            for (const key of source.keys(kind)) {
+                const { length, hash } = source.extent(key);
+                writer.retain(key, length, hash);
+            }
+        }
+    } finally {
+        await source.file.close();
+    }
+    await writer.add(QUERY_INDEX, payload);
+    await writer.publish(resolvedNavRoot, resolvedNavRoot);
+    return writeNavigationReceipt({
+        ...input, symbolRegistryManifestHash: input.registry.manifestHash,
+        relationshipManifestHash: input.verification.manifestHash,
     });
-    if (!payloadBytes) return false;
-    // Packing takes long enough for the publication directory to change
-    // underneath it: never publish a snapshot whose witness no longer matches
-    // the live directory.
-    const witnessedAfterPack = await captureNavigationDirectoryWitness(resolvedNavRoot);
-    if (!witnessedAfterPack || !sameNavigationDirectoryWitness(input.initialWitness, witnessedAfterPack)) {
-        return false;
-    }
+}
 
-    const payloadSha256 = await sha256Hex(payloadBytes);
+export async function writeNavigationReceipt(input: {
+    navigationRoot: string;
+    publicationId: string;
+    normalizedRootPath: string;
+    symbolRegistryManifestHash: string;
+    relationshipManifestHash: string;
+}): Promise<boolean> {
+    const resolvedNavRoot = path.resolve(input.navigationRoot);
+    const snapshotPath = resolveNavigationSnapshotPath(resolvedNavRoot, input.publicationId);
+    if (!snapshotPath) return false;
+    const finalWitness = await captureNavigationDirectoryWitness(resolvedNavRoot);
+    if (!finalWitness) return false;
+    const pack = await NavigationPack.open(resolvedNavRoot);
+    let entry;
+    try {
+        entry = pack.index();
+        if (!entry) return false;
+    } finally {
+        await pack.file.close();
+    }
     const header: NavigationSnapshotHeader = {
         version: SATORI_NAVIGATION_SNAPSHOT_VERSION,
-        v8Version: process.versions.v8,
         publicationId: input.publicationId,
         normalizedRootPath: normalizeRootPath(input.normalizedRootPath),
         navigationRoot: resolvedNavRoot,
-        symbolRegistryManifestHash: input.registry.manifestHash,
-        relationshipManifestHash: input.verification.manifestHash,
-        payloadLength: payloadBytes.byteLength,
-        payloadSha256,
+        symbolRegistryManifestHash: input.symbolRegistryManifestHash,
+        relationshipManifestHash: input.relationshipManifestHash,
+        payloadLength: entry.length,
+        payloadSha256: entry.hash,
         files: [...finalWitness.files],
         witnesses: [...finalWitness.witnesses],
     };
@@ -607,7 +637,6 @@ export async function writeNavigationSnapshot(input: {
     if (
         headerBytes.byteLength === 0
         || headerBytes.byteLength > MAX_SNAPSHOT_HEADER_BYTES
-        || SNAPSHOT_PREFIX_BYTES + headerBytes.byteLength + payloadBytes.byteLength > MAX_SNAPSHOT_BYTES
     ) {
         return false;
     }
@@ -636,7 +665,7 @@ export async function writeNavigationSnapshot(input: {
             fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
             0o600,
         );
-        for (const chunk of [prefix, headerBytes, payloadBytes]) {
+        for (const chunk of [prefix, headerBytes]) {
             let offset = 0;
             while (offset < chunk.byteLength) {
                 const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);

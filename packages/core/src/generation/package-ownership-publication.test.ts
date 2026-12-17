@@ -1,3 +1,6 @@
+import { NAVIGATION_SNAPSHOT_FILE_NAME } from '../navigation/snapshot';
+import { NAVIGATION_PACK } from '../symbols/navigation-pack';
+import { contribution } from '../symbols/navigation-pack-fixture';
 import test from 'node:test';
 import { execFileSync } from 'node:child_process';
 import assert from 'node:assert/strict';
@@ -150,11 +153,11 @@ test('cold light validation and read admission do not hydrate publication naviga
 
         const cold = createContext(vectorsPath, new JsonNavigationStore({ persistentSnapshots: true }));
         try {
-            const snapshotPath = path.join(path.dirname(navigationRoot), 'navigation-snapshot.v1.bin');
+            const snapshotPath = path.join(path.dirname(navigationRoot), NAVIGATION_SNAPSHOT_FILE_NAME);
             const hydrationReads: string[] = [];
             const record = (file: unknown) => {
                 const candidate = String(file);
-                if (candidate === snapshotPath || candidate.startsWith(path.join(navigationRoot, 'symbols') + path.sep)) {
+                if (candidate === snapshotPath || candidate === path.join(navigationRoot, NAVIGATION_PACK) || candidate.startsWith(path.join(navigationRoot, 'symbols') + path.sep)) {
                     hydrationReads.push(candidate);
                 }
             };
@@ -210,12 +213,8 @@ test('getPublicationNavigationStatus reports corrupt when a relationship shard b
         const navigationRoot = fixture.context.getPublicationNavigationAddress(publication)?.navigationRoot;
         assert.ok(navigationRoot);
 
-        const byFileDir = path.join(navigationRoot, 'relationships', 'by-file');
-        const shardFiles = fs.readdirSync(byFileDir);
-        assert.ok(shardFiles.length > 0, 'expected at least one relationship shard file');
-        const shardPath = path.join(byFileDir, shardFiles[0]!);
-        const originalShard = fs.readFileSync(shardPath);
-        fs.writeFileSync(shardPath, '{ malformed shard body');
+        const shard = await contribution(navigationRoot);
+        await shard.replace(Buffer.from('{ malformed shard body'));
 
         const coldFixture = createContext(vectorsPath, new JsonNavigationStore());
         try {
@@ -225,7 +224,7 @@ test('getPublicationNavigationStatus reports corrupt when a relationship shard b
         } finally {
             await coldFixture.context.dispose();
             await coldFixture.database.close();
-            fs.writeFileSync(shardPath, originalShard);
+            await shard.replace(shard.bytes);
         }
     } finally {
         await fixture.context.dispose();
@@ -845,13 +844,12 @@ test('publication navigation validation uses shard checksums without hydrating g
         }
 
         // Same-size shard byte flip -> 'corrupt'.
-        const byFileDir = path.join(navAddress.navigationRoot, 'relationships', 'by-file');
-        const shardFile = fs.readdirSync(byFileDir)[0]!;
-        const shardPath = path.join(byFileDir, shardFile);
-        const originalShard = fs.readFileSync(shardPath);
+        const shard = await contribution(navAddress.navigationRoot);
+        const shardFile = shard.name;
+        const originalShard = shard.bytes;
         const flippedShard = Buffer.from(originalShard);
         flippedShard[0] = flippedShard[0]! ^ 0x01;
-        fs.writeFileSync(shardPath, flippedShard);
+        shard.overwrite(flippedShard);
         const flippedStore = new JsonNavigationStore();
         const flippedFixture = createContext(path.join(tempRoot, 'vectors'), flippedStore);
         try {
@@ -881,7 +879,7 @@ test('publication navigation validation uses shard checksums without hydrating g
         }
 
         // Restore original shard + manifest before testing on-disk publication.json round-trip.
-        fs.writeFileSync(shardPath, originalShard);
+        shard.overwrite(originalShard);
         fs.writeFileSync(manifestPath, originalManifest);
         // Legacy on-disk publication.json without relationshipManifestHash round-trips and validates via fallback.
         const descriptorPath = path.join(path.dirname(navAddress.navigationRoot), 'publication.json');

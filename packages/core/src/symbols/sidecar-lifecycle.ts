@@ -1,3 +1,4 @@
+import { NavigationPackWriter } from './navigation-pack';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -15,17 +16,11 @@ import {
     updateIdentifierPostingsBuffer,
 } from '../navigation/identifier-postings';
 import { isRepositoryRelativePath } from '../paths/repository-path';
-import { captureNavigationDirectoryWitness, resolveNavigationSnapshotPath, warnSnapshotPersistenceOnce, writeNavigationSnapshot } from '../navigation/snapshot';
+import { captureNavigationDirectoryWitness, resolveNavigationSnapshotPath, warnSnapshotPersistenceOnce, writeNavigationReceipt, writeNavigationSnapshot } from '../navigation/snapshot';
 import { isStrictBackgroundModeEnabled } from '../runtime/background-diagnostics';
-import type { SnapshotAdjacencyOk, SnapshotRegistryOk, SnapshotVerificationOk } from '../navigation/snapshot';
+import type { SnapshotAdjacencyInput, SnapshotRegistryOk, SnapshotVerificationOk } from '../navigation/snapshot';
 import { NavigationDirectory } from '../navigation/snapshot-index';
-import { YieldBudget, encodeShard, shardClaimKeys, stripUndefinedValuedKeys } from '../navigation/snapshot-writer';
-import type { EdgeShards } from '../navigation/snapshot-writer';
-import {
-    buildRelationshipAdjacency,
-    projectRelationshipAdjacencyShard,
-} from '../navigation/relationship-adjacency';
-import type { RelationshipAdjacencyRecord } from '../navigation/relationship-adjacency';
+import { encodePublicationEdges } from '../navigation/snapshot-writer';
 import type { SymbolRegistry } from './registry';
 import type { RelationshipManifest, SymbolRegistryManifest } from './contracts';
 import type { RelationshipAnalysisEvidence } from '../relationships';
@@ -125,61 +120,21 @@ export interface PublicationNavigationSnapshotInput {
     relationshipManifest: RelationshipManifest;
 }
 
-/**
- * Packs and atomically persists the publication-bound navigation snapshot from
- * the data publication creation and sync already hold in memory, replacing the
- * former read-side build that re-read every shard on a cold process.
- *
- * The packed form must stay byte-compatible with what the sidecar readers
- * produce for the same publication: shards are grouped per persisted manifest
- * file (records for a file, plus its resolution-claim locators) and the
- * adjacency is the same per-shard projection the read path builds. The
- * snapshot is only written when its directory witness still matches, so a
- * publication whose shards changed underneath (a delta sync whose base
- * generation was just collected) keeps falling back to the sidecars.
- *
- * Returns false when the publication has no snapshot path or the witness is
- * unavailable; throws only on an unexpected packing or IO failure.
- */
+// Group by manifest file so the query index and authoritative contributions
+// project the same records and claim locators, including files with no edges.
 export async function writePublicationNavigationSnapshot(
     input: PublicationNavigationSnapshotInput,
+    pack?: NavigationPackWriter,
 ): Promise<boolean> {
     const navigationRoot = path.resolve(input.navigationRoot);
-    if (!resolveNavigationSnapshotPath(navigationRoot, input.publicationId)) return false;
-    const initialWitness = await captureNavigationDirectoryWitness(navigationRoot);
-    if (!initialWitness) return false;
+    if (!NavigationDirectory || !resolveNavigationSnapshotPath(navigationRoot, input.publicationId)) return false;
+    const initialWitness = pack ? undefined : await captureNavigationDirectoryWitness(navigationRoot);
+    if (!pack && !initialWitness) return false;
 
-    const recordsByFile = new Map<string, RelationshipRecord[]>();
-    for (const record of input.records) {
-        const fileRecords = recordsByFile.get(record.file);
-        if (fileRecords) fileRecords.push(record);
-        else recordsByFile.set(record.file, [record]);
-    }
-    const edgeShards: EdgeShards | undefined = NavigationDirectory ? new Map() : undefined;
-    const projectedByFile = new Map<string, readonly RelationshipAdjacencyRecord[]>();
-    const packBudget = new YieldBudget();
-    let validatedRecordCount = 0;
-    for (const file of input.relationshipManifest.files) {
-        // Shards persist as JSON, so sidecar readers see JSON-normalized
-        // records (undefined-valued keys dropped). Strip those keys with the
-        // snapshot serializer's normalizer instead of a JSON round-trip (no
-        // stringify/parse of every record), or packed edges would decode
-        // with extra undefined-valued keys the slow path never returns.
-        // Symbols get the same treatment inside packSymbols. Yield on the
-        // packing budget so a large publication never stalls the event loop
-        // for the whole encoding loop.
-        const fileRecords = (recordsByFile.get(file.path) ?? []).map((record) => stripUndefinedValuedKeys(record));
-        validatedRecordCount += fileRecords.length;
-        edgeShards?.set(
-            file.path,
-            encodeShard(
-                fileRecords,
-                shardClaimKeys(getRelationshipAnalysisEvidence(input.analysisByFile, file.path)?.resolutionClaims),
-            ),
-        );
-        projectedByFile.set(file.path, projectRelationshipAdjacencyShard(fileRecords));
-        await packBudget.checkpoint();
-    }
+    const { edgeShards, recordCount, validatedRecordCount } = await encodePublicationEdges(
+        input.records, input.relationshipManifest,
+        file => getRelationshipAnalysisEvidence(input.analysisByFile, file)?.resolutionClaims,
+    );
 
     const registry: SnapshotRegistryOk = {
         status: 'ok',
@@ -195,7 +150,7 @@ export async function writePublicationNavigationSnapshot(
         manifestHash: input.relationshipManifestHash,
         manifest: input.relationshipManifest,
     };
-    const adjacency: SnapshotAdjacencyOk = {
+    const adjacency: SnapshotAdjacencyInput = {
         status: 'ok',
         rootPath: navigationRoot,
         manifestHash: input.relationshipManifestHash,
@@ -203,14 +158,14 @@ export async function writePublicationNavigationSnapshot(
         // The sidecar projection reports no warnings; the validated count is
         // the records actually packed above (per manifest file), not the
         // caller's input count, which may hold records no shard encodes.
-        adjacency: buildRelationshipAdjacency(projectedByFile, validatedRecordCount),
+        adjacency: { recordCount, validatedRecordCount },
         warnings: [],
     };
     return writeNavigationSnapshot({
         normalizedRootPath: input.normalizedRootPath,
         publicationId: input.publicationId,
         navigationRoot,
-        initialWitness,
+        initialWitness: initialWitness ?? undefined, pack,
         registry,
         verification,
         adjacency,
@@ -341,49 +296,33 @@ async function syncStagedFileSystem(rootPath: string, devices: ReadonlySet<numbe
 
 async function fsyncDirectoryTree(
     rootPath: string,
-    sharedFileSizes: ReadonlyMap<string, number> = new Map(),
 ): Promise<StagedPublicationNavigation['physical']> {
     const files: string[] = [];
     const directories: string[] = [];
     await collectDirectoryTreePaths(rootPath, files, directories);
     let logicalBytes = 0;
-    let physicallyWrittenBytes = 0;
-    let sharedFiles = 0;
-    const writtenFiles: string[] = [];
     const devices = new Set<number>();
     for (let offset = 0; offset < files.length; offset += SHARD_IO_CONCURRENCY) {
         const batch = files.slice(offset, offset + SHARD_IO_CONCURRENCY);
         const stats = await settleShardBatch(batch.map(async (filePath) => {
-            const relativePath = path.relative(rootPath, filePath).replace(/\\/g, '/');
-            const sharedSize = sharedFileSizes.get(relativePath);
-            if (sharedSize !== undefined) return { filePath, size: sharedSize, shared: true };
             const stat = await fs.promises.stat(filePath);
             devices.add(stat.dev);
-            return { filePath, size: stat.size, shared: false };
+            return stat.size;
         }));
-        for (const { filePath, size, shared } of stats) {
-            logicalBytes += size;
-            if (shared) sharedFiles += 1;
-            else {
-                physicallyWrittenBytes += size;
-                writtenFiles.push(filePath);
-            }
-        }
+        for (const size of stats) logicalBytes += size;
     }
-    // Shared shards are hard links, so they live on the written shards'
-    // filesystem; directories must be checked because one could be a mount.
     for (const directory of directories) devices.add((await fs.promises.stat(directory)).dev);
     if (!await syncStagedFileSystem(rootPath, devices)) {
-        for (let offset = 0; offset < writtenFiles.length; offset += SHARD_IO_CONCURRENCY) {
-            await settleShardBatch(writtenFiles.slice(offset, offset + SHARD_IO_CONCURRENCY).map(fsyncPath));
+        for (let offset = 0; offset < files.length; offset += SHARD_IO_CONCURRENCY) {
+            await settleShardBatch(files.slice(offset, offset + SHARD_IO_CONCURRENCY).map(fsyncPath));
         }
         for (const directory of directories) await fsyncPath(directory);
     }
     return {
         logicalBytes,
-        physicallyWrittenBytes,
-        sharedFiles,
-        writtenFiles: writtenFiles.length,
+        physicallyWrittenBytes: logicalBytes,
+        sharedFiles: 0,
+        writtenFiles: files.length,
     };
 }
 
@@ -424,19 +363,16 @@ async function loadPublicationNavigationReuse(
         throw new Error('Atomic navigation delta source relationship metadata is incompatible; reindex is required.');
     }
 
-    const sharedFileSizes = new Map<string, number>();
     return {
         symbols: {
             sourceRoot,
             filesByPath: new Map(rawSymbolIndex.files.map((file) => [file.path, file])),
             filesToRewrite: validateRewritePaths(input.symbolFilesToRewrite, 'symbol'),
-            sharedFileSizes,
         },
         relationships: {
             sourceRoot,
             filesByPath: new Map(rawRelationshipManifest.files.map((file) => [file.path, file])),
             filesToRewrite: validateRewritePaths(input.relationshipFilesToRewrite, 'relationship'),
-            sharedFileSizes,
         },
     };
 }
@@ -467,11 +403,12 @@ export async function stagePublicationNavigation(
     let navigationStat: fs.Stats | undefined;
     let renamed = false;
     try {
+        const pack = new NavigationPackWriter();
         const symbolsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         const symbolResult = await writeSymbolRegistrySidecarInternal({
             navigationRoot: buildRoot,
             registry: input.registry,
-        }, reuse?.symbols);
+        }, reuse?.symbols, pack);
         if (symbolsStartedAt !== undefined) perfTrace('navigation.stage.symbols', performance.now() - symbolsStartedAt);
         const relationshipsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         const relationshipResult = await writeRelationshipSidecarInternal({
@@ -484,7 +421,7 @@ export async function stagePublicationNavigation(
             records: input.records,
             analysisByFile: input.analysisByFile,
             providerCoverage: input.providerCoverage,
-        }, reuse?.relationships);
+        }, reuse?.relationships, pack);
         if (relationshipsStartedAt !== undefined) perfTrace('navigation.stage.relationships', performance.now() - relationshipsStartedAt);
 
         if (input.repositoryVocabularyEnabled === true) {
@@ -556,8 +493,31 @@ export async function stagePublicationNavigation(
                 budgetExceeded: true,
             });
         }
+        const snapshotStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
+        try {
+            await writePublicationNavigationSnapshot({
+                publicationId: input.publicationId,
+                navigationRoot,
+                normalizedRootPath: input.registry.manifest.normalizedRootPath,
+                symbolRegistryManifestHash: symbolResult.manifestHash,
+                symbolManifest: symbolResult.manifest,
+                registry: input.registry,
+                records: input.records,
+                analysisByFile: input.analysisByFile,
+                relationshipManifestHash: relationshipResult.manifestHash,
+                relationshipManifest: relationshipResult.manifest,
+            }, pack);
+        } catch (snapshotError) {
+            // If the snapshot write already recorded and threw this error
+            // in strict mode (payload phase), recording again here is
+            // deduped by error identity in the background sink: no
+            // double entry/sink delivery, only the strict rethrow.
+            recordSnapshotPersistenceFailure(input.publicationId, 'stage-snapshot', snapshotError);
+        }
+        if (snapshotStartedAt !== undefined) perfTrace('navigation.stage.snapshot', performance.now() - snapshotStartedAt);
+        await pack.publish(buildRoot, reuse?.symbols.sourceRoot);
         const fsyncStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
-        const physical = await fsyncDirectoryTree(buildRoot, reuse?.symbols.sharedFileSizes);
+        const physical = await fsyncDirectoryTree(buildRoot);
         if (fsyncStartedAt !== undefined) {
             perfTrace('navigation.stage.fsync_tree', performance.now() - fsyncStartedAt, {
                 count: 1, files: physical.writtenFiles, sharedFiles: physical.sharedFiles,
@@ -574,34 +534,17 @@ export async function stagePublicationNavigation(
         await fsyncPath(path.dirname(navigationRoot));
         if (publishStartedAt !== undefined) perfTrace('navigation.stage.publish', performance.now() - publishStartedAt);
 
-        // A full create owns its shards, so the packed snapshot can be written
-        // here and every later process reads it instead of rebuilding it from
-        // the sidecars. A delta reuse cannot: unchanged shards are hard links
-        // into the base generation, whose collection changes their ctime, so
-        // the caller packs that snapshot after garbage collection instead.
         if (!reuse) {
-            const snapshotStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
             try {
-                await writePublicationNavigationSnapshot({
-                    publicationId: input.publicationId,
-                    navigationRoot,
+                await writeNavigationReceipt({
+                    publicationId: input.publicationId, navigationRoot,
                     normalizedRootPath: input.registry.manifest.normalizedRootPath,
                     symbolRegistryManifestHash: symbolResult.manifestHash,
-                    symbolManifest: symbolResult.manifest,
-                    registry: input.registry,
-                    records: input.records,
-                    analysisByFile: input.analysisByFile,
                     relationshipManifestHash: relationshipResult.manifestHash,
-                    relationshipManifest: relationshipResult.manifest,
                 });
-            } catch (snapshotError) {
-                // If the snapshot write already recorded and threw this error
-                // in strict mode (payload phase), recording again here is
-                // deduped by error identity in the background sink: no
-                // double entry/sink delivery, only the strict rethrow.
-                recordSnapshotPersistenceFailure(input.publicationId, 'stage-snapshot', snapshotError);
+            } catch (error) {
+                recordSnapshotPersistenceFailure(input.publicationId, 'stage-receipt', error);
             }
-            if (snapshotStartedAt !== undefined) perfTrace('navigation.stage.snapshot', performance.now() - snapshotStartedAt);
         }
 
         const candidate: StagedPublicationNavigation = {
@@ -633,7 +576,7 @@ export async function stagePublicationNavigation(
                     cleanupError,
                 );
             }
-            // The snapshot is a sibling of the navigation directory, so
+            // The snapshot receipt is a sibling of the navigation directory, so
             // removing the directory alone would leave it behind.
             await removePublicationSnapshot(navigationRoot, input.publicationId);
         }
@@ -657,7 +600,7 @@ export async function discardPublicationNavigation(
     stagedNavigationIdentities.delete(candidate);
 }
 
-/** The snapshot lives beside the navigation directory, so directory cleanup retires it too. */
+/** The snapshot receipt lives beside the navigation directory, so directory cleanup retires it too. */
 async function removePublicationSnapshot(navigationRoot: string, publicationId: string): Promise<void> {
     const snapshotPath = resolveNavigationSnapshotPath(navigationRoot, publicationId);
     if (!snapshotPath) return;

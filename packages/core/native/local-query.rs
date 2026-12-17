@@ -9,6 +9,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
 const MAGIC: &[u8; 8] = b"SATLQ001";
@@ -32,6 +33,7 @@ fn try_main() -> Result<(), String> {
     let args: Vec<String> = env::args().collect();
     let bin = args.first().map(String::as_str).unwrap_or("rust-bin");
     match args.get(1).map(String::as_str) {
+        Some("pack-navigation") if args.len() == 3 => pack_navigation(Path::new(&args[2])),
         Some("build") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), None),
         Some("fork") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), Some(Path::new("/proc/self/fd/3"))),
         Some("run") if args.len() == 4 => cmd_run(Path::new(&args[2]), Path::new(&args[3])),
@@ -88,6 +90,37 @@ impl Header {
         put_u64(&mut buf, 104, self.nav_payloads_offset);
         put_u64(&mut buf, 112, self.nav_index_offset);
         buf
+    }
+
+    fn read(file: &mut File) -> Result<Self, String> {
+        let mut buf = [0; HEADER_SIZE];
+        file.read_exact(&mut buf).map_err(|e| format!("read DB header: {e}"))?;
+        let h = Self::decode(&buf)?;
+        let len = file.metadata().map_err(|e| e.to_string())?.len();
+        // All counts and key ends emitted by the writer fit u32. Widen before
+        // multiplying and check section differences before allocating anything.
+        let docs = u64::from(h.num_docs);
+        // The Node publisher seals the raw build with SHA-256 and checks
+        // that digest before passing the pinned descriptor to the worker.
+        let trailer = len.checked_sub(h.nav_index_offset)
+            .and_then(|n| n.checked_sub(u64::from(h.num_nav) * 16))
+            .and_then(|n| n.checked_sub(h.nav_key_bytes_len));
+        if h.num_docs != h.num_lex_docs
+            || h.vectors_offset != HEADER_SIZE as u64
+            || h.inv_norms_offset.checked_sub(h.vectors_offset) != Some(docs * DIM as u64 * 4)
+            || h.doc_lengths_offset.checked_sub(h.inv_norms_offset) != Some(docs * 4)
+            || h.lex_terms_offset.checked_sub(h.doc_lengths_offset) != Some(docs * 4)
+            || h.term_bytes_len > u32::MAX as u64
+            || h.lex_meta_offset.checked_sub(h.lex_terms_offset) != Some(h.term_bytes_len)
+            || h.postings_offset.checked_sub(h.lex_meta_offset) != Some(u64::from(h.num_terms) * 20)
+            || h.postings_offset > h.nav_payloads_offset
+            || h.nav_payloads_offset > h.nav_index_offset
+            || h.nav_key_bytes_len > u32::MAX as u64
+            || !matches!(trailer, Some(0 | 32))
+        {
+            return Err("invalid DB section layout".into());
+        }
+        Ok(h)
     }
 
     fn decode(buf: &[u8; HEADER_SIZE]) -> Result<Self, String> {
@@ -152,13 +185,147 @@ fn get_u64(buf: &[u8], off: usize) -> u64 {
 // Build Pipeline
 // ============================================================================
 
+// The staging directory is private until the generation owner publishes it.
+// The input stream supplies the format tag, row count, and per-row directory
+// records followed by a source offset (zero means inline bytes follow).
+// On disk: tag, concatenated payloads, directory, directory SHA-256, count.
+fn pack_navigation(path: &Path) -> Result<(), String> {
+    write_navigation(io::stdin().lock(), path, None)
+}
+
+fn write_navigation(mut input: impl Read, path: &Path, mut base: Option<File>) -> Result<(), String> {
+    let mut prefix = [0; 12];
+    input.read_exact(&mut prefix).map_err(|e| e.to_string())?;
+    let count = get_u32(&prefix, 8);
+    let mut out =
+        BufWriter::with_capacity(1 << 20, File::create_new(path).map_err(|e| e.to_string())?);
+    out.write_all(&prefix[..8]).map_err(|e| e.to_string())?;
+    let mut directory = Vec::new();
+    let mut payload = Vec::new();
+    let mut keys = std::collections::HashSet::new();
+    for _ in 0..count {
+        // Kind + 128-bit path/hash key, length, SHA-256, source offset.
+        let mut row = [0; 61];
+        input.read_exact(&mut row).map_err(|e| e.to_string())?;
+        let key: [u8; 17] = row[..17].try_into().unwrap();
+        if key[0] > 2 || (key[0] == 2 && key[1..] != [0; 16]) || !keys.insert(key) {
+            return Err("invalid or duplicate navigation key".into());
+        }
+        let size = get_u32(&row, 17) as usize;
+        let offset = get_u64(&row, 53);
+        if size == 0 {
+            return Err("empty navigation contribution".into());
+        }
+        if offset == 0 {
+            let copied = io::copy(&mut input.by_ref().take(size as u64), &mut out)
+                .map_err(|e| e.to_string())?;
+            if copied != size as u64 {
+                return Err("truncated navigation contribution".into());
+            }
+        } else {
+            let file = match &base {
+                Some(file) => file,
+                None => base.insert(File::open("/proc/self/fd/3").map_err(|e| e.to_string())?),
+            };
+            payload.clear();
+            if offset < 8 || offset.checked_add(size as u64).is_none() {
+                return Err("invalid navigation extent".into());
+            }
+            let mut reader = file;
+            reader
+                .seek(SeekFrom::Start(offset))
+                .map_err(|e| e.to_string())?;
+            reader
+                .take(size as u64)
+                .read_to_end(&mut payload)
+                .map_err(|e| e.to_string())?;
+            if payload.len() != size {
+                return Err("truncated navigation source".into());
+            }
+            if lit_sha256(&payload) != row[21..53] {
+                return Err("reusable navigation contribution checksum mismatch".into());
+            }
+            out.write_all(&payload).map_err(|e| e.to_string())?;
+        }
+        directory.extend_from_slice(&row[..53]);
+    }
+    if input.read(&mut [0]).map_err(|e| e.to_string())? != 0 {
+        return Err("trailing navigation input".into());
+    }
+    out.write_all(&directory)
+        .and_then(|_| out.write_all(&lit_sha256(&directory)))
+        .and_then(|_| out.write_all(&count.to_le_bytes()))
+        .and_then(|_| out.flush())
+        .map_err(|e| format!("write navigation pack: {e}"))
+}
+
+struct ForkSource {
+    file: File,
+    header: Header,
+}
+
+fn parse_fork_row_sources(terms_text: &str, max_old: u32) -> Result<Vec<Option<u32>>, String> {
+    let mut row_sources = Vec::new();
+    for line in terms_text.lines() {
+        if let Some(previous) = line.strip_prefix('@') {
+            let old = previous
+                .parse::<u32>()
+                .map_err(|_| "invalid fork ordinal".to_string())?;
+            if old >= max_old {
+                return Err("fork ordinal out of range".to_string());
+            }
+            row_sources.push(Some(old));
+        } else {
+            row_sources.push(None);
+        }
+    }
+    Ok(row_sources)
+}
+
+struct PendingDb(std::path::PathBuf);
+
+impl Drop for PendingDb {
+    fn drop(&mut self) {
+        if let Err(err) = fs::remove_file(&self.0) {
+            eprintln!("remove temporary DB {}: {err}", self.0.display());
+        }
+    }
+}
+
+fn create_pending_db(path: &Path) -> Result<(File, PendingDb), String> {
+    // A unique sibling keeps publication on one filesystem. Never reuse or
+    // remove another writer's staging file, including after PID reuse.
+    for attempt in 0..128 {
+        let tmp = path.with_file_name(format!(".local-query-{}-{attempt}.tmp", process::id()));
+        if tmp == path {
+            continue;
+        }
+        match File::create_new(&tmp) {
+            Ok(file) => return Ok((file, PendingDb(tmp))),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("create temporary DB: {e}")),
+        }
+    }
+    Err("could not reserve temporary DB".into())
+}
+
 fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), String> {
     let vec_path = dir.join("vectors.f32");
     let terms_path = dir.join("terms.txt");
     let nav_path = dir.join("nav.tsv");
 
-    let db_file =
-        File::create_new(db_path).map_err(|e| format!("create DB {}: {e}", db_path.display()))?;
+    let mut fork_source = match source {
+        Some(path) => {
+            let mut file = File::open(path).map_err(|e| format!("open fork source: {e}"))?;
+            let header = Header::read(&mut file)?;
+            Some(ForkSource { file, header })
+        }
+        None => None,
+    };
+
+    let terms_text = fs::read_to_string(&terms_path).map_err(|e| e.to_string())?;
+
+    let (db_file, pending) = create_pending_db(db_path)?;
     let mut out = BufWriter::with_capacity(1 << 20, db_file);
     let mut cursor: u64 = HEADER_SIZE as u64;
     out.write_all(&[0u8; HEADER_SIZE])
@@ -166,7 +333,13 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
 
     // 1. Vectors + precomputed inverse norms
     let vectors_offset = cursor;
-    let (num_docs, inv_norms) = stream_vectors(&vec_path, &mut out, &mut cursor)?;
+    let (num_docs, inv_norms) = match fork_source.as_mut() {
+        Some(src) => {
+            let row_sources = parse_fork_row_sources(&terms_text, src.header.num_docs)?;
+            stream_vectors_fork(&vec_path, src, &row_sources, &mut out, &mut cursor)?
+        }
+        None => stream_vectors(&vec_path, &mut out, &mut cursor)?,
+    };
     let inv_norms_offset = cursor;
     for &inv in &inv_norms {
         out.write_all(&inv.to_le_bytes())
@@ -176,7 +349,8 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
     drop(inv_norms);
 
     // 2. Lexical BM25 index + posting lists
-    let lex_built = build_lex(&terms_path, source)?;
+    let lex_built = build_lex(&terms_text, fork_source.as_mut())?;
+    drop(terms_text);
     if lex_built.doc_lengths.len() != num_docs as usize {
         return Err("document and vector counts differ".to_string());
     }
@@ -228,7 +402,7 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
 
     // 3. Selective navigation: stream raw payloads to DB, then write compact sorted key index
     let nav_payloads_offset = cursor;
-    let nav_built = stream_nav(&nav_path, &mut out, &mut cursor)?;
+    let nav_built = stream_nav(&nav_path, fork_source.as_mut(), &mut out, &mut cursor)?;
     let nav_index_offset = cursor;
     for &v in &nav_built.key_ends {
         out.write_all(&v.to_le_bytes())
@@ -273,7 +447,24 @@ fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), St
     file.write_all(&header.encode())
         .map_err(|e| format!("write header: {e}"))?;
     file.flush().map_err(|e| format!("flush header: {e}"))?;
+    // A hard link publishes the complete inode atomically and cannot replace a winner.
+    fs::hard_link(&pending.0, db_path)
+        .map_err(|e| format!("create DB {}: {e}", db_path.display()))?;
     Ok(())
+}
+
+fn inverse_norm(row: &[u8]) -> f32 {
+    let mut sum_sq = 0.0f64;
+    for c in row.chunks_exact(4) {
+        let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
+        sum_sq += x * x;
+    }
+    if sum_sq > 0.0 && sum_sq.is_finite() {
+        // Saturated norms require the precise cosine path at query time.
+        ((1.0 / sum_sq.sqrt()) as f32).min(f32::MAX)
+    } else {
+        0.0
+    }
 }
 
 fn stream_vectors(
@@ -310,19 +501,97 @@ fn stream_vectors(
             .map_err(|e| format!("write vectors: {e}"))?;
         *cursor += to_read as u64;
         for row in buf[..to_read].chunks_exact(row_bytes) {
-            let mut sum_sq = 0.0f64;
-            for c in row.chunks_exact(4) {
-                let x = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64;
-                sum_sq += x * x;
-            }
-            let inv = if sum_sq > 0.0 && sum_sq.is_finite() {
-                (1.0 / sum_sq.sqrt()) as f32
-            } else {
-                0.0f32
-            };
-            inv_norms.push(inv);
+            inv_norms.push(inverse_norm(row));
         }
         remaining -= to_read;
+    }
+    Ok((num_docs, inv_norms))
+}
+
+fn stream_vectors_fork(
+    vec_path: &Path,
+    src: &mut ForkSource,
+    row_sources: &[Option<u32>],
+    out: &mut BufWriter<File>,
+    cursor: &mut u64,
+) -> Result<(u32, Vec<f32>), String> {
+    let row_bytes = DIM * 4;
+    let num_docs =
+        u32::try_from(row_sources.len()).map_err(|_| "too many vectors".to_string())?;
+    let expected_new_docs = row_sources.iter().filter(|s| s.is_none()).count() as u64;
+
+    let mut new_vec_file =
+        File::open(vec_path).map_err(|e| format!("open {}: {e}", vec_path.display()))?;
+    let new_byte_len = new_vec_file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", vec_path.display()))?
+        .len();
+    if new_byte_len != expected_new_docs * (row_bytes as u64) {
+        return Err(format!(
+            "{} length {} does not match {} new vectors",
+            vec_path.display(),
+            new_byte_len,
+            expected_new_docs
+        ));
+    }
+
+    src.file
+        .seek(SeekFrom::Start(src.header.inv_norms_offset))
+        .map_err(|e| format!("seek fork inv_norms: {e}"))?;
+    let src_inv_norms = read_f32_vec_chunked(&mut src.file, src.header.num_docs as usize)?;
+
+    let mut inv_norms = Vec::with_capacity(row_sources.len());
+    let batch_rows = 1024usize;
+    let mut buf = vec![0u8; batch_rows * row_bytes];
+
+    let mut idx = 0usize;
+    while idx < row_sources.len() {
+        if let Some(start_old) = row_sources[idx] {
+            let mut run_len = 1usize;
+            while idx + run_len < row_sources.len()
+                && start_old.checked_add(run_len as u32).is_some_and(|old| row_sources[idx + run_len] == Some(old))
+            {
+                run_len += 1;
+            }
+            let start_old_usize = start_old as usize;
+            inv_norms.extend_from_slice(&src_inv_norms[start_old_usize..start_old_usize + run_len]);
+            let mut copied_rows = 0usize;
+            while copied_rows < run_len {
+                let chunk_rows = (run_len - copied_rows).min(batch_rows);
+                let byte_count = chunk_rows * row_bytes;
+                let src_off = src.header.vectors_offset
+                    + ((start_old as u64) + (copied_rows as u64)) * (row_bytes as u64);
+                src.file
+                    .read_exact_at(&mut buf[..byte_count], src_off)
+                    .map_err(|e| format!("read fork vectors: {e}"))?;
+                out.write_all(&buf[..byte_count])
+                    .map_err(|e| format!("write fork vectors: {e}"))?;
+                *cursor += byte_count as u64;
+                copied_rows += chunk_rows;
+            }
+            idx += run_len;
+        } else {
+            let mut run_len = 1usize;
+            while idx + run_len < row_sources.len() && row_sources[idx + run_len].is_none() {
+                run_len += 1;
+            }
+            let mut copied_rows = 0usize;
+            while copied_rows < run_len {
+                let chunk_rows = (run_len - copied_rows).min(batch_rows);
+                let byte_count = chunk_rows * row_bytes;
+                new_vec_file
+                    .read_exact(&mut buf[..byte_count])
+                    .map_err(|e| format!("read {}: {e}", vec_path.display()))?;
+                out.write_all(&buf[..byte_count])
+                    .map_err(|e| format!("write vectors: {e}"))?;
+                *cursor += byte_count as u64;
+                for row in buf[..byte_count].chunks_exact(row_bytes) {
+                    inv_norms.push(inverse_norm(row));
+                }
+                copied_rows += chunk_rows;
+            }
+            idx += run_len;
+        }
     }
     Ok((num_docs, inv_norms))
 }
@@ -339,9 +608,35 @@ struct LexBuilt {
     postings_blob: Vec<u8>,
 }
 
-fn build_lex(terms_path: &Path, source: Option<&Path>) -> Result<LexBuilt, String> {
+fn validate_ends(ends: &[u32], bytes: usize) -> Result<(), String> {
+    if ends.last().copied().unwrap_or(0) as usize != bytes
+        || ends.windows(2).any(|w| w[0] > w[1])
+    {
+        return Err("invalid key boundaries".into());
+    }
+    Ok(())
+}
+
+fn validate_postings(h: &Header, dfs: &[u32], offsets: &[u64], lens: &[u32]) -> Result<(), String> {
+    let mut next = h.postings_offset;
+    for ((&df, &off), &len) in dfs.iter().zip(offsets).zip(lens) {
+        // Each posting is two u32 varints, each between one and five bytes.
+        if off != next || df == 0 || df > h.num_lex_docs
+            || !(2 * u64::from(df)..=10 * u64::from(df)).contains(&u64::from(len))
+            || u64::from(len) > h.nav_payloads_offset - next
+        {
+            return Err("invalid posting bounds".into());
+        }
+        next += u64::from(len);
+    }
+    if next != h.nav_payloads_offset {
+        return Err("incomplete posting index".into());
+    }
+    Ok(())
+}
+
+fn build_lex(text: &str, source: Option<&mut ForkSource>) -> Result<LexBuilt, String> {
     // Build only. Repeated occurrences of a term bump the current document's tf.
-    let text = fs::read_to_string(terms_path).map_err(|e| e.to_string())?;
     let mut lists: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
     let mut doc_lengths = Vec::new();
     let mut retained = Vec::new();
@@ -371,11 +666,8 @@ fn build_lex(terms_path: &Path, source: Option<&Path>) -> Result<LexBuilt, Strin
     // Read the parent's dictionary and postings only. Reassign ordinals before
     // recomputing corpus statistics so a delta has the same bytes as a rebuild.
     let dictionary;
-    if let Some(path) = source {
-        let mut file = File::open(path).map_err(|e| e.to_string())?;
-        let mut header = [0u8; HEADER_SIZE];
-        file.read_exact(&mut header).map_err(|e| e.to_string())?;
-        let header = Header::decode(&header)?;
+    if let Some(src) = source {
+        let header = &src.header;
         let mut remap = vec![None; header.num_lex_docs as usize];
         for (old, id) in retained {
             if remap.get_mut(old).ok_or("fork ordinal out of range")?.replace(id).is_some() {
@@ -383,32 +675,45 @@ fn build_lex(terms_path: &Path, source: Option<&Path>) -> Result<LexBuilt, Strin
             }
         }
         let mut bytes = vec![0u8; header.term_bytes_len as usize];
-        file.seek(SeekFrom::Start(header.lex_terms_offset)).map_err(|e| e.to_string())?;
-        file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
+        src.file.seek(SeekFrom::Start(header.lex_terms_offset)).map_err(|e| e.to_string())?;
+        src.file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         dictionary = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let n = header.num_terms as usize;
-        let ends = read_u32_vec(&mut file, n)?;
-        let dfs = read_u32_vec(&mut file, n)?;
-        file.seek(SeekFrom::Start(header.postings_offset)).map_err(|e| e.to_string())?;
-        let mut postings = vec![0u8; (header.nav_payloads_offset - header.postings_offset) as usize];
-        file.read_exact(&mut postings).map_err(|e| e.to_string())?;
-        let mut pos = 0;
+        lists.reserve(n);
+        let ends = read_u32_vec(&mut src.file, n)?;
+        let dfs = read_u32_vec(&mut src.file, n)?;
+        let offsets = read_u64_vec(&mut src.file, n)?;
+        let lens = read_u32_vec(&mut src.file, n)?;
+        validate_ends(&ends, dictionary.len())?;
+        validate_postings(header, &dfs, &offsets, &lens)?;
+        drop(offsets);
+        let mut reader = BufReader::with_capacity(1 << 20, &src.file);
+        let mut postings = Vec::new();
         let mut start = 0;
-        for (end, df) in ends.into_iter().zip(dfs) {
+        for ((end, df), len) in ends.into_iter().zip(dfs).zip(lens) {
+            postings.resize(len as usize, 0);
+            reader.read_exact(&mut postings).map_err(|e| e.to_string())?;
+            let mut pos = 0;
             let term = dictionary.get(start..end as usize).ok_or("invalid term boundary")?;
             start = end as usize;
             let mut old = 0;
             for _ in 0..df {
-                old += decode_varint(&postings, &mut pos)? as usize;
-                let tf = decode_varint(&postings, &mut pos)?;
-                if let Some(id) = *remap.get(old).ok_or("invalid posting ordinal")? {
-                    doc_lengths[id as usize] += tf;
+                let (doc, tf) = decode_posting(&postings, &mut pos, old, header.num_lex_docs)?;
+                old = doc;
+                if let Some(id) = remap[old as usize] {
+                    let length: &mut u32 = &mut doc_lengths[id as usize];
+                    *length = length.checked_add(tf).ok_or("document length overflow")?;
                     lists.entry(term).or_default().push((id, tf));
                 }
             }
+            if pos != postings.len() {
+                return Err("trailing posting bytes".into());
+            }
         }
         for list in lists.values_mut() {
-            list.sort_unstable_by_key(|p| p.0);
+            if list.windows(2).any(|w| w[0].0 > w[1].0) {
+                list.sort_unstable_by_key(|p| p.0);
+            }
         }
     }
     let total_tokens = doc_lengths.iter().map(|&n| n as u64).sum();
@@ -461,13 +766,44 @@ struct NavBuilt {
     payload_lens: Vec<u32>,
 }
 
+struct NavPayloads {
+    offsets: Vec<u64>,
+    lens: Vec<u32>,
+    start: u64,
+    end: u64,
+}
+
+impl NavPayloads {
+    fn read(file: &mut File, header: &Header) -> Result<Self, String> {
+        let n = header.num_nav as usize;
+        Ok(Self {
+            offsets: read_u64_vec(file, n)?,
+            lens: read_u32_vec(file, n)?,
+            start: header.nav_payloads_offset,
+            end: header.nav_index_offset,
+        })
+    }
+
+    fn get(&self, ordinal: usize) -> Result<(u64, u32), String> {
+        let &off = self.offsets.get(ordinal).ok_or("nav ordinal out of range")?;
+        let len = self.lens[ordinal];
+        if off < self.start || off > self.end || u64::from(len) > self.end - off {
+            return Err("invalid nav payload bounds".into());
+        }
+        Ok((off, len))
+    }
+}
+
 fn stream_nav(
     nav_path: &Path,
+    mut source: Option<&mut ForkSource>,
     out: &mut BufWriter<File>,
     cursor: &mut u64,
 ) -> Result<NavBuilt, String> {
     let f = File::open(nav_path).map_err(|e| format!("open {}: {e}", nav_path.display()))?;
     let mut reader = BufReader::with_capacity(1 << 20, f);
+
+    let mut fork_nav = None;
 
     let mut key_bytes = Vec::new();
     let mut key_ends = Vec::new();
@@ -475,6 +811,30 @@ fn stream_nav(
     let mut payload_lens = Vec::new();
     let mut prev_start = 0usize;
     let mut has_prev = false;
+
+    const COPY_BUF_MAX: usize = 1 << 20;
+    let mut copy_buf = Vec::new();
+    let mut pending_copy: Option<(u64, usize)> = None;
+
+    let flush_pending = |pending: &mut Option<(u64, usize)>,
+                         src_file: &File,
+                         buf: &mut [u8],
+                         out: &mut BufWriter<File>|
+     -> Result<(), String> {
+        if let Some((mut src_off, mut remaining)) = pending.take() {
+            while remaining > 0 {
+                let chunk = remaining.min(buf.len());
+                src_file
+                    .read_exact_at(&mut buf[..chunk], src_off)
+                    .map_err(|e| format!("read fork nav payload: {e}"))?;
+                out.write_all(&buf[..chunk])
+                    .map_err(|e| format!("write fork nav payload: {e}"))?;
+                src_off += chunk as u64;
+                remaining -= chunk;
+            }
+        }
+        Ok(())
+    };
 
     let mut line_buf = Vec::with_capacity(4096);
     loop {
@@ -513,6 +873,49 @@ fn stream_nav(
             u32::try_from(key_bytes.len()).map_err(|_| "nav keys exceed 4 GiB".to_string())?;
         key_ends.push(key_end);
 
+        // In fork mode @<ordinal> is reserved. Fresh nav payloads are JSON objects.
+        if let (Some(src), Some(rest)) = (source.as_deref_mut(), payload.strip_prefix(b"@"))
+        {
+            let old = std::str::from_utf8(rest)
+                .map_err(|_| "invalid fork nav ordinal".to_string())?
+                .parse::<usize>()
+                .map_err(|_| "invalid fork nav ordinal".to_string())?;
+            // A fork with only fresh payloads needs neither the old index nor a copy buffer.
+            let index = match &fork_nav {
+                Some(index) => index,
+                None => {
+                    let start = src.header.nav_index_offset
+                        .checked_add(u64::from(src.header.num_nav) * 4)
+                        .ok_or("invalid fork nav index offset")?;
+                    src.file.seek(SeekFrom::Start(start))
+                        .map_err(|e| format!("seek fork nav index: {e}"))?;
+                    copy_buf.resize(COPY_BUF_MAX, 0);
+                    fork_nav.insert(NavPayloads::read(&mut src.file, &src.header)?)
+                }
+            };
+            let (src_off, plen) = index.get(old).map_err(|e| format!("fork {e}"))?;
+            let plen_usize = plen as usize;
+            payload_offsets.push(*cursor);
+            payload_lens.push(plen);
+            *cursor += plen as u64;
+
+            if let Some((pend_off, pend_len)) = pending_copy {
+                if pend_off + (pend_len as u64) == src_off && pend_len + plen_usize <= COPY_BUF_MAX {
+                    pending_copy = Some((pend_off, pend_len + plen_usize));
+                    continue;
+                }
+                flush_pending(&mut pending_copy, &src.file, &mut copy_buf, out)?;
+            }
+            if plen_usize > 0 {
+                pending_copy = Some((src_off, plen_usize));
+            }
+            continue;
+        }
+
+        if let Some(src) = source.as_deref() {
+            flush_pending(&mut pending_copy, &src.file, &mut copy_buf, out)?;
+        }
+
         let plen =
             u32::try_from(payload.len()).map_err(|_| "nav payload exceeds 4 GiB".to_string())?;
         payload_offsets.push(*cursor);
@@ -521,6 +924,10 @@ fn stream_nav(
         out.write_all(payload)
             .map_err(|e| format!("write nav payload: {e}"))?;
         *cursor += payload.len() as u64;
+    }
+
+    if let Some(src) = source.as_deref() {
+        flush_pending(&mut pending_copy, &src.file, &mut copy_buf, out)?;
     }
 
     let num_nav = u32::try_from(key_ends.len()).map_err(|_| "too many nav keys".to_string())?;
@@ -543,6 +950,18 @@ fn encode_varint(mut v: u32, out: &mut Vec<u8>) {
 }
 
 #[inline]
+fn decode_posting(buf: &[u8], pos: &mut usize, prev: u32, docs: u32) -> Result<(u32, u32), String> {
+    let first = *pos == 0;
+    let delta = decode_varint(buf, pos)?;
+    let tf = decode_varint(buf, pos)?;
+    let doc = prev.checked_add(delta).ok_or("posting ordinal overflow")?;
+    if doc >= docs || (!first && delta == 0) || tf == 0 {
+        return Err("invalid posting".into());
+    }
+    Ok((doc, tf))
+}
+
+#[inline]
 fn decode_varint(buf: &[u8], pos: &mut usize) -> Result<u32, String> {
     let mut shift = 0u32;
     let mut val = 0u32;
@@ -552,14 +971,14 @@ fn decode_varint(buf: &[u8], pos: &mut usize) -> Result<u32, String> {
         }
         let b = buf[*pos];
         *pos += 1;
+        if shift == 28 && b > 15 {
+            return Err("varint overflow".into());
+        }
         val |= ((b & 0x7f) as u32) << shift;
         if b < 0x80 {
             return Ok(val);
         }
         shift += 7;
-        if shift >= 35 {
-            return Err("varint overflow".to_string());
-        }
     }
 }
 
@@ -593,18 +1012,13 @@ struct Db {
     // Selective navigation index (payloads stay on disk and are selectively read per key)
     nav_key_bytes: Vec<u8>,
     nav_key_ends: Vec<u32>,
-    nav_payload_offsets: Vec<u64>,
-    nav_payload_lens: Vec<u32>,
+    nav_payloads: NavPayloads,
 }
 
 impl Db {
     fn open(path: &Path) -> Result<Self, String> {
         let mut file = File::open(path).map_err(|e| format!("open DB {}: {e}", path.display()))?;
-        let mut hbuf = [0u8; HEADER_SIZE];
-        file.read_exact(&mut hbuf)
-            .map_err(|e| format!("read header: {e}"))?;
-        let hdr = Header::decode(&hbuf)?;
-
+        let hdr = Header::read(&mut file)?;
         let num_docs = hdr.num_docs as usize;
         let num_lex_docs = hdr.num_lex_docs as usize;
         let num_terms = hdr.num_terms as usize;
@@ -645,12 +1059,14 @@ impl Db {
         let lex_dfs = read_u32_vec(&mut file, num_terms)?;
         let lex_posting_offsets = read_u64_vec(&mut file, num_terms)?;
         let lex_posting_lens = read_u32_vec(&mut file, num_terms)?;
+        validate_ends(&lex_term_ends, lex_term_bytes.len())?;
+        validate_postings(&hdr, &lex_dfs, &lex_posting_offsets, &lex_posting_lens)?;
 
         file.seek(SeekFrom::Start(hdr.nav_index_offset))
             .map_err(|e| format!("seek nav_index: {e}"))?;
         let nav_key_ends = read_u32_vec(&mut file, num_nav)?;
-        let nav_payload_offsets = read_u64_vec(&mut file, num_nav)?;
-        let nav_payload_lens = read_u32_vec(&mut file, num_nav)?;
+        validate_ends(&nav_key_ends, hdr.nav_key_bytes_len as usize)?;
+        let nav_payloads = NavPayloads::read(&mut file, &hdr)?;
         let mut nav_key_bytes = vec![0u8; hdr.nav_key_bytes_len as usize];
         file.read_exact(&mut nav_key_bytes)
             .map_err(|e| format!("read nav_key_bytes: {e}"))?;
@@ -669,8 +1085,7 @@ impl Db {
             lex_posting_lens,
             nav_key_bytes,
             nav_key_ends,
-            nav_payload_offsets,
-            nav_payload_lens,
+            nav_payloads,
         })
     }
 }
@@ -903,6 +1318,24 @@ impl Scratch {
     }
 }
 
+// Old databases can contain infinite inverse norms for subnormal rows.
+// Large finite rows can also overflow the f32 dot product before scaling.
+#[cold]
+fn precise_cosine(query: &[f32; DIM], q_inv: f64, row: &[f32; DIM]) -> f64 {
+    let mut dot = 0.0;
+    let mut norm_sq = 0.0;
+    for (&q, &x) in query.iter().zip(row) {
+        let x = f64::from(x);
+        dot += f64::from(q) * x;
+        norm_sq += x * x;
+    }
+    if norm_sq > 0.0 && norm_sq.is_finite() {
+        (dot * q_inv / norm_sq.sqrt()).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 fn eval_dense(db: &Db, query: &[f32; DIM], k: usize, scratch: &mut Scratch) {
     scratch.heap.clear();
     if db.num_docs == 0 {
@@ -936,7 +1369,12 @@ fn eval_dense(db: &Db, query: &[f32; DIM], k: usize, scratch: &mut Scratch) {
         let score = if inv == 0.0 {
             0.0f64
         } else {
-            (dot256(&q_unit, row_arr) * inv) as f64
+            let score = dot256(&q_unit, row_arr) * inv;
+            if score.is_finite() && (f32::MIN_POSITIVE..f32::MAX).contains(&inv) {
+                f64::from(score)
+            } else {
+                precise_cosine(query, q_inv, row_arr)
+            }
         };
         push_top_k(&mut scratch.heap, scratch.after, ord as u32, score, k);
     }
@@ -1004,11 +1442,16 @@ fn eval_lex(db: &Db, query_line: &str, all: bool, k: usize, scratch: &mut Scratc
         let mut pos = 0usize;
         let mut doc_id = 0u32;
         for _ in 0..df {
-            let delta = decode_varint(&scratch.io_buf[..len], &mut pos)?;
-            let tf = decode_varint(&scratch.io_buf[..len], &mut pos)? as f64;
-            doc_id += delta;
+            let (doc, tf) = decode_posting(
+                &scratch.io_buf[..len], &mut pos, doc_id, db.num_lex_docs as u32,
+            )?;
+            doc_id = doc;
+            let tf = f64::from(tf);
             let score = idf * (tf * k1_plus_1) / (tf + db.doc_norms[doc_id as usize] as f64);
             push_top_k(&mut scratch.heap, scratch.after, doc_id, score, k);
+        }
+        if pos != len {
+            return Err("trailing posting bytes".into());
         }
         drain_sorted_hits(&mut scratch.heap, &mut scratch.hits);
         return Ok(());
@@ -1037,9 +1480,11 @@ fn eval_lex(db: &Db, query_line: &str, all: bool, k: usize, scratch: &mut Scratc
         let mut pos = 0usize;
         let mut doc_id = 0u32;
         for _ in 0..df {
-            let delta = decode_varint(&scratch.io_buf[..len], &mut pos)?;
-            let tf = decode_varint(&scratch.io_buf[..len], &mut pos)? as f64;
-            doc_id += delta;
+            let (doc, tf) = decode_posting(
+                &scratch.io_buf[..len], &mut pos, doc_id, db.num_lex_docs as u32,
+            )?;
+            doc_id = doc;
+            let tf = f64::from(tf);
             let d = doc_id as usize;
             let term_score = idf * (tf * k1_plus_1) / (tf + db.doc_norms[d] as f64);
             if scratch.bm25_stamps[d] != stamp {
@@ -1051,6 +1496,9 @@ fn eval_lex(db: &Db, query_line: &str, all: bool, k: usize, scratch: &mut Scratc
                 scratch.matched[d] += 1;
                 scratch.bm25_scores[d] += term_score;
             }
+        }
+        if pos != len {
+            return Err("trailing posting bytes".into());
         }
     }
 
@@ -1069,11 +1517,11 @@ fn lookup_nav_payload(db: &Db, key: &[u8], io_buf: &mut Vec<u8>) -> Result<Optio
     let Some(idx) = find_entry(&db.nav_key_bytes, &db.nav_key_ends, key) else {
         return Ok(None);
     };
-    let len = db.nav_payload_lens[idx] as usize;
+    let (off, len) = db.nav_payloads.get(idx)?;
+    let len = len as usize;
     if len == 0 {
         return Ok(Some(0));
     }
-    let off = db.nav_payload_offsets[idx];
     if io_buf.len() < len {
         io_buf.resize(len, 0);
     }
@@ -1853,7 +2301,7 @@ fn lit_scan_one(
     if !meta.is_file() {
         return LitResult::new(LIT_NOT_REGULAR, Some(prestat));
     }
-    if meta.len() > max_bytes_per_file {
+    if meta.len() > max_bytes_per_file.min(LIT_MAX_FRAME as u64) {
         return LitResult::new(LIT_TOO_LARGE, Some(prestat));
     }
     let size = match usize::try_from(meta.len()) {
@@ -1908,107 +2356,71 @@ fn lit_scan_one(
     }
 }
 
-fn lit_scan_all(root: &File, req: &LitRequest) -> Vec<LitResult> {
-    let count = req.rel_paths.len();
-    if count == 0 {
-        return Vec::new();
+const LIT_RESPONSE_LIMIT: &str = "literal response exceeds maximum frame size";
+
+fn lit_append(
+    out: &mut Vec<u8>,
+    res: LitResult,
+    remaining: &AtomicUsize,
+) -> Result<(), String> {
+    // Reserve the exact wire size across all workers before retaining this result.
+    let size = 2 + if res.stat.is_some() { 7 * 8 } else { 0 }
+        + res.bytes.as_ref().map_or(0, |bytes| 4 + bytes.len())
+        + res.miss_sha256.as_ref().map_or(0, |digest| digest.len());
+    remaining.fetch_update(Relaxed, Relaxed, |n| n.checked_sub(size))
+        .map_err(|_| LIT_RESPONSE_LIMIT)?;
+    out.push(res.status);
+    out.push(u8::from(res.stat.is_some()));
+    if let Some(stat) = res.stat {
+        out.extend_from_slice(&stat.size.to_le_bytes());
+        out.extend_from_slice(&stat.mtime_sec.to_le_bytes());
+        out.extend_from_slice(&stat.mtime_nsec.to_le_bytes());
+        out.extend_from_slice(&stat.ctime_sec.to_le_bytes());
+        out.extend_from_slice(&stat.ctime_nsec.to_le_bytes());
+        out.extend_from_slice(&stat.dev.to_le_bytes());
+        out.extend_from_slice(&stat.ino.to_le_bytes());
     }
-    let compute_miss_hash = req.op == 3;
-    let workers = count.min(4);
-    let chunk_size = count.div_ceil(workers);
-    let mut results: Vec<LitResult> = (0..count).map(|_| LitResult::error()).collect();
-    std::thread::scope(|scope| {
-        let rel_paths = &req.rel_paths;
-        let phrases = &req.phrases;
-        let max_bytes = req.max_bytes_per_file;
-        let mut handles = Vec::new();
-        let mut start = 0usize;
-        while start < count {
-            let end = (start + chunk_size).min(count);
-            handles.push(scope.spawn(move || {
-                let mut out = Vec::with_capacity(end - start);
-                for idx in start..end {
-                    out.push((
-                        idx,
-                        lit_scan_one(root, &rel_paths[idx], max_bytes, phrases, compute_miss_hash),
-                    ));
-                }
-                out
-            }));
-            start = end;
-        }
-        for handle in handles {
-            if let Ok(chunk) = handle.join() {
-                for (idx, res) in chunk {
-                    results[idx] = res;
-                }
-            }
-        }
-    });
-    results
+    if let Some(bytes) = res.bytes {
+        out.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&bytes);
+    }
+    if let Some(digest) = res.miss_sha256 {
+        out.extend_from_slice(&digest);
+    }
+    Ok(())
 }
 
-fn lit_process(req: &LitRequest) -> Vec<LitResult> {
-    let root_path = Path::new(OsStr::from_bytes(&req.root));
+fn lit_process(req: &LitRequest, limit: usize) -> Result<Vec<Vec<u8>>, String> {
     let root = OpenOptions::new()
         .read(true)
         .custom_flags(LIT_O_DIRECTORY | LIT_O_CLOEXEC)
-        .open(root_path);
-    let root = match root {
-        Ok(file) => file,
-        Err(_) => {
-            return (0..req.rel_paths.len())
-                .map(|_| LitResult::error())
-                .collect();
+        .open(Path::new(OsStr::from_bytes(&req.root)));
+    let remaining = AtomicUsize::new(limit.checked_sub(4).ok_or(LIT_RESPONSE_LIMIT)?);
+    let process = |paths: &[Vec<u8>]| -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        for path in paths {
+            let result = match &root {
+                Err(_) => LitResult::error(),
+                Ok(root) if req.op == 1 => lit_verify_one(root, path),
+                Ok(root) => lit_scan_one(root, path, req.max_bytes_per_file, &req.phrases, req.op == 3),
+            };
+            lit_append(&mut out, result, &remaining)?;
         }
+        Ok(out)
     };
-    if req.op == 1 {
-        req.rel_paths
-            .iter()
-            .map(|rel| lit_verify_one(&root, rel))
+    if req.op == 1 || root.is_err() || req.rel_paths.len() <= 1 {
+        return Ok(vec![process(&req.rel_paths)?]);
+    }
+    // Contiguous chunks preserve request order. Scope joins even on error,
+    // and no frame prefix is emitted until all chunks have succeeded.
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = req.rel_paths.chunks(req.rel_paths.len().div_ceil(4))
+            .map(|chunk| scope.spawn(move || process(chunk)))
+            .collect();
+        handles.into_iter()
+            .map(|handle| handle.join().map_err(|_| "literal worker failed")?)
             .collect()
-    } else {
-        lit_scan_all(&root, req)
-    }
-}
-
-fn lit_encode(results: &[LitResult], include_miss_hash: bool) -> Result<Vec<u8>, String> {
-    let count = u32::try_from(results.len()).map_err(|_| "literal result count overflow")?;
-    let mut payload = Vec::new();
-    payload.extend_from_slice(&count.to_le_bytes());
-    for res in results {
-        payload.push(res.status);
-        payload.push(u8::from(res.stat.is_some()));
-        if let Some(stat) = &res.stat {
-            payload.extend_from_slice(&stat.size.to_le_bytes());
-            payload.extend_from_slice(&stat.mtime_sec.to_le_bytes());
-            payload.extend_from_slice(&stat.mtime_nsec.to_le_bytes());
-            payload.extend_from_slice(&stat.ctime_sec.to_le_bytes());
-            payload.extend_from_slice(&stat.ctime_nsec.to_le_bytes());
-            payload.extend_from_slice(&stat.dev.to_le_bytes());
-            payload.extend_from_slice(&stat.ino.to_le_bytes());
-        }
-        if res.status == LIT_HIT {
-            let bytes = res.bytes.as_ref().ok_or("hit result missing bytes")?;
-            let len = u32::try_from(bytes.len()).map_err(|_| "hit bytes exceed u32")?;
-            let extra = 4usize.saturating_add(bytes.len());
-            if payload.len().saturating_add(extra) > LIT_MAX_FRAME {
-                return Err("literal response exceeds maximum frame size".to_string());
-            }
-            payload.extend_from_slice(&len.to_le_bytes());
-            payload.extend_from_slice(bytes);
-        } else if include_miss_hash && res.status == LIT_MISS {
-            let digest = res.miss_sha256.as_ref().ok_or("miss result missing sha256")?;
-            if payload.len().saturating_add(32) > LIT_MAX_FRAME {
-                return Err("literal response exceeds maximum frame size".to_string());
-            }
-            payload.extend_from_slice(digest);
-        }
-    }
-    if payload.len() > LIT_MAX_FRAME {
-        return Err("literal response exceeds maximum frame size".to_string());
-    }
-    Ok(payload)
+    })
 }
 
 fn cmd_serve_literal() -> Result<(), String> {
@@ -2021,14 +2433,244 @@ fn cmd_serve_literal() -> Result<(), String> {
             break;
         };
         let req = lit_parse_request(&payload)?;
-        let results = lit_process(&req);
-        let response = lit_encode(&results, req.op == 3)?;
-        let len = u32::try_from(response.len()).map_err(|_| "literal response too large")?;
-        out.write_all(&len.to_le_bytes())
+        let chunks = lit_process(&req, LIT_MAX_FRAME)?;
+        let count = req.rel_paths.len() as u32;
+        let len = 4 + chunks.iter().map(Vec::len).sum::<usize>();
+        out.write_all(&(len as u32).to_le_bytes())
+            .and_then(|_| out.write_all(&count.to_le_bytes()))
             .map_err(|e| format!("stdout: {e}"))?;
-        out.write_all(&response)
-            .map_err(|e| format!("stdout: {e}"))?;
+        for chunk in chunks {
+            out.write_all(&chunk).map_err(|e| format!("stdout: {e}"))?;
+        }
         out.flush().map_err(|e| format!("flush stdout: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn navigation_rejects_invalid_frames_and_reuse() {
+        fixture("pack", |dir| {
+            let base = dir.join("base");
+            fs::write(&base, b"12345678x").unwrap();
+            let mut seq = 0;
+            let mut reject = |data: Vec<u8>, reason: &str| {
+                seq += 1;
+                let err = write_navigation(
+                    data.as_slice(),
+                    &dir.join(seq.to_string()),
+                    Some(File::open(&base).unwrap()),
+                ).unwrap_err();
+                assert!(err.contains(reason), "{err}");
+            };
+            let mut frame = vec![0; 12 + 61];
+            frame[8] = 1;
+            reject(frame.clone(), "empty");
+            frame[12 + 17] = 1;
+            reject(frame.clone(), "truncated");
+            frame.push(b'x');
+            for (kind, key) in [(3, 0), (2, 1)] {
+                let mut invalid = frame.clone();
+                invalid[12] = kind;
+                invalid[13] = key;
+                reject(invalid, "invalid or duplicate");
+            }
+            let mut duplicate = frame.clone();
+            duplicate[8] = 2;
+            duplicate.extend_from_slice(&frame[12..]);
+            reject(duplicate, "duplicate");
+            frame.push(0);
+            reject(frame.clone(), "trailing");
+            frame.truncate(12 + 61);
+            for (offset, reason) in [(7, "invalid navigation extent"), (8, "checksum mismatch"), (9, "truncated")] {
+                frame[12 + 53] = offset;
+                reject(frame.clone(), reason);
+            }
+        });
+    }
+
+    fn fixture(name: &str, test: impl FnOnce(&Path)) {
+        let dir = env::temp_dir().join(format!("local-query-{}-{name}", process::id()));
+        fs::create_dir(&dir).unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&dir)));
+        fs::remove_dir_all(dir).unwrap();
+        if let Err(err) = result {
+            std::panic::resume_unwind(err);
+        }
+    }
+
+    fn inputs(dir: &Path, terms: &str, nav: &str, vectors: &[f32]) {
+        fs::write(dir.join("terms.txt"), terms).unwrap();
+        fs::write(dir.join("nav.tsv"), nav).unwrap();
+        let bytes: Vec<_> = vectors.iter().flat_map(|x| x.to_le_bytes()).collect();
+        fs::write(dir.join("vectors.f32"), bytes).unwrap();
+    }
+
+    #[test]
+    fn fork_nav_uses_navigation_count_and_matches_rebuild() {
+        fixture("nav", |dir| {
+            let parent = dir.join("parent");
+            let child = dir.join("child");
+            let full = dir.join("full");
+            inputs(dir, "one\n", "a\t1\nb\t2\n", &[1.; DIM]);
+            cmd_build(dir, &parent, None).unwrap();
+            inputs(dir, "@0\n", "a\t@0\nb\t@1\nc\t3\n", &[]);
+            cmd_build(dir, &child, Some(&parent)).unwrap();
+            inputs(dir, "one\n", "a\t1\nb\t2\nc\t3\n", &[1.; DIM]);
+            cmd_build(dir, &full, None).unwrap();
+            assert_eq!(fs::read(child).unwrap(), fs::read(full).unwrap());
+        });
+    }
+
+    #[test]
+    fn failed_fork_can_retry_and_never_removes_existing_output() {
+        fixture("retry", |dir| {
+            let parent = dir.join("parent");
+            let child = dir.join("child");
+            inputs(dir, "one\ntwo\n", "a\t1\n", &[1.; 2 * DIM]);
+            cmd_build(dir, &parent, None).unwrap();
+            inputs(dir, "@0\n", "a\t@1\n", &[]);
+            assert_eq!(cmd_build(dir, &child, Some(&parent)).unwrap_err(), "fork nav ordinal out of range");
+            assert!(!child.exists());
+            inputs(dir, "@0\n", "a\t2\n", &[]);
+            cmd_build(dir, &child, Some(&parent)).unwrap();
+            let original = fs::read(&child).unwrap();
+            assert!(cmd_build(dir, &child, None).is_err());
+            assert_eq!(fs::read(child).unwrap(), original);
+        });
+    }
+
+    #[test]
+    fn invalid_payload_offsets_are_rejected() {
+        fixture("offset", |dir| {
+            let parent = dir.join("parent");
+            let child = dir.join("child");
+            inputs(dir, "one\n", "a\t1\n", &[1.; DIM]);
+            cmd_build(dir, &parent, None).unwrap();
+            inputs(dir, "@0\n", "a\t@0\n", &[]);
+            let index = get_u64(&fs::read(&parent).unwrap(), 112);
+            let file = OpenOptions::new().write(true).open(&parent).unwrap();
+            for off in [0, index, u64::MAX] {
+                file.write_all_at(&off.to_le_bytes(), index + 4).unwrap();
+                let db = Db::open(&parent).unwrap();
+                assert!(lookup_nav_payload(&db, b"a", &mut Vec::new()).is_err());
+                assert!(cmd_build(dir, &child, Some(&parent)).is_err());
+                assert!(!child.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn extreme_finite_vectors_keep_cosine_scores() {
+        fixture("dense", |dir| {
+            let db = dir.join("db");
+            let mut vectors = [f32::MAX; 2 * DIM];
+            vectors[..DIM].fill(f32::from_bits(1));
+            inputs(dir, "tiny\nhuge\n", "", &vectors);
+            cmd_build(dir, &db, None).unwrap();
+            let mut db = Db::open(&db).unwrap();
+            assert!(db.inv_norms.iter().all(|inv| inv.is_finite()));
+            let mut scratch = Scratch::new(2);
+            eval_dense(&db, &[1.; DIM], 2, &mut scratch);
+            assert_eq!(scratch.hits, [(0, 1.), (1, 1.)]);
+            db.inv_norms[0] = f32::INFINITY;
+            eval_dense(&db, &[-1.; DIM], 2, &mut scratch);
+            assert_eq!(scratch.hits, [(0, -1.), (1, -1.)]);
+        });
+    }
+
+    #[test]
+    fn node_sealed_artifacts_can_be_queried_and_forked() {
+        fixture("sealed", |dir| {
+            let parent = dir.join("parent");
+            inputs(dir, "one\n", "a\t1\n", &[1.; DIM]);
+            cmd_build(dir, &parent, None).unwrap();
+            let mut bytes = fs::read(&parent).unwrap();
+            bytes.extend_from_slice(&lit_sha256(&bytes));
+            fs::write(&parent, &bytes).unwrap();
+            Db::open(&parent).unwrap();
+            inputs(dir, "@0\n", "a\t@0\n", &[]);
+            cmd_build(dir, &dir.join("child"), Some(&parent)).unwrap();
+            bytes.pop();
+            fs::write(&parent, bytes).unwrap();
+            assert!(Db::open(&parent).is_err());
+        });
+    }
+
+    #[test]
+    fn invalid_layout_is_rejected_before_loading_sections() {
+        fixture("layout", |dir| {
+            let db = dir.join("db");
+            inputs(dir, "a b\n", "a\t1\n", &[1.; DIM]);
+            cmd_build(dir, &db, None).unwrap();
+            let original = fs::read(&db).unwrap();
+            for offset in [56, 64, 72, 80, 88, 96, 104, 112] {
+                let mut bytes = original.clone();
+                put_u64(&mut bytes, offset, 0);
+                fs::write(&db, bytes).unwrap();
+                assert!(Db::open(&db).is_err(), "offset {offset}");
+                assert!(cmd_build(dir, &dir.join("child"), Some(&db)).is_err());
+            }
+        });
+    }
+
+    #[test]
+    fn malformed_postings_cannot_index_outside_the_corpus() {
+        fixture("postings", |dir| {
+            let db = dir.join("db");
+            inputs(dir, "a b\n", "", &[1.; DIM]);
+            cmd_build(dir, &db, None).unwrap();
+            let mut bytes = fs::read(&db).unwrap();
+            let postings = get_u64(&bytes, 96) as usize;
+            bytes[postings] = 1;
+            fs::write(&db, &bytes).unwrap();
+            let opened = Db::open(&db).unwrap();
+            for query in ["a", "a b"] {
+                assert!(eval_lex(&opened, query, false, 1, &mut Scratch::new(1)).is_err());
+            }
+            let meta = get_u64(&bytes, 88) as usize;
+            bytes[postings] = 0;
+            put_u64(&mut bytes, meta + 16, u64::MAX);
+            fs::write(&db, bytes).unwrap();
+            assert!(Db::open(&db).is_err());
+            assert!(cmd_build(dir, &dir.join("child"), Some(&db)).is_err());
+            assert!(decode_varint(&[255, 255, 255, 255, 16], &mut 0).is_err());
+        });
+    }
+
+    #[test]
+    fn parallel_literal_results_share_one_frame_limit() {
+        fixture("literal", |dir| {
+            fs::write(dir.join("hit"), b"abc").unwrap();
+            let req = LitRequest {
+                op: 2,
+                root: dir.as_os_str().as_bytes().to_vec(),
+                rel_paths: vec![b"hit".to_vec(); 9],
+                max_bytes_per_file: 3,
+                phrases: vec![b"b".to_vec()],
+            };
+            let size = 4 + 9 * (2 + 56 + 4 + 3);
+            let chunks = lit_process(&req, size).unwrap();
+            assert_eq!(chunks.iter().map(Vec::len).sum::<usize>(), size - 4);
+            assert_eq!(lit_process(&req, size - 1).unwrap_err(), LIT_RESPONSE_LIMIT);
+        });
+    }
+
+    #[test]
+    fn incomplete_output_is_private_and_existing_winner_survives() {
+        fixture("publish", |dir| {
+            let db = dir.join("db");
+            let (mut file, pending) = create_pending_db(&db).unwrap();
+            file.write_all(b"incomplete").unwrap();
+            assert!(!db.exists());
+            fs::write(&db, b"winner").unwrap();
+            assert!(fs::hard_link(&pending.0, &db).is_err());
+            drop(pending);
+            assert_eq!(fs::read(&db).unwrap(), b"winner");
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        });
+    }
 }

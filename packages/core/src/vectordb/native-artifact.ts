@@ -77,7 +77,13 @@ function readVarint(buf: Buffer, state: { pos: number }): number {
 }
 type Fields = Record<VectorFilterField, string> & { lexicalSourceHash?: string };
 type Position = { offset: number; length: number };
-type RecordLocation = Fields & { position: Position; vectorOffset: number; fd: number; ordinal?: number };
+type RecordLocation = Fields & {
+    position: Position;
+    vectorOffset: number;
+    fd: number;
+    ordinal?: number;
+    termsPosition?: Position;
+};
 
 const localRequire = createRequire(__filename);
 
@@ -335,11 +341,56 @@ function sync(file: string) {
     try { fs.fsyncSync(fd); } finally { fs.closeSync(fd); }
 }
 
+const WRITE_BUFFER_BYTES = 1024 * 1024;
+
+class BufferedFdWriter {
+    private readonly buf = Buffer.allocUnsafe(WRITE_BUFFER_BYTES);
+    private pos = 0;
+
+    constructor(private readonly fd: number) {}
+
+    writeBuffer(data: Buffer): void {
+        if (data.length === 0) return;
+        if (this.pos + data.length > this.buf.length) {
+            this.flush();
+            if (data.length >= this.buf.length) {
+                write(this.fd, data);
+                return;
+            }
+        }
+        data.copy(this.buf, this.pos);
+        this.pos += data.length;
+    }
+
+    writeString(data: string): void {
+        if (data.length === 0) return;
+        const maxBytes = data.length * 3;
+        if (this.pos + maxBytes > this.buf.length) {
+            this.flush();
+            const encoded = Buffer.from(data, 'utf8');
+            if (encoded.length >= this.buf.length) {
+                write(this.fd, encoded);
+                return;
+            }
+            encoded.copy(this.buf, 0);
+            this.pos = encoded.length;
+            return;
+        }
+        this.pos += this.buf.write(data, this.pos, 'utf8');
+    }
+
+    flush(): void {
+        if (this.pos > 0) {
+            write(this.fd, this.buf.subarray(0, this.pos));
+            this.pos = 0;
+        }
+    }
+}
+
 // Staged documents are spooled to an anonymous file. A fork keeps the immutable
 // source open until the candidate has been sealed, even across source retirement.
 export class NativeCandidate {
     private readonly spool: number;
-    private offset = 0;
     readonly entries = new Map<string, RecordLocation>();
 
     constructor(readonly directory: string, readonly dimension: number, private readonly source?: Artifact) {
@@ -360,29 +411,53 @@ export class NativeCandidate {
 
     async append(documents: IndexedVectorDocument[]) {
         const pending = new Map<string, RecordLocation>();
+        const spoolWriter = new BufferedFdWriter(this.spool);
+        // A failed batch can leave flushed bytes but discard its buffered tail.
+        // Only physical bytes advance the append position across batches.
+        let offset = fs.fstatSync(this.spool).size;
         for (const { document, projections } of documents) {
             const { id, relativePath, fileExtension, startLine, endLine } = document;
             if (!id || !Number.isSafeInteger(startLine) || !Number.isSafeInteger(endLine)) {
                 throw new Error('Invalid native document identity or line bounds');
             }
             const vector = Buffer.from(fixedVector(document.vector, this.dimension).buffer);
-            const payload = Buffer.from(JSON.stringify({ document: { ...document, vector: [] }, terms: terms(projections.lexicalText) }));
+            const docPayload = Buffer.from(JSON.stringify({ document: { ...document, vector: [] } }));
+            const termsPayload = Buffer.from(terms(projections.lexicalText));
             const previous = pending.get(id);
-            if (previous && (!readRecord(previous).equals(payload) || !vectorAt(previous).equals(vector))) {
-                throw new Error('Conflicting rows for document ' + id);
+            if (previous) {
+                spoolWriter.flush();
+                const prevTerms = previous.termsPosition
+                    ? read(previous.fd, previous.termsPosition.offset, previous.termsPosition.length)
+                    : Buffer.alloc(0);
+                if (!readRecord(previous).equals(docPayload) || !vectorAt(previous).equals(vector) || !prevTerms.equals(termsPayload)) {
+                    throw new Error('Conflicting rows for document ' + id);
+                }
             }
-            const vectorOffset = this.offset;
-            write(this.spool, Buffer.concat([vector, payload]));
-            this.offset += VECTOR_BYTES + payload.length;
+            const vectorOffset = offset;
+            const docOffset = vectorOffset + VECTOR_BYTES;
+            const termsOffset = docOffset + docPayload.length;
+            spoolWriter.writeBuffer(vector);
+            spoolWriter.writeBuffer(docPayload);
+            spoolWriter.writeBuffer(termsPayload);
+            offset = termsOffset + termsPayload.length;
             // ASCII avoids context-sensitive Unicode folding and differences between
             // lexical number runs and reference identifier boundaries.
             const text = document.content;
             const lexicalSourceHash = startLine === 1 && Buffer.byteLength(text) === text.length
                 && (projections.lexicalText === text || projections.lexicalText.startsWith(`content:${text.length}\n${text}\n`))
                 ? createHash('sha256').update(text).digest('hex') : undefined;
-            pending.set(id, { id, relativePath, fileExtension, vectorOffset, fd: this.spool, lexicalSourceHash,
-                position: { offset: vectorOffset + VECTOR_BYTES, length: payload.length } });
+            pending.set(id, {
+                id,
+                relativePath,
+                fileExtension,
+                vectorOffset,
+                fd: this.spool,
+                lexicalSourceHash,
+                position: { offset: docOffset, length: docPayload.length },
+                termsPosition: { offset: termsOffset, length: termsPayload.length },
+            });
         }
+        spoolWriter.flush();
         for (const [id, row] of pending) this.entries.set(id, row);
     }
 
@@ -392,25 +467,53 @@ export class NativeCandidate {
         try {
             try {
                 for (const file of ['vectors.f32', 'terms.txt', 'nav.tsv']) files.push(fs.openSync(path.join(work, file), 'wx'));
-                const [vectors, lexical, records] = files;
+                const [vectorsFd, lexicalFd, recordsFd] = files;
+                const vectors = new BufferedFdWriter(vectorsFd);
+                const lexical = new BufferedFdWriter(lexicalFd);
+                const records = new BufferedFdWriter(recordsFd);
                 const fields: Fields[] = [];
+                const isFork = this.source !== undefined;
                 for (const row of this.ordered()) {
-                    let payload = readRecord(row);
-                    write(vectors, vectorAt(row));
-                    if (row.ordinal !== undefined) {
-                        write(lexical, '@' + row.ordinal + '\n');
+                    const key = String(fields.length).padStart(10, '0') + '\t';
+                    if (isFork && row.ordinal !== undefined) {
+                        // Fork mode copies unchanged vectors, inv_norms, postings, and nav
+                        // payloads directly from /proc/self/fd/3 in Rust.
+                        const ref = '@' + row.ordinal + '\n';
+                        lexical.writeString(ref);
+                        records.writeString(key + ref);
+                    } else if (
+                        row.termsPosition
+                        && row.position.offset === row.vectorOffset + VECTOR_BYTES
+                        && row.termsPosition.offset === row.position.offset + row.position.length
+                    ) {
+                        // Single contiguous read from spool for vector + doc JSON + terms.
+                        const totalBytes = VECTOR_BYTES + row.position.length + row.termsPosition.length;
+                        const combined = read(row.fd, row.vectorOffset, totalBytes);
+                        const docEnd = VECTOR_BYTES + row.position.length;
+                        vectors.writeBuffer(combined.subarray(0, VECTOR_BYTES));
+                        lexical.writeBuffer(combined.subarray(docEnd, totalBytes));
+                        lexical.writeString('\n');
+                        records.writeString(key);
+                        records.writeBuffer(combined.subarray(VECTOR_BYTES, docEnd));
+                        records.writeString('\n');
                     } else {
-                        const staged = JSON.parse(payload.toString());
-                        write(lexical, staged.terms + '\n');
-                        payload = Buffer.from(JSON.stringify({ document: staged.document }));
+                        const payload = readRecord(row);
+                        vectors.writeBuffer(vectorAt(row));
+                        if (row.termsPosition) {
+                            lexical.writeBuffer(read(row.fd, row.termsPosition.offset, row.termsPosition.length));
+                        }
+                        lexical.writeString('\n');
+                        records.writeString(key);
+                        records.writeBuffer(payload);
+                        records.writeString('\n');
                     }
-                    write(records, String(fields.length).padStart(10, '0') + '\t');
-                    write(records, payload);
-                    write(records, '\n');
                     fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
                         lexicalSourceHash: row.lexicalSourceHash });
                 }
-                write(records, 'meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
+                records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
+                vectors.flush();
+                lexical.flush();
+                records.flush();
             } finally {
                 for (const fd of files) fs.closeSync(fd);
             }

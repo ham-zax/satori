@@ -173,3 +173,22 @@ test('a fork remaps unchanged postings exactly when documents move, change and d
         assert.equal((await database.retrieveLexical('source', { query: 'removed', limit: 10 })).length, 1);
     });
 });
+
+test('staged append retries after validation fails with buffered and flushed rows', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-append-retry-'));
+    const candidate = new NativeCandidate(root, 2);
+    t.after(() => {
+        candidate.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await candidate.append([indexedDocument('first', 'committed')]);
+    const duplicate = indexedDocument('pending', 'force a flush');
+    await assert.rejects(candidate.append([
+        duplicate, duplicate, indexedDocument('discarded', 'buffered'), indexedDocument('', 'invalid'),
+    ]), /Invalid native document/);
+    await candidate.append([indexedDocument('retry', 'new content', [0, 1])]);
+    const rows = candidate.ordered();
+    assert.deepEqual(rows.map(row => JSON.parse(readRecord(row).toString()).document.content),
+        ['committed', 'new content']);
+    assert.equal(vectorAt(rows[1]!).readFloatLE(4), 1);
+});

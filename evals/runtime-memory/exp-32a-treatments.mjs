@@ -386,14 +386,14 @@ function copySeeds(names, seedsManifest, stateRoot) {
 }
 
 export async function rebuildValidInPlaceSnapshots({ envManifest, stateRoot, names }) {
-  // Directly rebuild valid in-place navigation-snapshot.v1.bin files for all roots
+  // Directly rebuild valid in-place navigation receipts for all roots
   // inside stateRoot via a short-lived child process so paths + inode witnesses match
   // stateRoot exactly without adding memory to the coordinator process.
   const script = `
     const fs = require('node:fs');
     const path = require('node:path');
     const { JsonNavigationStore } = require(${JSON.stringify(path.join(path.dirname(envManifest.coreEntry), 'navigation', 'store.js'))});
-    const { readNavigationSnapshot } = require(${JSON.stringify(path.join(path.dirname(envManifest.coreEntry), 'navigation', 'snapshot.js'))});
+    const { NAVIGATION_SNAPSHOT_FILE_NAME, readNavigationSnapshot, captureNavigationDirectoryWitness, writeNavigationSnapshot } = require(${JSON.stringify(path.join(path.dirname(envManifest.coreEntry), 'navigation', 'snapshot.js'))});
     (async () => {
       const pubRoot = path.join(${JSON.stringify(stateRoot)}, 'publications');
       const store = new JsonNavigationStore({ persistentSnapshots: true });
@@ -405,7 +405,7 @@ export async function rebuildValidInPlaceSnapshots({ envManifest, stateRoot, nam
         const pubId = cur.publicationId ?? cur.activePublicationId;
         const genDir = path.join(pubRoot, h, 'generations', pubId);
         const pub = JSON.parse(fs.readFileSync(path.join(genDir, 'publication.json'), 'utf8'));
-        const sp = path.join(genDir, 'navigation-snapshot.v1.bin');
+        const sp = path.join(genDir, NAVIGATION_SNAPSHOT_FILE_NAME);
         if (fs.existsSync(sp)) fs.unlinkSync(sp);
         const navInput = { normalizedRootPath: pub.canonicalRoot, publicationId: pubId, navigationRoot: path.join(genDir, 'navigation') };
         const reg = await store.getManifest(navInput);
@@ -418,6 +418,10 @@ export async function rebuildValidInPlaceSnapshots({ envManifest, stateRoot, nam
         if (ver.status !== 'ok') throw new Error('verifyRelationships failed: ' + ver.status);
         const adj = await store.getRelationshipAdjacency({ ...navInput, expectedSymbolRegistryManifestHash: reg.manifestHash });
         if (adj.status !== 'ok') throw new Error('getRelationshipAdjacency failed: ' + adj.status);
+        const initialWitness = await captureNavigationDirectoryWitness(navInput.navigationRoot);
+        if (!initialWitness || !await writeNavigationSnapshot({
+          ...navInput, initialWitness, registry: reg, verification: ver, adjacency: adj,
+        })) throw new Error('Snapshot preparation failed');
         entries.push(navInput);
       }
       await store.drainPendingSnapshotWrites();

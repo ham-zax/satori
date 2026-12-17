@@ -21,7 +21,8 @@ export const SATORI_NATIVE_ENGINE_MMAP_THRESHOLD_BYTES = 128 * 1024;
 export const SATORI_SEARCH_CONTINUATION_CHECKPOINT_VERSION = 1 as const;
 
 /** Publication-bound binary navigation snapshot format version. */
-export const SATORI_NAVIGATION_SNAPSHOT_VERSION = 4 as const;
+export const SATORI_NAVIGATION_SNAPSHOT_VERSION = 5 as const;
+export const NAVIGATION_SHARD_ENCODING = 'SATPK001' as const;
 
 /** Publication-bound whole-file exact identifier postings artifact version. */
 export const SATORI_IDENTIFIER_POSTINGS_VERSION = 2 as const;

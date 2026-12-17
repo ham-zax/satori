@@ -1,3 +1,4 @@
+import { NAVIGATION_PACK } from '../symbols/navigation-pack';
 import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingProgress } from '../indexing/resources';
 import { createProcessLanguageAnalysisService } from '../language-analysis/process-service';
 import {
@@ -1095,15 +1096,7 @@ export class Context {
             publication.format.embeddingIdentity !== current.embeddingIdentity
             || publication.format.relationshipVersion !== current.relationshipVersion
         ) return false;
-        if (publication.format.indexFormatVersion === current.indexFormatVersion) return true;
-
-        // The navigation reader also supports the plain shards written before
-        // the encoding became part of the format identity.
-        const legacyIndexFormat = JSON.stringify(
-            JSON.parse(current.indexFormatVersion),
-            (key, value: unknown) => key === 'navigationShardEncoding' ? undefined : value,
-        );
-        return publication.format.indexFormatVersion === legacyIndexFormat;
+        return publication.format.indexFormatVersion === current.indexFormatVersion;
     }
 
     private resolvedPolicyMatchesPublication(
@@ -2101,8 +2094,7 @@ export class Context {
         );
         const symbolsDirectoryToken = this.resolveFilesystemObservationToken(path.join(navigationRoot, 'symbols'));
         const relationshipsDirectoryToken = this.resolveFilesystemObservationToken(path.join(navigationRoot, 'relationships'));
-        const symbolShardDirectoryToken = this.resolveFilesystemObservationToken(path.join(navigationRoot, 'symbols', 'by-file'));
-        const relationshipShardDirectoryToken = this.resolveFilesystemObservationToken(path.join(navigationRoot, 'relationships', 'by-file'));
+        const packToken = this.resolveFilesystemObservationToken(path.join(navigationRoot, NAVIGATION_PACK));
         if (
             !navigationRootToken
             || !symbolRegistryManifestToken
@@ -2110,8 +2102,7 @@ export class Context {
             || !relationshipManifestToken
             || !symbolsDirectoryToken
             || !relationshipsDirectoryToken
-            || !symbolShardDirectoryToken
-            || !relationshipShardDirectoryToken
+            || !packToken
         ) return { status: 'missing' };
         return { status: 'valid', token: JSON.stringify({
             publicationId,
@@ -2121,8 +2112,7 @@ export class Context {
             relationshipManifestToken,
             symbolsDirectoryToken,
             relationshipsDirectoryToken,
-            symbolShardDirectoryToken,
-            relationshipShardDirectoryToken,
+            packToken,
         }) };
     }
 

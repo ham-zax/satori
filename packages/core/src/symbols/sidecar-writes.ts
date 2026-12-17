@@ -1,7 +1,11 @@
+import { NavigationPackWriter } from './navigation-pack';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import zlib from 'node:zlib';
+
+const gzipAsync = promisify(zlib.gzip);
 import { isPerfTraceEnabled, perfTrace } from '../utils/perf-trace';
 import {
     RELATIONSHIP_FILE_CONTRIBUTION_SCHEMA_VERSION,
@@ -37,14 +41,12 @@ import type {
 import {
     RELATIONSHIPS_DIR_NAME,
     SHARD_GZIP_THRESHOLD_BYTES,
-    SHARD_READ_MAX_BYTES_PER_BATCH,
     SYMBOL_FILE_CONTRIBUTION_SCHEMA_VERSION,
     SYMBOLS_DIR_NAME,
     buildSymbolIndex,
     compareRelationshipRecords,
     compareStrings,
     fileShardName,
-    hashFileStream,
     hashSerializedString,
     serializeJson,
     serializeShardJson,
@@ -53,7 +55,7 @@ import {
 const TEMP_ENTRY_PREFIX = '.satori-tmp-';
 const BACKUP_ENTRY_PREFIX = '.satori-backup-';
 export const SHARD_IO_CONCURRENCY = 64;
-const RELATIONSHIP_SHARD_IO_CONCURRENCY = 8;
+const RELATIONSHIP_SHARD_IO_CONCURRENCY = 32;
 export interface WriteSymbolRegistrySidecarInput {
     registry: SymbolRegistry;
     navigationRoot: string;
@@ -156,17 +158,17 @@ async function writeSerializedJson(filePath: string, serialized: string, timing?
 }
 
 async function writeSerializedShard(
-    filePath: string,
+    pack: NavigationPackWriter,
+    key: string,
     serialized: string,
     timing?: SidecarWriteTiming,
 ): Promise<{ shardBytes: number; shardSha256: string }> {
     const raw = Buffer.from(serialized, 'utf8');
     const payload = raw.length >= SHARD_GZIP_THRESHOLD_BYTES
-        ? zlib.gzipSync(raw, { level: 4 })
+        ? await gzipAsync(raw, { level: 4 })
         : raw;
-    const shardSha256 = crypto.createHash('sha256').update(payload).digest('hex');
     const startedAt = timing ? performance.now() : 0;
-    await fs.promises.writeFile(filePath, payload);
+    const shardSha256 = await pack.add(key, payload);
     if (timing) {
         timing.writeMs += performance.now() - startedAt;
         timing.writeCount++;
@@ -292,12 +294,13 @@ function groupSymbolsByFile(symbols: SymbolRecord[]): Map<string, SymbolRecord[]
 async function writeSymbolRegistrySidecarInternal(
     input: WriteSymbolRegistrySidecarInput,
     reuse?: SymbolShardReuse,
+    stagingPack?: NavigationPackWriter,
 ): Promise<WriteSymbolRegistrySidecarResult> {
     const timing = createWriteTiming();
     const rootPath = path.resolve(input.navigationRoot);
     const symbolsDir = path.join(rootPath, SYMBOLS_DIR_NAME);
     const temporarySymbolsDir = path.join(rootPath, uniqueSidecarEntryName(TEMP_ENTRY_PREFIX));
-    const byFileDir = path.join(temporarySymbolsDir, 'by-file');
+    const pack = stagingPack ?? new NavigationPackWriter();
     // The persisted manifest carries per-file nonFileSymbolCounts so status
     // readers can derive symbol quality without materializing all symbols.
     const manifest = withNonFileSymbolCounts(input.registry.manifest, input.registry.symbols);
@@ -313,14 +316,14 @@ async function writeSymbolRegistrySidecarInternal(
         await fs.promises.mkdir(rootPath, { recursive: true });
         if (timing) { timing.mkdirMs += performance.now() - mkdirStartedAt1; timing.mkdirCount++; }
         const mkdirStartedAt2 = timing ? performance.now() : 0;
-        await fs.promises.mkdir(byFileDir, { recursive: true });
+        await fs.promises.mkdir(temporarySymbolsDir, { recursive: true });
         if (timing) { timing.mkdirMs += performance.now() - mkdirStartedAt2; timing.mkdirCount++; }
 
         for (let offset = 0; offset < manifest.files.length; offset += SHARD_IO_CONCURRENCY) {
             const batch = manifest.files.slice(offset, offset + SHARD_IO_CONCURRENCY);
             await settleShardBatch(batch.map(async (file) => {
                 const shardFileName = fileShardName(file.path, file.hash);
-                const targetPath = path.join(byFileDir, shardFileName);
+                const key = path.posix.join(SYMBOLS_DIR_NAME, 'by-file', shardFileName);
                 if (reuse && !reuse.filesToRewrite.has(file.path)) {
                     const source = reuse.filesByPath.get(file.path);
                     if (
@@ -333,13 +336,7 @@ async function writeSymbolRegistrySidecarInternal(
                     ) {
                         throw new Error(`Reusable symbol contribution is incompatible for '${file.path}'; reindex is required.`);
                     }
-                    // The base Publication is immutable, so unchanged files are
-                    // hard-linked instead of serializing the same contribution again.
-                    const sharedSize = await linkReusableShard(
-                        path.join(reuse.sourceRoot, source.shardPath),
-                        targetPath,
-                    );
-                    reuse.sharedFileSizes.set(source.shardPath, sharedSize);
+                    pack.retain(key);
                 } else {
                     const symbols = groupedSymbols.get(file.path) || [];
                     const shard = {
@@ -349,7 +346,7 @@ async function writeSymbolRegistrySidecarInternal(
                         language: file.language,
                         symbols,
                     };
-                    await writeSerializedShard(targetPath, timedSerialize(shard, timing, true), timing);
+                    await writeSerializedShard(pack, key, timedSerialize(shard, timing, true), timing);
                 }
             }));
         }
@@ -358,7 +355,21 @@ async function writeSymbolRegistrySidecarInternal(
         await replaceDirectoryWithRollback(
             symbolsDir,
             temporarySymbolsDir,
-            () => writeJsonAtomically(path.join(rootPath, 'manifest.json'), manifest, input.beforePublish, timing),
+            async () => {
+                const target = path.join(rootPath, 'manifest.json');
+                const backup = path.join(rootPath, uniqueSidecarEntryName(BACKUP_ENTRY_PREFIX));
+                const saved = !stagingPack && fs.existsSync(target);
+                if (saved) await fs.promises.copyFile(target, backup, fs.constants.COPYFILE_EXCL);
+                try {
+                    await writeJsonAtomically(target, manifest, input.beforePublish, timing);
+                    if (!stagingPack) await pack.publish(rootPath, reuse?.sourceRoot, 'relationships');
+                } catch (error) {
+                    if (saved) await fs.promises.rename(backup, target);
+                    else if (!stagingPack) await fs.promises.rm(target, { force: true });
+                    throw error;
+                }
+                if (saved) await fs.promises.rm(backup, { force: true }).catch(() => undefined);
+            },
             input.beforePublish,
         );
 
@@ -603,67 +614,24 @@ export type SymbolShardReuse = Readonly<{
     sourceRoot: string;
     filesByPath: ReadonlyMap<string, SymbolIndexFileEntry>;
     filesToRewrite: ReadonlySet<string>;
-    sharedFileSizes: Map<string, number>;
 }>;
 
 export type RelationshipShardReuse = Readonly<{
     sourceRoot: string;
     filesByPath: ReadonlyMap<string, RelationshipManifestFile>;
     filesToRewrite: ReadonlySet<string>;
-    sharedFileSizes: Map<string, number>;
 }>;
-
-function shardSharingError(sourcePath: string, targetPath: string, error: unknown): Error {
-    const code = error && typeof error === 'object' && 'code' in error
-        ? String((error as NodeJS.ErrnoException).code)
-        : 'unknown';
-    return new Error(
-        'Atomic navigation delta requires same-filesystem hard-link support; '
-        + `cannot share '${sourcePath}' into '${targetPath}' (${code}). `
-        + 'Run a safe full rebuild instead.',
-    );
-}
-
-const REUSE_SHARD_STREAM_THRESHOLD_BYTES = Math.floor(
-    SHARD_READ_MAX_BYTES_PER_BATCH / RELATIONSHIP_SHARD_IO_CONCURRENCY,
-);
-
-async function hashShardFileBytes(
-    filePath: string,
-    knownSize: number,
-): Promise<{ bytes: number; sha256: string }> {
-    if (knownSize <= REUSE_SHARD_STREAM_THRESHOLD_BYTES) {
-        const buf = await fs.promises.readFile(filePath);
-        return {
-            bytes: buf.length,
-            sha256: crypto.createHash('sha256').update(buf).digest('hex'),
-        };
-    }
-    return hashFileStream(filePath);
-}
-
-async function linkReusableShard(sourcePath: string, targetPath: string): Promise<number> {
-    try {
-        const sourceStat = await fs.promises.lstat(sourcePath);
-        if (!sourceStat.isFile()) {
-            throw new Error('source contribution is not a regular file');
-        }
-        await fs.promises.link(sourcePath, targetPath);
-        return sourceStat.size;
-    } catch (error) {
-        throw shardSharingError(sourcePath, targetPath, error);
-    }
-}
 
 async function writeRelationshipSidecarInternal(
     input: WriteRelationshipSidecarInput,
     reuse?: RelationshipShardReuse,
+    stagingPack?: NavigationPackWriter,
 ): Promise<WriteRelationshipSidecarResult> {
     const timing = createWriteTiming();
     const rootPath = path.resolve(input.navigationRoot);
     const relationshipsDir = path.join(rootPath, RELATIONSHIPS_DIR_NAME);
     const temporaryRelationshipsDir = path.join(rootPath, uniqueSidecarEntryName(TEMP_ENTRY_PREFIX));
-    const relationshipByFileDir = path.join(temporaryRelationshipsDir, 'by-file');
+    const pack = stagingPack ?? new NavigationPackWriter();
     const groupedRelationships = groupRelationshipsByFile(
         (reuse
             ? input.records.filter((record) => reuse.filesToRewrite.has(record.file))
@@ -694,7 +662,7 @@ async function writeRelationshipSidecarInternal(
         await fs.promises.mkdir(rootPath, { recursive: true });
         if (timing) { timing.mkdirMs += performance.now() - mkdirStartedAt1; timing.mkdirCount++; }
         const mkdirStartedAt2 = timing ? performance.now() : 0;
-        await fs.promises.mkdir(relationshipByFileDir, { recursive: true });
+        await fs.promises.mkdir(temporaryRelationshipsDir, { recursive: true });
         if (timing) { timing.mkdirMs += performance.now() - mkdirStartedAt2; timing.mkdirCount++; }
         const manifestFiles: RelationshipManifestFile[] = [];
 
@@ -708,7 +676,6 @@ async function writeRelationshipSidecarInternal(
             const batchFiles = await settleShardBatch(batch.map(async (filePath): Promise<RelationshipManifestFile> => {
                 const fileHash = filesByPath.get(filePath)?.hash || input.symbolRegistryManifestHash;
                 const shardPath = path.posix.join(RELATIONSHIPS_DIR_NAME, 'by-file', fileShardName(filePath, fileHash));
-                const targetPath = path.join(temporaryRelationshipsDir, 'by-file', path.basename(shardPath));
                 if (reuse && !reuse.filesToRewrite.has(filePath)) {
                     const source = reuse.filesByPath.get(filePath);
                     if (
@@ -718,37 +685,8 @@ async function writeRelationshipSidecarInternal(
                     ) {
                         throw new Error(`Reusable relationship contribution is incompatible for '${filePath}'; reindex is required.`);
                     }
-                    const sharedSize = await linkReusableShard(
-                        path.join(reuse.sourceRoot, source.shardPath),
-                        targetPath,
-                    );
-                    reuse.sharedFileSizes.set(source.shardPath, sharedSize);
-                    let verifiedChecksums: { shardBytes: number; shardSha256: string } | undefined;
-                    if (source.shardBytes !== undefined && source.shardSha256 !== undefined) {
-                        if (sharedSize !== source.shardBytes) {
-                            throw new Error(
-                                `Reusable relationship contribution checksum mismatch for '${filePath}'; reindex is required.`,
-                            );
-                        }
-                        const actual = await hashShardFileBytes(targetPath, sharedSize);
-                        if (actual.bytes !== source.shardBytes || actual.sha256 !== source.shardSha256) {
-                            throw new Error(
-                                `Reusable relationship contribution checksum mismatch for '${filePath}'; reindex is required.`,
-                            );
-                        }
-                        verifiedChecksums = {
-                            shardBytes: source.shardBytes,
-                            shardSha256: source.shardSha256,
-                        };
-                    }
-                    return {
-                        path: source.path,
-                        hash: source.hash,
-                        shardPath: source.shardPath,
-                        relationshipCount: source.relationshipCount,
-                        analysisEvidencePresent: source.analysisEvidencePresent,
-                        ...verifiedChecksums,
-                    };
+                    pack.retain(shardPath, source.shardBytes, source.shardSha256);
+                    return source;
                 }
 
                 const records = groupedRelationships.get(filePath) ?? [];
@@ -765,7 +703,7 @@ async function writeRelationshipSidecarInternal(
                     analysisEvidence,
                 };
                 const { shardBytes, shardSha256 } = await writeSerializedShard(
-                    targetPath,
+                    pack, shardPath,
                     timedSerialize(shard, timing, true),
                     timing,
                 );
@@ -797,7 +735,8 @@ async function writeRelationshipSidecarInternal(
             timing,
         );
 
-        await replaceDirectoryWithRollback(relationshipsDir, temporaryRelationshipsDir, undefined, input.beforePublish);
+        await replaceDirectoryWithRollback(relationshipsDir, temporaryRelationshipsDir,
+            stagingPack ? undefined : () => pack.publish(rootPath, reuse?.sourceRoot, 'symbols'), input.beforePublish);
     } catch (error) {
         await fs.promises.rm(temporaryRelationshipsDir, { recursive: true, force: true }).catch(() => undefined);
         throw error;

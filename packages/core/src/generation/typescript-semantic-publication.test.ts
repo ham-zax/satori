@@ -1,3 +1,4 @@
+import { NavigationPackWriter } from '../symbols/navigation-pack';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as fs from 'node:fs';
@@ -838,7 +839,7 @@ ${registration.expression}(() => {
 });
 }
 
-test('one TypeScript source edit rewrites an unchanged dependent caller but shares unrelated relationship owners', async () => {
+test('one TypeScript source edit rewrites an unchanged dependent caller but shares unrelated relationship owners', async (t) => {
     const fixture = await createFixture({
         'tsconfig.json': tsconfig(),
         'src/service.ts': `
@@ -872,17 +873,9 @@ export function untouched(): number { return 7; }
         )) as { files: Array<{ path: string; shardPath: string }> };
         const beforeCallerShard = beforeManifest.files.find((file) => file.path === 'src/caller.ts')!;
         const beforeUnrelatedShard = beforeManifest.files.find((file) => file.path === 'src/unrelated.ts')!;
-        const beforeCallerInode = fs.statSync(path.join(
-            before.navigation.navigationRoot,
-            'relationships',
-            beforeCallerShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
-        const beforeUnrelatedInode = fs.statSync(path.join(
-            before.navigation.navigationRoot,
-            'relationships',
-            beforeUnrelatedShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
 
+        const retained = t.mock.method(NavigationPackWriter.prototype, 'retain');
+        const written = t.mock.method(NavigationPackWriter.prototype, 'add');
         fs.writeFileSync(path.join(fixture.root, 'src/service.ts'), `
 export class Service {
     work(): number { return 2; }
@@ -905,19 +898,12 @@ export class Service {
         )) as { files: Array<{ path: string; shardPath: string }> };
         const afterCallerShard = afterManifest.files.find((file) => file.path === 'src/caller.ts')!;
         const afterUnrelatedShard = afterManifest.files.find((file) => file.path === 'src/unrelated.ts')!;
-        const afterCallerInode = fs.statSync(path.join(
-            after.navigation.navigationRoot,
-            'relationships',
-            afterCallerShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
-        const afterUnrelatedInode = fs.statSync(path.join(
-            after.navigation.navigationRoot,
-            'relationships',
-            afterUnrelatedShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
 
-        assert.notEqual(afterCallerInode, beforeCallerInode);
-        assert.equal(afterUnrelatedInode, beforeUnrelatedInode);
+        assert.equal(afterCallerShard.shardPath, beforeCallerShard.shardPath);
+        assert.ok(written.mock.calls.some(call => call.arguments[0] === afterCallerShard.shardPath));
+        assert.ok(!retained.mock.calls.some(call => call.arguments[0] === afterCallerShard.shardPath));
+        assert.equal(afterUnrelatedShard.shardPath, beforeUnrelatedShard.shardPath);
+        assert.ok(retained.mock.calls.some(call => call.arguments[0] === afterUnrelatedShard.shardPath));
     } finally {
         await fixture.close();
     }
@@ -998,7 +984,7 @@ class B {
     }
 });
 
-test('declare global augmentation changes invalidate module callers without import edges', async () => {
+test('declare global augmentation changes invalidate module callers without import edges', async (t) => {
     const globalDeclaration = (target: 'A' | 'B') => `
 import { ${target} } from './${target.toLowerCase()}';
 export {};
@@ -1021,12 +1007,9 @@ declare global {
             'utf8',
         )) as { files: Array<{ path: string; shardPath: string }> };
         const beforeCallerShard = beforeManifest.files.find((file) => file.path === 'src/caller.ts')!;
-        const beforeCallerInode = fs.statSync(path.join(
-            before.navigation.navigationRoot,
-            'relationships',
-            beforeCallerShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
 
+        const retained = t.mock.method(NavigationPackWriter.prototype, 'retain');
+        const written = t.mock.method(NavigationPackWriter.prototype, 'add');
         fs.writeFileSync(path.join(fixture.root, 'src/globals.ts'), globalDeclaration('B'));
         const delta = await fixture.context.reindexByChange(fixture.root);
         assert.deepEqual(delta.changedFiles, ['src/globals.ts']);
@@ -1037,13 +1020,10 @@ declare global {
             'utf8',
         )) as { files: Array<{ path: string; shardPath: string }> };
         const afterCallerShard = afterManifest.files.find((file) => file.path === 'src/caller.ts')!;
-        const afterCallerInode = fs.statSync(path.join(
-            after.navigation.navigationRoot,
-            'relationships',
-            afterCallerShard.shardPath.replace(/^relationships\//, ''),
-        )).ino;
 
-        assert.notEqual(afterCallerInode, beforeCallerInode);
+        assert.equal(afterCallerShard.shardPath, beforeCallerShard.shardPath);
+        assert.ok(written.mock.calls.some(call => call.arguments[0] === afterCallerShard.shardPath));
+        assert.ok(!retained.mock.calls.some(call => call.arguments[0] === afterCallerShard.shardPath));
     } finally {
         await fixture.close();
     }

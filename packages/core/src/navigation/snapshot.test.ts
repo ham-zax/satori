@@ -1,3 +1,4 @@
+import { contribution } from '../symbols/navigation-pack-fixture';
 import { encodeShard, packSnapshot, stripUndefinedValuedKeys } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
 import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
@@ -5,7 +6,8 @@ import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import { traceRelationshipPath } from './trace-path';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import v8 from 'node:v8';
+import { decodeSnapshot } from './snapshot-codec';
+import { NavigationPack, NAVIGATION_PACK, QUERY_INDEX } from '../symbols/navigation-pack';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -18,6 +20,7 @@ import {
     captureNavigationDirectoryWitness,
     readNavigationSnapshot,
     resolveNavigationSnapshotPath,
+    writeNavigationReceipt,
     writeNavigationSnapshot,
 } from './snapshot';
 import {
@@ -175,6 +178,7 @@ test('persistent navigation snapshot matches slow sidecar path identically and a
 
     // Cold wake on a fresh store reads the snapshot without reading any sidecar shard files.
     const wakeStore = new JsonNavigationStore({ persistentSnapshots: true });
+    const packReads = t.mock.method(NavigationPack.prototype, 'read');
     const origReadFile = fs.promises.readFile;
     const sidecarReads: string[] = [];
     t.mock.method(fs.promises, 'readFile', (...args: Parameters<typeof fs.promises.readFile>) => {
@@ -196,6 +200,7 @@ test('persistent navigation snapshot matches slow sidecar path identically and a
     });
     t.mock.restoreAll();
 
+    assert.deepEqual(packReads.mock.calls.map(call => call.arguments[0]), [QUERY_INDEX]);
     assert.equal(sidecarReads.length, 0, 'verified snapshot hit must not read sidecar JSON files');
     assert.equal(validationRuns, 1);
     assert.equal(wakeStore.getPendingSnapshotWriteCount(), 0, 'snapshot hit must not rewrite snapshot');
@@ -247,13 +252,13 @@ test('snapshot invalidates on shard tamper, mtime restoration, extra files, dele
     assert.equal(wrongHash.sourceStatus, 'corrupt');
 
     // 2. Same-size byte flip in relationship shard with restored mtime still changes ctimeNs -> rejected.
-    const relByFile = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardPath = path.join(relByFile, fs.readdirSync(relByFile)[0]!);
-    const originalBytes = fs.readFileSync(shardPath);
+    const shardPath = path.join(fx.navigationRoot, NAVIGATION_PACK);
+    const target = await contribution(fx.navigationRoot);
+    const originalBytes = target.bytes;
     const originalStat = fs.statSync(shardPath);
     const flipped = Buffer.from(originalBytes);
     flipped[0] = flipped[0]! ^ 0x01;
-    fs.writeFileSync(shardPath, flipped);
+    target.overwrite(flipped);
     fs.utimesSync(shardPath, originalStat.atime, originalStat.mtime);
 
     assert.equal(await readNavigationSnapshot(fx.baseInput), null, 'ctimeNs change must invalidate snapshot even with restored mtime');
@@ -269,7 +274,7 @@ test('snapshot invalidates on shard tamper, mtime restoration, extra files, dele
     // Restore original shard bytes. Restoring changes ctime again, so the
     // packed witness no longer matches: only a fresh publication-time pack
     // (never a read) can rebind the snapshot for the remaining checks.
-    fs.writeFileSync(shardPath, originalBytes);
+    target.overwrite(originalBytes);
     assert.equal(await fx.repackSnapshot(), true);
     assert.ok(await readNavigationSnapshot(fx.baseInput));
 
@@ -295,11 +300,11 @@ test('snapshot invalidates on shard tamper, mtime restoration, extra files, dele
     assert.equal(await fx.repackSnapshot(), true);
     assert.ok(await readNavigationSnapshot(fx.baseInput), 'repacked snapshot must verify');
 
-    // 5. V8 version mismatch in header rejects snapshot cleanly.
+    // 5. Index version mismatch in header rejects snapshot cleanly.
     const healedBytes = fs.readFileSync(fx.snapshotPath);
     const headerLen = healedBytes.readUInt32LE(8);
     const header = JSON.parse(healedBytes.subarray(12, 12 + headerLen).toString('utf8')) as Record<string, unknown>;
-    header.v8Version = '0.0.0-mismatch';
+    header.version = -1;
     const nextHeader = Buffer.from(JSON.stringify(header), 'utf8');
     const nextPrefix = Buffer.alloc(12);
     healedBytes.copy(nextPrefix, 0, 0, 8);
@@ -1119,15 +1124,12 @@ test('fresh reader traversal gate rejects missing/corrupt shards and registry mi
     assert.equal(mismatchGate.status, 'incompatible');
     assert.equal(mismatchCompat.relationships.status, mismatchGate.status);
 
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardNames = fs.readdirSync(shardDir);
-    assert.ok(shardNames.length > 0);
-    const shardPath = path.join(shardDir, shardNames[0]!);
-    const shardBytes = fs.readFileSync(shardPath);
+    const shard = await contribution(fx.navigationRoot);
+    const shardBytes = shard.bytes;
 
     // Missing shard: snapshot witness rejection makes the indexed gate
     // abstain; the fallback reports the same status as the compatibility reader.
-    fs.unlinkSync(shardPath);
+    await shard.replace();
     const missingReader = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal(await missingReader.getIndexedAdjacency(input), undefined);
     const missingGate = await missingReader.getRelationships(input);
@@ -1138,14 +1140,14 @@ test('fresh reader traversal gate rejects missing/corrupt shards and registry mi
     // Corrupt shard (same size, flipped byte): same witness rejection and status.
     const corrupted = Buffer.from(shardBytes);
     corrupted[0] = corrupted[0]! ^ 0xff;
-    fs.writeFileSync(shardPath, corrupted);
+    await shard.replace(corrupted);
     const corruptReader = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal(await corruptReader.getIndexedAdjacency(input), undefined);
     const corruptGate = await corruptReader.getRelationships(input);
     const corruptCompat = await new JsonNavigationStore({ persistentSnapshots: false }).getCompatibilityState(input);
     assert.equal(corruptGate.status, 'incompatible');
     assert.equal(corruptCompat.relationships.status, corruptGate.status);
-    fs.writeFileSync(shardPath, shardBytes);
+    await shard.replace(shardBytes);
 });
 
 test('damage after snapshot residency matches compatibility reader residency', async t => {
@@ -1180,12 +1182,9 @@ test('damage after snapshot residency matches compatibility reader residency', a
 
     // Damage the shard after both readers are resident. Neither resident
     // cache re-reads the shard: both keep serving the verified state.
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardNames = fs.readdirSync(shardDir);
-    assert.ok(shardNames.length > 0);
-    const shardPath = path.join(shardDir, shardNames[0]!);
-    const shardBytes = fs.readFileSync(shardPath);
-    fs.unlinkSync(shardPath);
+    const shard = await contribution(fx.navigationRoot);
+    const shardBytes = shard.bytes;
+    await shard.replace();
 
     const indexedAfterState = await indexedReader.getIndexedAdjacency(input);
     assert.equal(indexedAfterState?.status, 'ok');
@@ -1199,7 +1198,7 @@ test('damage after snapshot residency matches compatibility reader residency', a
     const freshReader = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal(await freshReader.getIndexedAdjacency(input), undefined);
     assert.equal((await freshReader.getRelationships(input)).status, 'incompatible');
-    fs.writeFileSync(shardPath, shardBytes);
+    await shard.replace(shardBytes);
 });
 
 test('indexed-only priming then shard loss: traversal gate matches compatibility reader on first access', async t => {
@@ -1229,12 +1228,9 @@ test('indexed-only priming then shard loss: traversal gate matches compatibility
         assert.equal(reader.hasResidentRelationshipAdjacency(input), true);
     }
 
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardNames = fs.readdirSync(shardDir);
-    assert.ok(shardNames.length > 0);
-    const shardPath = path.join(shardDir, shardNames[0]!);
-    const shardBytes = fs.readFileSync(shardPath);
-    fs.unlinkSync(shardPath);
+    const shard = await contribution(fx.navigationRoot);
+    const shardBytes = shard.bytes;
+    await shard.replace();
 
     // First open_symbol-equivalent accesses after the loss. The old
     // compatibility path re-reads the shards and reports incompatible; the
@@ -1247,7 +1243,7 @@ test('indexed-only priming then shard loss: traversal gate matches compatibility
     assert.equal(compatAfter.relationships.status, 'incompatible');
     assert.equal(gateAfter.status, compatAfter.relationships.status);
     assert.equal((await getGraphNeighbors({ ...query, navigationStore: gateReader })).status, 'incompatible');
-    fs.writeFileSync(shardPath, shardBytes);
+    await shard.replace(shardBytes);
 });
 
 async function primeSnapshotHandoff(
@@ -1288,8 +1284,7 @@ test('registry/verification-only priming then shard loss: gate re-verifies retai
         await writer.drainPendingSnapshotWrites();
 
         const query = { ...input, symbolInstanceId: 'inst-alpha-a', direction: 'both' as const, depth: 1, allowedTypes: ['CALLS'] as RelationshipType[] };
-        const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-        const shardPath = path.join(shardDir, fs.readdirSync(shardDir)[0]!);
+        const shard = await contribution(fx.navigationRoot);
 
         // Healthy: priming that leaves snapshot adjacency in the handoff must
         // still let the first gate validate and serve it.
@@ -1310,7 +1305,7 @@ test('registry/verification-only priming then shard loss: gate re-verifies retai
         await primeSnapshotHandoff(damagedReader, fx, mode);
         assert.equal(damagedReader.hasResidentRelationshipAdjacency(input), false, mode);
         assert.equal(retainedHandoffAdjacency(damagedReader), true, mode);
-        fs.unlinkSync(shardPath);
+        await shard.replace();
         assert.equal(await damagedReader.getIndexedAdjacency(input), undefined, mode);
         const fallback = await damagedReader.getRelationships(input);
         const compat = await new JsonNavigationStore({ persistentSnapshots: false }).getCompatibilityState(input);
@@ -1332,9 +1327,8 @@ test('prefetch then shard loss or corruption: gate rejects prefetched handoff li
         assert.equal((await writer.getRelationshipAdjacency(input)).status, 'ok');
         await writer.drainPendingSnapshotWrites();
 
-        const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-        const shardPath = path.join(shardDir, fs.readdirSync(shardDir)[0]!);
-        const shardBytes = fs.readFileSync(shardPath);
+        const shard = await contribution(fx.navigationRoot);
+        const shardBytes = shard.bytes;
 
         const reader = new JsonNavigationStore({ persistentSnapshots: true });
         reader.prefetchSnapshot(fx.baseInput);
@@ -1349,11 +1343,11 @@ test('prefetch then shard loss or corruption: gate rejects prefetched handoff li
         assert.equal(retainedHandoffAdjacency(reader), true, damage);
         assert.equal(reader.hasResidentRelationshipAdjacency(input), false, damage);
         if (damage === 'delete') {
-            fs.unlinkSync(shardPath);
+            await shard.replace();
         } else {
             const corrupted = Buffer.from(shardBytes);
             corrupted[0] = corrupted[0]! ^ 0xff;
-            fs.writeFileSync(shardPath, corrupted);
+            await shard.replace(corrupted);
         }
         assert.equal(await reader.getIndexedAdjacency(input), undefined, damage);
         assert.equal((await reader.getRelationships(input)).status, 'incompatible', damage);
@@ -1373,8 +1367,7 @@ test('concurrent gate and traversal share one validation; validated residency is
         return input;
     };
     const shardPathOf = (fx: Awaited<ReturnType<typeof createPublicationFixture>>) => {
-        const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-        return path.join(shardDir, fs.readdirSync(shardDir)[0]!);
+        return contribution(fx.navigationRoot);
     };
     const origReaddir = fs.promises.readdir;
     let witnessSweeps = 0;
@@ -1404,7 +1397,7 @@ test('concurrent gate and traversal share one validation; validated residency is
     assert.equal(gate2?.status, 'ok');
     assert.equal(witnessSweeps, 1, 'concurrent gates must share a single witness sweep');
 
-    fs.unlinkSync(shardPathOf(fxHealthy));
+    await (await shardPathOf(fxHealthy)).replace();
     countSweeps(fxHealthy.navigationRoot);
     assert.equal((await healthyReader.getIndexedAdjacency(healthyInput))?.status, 'ok');
     assert.equal((await getGraphNeighbors({ ...healthyQuery, navigationStore: healthyReader })).status, 'ok');
@@ -1419,7 +1412,7 @@ test('concurrent gate and traversal share one validation; validated residency is
     const damagedQuery = { ...damagedInput, symbolInstanceId: 'inst-alpha-a', direction: 'both' as const, depth: 1, allowedTypes: ['CALLS'] as RelationshipType[] };
     const damagedReader = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal((await getGraphNeighbors({ ...damagedQuery, navigationStore: damagedReader })).status, 'ok');
-    fs.unlinkSync(shardPathOf(fxDamaged));
+    await (await shardPathOf(fxDamaged)).replace();
     countSweeps(fxDamaged.navigationRoot);
     const gatePromise = damagedReader.getIndexedAdjacency(damagedInput);
     const traversalPromise = getGraphNeighbors({ ...damagedQuery, navigationStore: damagedReader });
@@ -1478,13 +1471,12 @@ test('replacement during gate validation does not validate the superseding publi
     }
 
     // Damage pub2 only: pub1's completed sweep must not have validated it.
-    const shardDir2 = path.join(fx2.navigationRoot, 'relationships', 'by-file');
-    const shardPath2 = path.join(shardDir2, fs.readdirSync(shardDir2)[0]!);
-    const shardBytes2 = fs.readFileSync(shardPath2);
-    fs.unlinkSync(shardPath2);
+    const shard2 = await contribution(fx2.navigationRoot);
+    const shardBytes2 = shard2.bytes;
+    await shard2.replace();
     assert.equal(await reader.getIndexedAdjacency(input2), undefined);
     assert.equal((await reader.getRelationships(input2)).status, 'incompatible');
-    fs.writeFileSync(shardPath2, shardBytes2);
+    await shard2.replace(shardBytes2);
 });
 
 test('multi-root eviction and mixed handoffs: validation stays with its own publication instance', async t => {
@@ -1499,8 +1491,7 @@ test('multi-root eviction and mixed handoffs: validation stays with its own publ
         return input;
     };
     const shardPathOf = (fx: Awaited<ReturnType<typeof createPublicationFixture>>) => {
-        const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-        return path.join(shardDir, fs.readdirSync(shardDir)[0]!);
+        return contribution(fx.navigationRoot);
     };
     const queryFor = (input: { normalizedRootPath: string; publicationId: string; navigationRoot: string; expectedSymbolRegistryManifestHash: string }, label: string) => ({
         ...input,
@@ -1520,7 +1511,7 @@ test('multi-root eviction and mixed handoffs: validation stays with its own publ
     const mixed = new JsonNavigationStore({ persistentSnapshots: true });
     assert.equal((await mixed.getManifest(mixedInputA)).status, 'ok');
     assert.equal((await getGraphNeighbors({ ...queryFor(mixedInputB, 'eb'), navigationStore: mixed })).status, 'ok');
-    fs.unlinkSync(shardPathOf(fxMixedA));
+    await (await shardPathOf(fxMixedA)).replace();
     assert.equal(await mixed.getIndexedAdjacency(mixedInputA), undefined);
     assert.equal((await mixed.getIndexedAdjacency(mixedInputB))?.status, 'ok');
     assert.equal((await getGraphNeighbors({ ...queryFor(mixedInputB, 'eb'), navigationStore: mixed })).status, 'ok');
@@ -1539,7 +1530,7 @@ test('multi-root eviction and mixed handoffs: validation stays with its own publ
     assert.equal((await getGraphNeighbors({ ...queryFor(evictInputB, 'eb'), navigationStore: evicting })).status, 'ok');
     assert.equal(evicting.hasResidentRelationshipAdjacency(evictInputA), false);
     assert.equal(evicting.hasResidentRelationshipAdjacency(evictInputB), true);
-    fs.unlinkSync(shardPathOf(fxEvictA));
+    await (await shardPathOf(fxEvictA)).replace();
     assert.equal(await evicting.getIndexedAdjacency(evictInputA), undefined);
     assert.equal((await evicting.getIndexedAdjacency(evictInputB))?.status, 'ok');
     assert.equal((await evicting.getRelationships(evictInputA)).status, 'incompatible');
@@ -1568,12 +1559,10 @@ test('witness mutation without content change: gate abstains and full fallback s
     assert.equal(healthyNeighbors.status, 'ok');
     assert.equal(reader.hasResidentRelationshipAdjacency(input), true);
 
-    // Touch one shard's timestamps only: content and checksums still pass,
+    // Touch the pack's timestamps only: content and checksums still pass,
     // but the load-time witness no longer matches the directory.
-    const shardDir = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardPath = path.join(shardDir, fs.readdirSync(shardDir)[0]!);
     const touched = new Date(Date.now() + 60_000);
-    fs.utimesSync(shardPath, touched, touched);
+    fs.utimesSync(path.join(fx.navigationRoot, NAVIGATION_PACK), touched, touched);
 
     assert.equal(await reader.getIndexedAdjacency(input), undefined);
     const fallback = await reader.getRelationships(input);
@@ -1681,10 +1670,9 @@ function assertNoSnapshotTempFiles(generationDir: string): void {
     );
 }
 
-function assertPackedSnapshotFile(snapshotPath: string): void {
-    const raw = fs.readFileSync(snapshotPath);
-    const headerLength = raw.readUInt32LE(8);
-    const payload = v8.deserialize(raw.subarray(12 + headerLength));
+async function assertPackedSnapshotFile(snapshotPath: string): Promise<void> {
+    const pack = await NavigationPack.open(path.join(path.dirname(snapshotPath), 'navigation'));
+    const payload = await pack.read(QUERY_INDEX).then(decodeSnapshot).finally(() => pack.file.close());
     assert.equal(Array.isArray(payload), false, 'payload must be the packed indexed snapshot, not a bare trio array');
     assert.ok(openSnapshotIndex(payload as never), 'packed payload must open as an index');
 }
@@ -1773,7 +1761,7 @@ test('writeNavigationSnapshot with adjacency and edge shards packs and persists'
         edgeShards: new Map([['src/a.ts', encodeShard(relationships.records)]]),
     });
     assert.equal(wrote, true, 'direct write with adjacency and shards must persist');
-    assertPackedSnapshotFile(fx.snapshotPath);
+    await assertPackedSnapshotFile(fx.snapshotPath);
     assert.ok(await readNavigationSnapshot(fx.baseInput), 'direct-write snapshot must verify');
 });
 
@@ -2022,7 +2010,7 @@ test('publication staging persists a packed snapshot that hits on first cold rea
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const fx = await stagePublicationFixture(root, 'pub-stage-hit');
     assert.equal(fs.existsSync(fx.snapshotPath), true, 'full staging must pack the snapshot immediately');
-    assertPackedSnapshotFile(fx.snapshotPath);
+    await assertPackedSnapshotFile(fx.snapshotPath);
 
     const reader = new JsonNavigationStore({ persistentSnapshots: true });
     const origReadFile = fs.promises.readFile;
@@ -2055,7 +2043,7 @@ test('publication staging persists a packed snapshot that hits on first cold rea
     assert.ok(await readNavigationSnapshot(fx.baseInput));
 });
 
-test('delta staging does not pack; the post-GC publication snapshot validates on a fresh store', async (t) => {
+test('delta index survives parent collection and validates on a fresh store', async (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-delta-gc-'));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const base = await stagePublicationFixture(root, 'pub-delta-base');
@@ -2065,14 +2053,23 @@ test('delta staging does not pack; the post-GC publication snapshot validates on
         symbolFilesToRewrite: [],
         relationshipFilesToRewrite: [],
     });
-    assert.equal(fs.existsSync(next.snapshotPath), false, 'delta reuse must never pack synchronously during staging');
+    assert.equal(fs.existsSync(next.snapshotPath), false, 'delta receipt is deferred');
 
-    // A witness captured before garbage collection cannot bind the packed
-    // snapshot: collecting the base generation unlinks its hard-linked
-    // shards, which changes their ctime.
-    const staleWitness = await captureNavigationDirectoryWitness(next.navigationRoot);
-    assert.ok(staleWitness);
+    // Bind the existing index without recoding a single row. The parent
+    // can be collected after this point without changing the child witness.
+    const packPath = path.join(next.navigationRoot, NAVIGATION_PACK);
+    assert.notEqual(fs.statSync(packPath).ino, fs.statSync(path.join(base.navigationRoot, NAVIGATION_PACK)).ino);
+    assert.equal(await writeNavigationReceipt({
+        ...next.baseInput,
+        symbolRegistryManifestHash: next.symbolManifestHash,
+        relationshipManifestHash: next.relationshipManifestHash,
+    }), true);
+    const beforeGc = await readNavigationSnapshot(next.baseInput);
+    assert.ok(beforeGc);
+    const preGcWitness = await captureNavigationDirectoryWitness(next.navigationRoot);
+    assert.ok(preGcWitness);
     fs.rmSync(base.generationDir, { recursive: true, force: true });
+    assert.deepEqual((await readNavigationSnapshot(next.baseInput))?.header, beforeGc.header);
 
     const slow = new JsonNavigationStore({ persistentSnapshots: false });
     const registry = await slow.getManifest(next.baseInput);
@@ -2091,16 +2088,15 @@ test('delta staging does not pack; the post-GC publication snapshot validates on
     if (registry.status !== 'ok' || verification.status !== 'ok' || adjacency.status !== 'ok') return;
     assert.equal(await writeNavigationSnapshot({
         ...next.baseInput,
-        initialWitness: staleWitness,
+        initialWitness: preGcWitness,
         registry,
         verification,
         adjacency,
         edgeShards: new Map([['src/a.ts', encodeShard(next.records)]]),
-    }), false, 'pre-GC witness must not publish after the base generation is collected');
-    assert.equal(fs.existsSync(next.snapshotPath), false);
+    }), true, 'pre-GC witness remains valid after collection');
+    assert.ok(await readNavigationSnapshot(next.baseInput));
 
-    // The sync path packs after GC from resident data; capture happens after
-    // collection, so the witness matches the live directory.
+    // An explicit private rebuild from resident data also yields a readable index.
     assert.equal(await writePublicationNavigationSnapshot({
         publicationId: next.publicationId,
         navigationRoot: next.navigationRoot,
@@ -2167,4 +2163,11 @@ test('discarding a staged publication removes its navigation directory and snaps
     await discardPublicationNavigation(fx.candidate);
     assert.equal(fs.existsSync(fx.navigationRoot), false);
     assert.equal(fs.existsSync(fx.snapshotPath), false, 'discard must retire the sibling snapshot too');
+});
+
+test('truncated index lengths and non-finite navigation values are rejected', () => {
+    assert.throws(() => decodeSnapshot(Buffer.alloc(27)), SyntaxError);
+    assert.throws(() => encodeShard([{ weight: Infinity } as unknown as RelationshipRecord]), /Non-finite/);
+    const { edges } = encodeShard([{ weight: -0 } as unknown as RelationshipRecord]);
+    assert.ok(Object.is(JSON.parse(edges[0].bytes.toString()).weight, -0));
 });

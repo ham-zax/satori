@@ -1,3 +1,4 @@
+import { contribution } from '../symbols/navigation-pack-fixture';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -454,14 +455,11 @@ test('chaos: flipped snapshot payload byte and truncated snapshot fall back to i
 test('chaos: corrupting a relationship shard after the snapshot exists fails closed, never stale-packed', async (t) => {
     const fx = await buildPublication(t);
     await assertPackedSnapshot(fx);
-    const relByFile = path.join(fx.navigationRoot, 'relationships', 'by-file');
-    const shardName = fs.readdirSync(relByFile).sort()[0]!;
-    const shardPath = path.join(relByFile, shardName);
-    const original = fs.readFileSync(shardPath);
+    const shard = await contribution(fx.navigationRoot);
+    const original = shard.bytes;
     const corrupted = Buffer.from(original);
     corrupted[0] = corrupted[0]! ^ 0x01;
-    fs.writeFileSync(shardPath, corrupted);
-    fs.utimesSync(shardPath, new Date(), new Date());
+    shard.overwrite(corrupted);
 
     assert.equal(await readNavigationSnapshot(fx.baseInput), null,
         'witness mismatch must reject the packed snapshot');

@@ -1,3 +1,4 @@
+import { NAVIGATION_SHARD_ENCODING } from "@satori-code/core/runtime-contract";
 import test, { type TestContext } from "node:test";
 import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -899,7 +900,7 @@ test("getPreparedReadObservation prefers an available result over an unavailable
     assert.deepEqual(unavailableOnly.getPreparedReadObservation("/some/root"), first);
 });
 
-test("local publication validation accepts the exact legacy plain-shard format", async (t) => {
+test("local publication validation rejects both loose-shard formats", async (t) => {
     const context = createLocalOnlyContext(baseConfig({ vectorStoreProvider: "Native" }));
     t.after(() => context.dispose());
     type Format = { indexFormatVersion: string; embeddingIdentity: string; relationshipVersion: string };
@@ -909,12 +910,13 @@ test("local publication validation accepts the exact legacy plain-shard format",
     };
     const current = internals.buildPublicationFormat();
     const indexFormat = JSON.parse(current.indexFormatVersion) as Record<string, unknown>;
-    assert.equal(indexFormat.navigationShardEncoding, "gzip_v1");
+    assert.equal(indexFormat.navigationShardEncoding, NAVIGATION_SHARD_ENCODING);
     delete indexFormat.navigationShardEncoding;
     const legacy = { ...current, indexFormatVersion: JSON.stringify(indexFormat) };
     assert.equal(internals.isPublicationFormatCurrent({ format: current }), true);
-    assert.equal(internals.isPublicationFormatCurrent({ format: legacy }), true);
+    assert.equal(internals.isPublicationFormatCurrent({ format: legacy }), false);
     for (const format of [
+        { ...legacy, indexFormatVersion: JSON.stringify({ ...indexFormat, navigationShardEncoding: "gzip_v1" }) },
         { ...legacy, indexFormatVersion: JSON.stringify({ ...indexFormat, parserVersion: "different" }) },
         { ...legacy, indexFormatVersion: JSON.stringify({ ...indexFormat, navigationShardEncoding: "unknown" }) },
         { ...legacy, embeddingIdentity: "different" },

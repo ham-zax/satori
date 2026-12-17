@@ -2,10 +2,12 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import {
+    classifyFilePathByPolicy,
     compareContractStrings,
     extractSingleIdentifierLiteralPhrase,
     canPublishRootBoundFileIdentity,
     extractLiteralPhraseIdentifierRuns,
+    isIndexableFileObservationByPolicySync,
     isSourceStatWitnessCurrent,
     isSourceStatWitnessSafeAtCapture,
     MAX_INDEXED_SOURCE_FILE_BYTES,
@@ -20,7 +22,7 @@ import {
     type SymbolRecord,
     type SymbolRegistry,
 } from "@satori-code/core";
-import { AuthorizedSourceReadError, readAuthorizedPublishedSource } from "./published-source-reader.js";
+import { AuthorizedSourceReadError, openAuthorizedUnindexedFile, readAuthorizedPublishedSource, readAuthorizedUnindexedSource } from "./published-source-reader.js";
 import { openAuthorizedPublishedFile } from "./published-file-authorization.js";
 import { isNonProductionDistractor } from "./search-non-production-path.js";
 import { readSearchQueryQuoteEnd, scanSearchQueryPrefix } from "./search-query-planning.js";
@@ -333,6 +335,7 @@ type FileStamp =
     | { identity: RootBoundFileIdentity; size: number; mtimeMs: number; ctimeMs: number }
     | { nativeStat: NativeFileStat };
 type PublishedFile = { path: string; language: string; hash: string };
+type ScanFile = PublishedFile | { path: string; language: string; hash: null };
 
 export function unavailableLiteralCoverage(request: LiteralRequest, publicationId: string, reason: string): SearchLiteralCoverage {
     return {
@@ -412,6 +415,7 @@ export async function findSearchLiteralOccurrences(input: {
     root: string;
     workspacePolicy: SessionWorkspacePolicy;
     files: readonly PublishedFile[];
+    additions?: { files: readonly { path: string; language: string }[]; extensions: readonly string[] };
     request: LiteralRequest;
     publicationId: string;
     limit: number;
@@ -447,10 +451,48 @@ export async function findSearchLiteralOccurrences(input: {
     if (input.request.phrases.length === 0) return {
         occurrences: [], coverage: unavailableLiteralCoverage(input.request, input.publicationId, "literal_exceeds_phrase_budget"),
     };
-    const allEligibleFiles = [...input.files].sort((a, b) =>
+    const publishedRelativePaths = new Set(input.files.map(file => file.path));
+    const allEligibleFiles: ScanFile[] = [...input.files];
+    if (input.additions) {
+        const { files, extensions } = input.additions;
+        for (let offset = 0; offset < files.length; offset += LITERAL_READ_BATCH_SIZE) {
+            input.signal?.throwIfAborted();
+            const admitted = await Promise.all(files.slice(offset, offset + LITERAL_READ_BATCH_SIZE).map(async file => {
+                if (publishedRelativePaths.has(file.path) || classifyFilePathByPolicy(file.path, extensions) === "reject") {
+                    return false;
+                }
+                const requestedPath = path.resolve(input.root, file.path);
+                try {
+                    if (input.workspacePolicy.authorizePath(requestedPath).canonicalPath !== requestedPath) {
+                        return true;
+                    }
+                    const opened = await openAuthorizedUnindexedFile({
+                        workspacePolicy: input.workspacePolicy, codebaseRoot: input.root,
+                        requestedPath, expectedCanonicalPath: requestedPath,
+                    });
+                    try {
+                        const size = opened.observedStat.size;
+                        return isIndexableFileObservationByPolicySync(file.path, size, extensions, () => {
+                            const buffer = Buffer.allocUnsafe(Math.min(size, 8192));
+                            return buffer.subarray(0, fs.readSync(opened.handle.fd, buffer, 0, buffer.length, 0));
+                        });
+                    } finally {
+                        await opened.handle.close();
+                    }
+                } catch {
+                    // An unreadable addition still makes coverage uncertain.
+                    return true;
+                }
+            }));
+            admitted.forEach((include, index) => {
+                if (include) allEligibleFiles.push({ ...files[offset + index], hash: null });
+            });
+        }
+    }
+    allEligibleFiles.sort((a, b) =>
         Number(isNonProductionDistractor(a.path)) - Number(isNonProductionDistractor(b.path))
         || compareContractStrings(a.path, b.path));
-    const publishedRelativePaths = new Set(allEligibleFiles.map(file => file.path));
+
 
     const maxFiles = Math.min(LITERAL_SCAN_MAX_FILES, input.budget?.files ?? LITERAL_SCAN_MAX_FILES);
     const maxBytes = Math.min(LITERAL_SCAN_MAX_BYTES, input.budget?.bytes ?? LITERAL_SCAN_MAX_BYTES);
@@ -542,12 +584,13 @@ export async function findSearchLiteralOccurrences(input: {
     if (input.candidatePrefilter && !budgetSafeElimination && input.candidatePrefilter.indexedPaths.size > 0) {
         const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
         const nowMs = prefilterNowMs;
-        const retainedForDiskScan: PublishedFile[] = [];
+        const retainedForDiskScan: ScanFile[] = [];
         for (const file of allEligibleFiles) {
             input.signal?.throwIfAborted();
             const normalized = file.path.replace(/\\/g, "/");
             if (
-                !indexedPaths.has(normalized)
+                file.hash === null
+                || !indexedPaths.has(normalized)
                 || candidatePaths.has(normalized)
                 || dirtyFiles?.has(normalized)
             ) {
@@ -601,20 +644,26 @@ export async function findSearchLiteralOccurrences(input: {
     // read charges.
     let virtualBytesBudgeted = 0;
     let cappedByFiles = false, cappedByBytes = false, cappedByOccurrences = false;
-    const readFile = async (file: PublishedFile, maxBytes: number) => {
+    const readFile = async (file: ScanFile, maxBytes: number) => {
         let chargedBytes = 0;
         try {
             const requestedPath = path.resolve(input.root, file.path);
             if (input.workspacePolicy.authorizePath(requestedPath).canonicalPath !== requestedPath) return null;
-            const source = await readAuthorizedPublishedSource({
+            const options = {
                 workspacePolicy: input.workspacePolicy, codebaseRoot: input.root, requestedPath,
                 publishedRelativePaths, signal: input.signal, maxBytes,
-                onAuthorized: stat => { chargedBytes = stat.size; },
+                onAuthorized: (stat: fs.Stats) => { chargedBytes = stat.size; },
                 sourceMeasurement: {
                     owner: sourceIoOwnerForCurrentOperation("search_evidence"),
                     filePath: requestedPath, scanKind: "complete",
                 },
-            });
+            } as const;
+            const source = file.hash === null
+                ? await readAuthorizedUnindexedSource({ ...options, expectedCanonicalPath: requestedPath })
+                : await readAuthorizedPublishedSource(options);
+            if (file.hash === null && !isIndexableFileObservationByPolicySync(
+                file.path, source.bytes.length, input.additions!.extensions, () => source.bytes.subarray(0, 8192),
+            )) return { source: null, chargedBytes, tooLarge: false };
             return { source, chargedBytes, tooLarge: false };
         } catch (error) {
             return { source: null, chargedBytes, tooLarge:
@@ -633,6 +682,9 @@ export async function findSearchLiteralOccurrences(input: {
     let batchAcceptsMutated = false;
     let batchStart = 0;
     const { publishedSource } = input;
+    const eligibleForRead = (file: ScanFile) => file.hash === null || (typeof publishedSource === "function"
+        ? publishedSource(file)
+        : publishedSource.get(file.path) === file.hash);
     // Budget-safe elimination check for one scan position. Returns the
     // verified size when the file's indexed absence may be trusted right
     // now (witnessed indexed non-candidate, published, clean aged stat,
@@ -678,8 +730,8 @@ export async function findSearchLiteralOccurrences(input: {
     // witnessed, non-candidate, published, clean aged stat. The native
     // path uses it to pick chunk members; the kernel observation and the
     // JS stat-witness check at consumption supply the filesystem part.
-    const isProvisionallyEliminable = (file: PublishedFile): boolean => {
-        if (!budgetSafeElimination || !input.candidatePrefilter) return false;
+    const isProvisionallyEliminable = (file: ScanFile): boolean => {
+        if (file.hash === null || !budgetSafeElimination || !input.candidatePrefilter) return false;
         const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
         const normalized = file.path.replace(/\\/g, "/");
         const publishedOk = typeof publishedSource === "function"
@@ -691,8 +743,8 @@ export async function findSearchLiteralOccurrences(input: {
             && publishedOk
             && isSourceStatWitnessSafeAtCapture(sourceStats.get(normalized));
     };
-    const validateBudgetSafeElimination = (file: PublishedFile): number | undefined => {
-        if (!budgetSafeElimination || !input.candidatePrefilter) return undefined;
+    const validateBudgetSafeElimination = (file: ScanFile): number | undefined => {
+        if (file.hash === null || !budgetSafeElimination || !input.candidatePrefilter) return undefined;
         const { indexedPaths, candidatePaths, sourceStats, dirtyFiles } = input.candidatePrefilter;
         const normalized = file.path.replace(/\\/g, "/");
         if (
@@ -750,7 +802,7 @@ export async function findSearchLiteralOccurrences(input: {
         if (budgetSafeElimination && i >= batchStart + batch.length && input.nativeLiteral && supportsPolicyEpoch) {
             const authorization = captureNativeRootAuthorization();
             if (authorization !== undefined) {
-                const chunk: PublishedFile[] = [];
+                const chunk: ScanFile[] = [];
                 const chunkRelPaths: string[] = [];
                 for (let j = i; j < files.length && chunk.length < NATIVE_VERIFY_CHUNK_SIZE && j < maxFiles; j++) {
                     const candidate = files[j]!;
@@ -892,7 +944,7 @@ export async function findSearchLiteralOccurrences(input: {
                         // JS read whose accepts() could mutate them.
                         if (!(index === 0 && budgetSafeElimination)
                             && validateBudgetSafeElimination(candidate) !== undefined) break;
-                        if (publishedSource.get(candidate.path) !== candidate.hash) break;
+                        if (candidate.hash === null || publishedSource.get(candidate.path) !== candidate.hash) break;
                         const normalized = candidate.path.replace(/\\/g, "/");
                         if (!isWithinCapturedRoot(authorization, normalized)) break;
                         eligibleIndexes.push(index);
@@ -902,7 +954,7 @@ export async function findSearchLiteralOccurrences(input: {
                         const computeMissHash = input.utf8WitnessSink !== undefined
                             && eligibleIndexes.some(index => {
                                 const candidate = entries[index]!;
-                                return !input.utf8WitnessSink!.isWitnessed?.(candidate.path, candidate.hash);
+                                return !input.utf8WitnessSink!.isWitnessed?.(candidate.path, candidate.hash!);
                             });
                         try {
                             nativeResults = await input.nativeLiteral.scanBatch(
@@ -980,9 +1032,7 @@ export async function findSearchLiteralOccurrences(input: {
                     batchVirtualSizes[index] = eliminatedSize;
                     return null;
                 }
-                const eligible = typeof publishedSource === "function"
-                    ? publishedSource(file)
-                    : publishedSource.get(file.path) === file.hash;
+                const eligible = eligibleForRead(file);
                 return eligible
                     ? readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
                     : null;
@@ -1016,9 +1066,7 @@ export async function findSearchLiteralOccurrences(input: {
                     continue;
                 }
                 const remainingBytes = maxBytes - virtualBytesBudgeted;
-                const eligible = typeof publishedSource === "function"
-                    ? publishedSource(file)
-                    : publishedSource.get(file.path) === file.hash;
+                const eligible = eligibleForRead(file);
                 read = eligible
                     ? await readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
                     : null;
@@ -1072,9 +1120,7 @@ export async function findSearchLiteralOccurrences(input: {
             if (!nativeStillValid) {
                 nativeConsumed = undefined;
                 const remainingBytes = maxBytes - (budgetSafeElimination ? virtualBytesBudgeted : bytesBudgeted);
-                const eligible = typeof publishedSource === "function"
-                    ? publishedSource(file)
-                    : publishedSource.get(file.path) === file.hash;
+                const eligible = eligibleForRead(file);
                 read = eligible
                     ? await readFile(file, Math.min(MAX_INDEXED_SOURCE_FILE_BYTES, remainingBytes))
                     : null;
@@ -1130,7 +1176,7 @@ export async function findSearchLiteralOccurrences(input: {
         try { fileText = decoder.decode(bytes); }
         catch { continue; }
         let fileHash: string | undefined;
-        if (input.utf8WitnessSink && !input.utf8WitnessSink.isWitnessed?.(file.path, file.hash)) {
+        if (file.hash !== null && input.utf8WitnessSink && !input.utf8WitnessSink.isWitnessed?.(file.path, file.hash)) {
             // Only eligible files reach decode (ineligible reads are null
             // above). Compute the hash now, synchronously, while the
             // borrowed bytes are valid; the lazy hit path reuses it below.
@@ -1217,10 +1263,13 @@ export async function findSearchLiteralOccurrences(input: {
     for (const [file, stamp] of stamps) {
         input.signal?.throwIfAborted();
         try {
-            const current = await openAuthorizedPublishedFile({
+            const options = {
                 workspacePolicy: input.workspacePolicy, codebaseRoot: input.root,
-                requestedPath: path.resolve(input.root, file), publishedRelativePaths,
-            });
+                requestedPath: path.resolve(input.root, file),
+            };
+            const current = publishedRelativePaths.has(file)
+                ? await openAuthorizedPublishedFile({ ...options, publishedRelativePaths })
+                : await openAuthorizedUnindexedFile({ ...options, expectedCanonicalPath: options.requestedPath });
             try {
                 if ("nativeStat" in stamp) {
                     const curBig = await current.handle.stat({ bigint: true });

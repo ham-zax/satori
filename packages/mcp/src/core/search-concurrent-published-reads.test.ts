@@ -757,10 +757,21 @@ test('coordinator characterization: five parallel stale reads stay pinned across
             const partial = (await search(query, literalFlags)).envelope;
             assert.equal(partial.hints.literalCoverage.status, 'partial');
             assert.equal(partial.hints.literalCoverage.inspectionStatus, 'partial');
-            assert.equal(partial.results.length, 1);
+            assert.equal(partial.results.length, 2);
+            assert.deepEqual(partial.results.map((hit: { target: { file: string } }) => hit.target.file).sort(),
+                [sourceFile, unindexed].sort());
+            assert.ok(partial.results.every((hit: { literalEvidence: { sourceAuthority: string } }) =>
+                hit.literalEvidence.sourceAuthority === 'current_source_text'));
             const restricted = (await search(`path:${sourceFile} ${query}`, literalFlags)).envelope;
             assert.equal(restricted.hints.literalCoverage.status, 'complete');
 
+            fs.unlinkSync(path.join(tempRoot, unindexed));
+            try {
+                const deleted = (await search(query, literalFlags)).envelope;
+                assert.deepEqual(deleted.results.map((hit: { target: { file: string } }) => hit.target.file), [sourceFile]);
+            } finally {
+                fs.writeFileSync(path.join(tempRoot, unindexed), sourceText);
+            }
             fs.writeFileSync(sourcePath, sourceText);
             changedFiles = new Set();
         });

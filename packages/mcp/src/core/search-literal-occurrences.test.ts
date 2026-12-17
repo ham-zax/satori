@@ -1899,3 +1899,39 @@ test("literal summaries count occurrences before grouping and preserve partial d
         assert.equal(text.split("\n")[0], literalOutput === "count" ? "a.ts:2" : "a.ts");
     }
 });
+
+test("unindexed policy rejections do not consume literal coverage or scan budgets", async t => {
+    const f = fixture(t);
+    f.publish("z.ts", diagnostic);
+    fs.writeFileSync(path.join(f.root, "a.log"), "ignored".repeat(100));
+    fs.writeFileSync(path.join(f.root, "b.png"), "");
+    fs.truncateSync(path.join(f.root, "b.png"), 16 * 1024 * 1024);
+    fs.writeFileSync(path.join(f.root, "c.py"), diagnostic);
+    const budget = { files: 1, bytes: 128 };
+    const baseline = await f.scan({ budget });
+    const result = await f.scan({ budget, additions: { extensions: [".ts"],
+        files: ["a.log", "b.png", "c.py"].map(file => ({ path: file, language: "unknown" })) } });
+    assert.deepEqual(result, baseline);
+});
+
+test("unindexed policy probe does not open paths rejected by workspace policy", async t => {
+    const f = fixture(t);
+    f.publish("z.ts", diagnostic);
+    const embeddedState = path.join(f.root, ".satori-state");
+    fs.mkdirSync(embeddedState, { recursive: true });
+    fs.writeFileSync(path.join(embeddedState, "secret.ts"), diagnostic);
+    const workspacePolicy = createSessionWorkspacePolicy({
+        roots: [f.root], homeDirectory: f.temp, stateRoot: embeddedState,
+    });
+    const readSpy = t.mock.method(fs, "readSync");
+    const result = await f.scan({
+        workspacePolicy,
+        additions: {
+            extensions: [".ts"],
+            files: [{ path: ".satori-state/secret.ts", language: "typescript" }],
+        },
+    });
+    assert.equal(readSpy.mock.callCount(), 0);
+    assert.deepEqual(result.occurrences.map(o => o.file), ["z.ts"]);
+    assert.equal(result.coverage.status, "partial");
+});

@@ -119,7 +119,7 @@ type AuthorizedSourceOpenInput = {
  * final-symlink rejection before any existence disclosure, regular-file
  * rejection, and the descriptor-bound identity open.
  */
-async function openAuthorizedUnindexedFile(input: {
+export async function openAuthorizedUnindexedFile(input: {
     expectedCanonicalPath?: string;
     workspacePolicy: SessionWorkspacePolicy;
     codebaseRoot: string;

@@ -23,6 +23,7 @@ import { allowsRepositoryVocabulary, buildRepositoryVocabularyFilter, resolveRep
 import {
     createNativeLiteralClient,
     getLanguageIdFromFilename,
+    isRepositoryRelativePath,
     type NativeLiteralClient,
     type PublicationLease,
     type PublicationRef,
@@ -1814,9 +1815,21 @@ export class SearchRequestCoordinator {
                             }
                         }
                     }
+                    // New files have no publication hash. Keep them outside the
+                    // registry and apply the same scope and ignores before reading.
+                    const additions = initialDirtyFilesNotFreshened && publishedHashes
+                        ? selectSearchPublicationFiles({
+                            ...literalScope,
+                            files: [...new Set([...initialObservedChangedFilesState.files]
+                                .map(file => file.replace(/\\/g, "/")))]
+                                .filter(file => isRepositoryRelativePath(file) && !publishedHashes.has(file) && !ignores?.(file))
+                                .map(file => ({ path: file, language: getLanguageIdFromFilename(file) })),
+                        })
+                        : [];
                     const scan = workspacePolicy && files && publishedHashes != null
                         ? await perfSpan("search.literal_occurrences", () => findSearchLiteralOccurrences({
                             root: effectiveRoot, workspacePolicy, files, request: literalRequest,
+                            additions: { files: additions, extensions: lease.publication.policy.supportedExtensions },
                             publicationId: lease.id,
                             literalOutput: input.literalOutput,
                             limit: input.resultMode === "grouped" && (!input.literalOutput || input.disclosureLimit !== undefined)
@@ -1837,25 +1850,17 @@ export class SearchRequestCoordinator {
                         }))
                         : { occurrences: [], coverage: unavailableLiteralCoverage(literalRequest, lease.id,
                             workspacePolicy ? "publication_manifest_unavailable" : "workspace_authority_unavailable") };
-                    const unscannedDirtyFile = initialDirtyFilesNotFreshened && publishedHashes
-                        && [...initialObservedChangedFilesState.files].some(relativePath => {
-                            const file = relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
-                            return !publishedHashes.has(file) && !ignores?.(file)
-                                && selectSearchPublicationFiles({
-                                    ...literalScope, files: [{ path: file, language: getLanguageIdFromFilename(file) }],
-                                }).length > 0;
-                        });
                     // Inspection completeness vs freshness (Lever 1 #3): when
                     // the scan inspected every published path, a freshness
                     // warning alone no longer downgrades inspection to
                     // partial — the warning stays in `warnings` and the
                     // (possibly stale) current bytes are what was scanned.
-                    // Unscanned dirty files above still force partial.
+                    // Unpublished additions still make publication coverage partial.
                     const fullyInspected = scan.coverage.inspectionStatus === "complete"
                         && !scan.coverage.unavailableReason;
                     const incomplete = !fullyInspected && partialIndexSearchWarnings.some(warning =>
                         warning !== WARNING_CODES.SOURCE_SERVED_FROM_INDEX_SNAPSHOT);
-                    if (staleWhileSync || incomplete || unscannedDirtyFile) {
+                    if (staleWhileSync || incomplete || (scan.coverage.eligibleFiles ?? 0) > (files?.length ?? 0)) {
                         scan.coverage = { ...scan.coverage, status: "partial", inspectionStatus: "partial" };
                     }
                     const diagnosticMiss = literalRequest.kind === "diagnostic" && scan.occurrences.length === 0

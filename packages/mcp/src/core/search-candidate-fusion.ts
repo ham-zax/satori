@@ -76,9 +76,8 @@ export type SearchCandidateFusionPolicy = {
     pathDemotionEligible: boolean | undefined;
     isTrueExpansionPass: boolean;
     dirtyFilesNotFreshened: boolean;
-    // Dirty paths whose current source the overlay re-read; only these drop
-    // indexed results.
-    rereadDirtyPaths: ReadonlySet<string>;
+    // Unread dirty files have no replacement evidence, but their indexed hits are stale.
+    dirtyPaths: ReadonlySet<string>;
     suppressedDirtyPaths: Set<string>;
     representedDirtyPaths: Set<string>;
     backendScoreKinds: Set<SearchCandidate["backendScoreKind"]>;
@@ -105,7 +104,7 @@ export function fuseCandidateSets(
         if (
             policy.dirtyFilesNotFreshened
             && pass.id !== "dirty_overlay"
-            && policy.rereadDirtyPaths.has(normalizedResultPath)
+            && policy.dirtyPaths.has(normalizedResultPath)
         ) {
             policy.suppressedDirtyPaths.add(normalizedResultPath);
             suppressedDirtyResults.push(result);

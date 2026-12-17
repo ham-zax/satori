@@ -197,7 +197,7 @@ test("A3.1: dense reservation protects top-4 distinct families without leaking d
         pathDemotionEligible: false,
         isTrueExpansionPass: false,
         dirtyFilesNotFreshened: false,
-        rereadDirtyPaths: new Set<string>(),
+        dirtyPaths: new Set<string>(),
         suppressedDirtyPaths: new Set<string>(),
         representedDirtyPaths: new Set<string>(),
         backendScoreKinds: new Set<SearchCandidate["backendScoreKind"]>(),

@@ -633,9 +633,8 @@ export async function runSearchExecution(
     searchDiagnostics.routeKind = input.queryPlan.route.kind;
     searchDiagnostics.retrievalMode = input.queryPlan.retrievalMode;
 
-    // The overlay depends only on the query and the working tree, so every
-    // attempt reuses one read. Indexed results are dropped only for dirty paths
-    // it re-read; the rest keep their indexed evidence.
+    // Reuse one working-tree overlay across attempts. Every observed change
+    // invalidates indexed hits, even when the overlay cannot read a replacement.
     input.signal?.throwIfAborted();
     const dirtyOverlay = dirtyFilesNotFreshened
         ? await runDirtyOverlayPass({
@@ -688,7 +687,7 @@ export async function runSearchExecution(
             .filter((result) => {
                 if (!result || typeof result.relativePath !== "string") return false;
                 const normalizedPath = result.relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
-                if (dirtyFilesNotFreshened && rereadDirtyPaths.has(normalizedPath)) return false;
+                if (dirtyFilesNotFreshened && normalizedObservedChangedFiles.has(normalizedPath)) return false;
                 return shouldIncludeCategoryInScope(input.scope, classifyPathCategory(normalizedPath));
             })
             .map((result) => `${result.relativePath}:${result.startLine}:${result.endLine}:${result.language || "unknown"}`))
@@ -945,7 +944,7 @@ export async function runSearchExecution(
             pathDemotionEligible,
             isTrueExpansionPass: shouldRunCallerExpansion,
             dirtyFilesNotFreshened,
-            rereadDirtyPaths,
+            dirtyPaths: normalizedObservedChangedFiles,
             suppressedDirtyPaths,
             representedDirtyPaths,
             backendScoreKinds,
@@ -1491,7 +1490,7 @@ export async function runSearchExecution(
                         continue;
                     }
                     const normalizedPath = result.relativePath.replace(/\\/g, "/").replace(/^\/+/, "");
-                    if (dirtyFilesNotFreshened && rereadDirtyPaths.has(normalizedPath)) {
+                    if (dirtyFilesNotFreshened && normalizedObservedChangedFiles.has(normalizedPath)) {
                         recordDiagnosticRemoval(candidate, "dirty_source_suppressed");
                         continue;
                     }

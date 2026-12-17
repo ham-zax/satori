@@ -120,7 +120,7 @@ for (const producer of ['live_path', 'tracked_exact', 'tracked_general'] as cons
     });
 }
 
-function buildTrackedLexicalSupport(trackedPaths: string[]): SearchQuerySupport {
+function buildTrackedLexicalSupport(trackedPaths: string[], activePatterns: string[] = []): SearchQuerySupport {
     return new SearchQuerySupport({
         normalizeSearchPath: (value) => value,
         hasPathSegment: () => false,
@@ -128,7 +128,7 @@ function buildTrackedLexicalSupport(trackedPaths: string[]): SearchQuerySupport 
         isTestPath: () => false,
         isFixturePath: () => false,
         isDocPath: () => false,
-        getContextActiveIgnorePatterns: () => [],
+        getContextActiveIgnorePatterns: () => activePatterns,
         getContextTrackedRelativePaths: () => trackedPaths,
         classifyPathCategory: () => 'srcRuntime',
         shouldIncludeCategoryInScope: () => true,
@@ -687,4 +687,100 @@ test('dirty overlay ranks matches across chunks before capping and reports files
     } finally {
         fs.rmSync(root, { recursive: true, force: true });
     }
+});
+
+test('dirty overlay handles 120 bulk-edited files, qualified symbol matches, and suppresses all deleted files', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-dirty-bulk-'));
+    try {
+        fs.mkdirSync(path.join(root, 'src'), { recursive: true });
+        const changed = new Set<string>();
+        for (let i = 0; i < 120; i += 1) {
+            const rel = `src/mod_${String(i).padStart(3, '0')}.ts`;
+            changed.add(rel);
+            const body = i === 105
+                ? 'export class BulkEngine {\n    computeRealtimeToken() {\n        return 42;\n    }\n}\n'
+                : `export function unrelated${i}() {\n    return ${i};\n}\n`;
+            fs.writeFileSync(path.join(root, rel), body);
+        }
+        // Also simulate 40 deleted files (never created on disk) alongside bulk edits.
+        for (let i = 0; i < 40; i += 1) {
+            changed.add(`src/deleted_${String(i).padStart(3, '0')}.ts`);
+        }
+
+        const support = buildTrackedLexicalSupport([]);
+        const parsed = parseSearchOperators('BulkEngine.computeRealtimeToken');
+        const queryPlan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+        const overlay = await support.buildDirtyFileSearchResults({
+            effectiveRoot: root,
+            queryPlan,
+            changedFiles: changed,
+        });
+
+        assert.equal(overlay.unreadPaths.size, 0, 'all 120 edited files and 40 deleted files must be accounted for');
+        assert.ok(overlay.results.length >= 1);
+        assert.ok(overlay.results.every((result) => result.relativePath === 'src/mod_105.ts'));
+        assert.ok(overlay.results.some((result) => result.symbolLabel === 'method computeRealtimeToken'));
+
+        // Even with no lexical terms, deleted files must still be suppressed from unreadPaths.
+        const emptyLexicalPlan = { ...queryPlan, lexicalTerms: [], quotedLiteralPhrases: [] };
+        const emptyOverlay = await support.buildDirtyFileSearchResults({
+            effectiveRoot: root,
+            queryPlan: emptyLexicalPlan,
+            changedFiles: new Set(['src/mod_000.ts', 'src/deleted_000.ts']),
+        });
+        assert.deepEqual([...emptyOverlay.unreadPaths], ['src/mod_000.ts']);
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('dirty overlay matches fragments of generated method labels absent from source text', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-overlay-fragment-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(root, 'x.ts'), 'export class BulkEngine {\n    computeRealtimeToken() { return 42; }\n}\n');
+    const parsed = parseSearchOperators('meth');
+    const queryPlan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
+    const overlay = await buildTrackedLexicalSupport([]).buildDirtyFileSearchResults({
+        effectiveRoot: root, queryPlan, changedFiles: new Set(['x.ts']),
+    });
+    assert.ok(overlay.results.some(result => result.symbolLabel === 'method computeRealtimeToken'));
+});
+
+test('dirty overlay charges concurrent reads against the byte limit and admits later small files', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-overlay-budget-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const files = Array.from({ length: 100 }, (_, i) => `file-${String(i).padStart(2, '0')}.cgi`);
+    const body = Buffer.alloc(200 * 1024, 32);
+    for (const file of files) fs.writeFileSync(path.join(root, file), body);
+    const last = 'export const budgetToken = true;\n';
+    fs.writeFileSync(path.join(root, 'last.ts'), last);
+    const parsed = parseSearchOperators('budgetToken');
+    const ledgerFile = path.join(root, 'ledger.jsonl');
+    const overlay = await withSourceMeasurementOperation({
+        operation: 'search_codebase', ledgerFile, rootDir: root,
+    }, () => buildTrackedLexicalSupport([]).buildDirtyFileSearchResults({
+        effectiveRoot: root, queryPlan: buildSearchQueryPlan(parsed.semanticQuery, true, parsed),
+        changedFiles: new Set([...files, 'last.ts', 'removed.ts']),
+    }));
+    const records = fs.readFileSync(ledgerFile, 'utf8').trim().split('\n').map(line => JSON.parse(line));
+    const bytes = records.reduce((sum, record) => sum + (record.kind === 'source_io' ? record.bytesObtained : 0), 0);
+    const admitted = Math.floor(16 * 1024 * 1024 / body.length);
+    assert.equal(bytes, admitted * body.length + Buffer.byteLength(last));
+    assert.deepEqual([...overlay.unreadPaths], files.slice(admitted));
+    assert.ok(overlay.results.some(result => result.relativePath === 'last.ts'));
+});
+
+test('termless dirty overlay ignores excluded files and never resolves a symlink parent', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-overlay-link-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    fs.writeFileSync(path.join(root, '.gitignore'), 'ignored.ts\n');
+    fs.writeFileSync(path.join(root, 'ignored.ts'), 'export const excluded = 1;');
+    fs.symlinkSync(os.tmpdir(), path.join(root, 'outside'));
+    const parsed = parseSearchOperators('test');
+    const queryPlan = { ...buildSearchQueryPlan(parsed.semanticQuery, true, parsed), lexicalTerms: [], quotedLiteralPhrases: [] };
+    const patterns = fs.readFileSync(path.join(root, '.gitignore'), 'utf8').trim().split('\n');
+    const overlay = await buildTrackedLexicalSupport([], patterns).buildDirtyFileSearchResults({
+        effectiveRoot: root, queryPlan, changedFiles: new Set(['ignored.ts', 'outside/missing.ts', 'deleted/missing.ts']),
+    });
+    assert.deepEqual([...overlay.unreadPaths], ['outside/missing.ts']);
 });

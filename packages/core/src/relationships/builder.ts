@@ -71,12 +71,19 @@ function relationshipJson(value: unknown): string {
     return JSON.stringify(value) ?? 'undefined';
 }
 
-function relationshipRecordsJsonByFile(records: readonly RelationshipRecord[]): Map<string, string> {
+function relationshipRecordsJsonByFile(
+    records: readonly RelationshipRecord[],
+    filesFilter?: ReadonlySet<string>,
+): Map<string, string> {
     const recordsByFile = new Map<string, RelationshipRecord[]>();
     for (const record of records) {
-        const fileRecords = recordsByFile.get(record.file) ?? [];
-        fileRecords.push(record);
-        recordsByFile.set(record.file, fileRecords);
+        if (filesFilter && !filesFilter.has(record.file)) continue;
+        const fileRecords = recordsByFile.get(record.file);
+        if (fileRecords) {
+            fileRecords.push(record);
+        } else {
+            recordsByFile.set(record.file, [record]);
+        }
     }
     return new Map([...recordsByFile].map(([file, fileRecords]) => [
         file,
@@ -524,12 +531,24 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         }
     }
 
-    if (input.previousAnalysisByFile) {
+    if (input.previousAnalysisByFile && input.changedFiles.size > 0) {
+        const changedFilesList = [...input.changedFiles];
+        const hasColonInChanged = changedFilesList.some((file) => file.includes(':'));
+        const changedPrefixes = hasColonInChanged
+            ? changedFilesList.map((file) => `${file}:`)
+            : undefined;
         for (const [, evidence] of getEvidenceEntries(input.previousAnalysisByFile)) {
             for (const claim of evidence.resolutionClaims ?? []) {
-                if (claim.dependencyKeys.some((dependencyKey) => (
-                    [...input.changedFiles].some((file) => dependencyKey.startsWith(`${file}:`))
-                ))) {
+                if (affectedFiles.has(claim.sourceFile)) continue;
+                const matched = changedPrefixes
+                    ? claim.dependencyKeys.some((dependencyKey) => (
+                        changedPrefixes.some((prefix) => dependencyKey.startsWith(prefix))
+                    ))
+                    : claim.dependencyKeys.some((dependencyKey) => {
+                        const colon = dependencyKey.indexOf(':');
+                        return colon > 0 && input.changedFiles.has(dependencyKey.slice(0, colon));
+                    });
+                if (matched) {
                     affectedFiles.add(claim.sourceFile);
                 }
             }
@@ -640,8 +659,16 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         recordsByKey.set(relationshipKey(record), record);
     }
     const records = [...recordsByKey.values()].sort(compareRelationshipRecords);
-    const finalRecordsByFile = relationshipRecordsJsonByFile(records);
-    const existingRecordsByFile = relationshipRecordsJsonByFile(input.existingRecords);
+    const unchangedAffectedFiles = new Set<string>();
+    for (const file of affectedFiles) {
+        if (!input.changedFiles.has(file)) unchangedAffectedFiles.add(file);
+    }
+    const finalRecordsByFile = unchangedAffectedFiles.size > 0
+        ? relationshipRecordsJsonByFile(records, unchangedAffectedFiles)
+        : new Map<string, string>();
+    const existingRecordsByFile = unchangedAffectedFiles.size > 0
+        ? relationshipRecordsJsonByFile(input.existingRecords, unchangedAffectedFiles)
+        : new Map<string, string>();
     // A relationship shard is a function of its file path, file hash, records, and analysis evidence.
     // Outside changedFiles, the hash stays unchanged. Records are compared with the stored shard (existingRecords),
     // and evidence with the stored evidence (previousAnalysisByFile), so only an identical shard is linked.

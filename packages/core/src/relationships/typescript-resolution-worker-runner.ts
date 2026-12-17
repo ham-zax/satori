@@ -1,10 +1,10 @@
 import { parentPort, workerData } from 'node:worker_threads';
-import { TypeScriptSemanticProjectAnalyzer } from './typescript-semantic-analyzer';
+import { TypeScriptSemanticProjectAnalyzer, TypeScriptShardsRequired } from './typescript-semantic-analyzer';
 import type { ResolutionProjectInput } from './resolution';
 import type { TypeScriptResourceFailureRank } from './typescript-resolution-shards';
 
 export type TypeScriptResolutionWorkerRequest =
-    | { id: number; method: 'analyze'; input: ResolutionProjectInput }
+    | { id: number; method: 'analyze'; input: ResolutionProjectInput; unsharded?: boolean }
     | { id: number; method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
     | { id: number; method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { id: number; method: 'getProviderMetadata'; language: string }
@@ -36,7 +36,13 @@ if (parentPort) {
             let value: unknown;
             switch (request.method) {
                 case 'analyze': {
-                    const result = await analyzer.analyzeShard(request.input);
+                    const result = await analyzer.analyzeShard(
+                        request.input,
+                        request.unsharded ? { unsharded: true } : undefined,
+                    ).catch(error => {
+                        if (request.unsharded && error instanceof TypeScriptShardsRequired) return null;
+                        throw error;
+                    });
                     value = options.projectKey === undefined ? result : {
                         ...result, state: analyzer.exportRootState(request.input.rootPath, request.input.language),
                     };

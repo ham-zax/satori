@@ -32,7 +32,7 @@ type SourceControlLanguagesInput = {
 };
 
 type WorkerRequestBody =
-    | { method: 'analyze'; input: ResolutionProjectInput }
+    | { method: 'analyze'; input: ResolutionProjectInput; unsharded?: boolean }
     | { method: 'getProjectJobs'; input: ResolutionProjectInput; shardCount: number }
     | { method: 'importProjectStates'; rootPath: string; states: readonly string[]; language?: string }
     | { method: 'getProviderMetadata'; language: string }
@@ -61,8 +61,16 @@ class WorkerTypeScriptResolutionAnalyzer {
         private readonly projectKey?: string,
     ) {}
 
+    isRunning(): boolean {
+        return this.worker !== undefined;
+    }
+
     analyzeShard(input: ResolutionProjectInput): Promise<ProjectJobEvidence> {
         return this.request({ method: 'analyze', input }) as Promise<ProjectJobEvidence>;
+    }
+
+    analyzeUnsharded(input: ResolutionProjectInput): Promise<ProjectJobEvidence | null> {
+        return this.request({ method: 'analyze', input, unsharded: true }) as Promise<ProjectJobEvidence | null>;
     }
 
     getProjectJobs(input: ResolutionProjectInput, shardCount: number) {
@@ -270,6 +278,18 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     }
 
     private async analyzeWarm(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
+        // In a cold disposable sync worker, only shards[0] has been warmed (by
+        // source-control discovery). Spawning extra TypeScript isolates just to
+        // discover projects for a small delta costs more than running the delta
+        // on shards[0] unsharded.
+        if (
+            this.shards.length > 1
+            && (input.changedFiles?.size ?? 0) <= 32
+            && this.shards.slice(1).every((shard) => !shard.isRunning())
+        ) {
+            const single = await this.shards[0].analyzeUnsharded(input);
+            if (single) return single.evidence;
+        }
         // Wait for every shard, even after one fails, so no worker is still
         // analyzing when this returns.
         const settled = await Promise.allSettled(this.shards.map((shard) => shard.analyzeShard(input)));

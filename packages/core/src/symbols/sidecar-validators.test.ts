@@ -72,3 +72,17 @@ test('Python-native resolution claims retain their bounded-flow safety limit at 
         false,
     );
 });
+
+test('resolution records keep separate key sets for claims, observations, candidates and proof steps', () => {
+    const base = claim('fixture', '1', 0);
+    const candidate = { file: 'a.ts', span: base.callSpan, name: 'a' };
+    const observation = { ...base.observation, candidates: [candidate] };
+    const valid = { ...base, observation };
+    assert.equal(isCanonicalResolutionClaim(valid), true);
+    for (const invalid of [
+        { ...valid, subject: 'x' },
+        { ...valid, observation: { ...observation, sourceFile: 'a.ts' } },
+        { ...valid, observation: { ...observation, candidates: [{ ...candidate, kind: 'call' }] } },
+        { ...valid, proofSteps: [{ ...base.proofSteps[0], name: 'x' }] },
+    ]) assert.equal(isCanonicalResolutionClaim(invalid), false);
+});

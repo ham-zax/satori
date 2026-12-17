@@ -694,3 +694,44 @@ test('reference metadata is read once per discovery, not once per referenced pro
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test('two project deltas agree across sharded, warm unsharded and cold sharded transitions', async t => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-transition-')));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const files = ['a/main.ts', 'b/main.ts'];
+    for (const file of files) {
+        const dir = path.dirname(path.join(root, file));
+        fs.mkdirSync(dir);
+        fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ compilerOptions: COMPILER_OPTIONS }));
+        fs.writeFileSync(path.join(root, file), 'export const value = 0;');
+    }
+    const analyzer = (index: number, stateDirectory: string) => {
+        const instance = new TypeScriptSemanticProjectAnalyzer(2, undefined, 0, { stateDirectory, shard: { index, count: 2 } });
+        t.after(() => instance.dispose());
+        return instance;
+    };
+    const baseline = path.join(root, 'baseline');
+    const actual = path.join(root, 'actual');
+    const single = analyzer(0, actual);
+    let previousRegistry: ReturnType<typeof registryFor> | undefined;
+    for (let step = 0; step <= 3; step++) {
+        const file = files[step % 2];
+        fs.writeFileSync(path.join(root, file), `export const value = ${step};`);
+        const registry = registryFor(root, files);
+        const input = { rootPath: root, language: 'typescript', registry, previousRegistry,
+            changedFiles: step ? new Set([file]) : undefined };
+        const sharded = async (dir: string) => mergeTypeScriptShardEvidence(
+            await Promise.all([0, 1].map(index => analyzer(index, dir).analyzeShard(input))),
+        );
+        const expected = await sharded(baseline);
+        const result = step === 1 || step === 2
+            ? (await single.analyzeShard(input, { unsharded: true })).evidence
+            : await sharded(actual);
+        assert.deepEqual(result, expected);
+        if (step === 1) {
+            const states = fs.readdirSync(actual).map(name => fs.statSync(path.join(actual, name)).ino);
+            assert.equal(new Set(states).size, 1, 'a complete state needs only one physical copy');
+        }
+        previousRegistry = registry;
+    }
+});

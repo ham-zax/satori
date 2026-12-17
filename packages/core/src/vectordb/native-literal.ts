@@ -121,7 +121,9 @@ function buildFrame(job: Job, maxFrameBytes: number = MAX_FRAME_BYTES): Buffer |
     return Buffer.concat([uint32(payload.length), payload]);
 }
 
-function parseResponse(payload: Buffer, job: Job): BatchResult {
+function parseResponse(
+    payload: Buffer, job: Pick<Job,'relPaths' | 'computeMissHash'>, observationOnly = false,
+): BatchResult {
     let pos = 0;
     const ensure = (count: number): void => {
         if (pos + count > payload.length) throw new Error('Truncated native literal response');
@@ -155,6 +157,9 @@ function parseResponse(payload: Buffer, job: Job): BatchResult {
     for (let index = 0; index < count; index++) {
         const status = STATUS_BY_BYTE[readU8()];
         if (status === undefined) throw new Error('Unknown native literal status byte');
+        if (observationOnly && !['ok','missing','not_regular','symlink_or_escape','error'].includes(status)) {
+            throw new Error('Unexpected status in native observation reply');
+        }
         const hasStat = readU8();
         if (hasStat !== 0 && hasStat !== 1) throw new Error('Malformed native literal stat flag');
         let stat: NativeFileStat | undefined;
@@ -164,6 +169,9 @@ function parseResponse(payload: Buffer, job: Job): BatchResult {
             const mtimeNsec = readI64();
             const ctimeSec = readI64();
             const ctimeNsec = readI64();
+            if (observationOnly && (mtimeNsec < 0n || mtimeNsec >= 1_000_000_000n || ctimeNsec < 0n || ctimeNsec >= 1_000_000_000n)) {
+                throw new Error('Invalid nanosecond witness in native observation reply');
+            }
             stat = {
                 size,
                 mtimeNs: mtimeSec * 1_000_000_000n + mtimeNsec,
@@ -172,6 +180,7 @@ function parseResponse(payload: Buffer, job: Job): BatchResult {
                 ino: readU64(),
             };
         }
+        if (observationOnly && status === 'ok' && !stat) throw new Error('Native observation omitted its stat witness');
         let bytes: Buffer | undefined;
         let missSha256: string | undefined;
         if (status === 'hit') {
@@ -194,6 +203,12 @@ function parseResponse(payload: Buffer, job: Job): BatchResult {
     }
     if (pos !== payload.length) throw new Error('Malformed native literal response length');
     return results as NativeVerifyResult[];
+}
+
+// Both read-only workers use the same ordered stat-frame codec. Source
+// observation deliberately accepts only the statuses possible for metadata.
+export function decodeNativeObservation(payload: Buffer, relPaths: readonly string[]): NativeVerifyResult[] {
+    return parseResponse(payload,{relPaths},true) as NativeVerifyResult[];
 }
 
 // maxFrameBytes defaults to the 128 MiB protocol limit and exists so tests

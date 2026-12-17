@@ -1966,7 +1966,7 @@ export class Context {
         return this.rootMutationRuntime.run(
             codebasePath,
             forceReindex ? 'reindex' : 'create',
-            async () => {
+            async ({ signal }) => {
                 const lease = getCurrentRootMutationLease(this.rootMutationRuntime, codebasePath);
                 return this.indexGenerationWorkflow.indexCodebase(
                     codebasePath,
@@ -1974,6 +1974,7 @@ export class Context {
                     {
                         ...options,
                         rootMutationLease: lease,
+                        publicationSignal: signal,
                         assertMutationCurrent: () => this.rootMutationRuntime.assertCurrent(codebasePath),
                     },
                 );
@@ -2008,11 +2009,12 @@ export class Context {
         progressCallback?: (progress: IndexingProgress) => void,
         options: ReindexByChangeOptions = {}
     ): Promise<ReindexByChangeResult> {
-        return this.rootMutationRuntime.run(codebasePath, 'sync', async () => {
+        return this.rootMutationRuntime.run(codebasePath, 'sync', async ({ signal }) => {
             const lease = getCurrentRootMutationLease(this.rootMutationRuntime, codebasePath);
             return this.indexGenerationWorkflow.reindexByChange(codebasePath, progressCallback, {
                 ...options,
                 rootMutationLease: lease,
+                publicationSignal: signal,
                 assertMutationCurrent: () => this.rootMutationRuntime.assertCurrent(codebasePath),
             });
         });

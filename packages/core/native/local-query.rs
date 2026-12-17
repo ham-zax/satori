@@ -12,6 +12,9 @@ use std::process;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Instant;
 
+#[path = "source-observation.rs"]
+mod source_observation;
+
 const MAGIC: &[u8; 8] = b"SATLQ001";
 const HEADER_SIZE: usize = 128;
 const DIM: usize = 256;
@@ -40,6 +43,7 @@ fn try_main() -> Result<(), String> {
         Some("run") if args.len() == 4 => cmd_run(Path::new(&args[2]), Path::new(&args[3])),
         Some("serve") if args.len() == 3 => cmd_serve(Path::new(&args[2])),
         Some("serve-literal") if args.len() == 2 => cmd_serve_literal(),
+        Some("serve-source-observation") if args.len() == 2 => source_observation::serve(),
         _ => Err(format!(
             "usage: {bin} <build|run> <DIR> <DB> | {bin} serve <DB> | {bin} serve-literal"
         )),
@@ -2366,6 +2370,10 @@ fn lit_parse_request(payload: &[u8]) -> Result<LitRequest, String> {
 }
 
 fn lit_read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
+    lit_read_bounded_frame(reader,LIT_MAX_FRAME)
+}
+
+fn lit_read_bounded_frame(reader: &mut impl Read, limit: usize) -> Result<Option<Vec<u8>>, String> {
     let mut header = [0u8; 4];
     let mut filled = 0usize;
     while filled < 4 {
@@ -2382,7 +2390,7 @@ fn lit_read_frame(reader: &mut impl Read) -> Result<Option<Vec<u8>>, String> {
         }
     }
     let len = u32::from_le_bytes(header) as usize;
-    if len > LIT_MAX_FRAME {
+    if len > limit {
         return Err("literal request exceeds maximum frame size".to_string());
     }
     let mut payload = vec![0u8; len];

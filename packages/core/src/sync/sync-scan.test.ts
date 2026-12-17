@@ -524,23 +524,33 @@ test('scanSynchronizerState bounds concurrent hashing to hashConcurrency', async
     });
 });
 
-test('scanSynchronizerState persists the signature of the bytes it hashed', async () => {
+test('scanSynchronizerState persists the signature of the bytes it hashed', async (t) => {
     await withTempDir(async (rootDir) => {
-        writeSparseAnchor(path.join(rootDir, 'anchor.ts'));
         const targetPath = path.join(rootDir, 'target.ts');
         fs.writeFileSync(targetPath, 'export const target = 1;\n', 'utf8');
+        fs.utimesSync(targetPath, 1_600_000_000, 1_600_000_000);
+        const oldMtime = fs.statSync(targetPath).mtimeMs;
+        const capturedAt = Date.now();
+        t.mock.method(Date, 'now', () => capturedAt);
 
-        // The anchor occupies the single hash worker; rewriting target.ts during
-        // that window changes it between the scan-time stat and the hash open.
-        const scanPromise = scanSynchronizerState(makeContext(rootDir, {
-            hashConcurrency: 1,
-            additionalObservablePaths: new Set(['anchor.ts']),
-        }));
-        await sleep(25);
-        fs.writeFileSync(targetPath, 'export const target = 2;\n', 'utf8');
-        const output = await scanPromise;
-
+        // Keep the scan-time witness old, but guarantee the same-size rewrite
+        // precedes the hash open without depending on disk or timer speed.
+        const originalLstat = fs.lstatSync;
+        let rewrote = false;
+        t.mock.method(fs, 'lstatSync', (...args: Parameters<typeof originalLstat>) => {
+            const stat = originalLstat(...args);
+            if (!rewrote && String(args[0]).endsWith(`${path.sep}target.ts`)) {
+                assert.ok(stat);
+                assert.equal(stat.mtimeMs, oldMtime);
+                rewrote = true;
+                fs.writeFileSync(targetPath, 'export const target = 2;\n', 'utf8');
+            }
+            return stat;
+        });
+        const output = await scanSynchronizerState(makeContext(rootDir));
+        assert.equal(rewrote, true);
         const current = fs.statSync(targetPath);
+        assert.notEqual(current.mtimeMs, oldMtime);
         const expectedSignature: FileStatSignature = {
             size: current.size,
             mtimeMs: Number(current.mtimeMs),

@@ -99,6 +99,7 @@ type ReindexByChangeOptions = {
     targetCollectionName?: string;
     assertMutationCurrent?: () => void;
     rootMutationLease?: RootMutationLease;
+    publicationSignal?: AbortSignal;
     sourcePublication?: PublicationRef;
     onPhaseTiming?: (
         phase:
@@ -119,6 +120,7 @@ type ReindexByChangeOptions = {
 type MutationGuardOptions = {
     assertMutationCurrent?: () => void;
     rootMutationLease?: RootMutationLease;
+    publicationSignal?: AbortSignal;
     deferPartialPublication?: boolean;
     indexPolicy?: ObservedResolvedIndexPolicy;
     /** Called once when the full-index source scan has finished. */
@@ -1056,6 +1058,7 @@ export class IndexGenerationWorkflow {
                 const preparedChanges = await synchronizer.prepareChanges({
                     capturedFullIndexSource,
                     probeRejections,
+                    publicationSignal: options.publicationSignal,
                 });
                 if (prepareChangesStartedAt !== undefined) perfTrace('index.prepare_changes', performance.now() - prepareChangesStartedAt);
                 const navigationStartedAt = Date.now();
@@ -1209,6 +1212,7 @@ export class IndexGenerationWorkflow {
                     const preparedChanges = await synchronizer.prepareChanges({
                         capturedFullIndexSource,
                         probeRejections,
+                        publicationSignal: options.publicationSignal,
                     });
                     if (prepareChangesStartedAt !== undefined) perfTrace('index.prepare_changes', performance.now() - prepareChangesStartedAt);
                     const packageOwnershipStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -2038,7 +2042,8 @@ export class IndexGenerationWorkflow {
 
         progressCallback?.({ phase: 'Checking for file changes...', current: 0, total: 100, percentage: 0 });
         const initialGit = await observeGitCheckout(canonicalRoot);
-        let preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges());
+        const prepareSource = () => currentSynchronizer.prepareChanges({ publicationSignal: options.publicationSignal });
+        let preparedChanges = await perfSpan('sync.prepare_changes', prepareSource);
         const initialControlSet = new Set(publicationSourceControls);
         const controlsMayHaveChanged = preparedChanges.changes.added.length > 0
             || preparedChanges.changes.removed.length > 0
@@ -2061,7 +2066,7 @@ export class IndexGenerationWorkflow {
                 packageOwnershipSourceControls = nextPackageOwnershipSourceControls;
                 publicationSourceControls = nextPublicationSourceControls;
                 currentSynchronizer.setAdditionalObservablePaths(publicationSourceControls);
-                preparedChanges = await perfSpan('sync.prepare_changes', () => currentSynchronizer.prepareChanges(), { retry: true });
+                preparedChanges = await perfSpan('sync.prepare_changes', prepareSource, { retry: true });
             }
         }
         const { added, removed, modified } = preparedChanges.changes;

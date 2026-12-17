@@ -60,6 +60,7 @@ export type SharedRuntimeIdentity = Readonly<{
     allTextMaxBytes: string;
     syncHashConcurrency: string;
     syncFullHashEveryN: string;
+    nativeSourceObservation?: string;
     sourceMeasurementLedger: string;
     sourceMeasurementRoot: string;
     hash: string;
@@ -239,6 +240,9 @@ export function buildSharedRuntimeIdentity(
         allTextMaxBytes: env.SATORI_ALL_TEXT_MAX_BYTES ?? "",
         syncHashConcurrency: env.SATORI_SYNC_HASH_CONCURRENCY ?? "",
         syncFullHashEveryN: env.SATORI_SYNC_FULL_HASH_EVERY_N ?? "",
+        // An opt-in client must not pick up a warm host that runs legacy
+        // observation. Unset and explicitly off preserve the existing identity.
+        ...(env.SATORI_RUST_SOURCE_OBSERVE === "1" ? { nativeSourceObservation:"1" } : {}),
         sourceMeasurementLedger: env.SATORI_SOURCE_MEASUREMENT_LEDGER ?? "",
         sourceMeasurementRoot: env.SATORI_SOURCE_MEASUREMENT_ROOT ?? "",
     };

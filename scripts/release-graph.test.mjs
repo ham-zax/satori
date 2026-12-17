@@ -702,3 +702,28 @@ esac
   assert.equal(result.status, 1, result.stderr);
   for (const key of ['native', 'core', 'mcp', 'cli']) assert.ok(result.stdout.includes(`${key} package-relevant changes`), result.stdout);
 });
+
+test('shell bump guard excludes test helpers only from compiled source', (t) => {
+  const cwd = standardWorkspace({
+    'scripts/release-graph.mjs': `export * from '${new URL('./release-graph.mjs', import.meta.url)}';`,
+    git: `#!/bin/sh
+case "$1" in
+  diff) echo "$CHANGED_PATH" ;;
+  cat-file) exit 0 ;;
+  show) cat "\${2#*:}" ;;
+  *) exit 1 ;;
+esac
+`,
+  });
+  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
+  fs.chmodSync(path.join(cwd, 'git'), 0o755);
+  for (const [file, status] of [['src/generation/publication.test.helpers.ts', 0],
+    ['src/generation/publication.helpers.ts', 1], ['assets/publication.test.helpers.ts', 1]]) {
+    const result = spawnSync('bash', [new URL('./check-release-version-bumps.sh', import.meta.url).pathname], {
+      cwd, encoding: 'utf8', env: { ...process.env, PATH: `${cwd}:${process.env.PATH}`, GITHUB_EVENT_NAME: 'push',
+        GITHUB_EVENT_BEFORE: 'base', CHANGED_PATH: `packages/core/${file}` },
+    });
+    assert.equal(result.status, status, result.stdout + result.stderr);
+    if (status) assert.match(result.stdout, /core package-relevant changes/);
+  }
+});

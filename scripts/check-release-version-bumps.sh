@@ -45,10 +45,11 @@ done <<< "$graph"
 declare -A PACKAGE_RELEVANT_FILES=()
 for key in "${keys[@]}"; do
   directory="${PACKAGE_DIRS[${key}]}"
-  # Test files never ship: every package's "files" list has "!dist/**/*.test.*".
+  # The compiled packages exclude dist/**/*.test.*, including .test.helpers.js.
   relevant="$(printf '%s\n' "${CHANGED_FILES}" \
     | grep -E "^${directory}/(src/|scripts/|assets/|README\.md$|LICENSE$|package\.json$|tsconfig(\..*)?\.json$)" \
     | grep -Ev '\.test\.[cm]?[jt]s$' \
+    | grep -Ev '^packages/(core|mcp|cli)/src/([^/]+/)*[^/]+\.test\.[^/]+\.[cm]?[jt]s$' \
     || true)"
   if [[ -n "${relevant}" ]]; then
     PACKAGE_RELEVANT_FILES[${key}]="${relevant}"

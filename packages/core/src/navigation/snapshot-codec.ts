@@ -35,7 +35,7 @@ export function decodeSnapshot(bytes: Buffer): PackedSnapshot {
         Buffer.from(offsets.buffer).set(data);
         return { offsets, bytes: section() };
     }
-    const { shapes, extractorVersion, importers, registry, verification, adjacency } = JSON.parse(section().toString());
+    const { lengths, semanticKeys, shapes, extractorVersion, importers, registry, verification, adjacency } = JSON.parse(section().toString());
     const symbols = { ...rows(), shapes, extractorVersion };
     const edges = rows();
     const claims = section();
@@ -43,5 +43,5 @@ export function decodeSnapshot(bytes: Buffer): PackedSnapshot {
     if (cursor !== bytes.length) throw new SyntaxError('Trailing navigation index data');
     const importersByFile = new Map<string, Set<string>>();
     for (const [key, files] of importers) importersByFile.set(key, new Set(files));
-    return { registry, verification, adjacency, symbols, edges, claims, directory, importersByFile };
+    return { lengths, semanticKeys, registry, verification, adjacency, symbols, edges, claims, directory, importersByFile };
 }

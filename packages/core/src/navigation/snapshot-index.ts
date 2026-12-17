@@ -1,6 +1,7 @@
+import type { DeltaSource } from './delta-dependencies';
 import { loadAddon, resolveNativeProjectionAddonPath } from '../core/native-search-projections';
 import type { RelationshipRecord, SymbolRecord, SymbolRegistry } from '../symbols';
-import { indexSortedSymbols } from '../symbols/registry';
+import { buildSymbolRegistry, indexSortedSymbols } from '../symbols/registry';
 import { buildRelationshipAdjacency, projectRelationshipAdjacencyShard, type RelationshipAdjacency } from './relationship-adjacency';
 import type { SnapshotAdjacencyOk, SnapshotRegistryOk, SnapshotVerificationOk } from './snapshot';
 
@@ -60,6 +61,7 @@ interface Index<T> {
     manifestHash: string;
     row(id: number): T;
 }
+export const deltaSources = new WeakMap<SymbolRegistry, DeltaSource>();
 export const snapshotSymbols = new WeakMap<SymbolRegistry, Index<SymbolRecord>>();
 export const snapshotEdges = new WeakMap<RelationshipAdjacency, Index<RelationshipRecord> & { claims: Directory; importersByFile: Map<string, Set<string>> }>();
 
@@ -135,6 +137,8 @@ function symbolReader({ offsets, bytes, shapes, extractorVersion }: PackedSnapsh
 }
 
 export interface PackedSnapshot {
+    lengths?: number[];
+    semanticKeys?: [string, string][];
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyOk;
@@ -160,14 +164,108 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
         if (typeof file !== 'string' || !(owners instanceof Set)) throw Error('Invalid import bucket');
         for (const owner of owners) if (typeof owner !== 'string') throw Error('Invalid import owner');
     }
-    const readSymbol = symbolReader(symbols);
     const readEdge = (id: number): RelationshipRecord =>
         JSON.parse(edges.bytes.toString('utf8', edges.offsets[id], edges.offsets[id + 1]));
     const reg = registry.registry;
     const graph = adjacency.adjacency;
     if (graph.validatedRecordCount !== edges.offsets.length - 1) throw Error('Invalid relationship count');
-    let all: SymbolRegistry | undefined;
     const working = new WorkingSet();
+    attachSymbols(reg, symbols, directory, working, registry.manifestHash);
+    let full: RelationshipAdjacency | undefined;
+    function bulkEdges() {
+        if (!full) {
+            const files = new Map<string, RelationshipRecord[]>();
+            for (let i = 0; i < graph.validatedRecordCount; i++) {
+                const edge = readEdge(i);
+                const bucket = files.get(edge.file);
+                if (bucket) bucket.push(edge);
+                else files.set(edge.file, [edge]);
+            }
+            full = buildRelationshipAdjacency(new Map([...files].map(([file, records]) =>
+                [file, projectRelationshipAdjacencyShard(records)])), graph.validatedRecordCount);
+        }
+        return full;
+    }
+    for (const field of ['recordsBySourceInstanceId', 'recordsByTargetInstanceId'] as const) {
+        Object.defineProperty(graph, field, { enumerable: true, get: () => bulkEdges()[field] });
+    }
+    deltaSources.set(reg, {
+        manifest: adjacency.manifest, directory: packed.claims, packed, readEdge,
+        files: keys => keys.flatMap(key => Array.from(claims.select([key]))),
+        incoming: ids => ids.flatMap(id => Array.from(directory.select(['in:' + id]), readEdge)),
+    });
+    snapshotEdges.set(graph, { claims, importersByFile, edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
+    return [registry, verification, adjacency] as const;
+}
+
+const lookupViews = new WeakMap<SymbolRegistry, SymbolRegistry>();
+
+/** Read-only consumers such as the document projector use Map.get. Keep
+ * iteration, size and other bulk operations backed by the complete registry. */
+export function registryLookupView(registry: SymbolRegistry): SymbolRegistry {
+    const index = snapshotSymbols.get(registry);
+    if (!index) return registry;
+    const existing = lookupViews.get(registry);
+    if (existing) return existing;
+    function bucket(field: SymbolColumn) {
+        return points(key => lookupRegistryBucket(registry, field, key), () => registry[field]!);
+    }
+    const view: SymbolRegistry = {
+        manifest: registry.manifest, warnings: registry.warnings,
+        get symbols() { return registry.symbols; },
+        symbolsByInstanceId: points(id => lookupRegistrySymbol(registry, id), () => registry.symbolsByInstanceId),
+        symbolsByFile: bucket('symbolsByFile'), symbolsByKey: bucket('symbolsByKey'),
+        symbolsByName: bucket('symbolsByName'), symbolsByQualifiedName: bucket('symbolsByQualifiedName'),
+        symbolsByLabel: bucket('symbolsByLabel'),
+    };
+    lookupViews.set(registry, view);
+    snapshotSymbols.set(view, index);
+    return view;
+}
+
+function points<T>(get: (key: string) => T | undefined, full: () => Map<string, T>) {
+    return new Proxy(new Map<string, T>(), {
+        get(_target, field) {
+            if (field === 'get') return get;
+            if (field === 'has') return (key: string) => get(key) !== undefined;
+            const map = full();
+            const value = Reflect.get(map, field);
+            return typeof value === 'function' ? value.bind(map) : value;
+        },
+    });
+}
+export function overlayRegistry(parent: SymbolRegistry, replacement: SymbolRegistry, changed: ReadonlySet<string>): SymbolRegistry {
+    const base = registryLookupView(parent);
+    let full: SymbolRegistry | undefined;
+    function bulk() {
+        return full ??= buildSymbolRegistry({ manifest: replacement.manifest,
+            symbols: [...parent.symbols.filter(s => !changed.has(s.file)), ...replacement.symbols] });
+    }
+    function bucket(field: SymbolColumn) {
+        return points(key => {
+            const kept = base[field]?.get(key)?.filter(s => !changed.has(s.file)) ?? [];
+            const added = replacement[field]?.get(key) ?? [];
+            if (!added.length) return kept.length ? kept : undefined;
+            return kept.concat(added).sort((a, b) => a.file < b.file ? -1 : a.file > b.file ? 1 : 0);
+        }, () => bulk()[field]!);
+    }
+    return {
+        manifest: replacement.manifest, warnings: replacement.warnings,
+        get symbols() { return bulk().symbols; },
+        symbolsByInstanceId: points(id => {
+            const old = base.symbolsByInstanceId.get(id);
+            return replacement.symbolsByInstanceId.get(id) ?? (old && !changed.has(old.file) ? old : undefined);
+        }, () => bulk().symbolsByInstanceId),
+        symbolsByFile: bucket('symbolsByFile'), symbolsByKey: bucket('symbolsByKey'),
+        symbolsByName: bucket('symbolsByName'), symbolsByQualifiedName: bucket('symbolsByQualifiedName'),
+        symbolsByLabel: bucket('symbolsByLabel'),
+    };
+}
+
+function attachSymbols(reg: SymbolRegistry, symbols: PackedSnapshot['symbols'], directory: Directory,
+    working: WorkingSet, manifestHash: string) {
+    const readSymbol = symbolReader(symbols);
+    let all: SymbolRegistry | undefined;
     const cache = new Map<number, WeakRef<SymbolRecord>>();
     function row(id: number) {
         if (all) return all.symbols[id];
@@ -188,61 +286,41 @@ export function openSnapshotIndex(packed: PackedSnapshot) {
         'symbolsByLabel', 'symbolsByQualifiedName'] as const) {
         Object.defineProperty(reg, field, { enumerable: true, get: () => bulk()[field] });
     }
-    let full: RelationshipAdjacency | undefined;
-    function bulkEdges() {
-        if (!full) {
-            const files = new Map<string, RelationshipRecord[]>();
-            for (let i = 0; i < graph.validatedRecordCount; i++) {
-                const edge = readEdge(i);
-                const bucket = files.get(edge.file);
-                if (bucket) bucket.push(edge);
-                else files.set(edge.file, [edge]);
-            }
-            full = buildRelationshipAdjacency(new Map([...files].map(([file, records]) =>
-                [file, projectRelationshipAdjacencyShard(records)])), graph.validatedRecordCount);
-        }
-        return full;
-    }
-    for (const field of ['recordsBySourceInstanceId', 'recordsByTargetInstanceId'] as const) {
-        Object.defineProperty(graph, field, { enumerable: true, get: () => bulkEdges()[field] });
-    }
-    snapshotSymbols.set(reg, { edge: false, directory, working, offsets: symbols.offsets, manifestHash: registry.manifestHash, row });
-    snapshotEdges.set(graph, { claims, importersByFile, edge: true, directory, working, offsets: edges.offsets, manifestHash: adjacency.manifestHash, row: readEdge });
-    return [registry, verification, adjacency] as const;
+    snapshotSymbols.set(reg, { edge: false, directory, working, offsets: symbols.offsets, manifestHash, row });
 }
 
-const lookupViews = new WeakMap<SymbolRegistry, SymbolRegistry>();
+export type WorkerSymbolIndex = {
+    symbols: Omit<PackedSnapshot['symbols'], 'bytes'> & { bytes: Uint8Array };
+    directory: Uint8Array;
+    edgeCount: number;
+    manifest: SymbolRegistry['manifest'];
+    manifestHash: string;
+};
 
-/** Read-only consumers such as the document projector use Map.get. Keep
- * iteration, size and other bulk operations backed by the complete registry. */
-export function registryLookupView(registry: SymbolRegistry): SymbolRegistry {
-    const index = snapshotSymbols.get(registry);
-    if (!index) return registry;
-    const existing = lookupViews.get(registry);
-    if (existing) return existing;
-    function points<T>(get: (key: string) => T | undefined, full: () => Map<string, T>) {
-        return new Proxy(new Map<string, T>(), {
-            get(_target, field) {
-                if (field === 'get') return get;
-                if (field === 'has') return (key: string) => get(key) !== undefined;
-                const map = full();
-                const value = Reflect.get(map, field);
-                return typeof value === 'function' ? value.bind(map) : value;
-            },
-        });
-    }
-    function bucket(field: SymbolColumn) {
-        return points(key => lookupRegistryBucket(registry, field, key), () => registry[field]!);
-    }
-    const view: SymbolRegistry = {
-        manifest: registry.manifest, warnings: registry.warnings,
-        get symbols() { return registry.symbols; },
-        symbolsByInstanceId: points(id => lookupRegistrySymbol(registry, id), () => registry.symbolsByInstanceId),
-        symbolsByFile: bucket('symbolsByFile'), symbolsByKey: bucket('symbolsByKey'),
-        symbolsByName: bucket('symbolsByName'), symbolsByQualifiedName: bucket('symbolsByQualifiedName'),
-        symbolsByLabel: bucket('symbolsByLabel'),
+/** Transfer only exact-size copies. The parent may still need the whole snapshot. */
+export function prepareWorkerSymbolIndex(parent: PackedSnapshot) {
+    // The row and directory views can reference a single shared snapshot buffer.
+    // Do not clone that backing buffer or transfer/detach any parent-owned bytes.
+    const bytes = new Uint8Array(parent.symbols.bytes);
+    const offsets = new Uint32Array(parent.symbols.offsets);
+    const directory = new Uint8Array(parent.directory);
+    const index: WorkerSymbolIndex = {
+        symbols: { ...parent.symbols, bytes, offsets },
+        directory,
+        edgeCount: parent.edges.offsets.length - 1,
+        manifest: parent.registry.registry.manifest,
+        manifestHash: parent.registry.manifestHash,
     };
-    lookupViews.set(registry, view);
-    snapshotSymbols.set(view, index);
-    return view;
+    return { index, transfer: [bytes.buffer, offsets.buffer, directory.buffer] };
+}
+
+export function reopenWorkerSymbols(index: WorkerSymbolIndex) {
+    if (!NavigationDirectory) throw Error('Native navigation unavailable');
+    const symbols = { ...index.symbols, bytes: Buffer.from(index.symbols.bytes.buffer,
+        index.symbols.bytes.byteOffset, index.symbols.bytes.byteLength) };
+    const directoryBytes = Buffer.from(index.directory.buffer, index.directory.byteOffset, index.directory.byteLength);
+    const directory = new NavigationDirectory(directoryBytes, symbols.offsets.length - 1, index.edgeCount);
+    const reg = indexSortedSymbols(index.manifest, []);
+    attachSymbols(reg, symbols, directory, new WorkingSet(), index.manifestHash);
+    return reg;
 }

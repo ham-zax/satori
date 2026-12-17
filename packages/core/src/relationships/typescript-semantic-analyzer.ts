@@ -6,7 +6,7 @@ import * as ts from '../semantic/typescript-api';
 import { TypeScriptFsBoundary } from '../semantic/typescript-fs-boundary';
 import { TypeScriptProgramSession } from '../semantic/typescript-program-session';
 import { TypeScriptReferenceDeclarationCache, REFERENCE_DECLARATION_FORMAT, DEFAULT_REFERENCE_CACHE_ENTRIES, DEFAULT_REFERENCE_CACHE_BYTES, type TypeScriptReferenceDeclarationState, type DeclarationOrigin } from '../semantic/typescript-reference-cache';
-import { TypeScriptFsObservationRecorder, verifyTypeScriptFsObservation } from '../semantic/typescript-fs-observation';
+import { type TypeScriptFsObservation, TypeScriptFsObservationRecorder, verifyTypeScriptFsObservation } from '../semantic/typescript-fs-observation';
 
 import {
     compilerProviderIdForLanguage,
@@ -19,6 +19,7 @@ import {
 } from '../semantic/typescript-compiler-provider';
 import {
     TypeScriptLanguageServiceSession,
+    TypeScriptConfigBatch,
     TypeScriptSourceBudgetTracker,
     loadTypeScriptConfiguredProject,
     TypeScriptConfigReadError,
@@ -29,7 +30,9 @@ import type {
     ResolutionProjectAnalyzer,
     ResolutionProjectEvidence,
     ResolutionProjectInput,
+    ResolutionProjectDiscoveryInput,
 } from './resolution';
+import { declarationSurfaces, remapTypeScriptCallers } from './typescript-body-delta';
 import { buildTypeScriptResolutionClaims } from './typescript-resolution';
 import type { TypeScriptResourceFailureRank, TypeScriptShardEvidence } from './typescript-resolution-shards';
 import { perfTrace } from '../utils/perf-trace';
@@ -102,6 +105,9 @@ interface ProjectPlan {
 }
 
 interface ProjectSnapshot {
+    readonly programFilesHash?: string;
+    readonly surfaces?: ReadonlyMap<string, string>;
+    readonly moduleTargets?: ReadonlyMap<string, ReadonlyMap<string, string | undefined>>;
     readonly environmentConfigId: string;
     readonly files: ReadonlySet<string>;
     readonly reverseDependencies: ReadonlyMap<string, ReadonlySet<string>>;
@@ -117,7 +123,12 @@ interface ProjectSnapshot {
  * What one analysis of a root leaves for the next delta. It is valid only as
  * the base of a delta from the exact registry it was computed for.
  */
-export class TypeScriptShardsRequired extends Error {}
+// Only the current analysis can consume this handoff. Filesystem callbacks
+// belong to the receiving worker and never cross the structured-clone boundary.
+export type DiscoveredPlans = readonly Omit<ProjectPlan, 'boundary'>[];
+export class TypeScriptShardsRequired extends Error {
+    constructor(readonly plans?: DiscoveredPlans) { super(); }
+}
 
 interface RootResolutionState {
     readonly unsharded?: boolean;
@@ -126,11 +137,12 @@ interface RootResolutionState {
     readonly fileToProject: ReadonlyMap<string, string>;
 }
 
-const ROOT_RESOLUTION_STATE_FORMAT = 1;
+const ROOT_RESOLUTION_STATE_FORMAT = 2;
 
 interface CachedSession {
     readonly key: string;
-    readonly environmentConfigId: string;
+    readonly environmentConfigId?: string;
+    readonly prepared?: { root: string; projectHash: string; observation: TypeScriptFsObservation };
     readonly session: ProgramSession;
     lastUsed: number;
 }
@@ -173,6 +185,9 @@ function serializeRootState(rootPath: string, state: RootResolutionState): strin
         snapshots: [...state.snapshots].map(([key, snapshot]) => [key, {
             environmentConfigId: snapshot.environmentConfigId,
             files: [...snapshot.files],
+            programFilesHash: snapshot.programFilesHash,
+            surfaces: [...snapshot.surfaces ?? []],
+            moduleTargets: [...snapshot.moduleTargets ?? []].map(([file, targets]) => [file, [...targets]]),
             reverseDependencies: [...snapshot.reverseDependencies].map(([target, dependents]) => [target, [...dependents]]),
             projectGlobalSourceFiles: [...snapshot.projectGlobalSourceFiles],
             referencedProjectKeys: [...snapshot.referencedProjectKeys],
@@ -219,6 +234,13 @@ function parseRootState(text: string, rootPath: string): RootResolutionState | u
             snapshots.set(key, {
                 environmentConfigId: snapshot.environmentConfigId,
                 files: new Set(strings(snapshot.files)),
+                programFilesHash: typeof snapshot.programFilesHash === 'string' ? snapshot.programFilesHash : undefined,
+                surfaces: new Map(pairs(snapshot.surfaces).map(([file, hash]) => [strings([file])[0], strings([hash])[0]])),
+                moduleTargets: new Map(pairs(snapshot.moduleTargets).map(([file, targets]) => [
+                    strings([file])[0], new Map(pairs(targets).map(([name, target]) => [
+                        strings([name])[0], target === null ? undefined : strings([target])[0],
+                    ])),
+                ])),
                 reverseDependencies: new Map(pairs(snapshot.reverseDependencies).map(([target, dependents]) => (
                     [strings([target])[0], new Set(strings(dependents))]
                 ))),
@@ -352,6 +374,7 @@ function referenceDeclarationState(
     cache: TypeScriptReferenceDeclarationCache | undefined,
     resourceBudget: TypeScriptSourceBudget,
     boundary?: TypeScriptFsBoundary,
+    retain?: (session: ProgramSession, observation: TypeScriptFsObservation) => void,
 ): TypeScriptReferenceDeclarationState {
     const references = referenceConfigs(project, boundary);
     // A saved proof is reusable only while every input that decided it still
@@ -382,8 +405,11 @@ function referenceDeclarationState(
     // can prove that the same program would be built and admitted again.
     const observation = new TypeScriptFsObservationRecorder();
     const session = new TypeScriptProgramSession(path.dirname(project.configPath), project.fileNames,
-        { ...project.options, noEmit: false }, new TypeScriptSourceBudgetTracker(resourceBudget), project.projectReferences,
+        // getDeclarationEmit explicitly ignores noEmit. Keep analysis options so the
+        // verified compiler snapshot can also serve this project's claims.
+        project.options, new TypeScriptSourceBudgetTracker(resourceBudget), project.projectReferences,
         observation, boundary);
+    let retained = false;
     try {
         const program = session.getProgram();
         let resourceFailure = session.getResourceLimitFailure();
@@ -411,9 +437,13 @@ function referenceDeclarationState(
         // computation unless its recorded answers still match the filesystem.
         if (captured && verifyTypeScriptFsObservation(captured, resourceBudget, boundary)) {
             cache?.set(project.configPath, fingerprint, state, captured);
+            if (retain) {
+                retain(session, captured);
+                retained = true;
+            }
         }
         return state;
-    } finally { session.dispose(); }
+    } finally { if (!retained) session.dispose(); }
 }
 
 function referenceStatesReady(
@@ -661,6 +691,7 @@ function buildReverseDependencies(
     session: ProgramSession,
     origins: ReadonlyMap<string, DeclarationOrigin>,
     moduleTargets: Map<string, Map<string, string | undefined>>,
+    refresh?: ReadonlySet<string>,
 ): { reverse: Map<string, Set<string>>; unresolvedImports: boolean } {
     const relativeByAbsolute = new Map(
         plan.absoluteFiles.map((absolute, index) => [normalizeAbsolute(absolute), plan.relativeFiles[index]]),
@@ -721,6 +752,7 @@ function buildReverseDependencies(
         pendingImports.length = 0;
     };
     for (const [sourceAbsolute, sourceRelative] of relativeByAbsolute) {
+        if (refresh && !refresh.has(sourceRelative)) continue;
         const sourceFile = sourceFileForProgram(program, sourceAbsolute);
         if (!sourceFile) continue;
         const required = requireCallSpecifiers(sourceFile);
@@ -789,9 +821,11 @@ function projectGlobalSourceFiles(
     program: ts.Program,
     plan: ProjectPlan,
     manifestPaths: ReadonlySet<string>,
+    refresh?: ReadonlySet<string>,
 ): Set<string> {
     const globalFiles = new Set<string>();
     for (let index = 0; index < plan.absoluteFiles.length; index += 1) {
+        if (refresh && !refresh.has(plan.relativeFiles[index])) continue;
         const sourceFile = sourceFileForProgram(program, plan.absoluteFiles[index]);
         if (sourceFile && sourceCanAffectProjectGlobals(sourceFile)) {
             globalFiles.add(plan.relativeFiles[index]);
@@ -799,7 +833,7 @@ function projectGlobalSourceFiles(
     }
     for (const fileName of program.getSourceFileNames()) {
         const relative = relativeInsideRoot(plan.rootPath, normalizeAbsolute(fileName));
-        if (!relative || globalFiles.has(relative) || !manifestPaths.has(relative)) continue;
+        if (!relative || (refresh && !refresh.has(relative)) || globalFiles.has(relative) || !manifestPaths.has(relative)) continue;
         const sourceFile = program.getSourceFile(fileName);
         if (sourceFile && sourceCanAffectProjectGlobals(sourceFile)) globalFiles.add(relative);
     }
@@ -889,6 +923,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     private readonly sessions = new Map<string, CachedSession>();
     private readonly referenceDeclarations: TypeScriptReferenceDeclarationCache;
     private readonly rootStates = new Map<string, RootResolutionState>();
+    private parsedConfigs?: { root: string; projects: TypeScriptConfigBatch['verified'] };
     private useCounter = 0;
     private activeAnalyses = 0;
     private projectFailureRank: TypeScriptResourceFailureRank = [0, 0];
@@ -977,9 +1012,14 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     getOwnedSourceFiles(
         input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
     ): ReadonlySet<string> | undefined {
+        const { rootPath, language, registry: { manifest } } = input;
+        return this.discoverOwnedSourceFiles({ rootPath, language, manifest });
+    }
+
+    discoverOwnedSourceFiles(input: ResolutionProjectDiscoveryInput): ReadonlySet<string> | undefined {
         const language = normalizeCompilerLanguage(input.language);
         if (language !== 'javascript') return undefined;
-        const jsFiles = input.registry.manifest.files
+        const jsFiles = input.manifest.files
             .filter((file) => file.language === 'javascript' && isCompilerSourcePath('javascript', file.path))
             .map((file) => normalizeRelative(file.path))
             .sort();
@@ -993,9 +1033,9 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     /** Discovery does not construct a compiler Program. Preserve legacy failure order. */
-    getProjectJobs(input: ResolutionProjectInput, shardCount: number): readonly { key: string; shardIndex: number }[] {
+    getProjectJobs(input: ResolutionProjectDiscoveryInput, shardCount: number): readonly { key: string; shardIndex: number }[] {
         const language = normalizeCompilerLanguage(input.language) ?? 'typescript';
-        const files = input.registry.manifest.files
+        const files = input.manifest.files
             .filter((file) => file.language === language && isCompilerSourcePath(language, file.path))
             .map((file) => normalizeRelative(file.path)).sort();
         const plans = this.discoverPlans(input.rootPath, files, language);
@@ -1040,7 +1080,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     /** `analyze`, plus where a resource-limit failure was met, for merging shards. */
     async analyzeShard(
         input: ResolutionProjectInput,
-        options?: { readonly unsharded?: boolean },
+        options?: { readonly unsharded?: boolean; readonly plans?: DiscoveredPlans },
     ): Promise<TypeScriptShardEvidence> {
         clearTimeout(this.idleReleaseTimer);
         this.activeAnalyses += 1;
@@ -1055,7 +1095,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
 
     private scheduleIdleRelease(): void {
         if (this.activeAnalyses > 0 || this.idleReleaseMs <= 0
-            || this.sessions.size === 0 && this.referenceDeclarations.size === 0) return;
+            || this.sessions.size === 0 && this.referenceDeclarations.size === 0 && !this.parsedConfigs) return;
         clearTimeout(this.idleReleaseTimer);
         this.idleReleaseTimer = setTimeout(() => {
             if (this.activeAnalyses === 0) this.clearSessionState();
@@ -1065,7 +1105,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
 
     private async analyzeProjects(
         input: ResolutionProjectInput,
-        options?: { readonly unsharded?: boolean },
+        options?: { readonly unsharded?: boolean; readonly plans?: DiscoveredPlans },
     ): Promise<TypeScriptShardEvidence> {
         const language = normalizeCompilerLanguage(input.language);
         if (!language) {
@@ -1103,7 +1143,12 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         let plans: ProjectPlan[] = [];
         let discoveryFailure: string | undefined;
         try {
-            plans = this.discoverPlans(rootPath, typeScriptFiles, language);
+            if (options?.plans) {
+                const boundary = new TypeScriptFsBoundary(rootPath);
+                plans = options.plans.map(plan => ({ ...plan, boundary }));
+            } else {
+                plans = this.discoverPlans(rootPath, typeScriptFiles, language);
+            }
         } catch (error) {
             if (!(error instanceof TypeScriptReadLimitError)) throw error;
             discoveryFailure = `TypeScript semantic metadata is ${error.bytes} bytes, exceeding the ${TYPESCRIPT_METADATA_FILE_BYTES} byte per-file budget.`;
@@ -1111,7 +1156,17 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         // A single changed control or shared import can invalidate every plan.
         // Hand the delta back before either compiler pass can evict its own sessions.
         if (options?.unsharded && this.options.shard && plans.length > this.maxSessions) {
-            throw new TypeScriptShardsRequired();
+            // A native Program cannot move to the worker that owns another shard.
+            const owners = assignProjectShards(plans, this.options.shard.count);
+            for (const plan of plans) {
+                if (owners.get(plan.key) !== this.options.shard.index && this.sessions.get(plan.key)?.prepared) {
+                    this.releaseSession(plan.key);
+                }
+            }
+            // Diagnostics can carry compiler objects. Rediscover errored configs locally.
+            const transferable = plans.every(plan => !plan.configErrors.length)
+                ? plans.map(({ boundary: _boundary, ...plan }) => plan) : undefined;
+            throw new TypeScriptShardsRequired(transferable);
         }
         if (language === 'javascript' && !discoveryFailure && plans.length === 0) {
             const previousState = input.changedFiles
@@ -1391,8 +1446,47 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 }
             }
             originsByProject.set(plan.key, origins);
-            const dependencies = buildReverseDependencies(program, plan, manifestPaths, session, origins, moduleTargetsByFile);
-            const currentProjectGlobalFiles = projectGlobalSourceFiles(program, plan, manifestPaths);
+            // A new program member or declaration redirect can change the resolution
+            // of an unchanged import. Only reuse edges with identical membership.
+            const programFilesHash = stableHash([[...loaded].sort(), [...origins], [...unverifiedSources].sort()]);
+            const base = language === 'typescript' && previous && !environmentChanged && changedFiles && !filesAdded
+                && referenceReady && previous.referenceAuthorityReady && !unverifiedSources.size
+                && previous.programFilesHash === programFilesHash
+                && [...changedFiles].every(file => {
+                    if (!currentFiles.has(file) || previous.projectGlobalSourceFiles.has(file)) return false;
+                    const source = sourceFileForProgram(program, path.join(rootPath, file));
+                    return source && !sourceCanAffectProjectGlobals(source);
+                })
+                ? previous : undefined;
+            const refresh = base ? changedFiles : undefined;
+            const targets = new Map<string, Map<string, string | undefined>>();
+            const dependencies = buildReverseDependencies(program, plan, manifestPaths, session, origins, targets, refresh);
+            const currentProjectGlobalFiles = projectGlobalSourceFiles(program, plan, manifestPaths, refresh);
+            if (base && refresh) {
+                for (const [target, sources] of base.reverseDependencies) {
+                    for (const source of sources) {
+                        if (refresh.has(source)) continue;
+                        const edges = dependencies.reverse.get(target) ?? new Set<string>();
+                        edges.add(source);
+                        dependencies.reverse.set(target, edges);
+                    }
+                }
+                for (const file of base.projectGlobalSourceFiles) if (!refresh.has(file)) currentProjectGlobalFiles.add(file);
+                for (const [file, bindings] of base.moduleTargets ?? []) if (!refresh.has(file)) targets.set(file, new Map(bindings));
+                // A removed unresolved import may cause extra work on a later addition, never a missed edge.
+                dependencies.unresolvedImports ||= base.unresolvedImports;
+            }
+            for (const [file, bindings] of targets) moduleTargetsByFile.set(file, bindings);
+            const surfaces = new Map(base?.surfaces);
+            if (language === 'typescript' && referenceReady && !plan.configErrors.length) {
+                const candidates = new Map<string, string>();
+                for (const [index, file] of plan.relativeFiles.entries()) {
+                    if (refresh && !refresh.has(file)) continue;
+                    surfaces.delete(file);
+                    if (!currentProjectGlobalFiles.has(file)) candidates.set(plan.absoluteFiles[index], file);
+                }
+                for (const [file, hash] of declarationSurfaces(program, candidates)) surfaces.set(file, hash);
+            }
             // A source edit can restore a previously stale output even when
             // that output supplied no usable reverse edge in the last snapshot.
             for (const source of unverifiedSources) currentProjectGlobalFiles.add(source);
@@ -1400,6 +1494,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 environmentConfigId: plan.environmentConfigId,
                 files: currentFiles,
                 reverseDependencies: dependencies.reverse,
+                programFilesHash, surfaces, moduleTargets: targets,
                 projectGlobalSourceFiles: currentProjectGlobalFiles,
                 referencedProjectKeys: new Set(plan.referencedProjectKeys),
                 unresolvedImports: dependencies.unresolvedImports,
@@ -1421,6 +1516,15 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             ))) {
                 affected = new Set(plan.relativeFiles);
             } else {
+                const [file] = directlyChanged;
+                const remapped = base && directlyChanged.size === 1 && base.referenceAuthorityReady && referenceReady
+                    && surfaces.has(file) && surfaces.get(file) === base.surfaces?.get(file)
+                    ? remapTypeScriptCallers(input, file, currentFiles, plan.environmentConfigId) : undefined;
+                if (remapped) {
+                    for (const [owner, claims] of remapped) claimsByFile.set(owner, claims);
+                    affectedByProject.set(plan.key, new Set([file]));
+                    continue;
+                }
                 const dependents = transitiveDependents(
                     [...directlyChanged],
                     unionReverseDependencies(previous.reverseDependencies, dependencies.reverse),
@@ -1454,7 +1558,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         }
 
         const manifestByPath = new Map(input.registry.manifest.files.map((file) => [file.path, file]));
-        const affectedSourceFiles = new Set<string>();
+        const affectedSourceFiles = new Set(claimsByFile.keys());
         if (previousState) {
             for (const file of previousState.fileToProject.keys()) {
                 if (!currentFileToProject.has(file) && manifestByPath.has(file)) {
@@ -1615,6 +1719,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     private clearSessionState(): void {
         for (const cached of this.sessions.values()) this.disposeCachedSession(cached);
         this.sessions.clear();
+        this.parsedConfigs = undefined;
         this.rootStates.clear();
         this.referenceDeclarations.clear();
     }
@@ -1755,9 +1860,27 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         language: CompilerSemanticLanguage = 'typescript',
         options: DiscoverPlansOptions = {},
     ): ProjectPlan[] {
-        const discoverOptions = options;
         const normalizedRoot = normalizeAbsolute(rootPath);
         const boundary = new TypeScriptFsBoundary(normalizedRoot);
+        const batch = options.shared || !options.controlsOnly
+            ? new TypeScriptConfigBatch(boundary, this.parsedConfigs?.root === normalizedRoot ? this.parsedConfigs.projects : undefined)
+            : undefined;
+        try {
+            const plans = this.planProjects(normalizedRoot, relativeFiles, language, options, boundary, batch);
+            if (batch?.verified.size) this.parsedConfigs = { root: normalizedRoot, projects: batch.verified };
+            return plans;
+        } finally { batch?.close(); }
+    }
+
+    private planProjects(
+        normalizedRoot: string,
+        relativeFiles: readonly string[],
+        language: CompilerSemanticLanguage,
+        options: DiscoverPlansOptions,
+        boundary: TypeScriptFsBoundary,
+        batch?: TypeScriptConfigBatch,
+    ): ProjectPlan[] {
+        const discoverOptions = options;
         // Saved reference proofs belong to one discovery root, so they are read
         // once here instead of once per project lookup.
         this.referenceDeclarations.load(normalizedRoot, {
@@ -1781,7 +1904,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             if (cached) return cached;
             if (unreadableConfigs.has(normalized)) return undefined;
             try {
-                const project = loadTypeScriptConfiguredProject(normalized, { boundary });
+                const project = loadTypeScriptConfiguredProject(normalized, { boundary, batch });
                 configCache.set(normalized, project);
                 shared.fileNameSets.set(project.configPath, new Set(project.fileNames));
                 return project;
@@ -1829,7 +1952,16 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         const stateFor = (project: TypeScriptConfiguredProject): TypeScriptReferenceDeclarationState => {
             let state = referenceStates.get(project.configPath);
             if (!state) {
-                state = referenceDeclarationState(project, this.referenceDeclarations, this.resourceBudget, boundary);
+                const key = configuredProjectKey(project.configPath, language);
+                const prepare = options.controlsOnly && options.shared && configuredGroups.has(project.configPath)
+                    && !this.sessions.has(key) && this.sessions.size < this.maxSessions;
+                state = referenceDeclarationState(project, this.referenceDeclarations, this.resourceBudget, boundary,
+                    prepare ? (session, observation) => {
+                        this.sessions.set(key, {
+                            key, session, lastUsed: ++this.useCounter,
+                            prepared: { root: normalizedRoot, projectHash: project.identity.projectHash, observation },
+                        });
+                    } : undefined);
                 referenceStates.set(project.configPath, state);
             }
             return state;
@@ -1919,6 +2051,15 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         const existing = this.sessions.get(plan.key);
         if (existing && existing.environmentConfigId === plan.environmentConfigId) {
             existing.lastUsed = ++this.useCounter;
+            return existing.session;
+        }
+        if (existing?.prepared && existing.prepared.root === plan.rootPath
+            && existing.prepared.projectHash === plan.configuredProject?.identity.projectHash
+            && verifyTypeScriptFsObservation(existing.prepared.observation, this.resourceBudget, plan.boundary)) {
+            this.sessions.set(plan.key, {
+                key: plan.key, environmentConfigId: plan.environmentConfigId,
+                session: existing.session, lastUsed: ++this.useCounter,
+            });
             return existing.session;
         }
         if (existing) {

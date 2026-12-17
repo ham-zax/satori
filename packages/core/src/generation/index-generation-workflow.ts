@@ -1,4 +1,9 @@
-import { writeNavigationReceipt } from '../navigation/snapshot';
+import { indexForks } from '../navigation/query-index';
+import { indexSemanticEvidence } from '../navigation/semantic-delta';
+import { selectDeltaSource, snapshotSemanticKeys } from '../navigation/delta-dependencies';
+import { previousTypeScriptTargetClaims } from '../relationships/typescript-resolution';
+import { registryLookupView, overlayRegistry } from '../navigation/snapshot-index';
+import { readNavigationSnapshot, writeNavigationReceipt } from '../navigation/snapshot';
 import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingMemoryStatus, type IndexingProgress } from '../indexing/resources';
 /**
  * Phase 4.5 — Core index generation workflow.
@@ -162,6 +167,7 @@ function unavailableProviderCoverage(input: {
 }
 
 type CachedNavigationDeltaState = {
+    readonly semanticKeys?: ReadonlyMap<string, string>;
     readonly canonicalRoot: string;
     readonly publicationId: string;
     readonly navigationRoot: string;
@@ -493,7 +499,7 @@ export class IndexGenerationWorkflow {
         if (indexPolicy) {
             this.ports.assertResolvedIndexPolicyRoot(codebasePath, indexPolicy);
         }
-        const canonicalRoot = this.ports.canonicalizeCodebasePath(codebasePath);
+        const canonicalRoot = indexPolicy?.canonicalRoot ?? this.ports.canonicalizeCodebasePath(codebasePath);
         const manifestFiles = [...symbolManifestFiles].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
         const registryStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         const registry = buildSymbolRegistry({
@@ -501,7 +507,7 @@ export class IndexGenerationWorkflow {
                 schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
                 normalizedRootPath: canonicalRoot,
                 rootFingerprint: this.ports.buildRootFingerprint(canonicalRoot),
-                indexPolicyHash: indexPolicy?.policyHash ?? this.ports.buildIndexPolicyHash(codebasePath),
+                indexPolicyHash: indexPolicy?.policyHash ?? this.ports.buildIndexPolicyHash(canonicalRoot),
                 languageRouterVersion: this.ports.getLanguageRouterVersion(),
                 extractorVersion: this.ports.getSymbolExtractorVersion(),
                 relationshipVersion: this.ports.getRelationshipVersion(),
@@ -555,6 +561,7 @@ export class IndexGenerationWorkflow {
 
 
         const providerCoverageByKey = new Map<string, SemanticProviderCoverage>();
+        const semanticKeys = new Map<string, string>();
         const semanticEvidenceByLanguage = new Map<string, SemanticProjectEvidence>();
         if (this.ports.semanticAnalyzer) {
             const semanticRegistry = this.ports.semanticLanguageRegistry ?? defaultSemanticLanguageRegistry;
@@ -628,7 +635,7 @@ export class IndexGenerationWorkflow {
                     }
 
                     const auxiliaryFiles = await this.collectSemanticAuxiliariesForLanguage(
-                        codebasePath,
+                        canonicalRoot,
                         language,
                         semanticRegistry,
                         observedFileHashes,
@@ -640,10 +647,10 @@ export class IndexGenerationWorkflow {
                     try {
                         const evidence = await perfSpan('navigation.semantic', () => this.ports.semanticAnalyzer!.analyze({
                             language,
+                            sourceRoot: canonicalRoot,
                             sourceFiles,
                             auxiliaryFiles,
                         }), { language: language, files: sourceFiles.length });
-                        semanticEvidenceByLanguage.set(language, evidence);
                         const coverage = evidence.coverage ?? {
                             language,
                             providerId: descriptor.providerId,
@@ -653,6 +660,9 @@ export class IndexGenerationWorkflow {
                             sourceFileCount: sourceFiles.length,
                             analyzedSourceFileCount: sourceFiles.length,
                         };
+                        semanticEvidenceByLanguage.set(language, indexSemanticEvidence(
+                            semanticKeys, sourceFiles, evidence, coverage,
+                        ));
                         providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
                     } catch (error) {
                         recordUnavailableProvider(language, sourceFiles.length, error);
@@ -764,6 +774,7 @@ export class IndexGenerationWorkflow {
 
         assertMutationCurrent?.();
         const result = await perfSpan('navigation.stage', () => stagePublicationNavigation({
+            semanticKeys,
             repositoryVocabularyEnabled: this.ports.isRepositoryVocabularyIndexingEnabled?.() ?? false,
             publicationId,
             navigationRoot,
@@ -775,6 +786,7 @@ export class IndexGenerationWorkflow {
             providerCoverage: [...providerCoverageByKey.values()],
         }));
         this.stagePreparedNavigationDelta(result, {
+            semanticKeys,
             canonicalRoot,
             publicationId,
             navigationRoot,
@@ -932,9 +944,11 @@ export class IndexGenerationWorkflow {
         progressCallback?.({ phase: 'Scanning files...', current: 5, total: 100, percentage: 5 });
         const scanStartedAt = Date.now();
         const probeRejections = new IndexPolicyProbeRejections();
-        const scannedCodeFiles = await this.ports.getCodeFiles(codebasePath, indexPolicy, probeRejections);
+        // The reader checks both the resolved file and its spelling against the owned root.
+        // Keep the caller's alias out of the scan, payload paths and navigation artifacts.
+        const scannedCodeFiles = await this.ports.getCodeFiles(canonicalRoot, indexPolicy, probeRejections);
         const scannedRelativePaths = scannedCodeFiles.map((filePath) => {
-            const relativePath = this.ports.normalizeRelativePathForCodebase(codebasePath, filePath);
+            const relativePath = this.ports.normalizeRelativePathForCodebase(canonicalRoot, filePath);
             if (!relativePath) {
                 throw new Error(`Full index selected source path '${filePath}' is outside '${canonicalRoot}'.`);
             }
@@ -963,7 +977,7 @@ export class IndexGenerationWorkflow {
             const payloadStartedAt = Date.now();
             result = await this.ports.processFileList(
                 codeFiles,
-                codebasePath,
+                canonicalRoot,
                 (filePath, fileIndex, totalFiles) => {
                     // Calculate progress percentage
                     const progressPercentage = indexingStartPercentage + (fileIndex / totalFiles) * indexingRange;
@@ -999,7 +1013,7 @@ export class IndexGenerationWorkflow {
 
             const sourcePathsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
             const selectedSourcePaths = codeFiles.map((filePath) => {
-                const relativePath = this.ports.normalizeRelativePathForCodebase(codebasePath, filePath);
+                const relativePath = this.ports.normalizeRelativePathForCodebase(canonicalRoot, filePath);
                 if (!relativePath) {
                     throw new Error(`Full index selected source path '${filePath}' is outside '${canonicalRoot}'.`);
                 }
@@ -1032,7 +1046,7 @@ export class IndexGenerationWorkflow {
                 }
                 const synchronizerStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                 synchronizer = new FileSynchronizer(
-                    codebasePath,
+                    canonicalRoot,
                     indexPolicy.effectiveIgnorePatterns,
                     indexPolicy.supportedExtensions,
                     { additionalObservablePaths: publicationSourceControls },
@@ -1185,7 +1199,7 @@ export class IndexGenerationWorkflow {
                 if (!options.deferPartialPublication) {
                     const synchronizerStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                     synchronizer = new FileSynchronizer(
-                        codebasePath,
+                        canonicalRoot,
                         indexPolicy.effectiveIgnorePatterns,
                         indexPolicy.supportedExtensions,
                         { additionalObservablePaths: publicationSourceControls },
@@ -1507,11 +1521,16 @@ export class IndexGenerationWorkflow {
             existingRegistry = await measurePublicationPhase(
                 'publication_source_navigation_load',
                 async () => {
-                    const registryRead = await readSymbolRegistrySidecar({
+                    const source = {
                         normalizedRootPath: input.canonicalRoot,
                         publicationId: sourcePublicationId,
                         navigationRoot: sourceNavigationResource.navigationRoot,
-                    });
+                    };
+                    // Only a receipt matching this publication and the current pack
+                    // can replace a full scan of the parent symbol contributions.
+                    const snapshot = await readNavigationSnapshot(source);
+                    if (snapshot) return snapshot.registry.registry;
+                    const registryRead = await readSymbolRegistrySidecar(source);
                     if (registryRead.status !== 'ok') {
                         throw new Error('Atomic delta publication cannot read its source Publication navigation; reindex is required.');
                     }
@@ -1550,7 +1569,7 @@ export class IndexGenerationWorkflow {
             ...noLongerSearchablePaths,
         ]));
         const publicationId = mutationLease.operationId;
-        const candidateCollectionName = this.ports.resolvePublicationCollectionName(input.codebasePath, publicationId);
+        const candidateCollectionName = this.ports.resolvePublicationCollectionName(input.canonicalRoot, publicationId);
         const publicationState = { activated: false };
         try {
             input.options.assertMutationCurrent?.();
@@ -1635,11 +1654,11 @@ export class IndexGenerationWorkflow {
                         ...newlySearchablePaths,
                     ]))
                         .filter(isSearchable)
-                        .map((file) => path.join(input.codebasePath, file));
+                        .map((file) => path.join(input.canonicalRoot, file));
                     const indexedDelta = filesToIndex.length > 0
                         ? await this.ports.processFileList(
                             filesToIndex,
-                            input.codebasePath,
+                            input.canonicalRoot,
                             (filePath) => {
                                 processedChanges += 1;
                                 input.progressCallback?.({
@@ -1687,7 +1706,7 @@ export class IndexGenerationWorkflow {
             const navigationPromise = measurePublicationPhase(
                 'publication_navigation_delta',
                 () => this.rebuildNavigationArtifactsForSyncDelta(
-                    input.codebasePath,
+                    input.canonicalRoot,
                     existingRegistry,
                     navigationChangedFiles,
                     indexedDelta.symbolRecords,
@@ -1833,7 +1852,9 @@ export class IndexGenerationWorkflow {
                         input.canonicalRoot,
                         publicationId,
                     );
+                    // Selective reads cannot seed a complete in-memory evidence cache.
                     this.retainNavigationDeltaState(navigationObservationToken
+                        && preparedNavigationState.analysisByFile.size === preparedNavigationState.registry.manifest.files.length
                         ? {
                             ...preparedNavigationState,
                             navigationObservationToken,
@@ -1933,8 +1954,8 @@ export class IndexGenerationWorkflow {
         if (!currentPublicationSource) {
             console.warn(`[Context] ⚠️  No current Publication exists for '${codebasePath}'. Rebuilding full index before incremental sync resumes.`);
             const changedFiles = this.ports.normalizeRelativePathsForCodebase(
-                codebasePath,
-                await this.ports.getCodeFiles(codebasePath),
+                canonicalRoot,
+                await this.ports.getCodeFiles(canonicalRoot),
             );
             if (changedFiles.length === 0) {
                 progressCallback?.({ phase: 'No files to index', current: 100, total: 100, percentage: 100 });
@@ -1988,7 +2009,7 @@ export class IndexGenerationWorkflow {
             collectionName,
             currentPublicationId,
         ) ?? new FileSynchronizer(
-            codebasePath,
+            canonicalRoot,
             this.ports.getActiveIgnorePatterns(codebasePath),
             this.ports.getIndexedExtensionsForCodebase(codebasePath),
             { sourceCheckpoint: currentPublicationSource.checkpoint },
@@ -2093,7 +2114,7 @@ export class IndexGenerationWorkflow {
     }
 
     private async collectSemanticAuxiliariesForLanguage(
-        codebasePath: string,
+        canonicalRoot: string,
         language: string,
         registry: SemanticLanguageRegistry,
         observedFileHashes: ReadonlyMap<string, string>,
@@ -2106,7 +2127,7 @@ export class IndexGenerationWorkflow {
         for (const [relativePath, expectedHash] of observedFileHashes) {
             const match = registry.matchAuxiliaries(relativePath).find((entry) => entry.language === language);
             if (!match) continue;
-            const handle = await openRegularFileInsideRoot(path.resolve(codebasePath, relativePath), codebasePath);
+            const handle = await openRegularFileInsideRoot(path.resolve(canonicalRoot, relativePath), canonicalRoot);
             let contentBytes: Buffer;
             try {
                 contentBytes = await handle.readFile();
@@ -2124,14 +2145,14 @@ export class IndexGenerationWorkflow {
         return results.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
     }
 
-    private readSemanticSources(codebasePath: string, files: readonly SymbolRegistryManifestFile[]): SemanticSourceFile[] {
+    private readSemanticSources(canonicalRoot: string, files: readonly SymbolRegistryManifestFile[]): SemanticSourceFile[] {
         const sourceFiles: SemanticSourceFile[] = [];
         for (const f of files) {
-            const fullPath = path.resolve(codebasePath, f.path);
+            const fullPath = path.resolve(canonicalRoot, f.path);
             let sourceBytes: Buffer;
             try {
                 // The delta rebuild reads every file of an affected language.
-                const fd = openRegularFileInsideRootSync(fullPath, codebasePath);
+                const fd = openRegularFileInsideRootSync(fullPath, canonicalRoot);
                 try {
                     sourceBytes = fs.readFileSync(fd);
                 } finally {
@@ -2152,7 +2173,7 @@ export class IndexGenerationWorkflow {
     }
 
     private async rebuildNavigationArtifactsForSyncDelta(
-        codebasePath: string,
+        canonicalRoot: string,
         existingRegistry: SymbolRegistry,
         changedRelativePaths: string[],
         rebuiltSymbolRecords: SymbolRecord[],
@@ -2191,6 +2212,17 @@ export class IndexGenerationWorkflow {
         ]);
         const retainedAnalysisByFile = new Map<string, RelationshipAnalysisEvidence>();
         const previousAnalysisByFile = new Map<string, RelationshipAnalysisEvidence>();
+        let loadMs = 0;
+        const selected = existingRelationshipState || this.ports.isRepositoryVocabularyIndexingEnabled?.() ? undefined
+            : selectDeltaSource(existingRegistry, replacedPaths, rebuiltSymbolRecords, rebuiltManifestFiles);
+        const loadEvidence = async (files: ReadonlySet<string>) => {
+            if (!selected) return;
+            const start = performance.now();
+            await measurePhase('publication_relationship_load', () =>
+                selected.load(files, sourcePublicationId, sourceNavigationRoot));
+            loadMs += performance.now() - start;
+        };
+        if (selected) await loadEvidence(selected.selected);
         const existingRelationships = existingRelationshipState
             ? {
                 status: 'ok' as const,
@@ -2198,10 +2230,10 @@ export class IndexGenerationWorkflow {
                 analysisByFile: existingRelationshipState.analysisByFile,
                 providerCoverage: existingRelationshipState.providerCoverage,
             }
-            : await measurePhase(
+            : selected ? { ...selected, status: 'ok' as const } : await measurePhase(
                 'publication_relationship_load',
                 () => readRelationshipSidecar({
-                    normalizedRootPath: this.ports.canonicalizeCodebasePath(codebasePath),
+                    normalizedRootPath: canonicalRoot,
                     publicationId: sourcePublicationId,
                     navigationRoot: sourceNavigationRoot,
                 }),
@@ -2227,17 +2259,12 @@ export class IndexGenerationWorkflow {
             throw new Error('Atomic navigation delta cannot read the source Publication relationships; reindex is required.');
         }
 
-        const mergedSymbolRecords = [
-            ...existingRegistry.symbols.filter((symbol) => !replacedPaths.has(symbol.file)),
-            ...rebuiltSymbolRecords,
-        ];
-
         {
-            const registry = buildSymbolRegistry({
+            const replacement = buildSymbolRegistry({
                 manifest: {
                     schemaVersion: SYMBOL_REGISTRY_SCHEMA_VERSION,
-                    normalizedRootPath: this.ports.canonicalizeCodebasePath(codebasePath),
-                    rootFingerprint: this.ports.buildRootFingerprint(codebasePath),
+                    normalizedRootPath: canonicalRoot,
+                    rootFingerprint: this.ports.buildRootFingerprint(canonicalRoot),
                     indexPolicyHash: existingRegistry.manifest.indexPolicyHash,
                     languageRouterVersion: this.ports.getLanguageRouterVersion(),
                     extractorVersion: this.ports.getSymbolExtractorVersion(),
@@ -2245,7 +2272,14 @@ export class IndexGenerationWorkflow {
                     builtAt: new Date().toISOString(),
                     files: mergedManifestFiles,
                 },
-                symbols: mergedSymbolRecords,
+                symbols: selected ? rebuiltSymbolRecords : [
+                    ...existingRegistry.symbols.filter(s => !replacedPaths.has(s.file)), ...rebuiltSymbolRecords,
+                ],
+            });
+            const registry = selected ? overlayRegistry(existingRegistry, replacement, replacedPaths) : replacement;
+            if (selected) indexForks.set(registry, {
+                parent: selected.parent, changed: replacedPaths, retained: selected.retained,
+                replacement, removedExact: selected.removedExact,
             });
 
             const semanticRegistry = this.ports.semanticLanguageRegistry ?? defaultSemanticLanguageRegistry;
@@ -2257,6 +2291,9 @@ export class IndexGenerationWorkflow {
             const providerCoverageByKey = new Map<string, SemanticProviderCoverage>(
                 inheritedProviderCoverage.map((coverage) => [providerCoverageKey(coverage), coverage]),
             );
+            const semanticKeys = new Map(existingRelationshipState?.semanticKeys
+                ?? selected?.semanticKeys ?? snapshotSemanticKeys(existingRegistry));
+            for (const path of replacedPaths) semanticKeys.delete(path);
             const semanticEvidenceByLanguage = new Map<string, SemanticProjectEvidence>();
 
             if (this.ports.semanticAnalyzer) {
@@ -2277,11 +2314,12 @@ export class IndexGenerationWorkflow {
 
                 for (const lang of affectedSemanticLanguages) {
                     const langFiles = mergedManifestFiles.filter((f) => f.language === lang);
+                    for (const file of langFiles) semanticKeys.delete(file.path);
                     const readStartedAt = performance.now();
-                    const sourceFiles = this.readSemanticSources(codebasePath, langFiles);
+                    const sourceFiles = this.readSemanticSources(canonicalRoot, langFiles);
                     perfTrace('navigation.semantic.read', performance.now() - readStartedAt, { language: lang, files: langFiles.length });
                     const auxiliaryFiles = await perfSpan('navigation.semantic.auxiliaries', () => this.collectSemanticAuxiliariesForLanguage(
-                        codebasePath,
+                        canonicalRoot,
                         lang,
                         semanticRegistry,
                         observedFileHashes,
@@ -2293,10 +2331,10 @@ export class IndexGenerationWorkflow {
                     try {
                         const evidence = await perfSpan('navigation.semantic', () => this.ports.semanticAnalyzer!.analyze({
                             language: lang,
+                            sourceRoot: canonicalRoot,
                             sourceFiles,
                             auxiliaryFiles,
                         }), { language: lang, files: sourceFiles.length });
-                        semanticEvidenceByLanguage.set(lang, evidence);
                         const coverage = evidence.coverage ?? {
                             language: lang,
                             providerId: descriptor.providerId,
@@ -2306,6 +2344,10 @@ export class IndexGenerationWorkflow {
                             sourceFileCount: sourceFiles.length,
                             analyzedSourceFileCount: sourceFiles.length,
                         };
+                        semanticEvidenceByLanguage.set(lang, indexSemanticEvidence(
+                            semanticKeys, sourceFiles, evidence, coverage,
+                            selected ? { retained: selected.retained, changed: replacedPaths } : undefined,
+                        ));
                         providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
                     } catch (error) {
                         const coverage = unavailableProviderCoverage({
@@ -2348,10 +2390,12 @@ export class IndexGenerationWorkflow {
                         .map((file) => file.path);
                     try {
                         const evidence = await perfSpan('navigation.resolution', () => this.ports.resolutionAnalyzer!.analyze({
-                            rootPath: this.ports.canonicalizeCodebasePath(codebasePath),
+                            rootPath: canonicalRoot,
                             language,
                             registry,
                             previousRegistry: existingRegistry,
+                            previousTargetClaims: language === 'typescript' && existingRelationships.status === 'ok'
+                                ? previousTypeScriptTargetClaims(replacedPaths, previousAnalysisByFile) : undefined,
                             changedFiles: replacedPaths,
                             resourcePlan,
                         }), { language, files: languageFiles.length });
@@ -2384,7 +2428,7 @@ export class IndexGenerationWorkflow {
                             } else {
                                 try {
                                     ownedFiles = await this.ports.resolutionAnalyzer.getOwnedSourceFiles?.({
-                                        rootPath: this.ports.canonicalizeCodebasePath(codebasePath),
+                                        rootPath: canonicalRoot,
                                         language,
                                         registry,
                                     });
@@ -2423,10 +2467,34 @@ export class IndexGenerationWorkflow {
                 }
             }
 
+            if (selected) {
+                // Semantic providers may widen the dependency-based set. Fetch those
+                // owners before admission so their full call and binding facts survive.
+                const additional = new Set<string>();
+                for (const [language, evidence] of resolutionEvidenceByLanguage) {
+                    if (evidence.affectedSourceFiles) {
+                        for (const file of evidence.affectedSourceFiles) additional.add(file);
+                    } else {
+                        for (const file of mergedManifestFiles) if (file.language === language) additional.add(file.path);
+                    }
+                }
+                for (const file of mergedManifestFiles) {
+                    const evidence = semanticEvidenceByLanguage.get(file.language);
+                    if (evidence && (!evidence.affectedSourceFiles || evidence.affectedSourceFiles.has(file.path))) {
+                        additional.add(file.path);
+                    }
+                }
+                await loadEvidence(additional);
+                for (const [file, evidence] of selected.analysisByFile) {
+                    previousAnalysisByFile.set(file, evidence);
+                    if (!replacedPaths.has(file)) retainedAnalysisByFile.set(file, evidence);
+                }
+                perfTrace('navigation.delta.evidence', loadMs, { loaded: selected.analysisByFile.size, retained: selected.retained.size });
+            }
             const relationshipDelta = await measurePhase(
                 'publication_relationship_delta',
                 () => buildRelationshipDeltaAsync({
-                    previousRegistry: existingRegistry,
+                    previousRegistry: registryLookupView(existingRegistry),
                     registry,
                     existingRecords: existingRelationships.records,
                     analysisByFile: retainedAnalysisByFile,
@@ -2438,9 +2506,12 @@ export class IndexGenerationWorkflow {
                 }, { assertCurrent: assertMutationCurrent, onProgress: onRelationshipProgress }),
             );
             assertMutationCurrent?.();
+            const fork = indexForks.get(registry);
+            if (fork && selected) fork.removedExact = selected.removedExact;
             const candidate = await measurePhase(
                 'publication_sidecar_stage',
                 () => stagePublicationNavigation({
+                    semanticKeys,
                     repositoryVocabularyEnabled: this.ports.isRepositoryVocabularyIndexingEnabled?.() ?? false,
                     publicationId,
                     navigationRoot,
@@ -2451,6 +2522,7 @@ export class IndexGenerationWorkflow {
                     identifierValidUtf8ByFile,
                     providerCoverage: [...providerCoverageByKey.values()],
                     deltaReuse: {
+                        retainedKeys: selected?.retained,
                         basePublicationId: sourcePublicationId,
                         baseNavigationRoot: sourceNavigationRoot,
                         symbolFilesToRewrite: [...replacedPaths],
@@ -2467,12 +2539,13 @@ export class IndexGenerationWorkflow {
             return {
                 candidate,
                 state: {
-                    canonicalRoot: this.ports.canonicalizeCodebasePath(codebasePath),
+                    canonicalRoot,
                     publicationId,
                     navigationRoot,
                     symbolRegistryManifestHash: candidate.manifestHash,
                     relationshipManifestHash: candidate.relationshipManifestHash,
                     registry,
+                    semanticKeys,
                     records: relationshipDelta.records,
                     analysisByFile: retainedAnalysisByFile,
                     providerCoverage: [...providerCoverageByKey.values()],
@@ -2528,11 +2601,9 @@ export class IndexGenerationWorkflow {
     ): Promise<boolean> {
         const tokenBefore = this.ports.resolveNavigationObservationToken(canonicalRoot, publicationId);
         if (!tokenBefore) return false;
-        const registryRead = await readSymbolRegistrySidecar({
-            normalizedRootPath: canonicalRoot,
-            publicationId,
-            navigationRoot,
-        });
+        const source = { normalizedRootPath: canonicalRoot, publicationId, navigationRoot };
+        const snapshot = await readNavigationSnapshot(source);
+        const registryRead = await readSymbolRegistrySidecar(source);
         if (registryRead.status !== 'ok') return false;
         const relationshipRead = await readRelationshipSidecar({
             normalizedRootPath: canonicalRoot,
@@ -2541,14 +2612,18 @@ export class IndexGenerationWorkflow {
         });
         if (relationshipRead.status !== 'ok') return false;
         const analyzer = this.ports.semanticAnalyzer;
-        if (analyzer?.prepareSourceTrees && !preparationSignal?.aborted) {
+        if ((analyzer?.prepareSourceTreesLazy || analyzer?.prepareSourceTrees) && !preparationSignal?.aborted) {
             const files = registryRead.registry.manifest.files;
             const languages = new Set(files.map(file => file.language).filter(language => analyzer.supportsLanguage(language)));
             if (languages.size === 1) {
                 const language = [...languages][0];
                 try {
-                    const sourceFiles = this.readSemanticSources(canonicalRoot, files.filter(file => file.language === language));
-                    await analyzer.prepareSourceTrees({ language, sourceFiles, auxiliaryFiles: [] }, preparationSignal);
+                    const load = () => this.readSemanticSources(canonicalRoot, files.filter(file => file.language === language));
+                    if (analyzer.prepareSourceTreesLazy) {
+                        await analyzer.prepareSourceTreesLazy(language, load, preparationSignal);
+                    } else {
+                        await analyzer.prepareSourceTrees?.({ language, sourceFiles: load(), auxiliaryFiles: [] }, preparationSignal);
+                    }
                 } catch (error) {
                     if (!preparationSignal?.aborted) {
                         console.warn(`[Context] Semantic source preparation failed for '${language}': ${error instanceof Error ? error.message : String(error)}`);
@@ -2560,6 +2635,7 @@ export class IndexGenerationWorkflow {
             return false;
         }
         this.retainNavigationDeltaState({
+            semanticKeys: snapshot ? snapshotSemanticKeys(snapshot.registry.registry) : undefined,
             canonicalRoot,
             publicationId,
             navigationRoot,

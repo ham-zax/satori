@@ -1,12 +1,13 @@
+import { indexForks } from './query-index';
 import { contribution } from '../symbols/navigation-pack-fixture';
 import { encodeShard, packSnapshot, stripUndefinedValuedKeys } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
-import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
+import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, prepareWorkerSymbolIndex, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import { traceRelationshipPath } from './trace-path';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { decodeSnapshot } from './snapshot-codec';
+import { decodeSnapshot, encodeSnapshot } from './snapshot-codec';
 import { NavigationPack, NAVIGATION_PACK, QUERY_INDEX } from '../symbols/navigation-pack';
 import os from 'node:os';
 import path from 'node:path';
@@ -2170,4 +2171,83 @@ test('truncated index lengths and non-finite navigation values are rejected', ()
     assert.throws(() => encodeShard([{ weight: Infinity } as unknown as RelationshipRecord]), /Non-finite/);
     const { edges } = encodeShard([{ weight: -0 } as unknown as RelationshipRecord]);
     assert.ok(Object.is(JSON.parse(edges[0].bytes.toString()).weight, -0));
+});
+
+test('query index fork preserves packed bytes while shifting retained rows and merging postings', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-fork-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const symbols = [
+        { ...makeSymbol('src/a.ts', 'alphaA', 'inst-a', 'ha'), parentKey: 'old-parent', extractorVersion: 'extractor-v0' },
+        makeSymbol('src/b.ts', 'alphaB', 'inst-b', 'hb'),
+        { ...makeSymbol('src/c.ts', 'alphaC', 'inst-c', 'hc'), extractorVersion: 'extractor-v2' },
+    ];
+    const fx = await writePublicationFixture(root, 'fork-index', 'alpha', symbols, []);
+    const store = new JsonNavigationStore({ persistentSnapshots: false });
+    const input = { ...fx.baseInput, expectedSymbolRegistryManifestHash: fx.symbolManifestHash };
+    const reg = await store.getManifest(input);
+    const verification = await store.verifyRelationships({ ...input, expectedRelationshipManifestHash: fx.relationshipManifestHash });
+    const adjacency = await store.getRelationshipAdjacency(input);
+    assert.equal(reg.status, 'ok');
+    assert.equal(verification.status, 'ok');
+    assert.equal(adjacency.status, 'ok');
+    const [a, b, c] = reg.registry.symbols;
+    const importEdge = (source: SymbolRecord, target: SymbolRecord): RelationshipRecord => ({
+        ...makeEdge(source.file, source.symbolInstanceId, source.symbolKey, target.symbolInstanceId, target.symbolKey),
+        type: 'IMPORTS',
+    });
+    const shardA = encodeShard([importEdge(a, c)], ['shared', 'd\0cbm:a']);
+    const shardC = encodeShard([importEdge(c, a)], ['shared', 'd\0cbm:c']);
+    const graph = { ...adjacency, manifest: { ...adjacency.manifest, files: adjacency.manifest.files.map(f =>
+        ({ ...f, relationshipCount: 1 })) }, adjacency: { ...adjacency.adjacency, recordCount: 3, validatedRecordCount: 3 } };
+    const parent = await packSnapshot(reg, verification, graph, new Map([
+        [a.file, shardA], [b.file, encodeShard([importEdge(b, a)], ['old', 'd\0cbm:old-b'])], [c.file, shardC],
+    ]));
+    // The worker gets independent copies, even when the parent holds slices
+    // of one serialization. Posting them must not detach the retained rows.
+    const storedParent = decodeSnapshot(encodeSnapshot(parent));
+    const { index, transfer } = prepareWorkerSymbolIndex(storedParent);
+    const delivered = structuredClone(index, { transfer });
+    assert.equal(index.symbols.bytes.byteLength, 0);
+    assert.equal(index.directory.byteLength, 0);
+    assert.equal(delivered.symbols.bytes.buffer.byteLength, parent.symbols.bytes.length);
+    assert.equal(delivered.directory.buffer.byteLength, parent.directory.length);
+    assert.deepEqual(Buffer.from(delivered.symbols.bytes), storedParent.symbols.bytes);
+    assert.deepEqual(Buffer.from(delivered.directory), storedParent.directory);
+
+    const added = makeSymbol(b.file, 'alpha雪', '🧪', 'new');
+    const manifest = { ...reg.registry.manifest, files: reg.registry.manifest.files.map(f =>
+        f.path === b.file ? { ...f, symbolCount: 2 } : f) };
+    const replacement = buildSymbolRegistry({ manifest, symbols: [b, added] });
+    const full = buildSymbolRegistry({ manifest, symbols: [a, b, added, c] });
+    const shardB = encodeShard([importEdge(added, c)], ['shared', 'd\0cbm:new-b']);
+    const expected = await packSnapshot({ ...reg, registry: full }, verification, graph, new Map([
+        [a.file, shardA], [b.file, shardB], [c.file, shardC],
+    ]));
+    indexForks.set(replacement, { parent: storedParent, changed: new Set([b.file]), retained: new Map([[a.file, []], [c.file, []]]),
+        replacement, removedExact: 1 });
+    const actual = await packSnapshot({ ...reg, registry: replacement }, verification, graph, new Map([[b.file, shardB]]));
+    assert.deepEqual(actual.semanticKeys, expected.semanticKeys);
+    assert.deepEqual([...actual.importersByFile], [...expected.importersByFile]);
+    assert.deepEqual(encodeSnapshot(actual), encodeSnapshot(expected));
+
+    const oldShardB = encodeShard([importEdge(b, a)], ['old', 'd\0cbm:old-b']);
+    const sameShape = makeSymbol(a.file, a.name, a.symbolInstanceId, a.fileHash);
+    const newShape = { ...sameShape, exported: undefined, extractorVersion: 'extractor-v2' };
+    const oldVersionSameShape = { ...sameShape, extractorVersion: a.extractorVersion };
+    for (const first of [sameShape, newShape, oldVersionSameShape]) {
+        // Remove the sole use of a shape, or introduce a new shape before all
+        // retained ones. The bytes must match a full repack even if the common
+        // extractor version changes with the first row.
+        const local = buildSymbolRegistry({ manifest: reg.registry.manifest, symbols: [first] });
+        const rebuilt = buildSymbolRegistry({ manifest: reg.registry.manifest, symbols: [first, b, c] });
+        const complete = await packSnapshot({ ...reg, registry: rebuilt }, verification, graph, new Map([
+            [a.file, shardA], [b.file, oldShardB], [c.file, shardC],
+        ]));
+        indexForks.set(local, { parent: storedParent, changed: new Set([a.file]),
+            retained: new Map([[b.file, []], [c.file, []]]), replacement: local, removedExact: 1 });
+        const delta = await packSnapshot({ ...reg, registry: local }, verification, graph, new Map([[a.file, shardA]]));
+        assert.equal(delta.symbols.extractorVersion, first.extractorVersion);
+        assert.deepEqual(delta.symbols.shapes, complete.symbols.shapes);
+        assert.deepEqual(encodeSnapshot(delta), encodeSnapshot(complete));
+    }
 });

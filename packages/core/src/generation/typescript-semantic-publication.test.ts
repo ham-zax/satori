@@ -8,6 +8,7 @@ import * as path from 'node:path';
 import * as ts from '../semantic/typescript-api';
 import { Worker } from 'node:worker_threads';
 import { LazyTypeScriptSemanticProjectAnalyzer } from '../relationships/lazy-typescript-semantic-analyzer';
+import { indexForks } from '../navigation/query-index';
 
 import { Context } from '../core/context';
 import { Embedding, EMBEDDING_NORMALIZATION_POLICY_VERSION } from '../embedding';
@@ -1507,11 +1508,13 @@ test('TypeScript compiler-backed calls derive TESTS edges while JSX component re
     }
 });
 
-for (const phase of ['full', 'incremental'] as const) {
+for (const phase of ['full', 'warm incremental', 'cold incremental'] as const) {
     test(`JavaScript compiler failure during ${phase} indexing withholds configured calls and preserves unrelated syntactic calls`, async () => {
-        class FailingJsCompilerAnalyzer extends TypeScriptSemanticProjectAnalyzer {
-            override async analyze(input: Parameters<TypeScriptSemanticProjectAnalyzer['analyze']>[0]) {
+        let usedSelectiveSnapshot = false;
+        class FailingJsCompilerAnalyzer extends LazyTypeScriptSemanticProjectAnalyzer {
+            override async analyze(input: ResolutionProjectInput) {
                 if (input.language === 'javascript' && (phase === 'full' || input.changedFiles)) {
+                    usedSelectiveSnapshot = indexForks.has(input.registry);
                     throw new Error('simulated javascript compiler crash');
                 }
                 return super.analyze(input);
@@ -1526,10 +1529,10 @@ for (const phase of ['full', 'incremental'] as const) {
             'configured/src/caller.js': 'import { configuredTarget } from "./target.js";\nexport function configuredCaller() { return configuredTarget(); }\n',
             'standalone/helper.js': 'export function standaloneHelper() { return 2; }\n',
             'standalone/entry.js': 'import { standaloneHelper } from "./helper.js";\nexport function standaloneEntry() { return standaloneHelper(); }\n',
-        }, new FailingJsCompilerAnalyzer());
+        }, new FailingJsCompilerAnalyzer(4, undefined, 1));
         try {
             await fixture.context.indexCodebase(fixture.root);
-            if (phase === 'incremental') {
+            if (phase !== 'full') {
                 const before = await readNavigation(fixture.context, fixture.root);
                 const priorCalls = callTargets(before.relationships.records, before.registry.symbolsByInstanceId);
                 assert.ok(priorCalls.some(({ source, target }) =>
@@ -1539,11 +1542,16 @@ for (const phase of ['full', 'incremental'] as const) {
                 assert.ok(before.relationships.analysisByFile.get('configured/src/caller.js')?.resolutionClaims
                     ?.some(claim => claim.providerId === 'satori-javascript-compiler' && claim.decision === 'resolved'));
 
+                if (phase === 'cold incremental') {
+                    // Start the delta from the persisted snapshot rather than the warm registry.
+                    fixture.context['indexGenerationWorkflow']['retainNavigationDeltaState'](undefined);
+                }
                 // Keep the caller unchanged so a stale claim could survive a failed delta.
                 fs.writeFileSync(path.join(fixture.root, 'configured/src/target.js'),
                     'export function configuredTarget() { return 42; }\n');
                 const delta = await fixture.context.reindexByChange(fixture.root);
                 assert.deepEqual(delta.changedFiles, ['configured/src/target.js']);
+                assert.equal(usedSelectiveSnapshot, phase === 'cold incremental');
             }
             const state = await readNavigation(fixture.context, fixture.root);
             const jsCoverage = state.relationships.manifest.providerCoverage.find(

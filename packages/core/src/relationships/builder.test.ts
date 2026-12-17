@@ -2747,6 +2747,26 @@ test('buildRelationshipDelta incrementally rebuilds CBM language relationships w
     assert.deepEqual(repeatDelta.records, delta.records);
     assert.deepEqual(repeatDelta.affectedFiles, ['main.go', 'service.go']);
     assert.deepEqual(repeatDelta.filesToRewrite, []);
+
+    // The writer fills missing receiver bindings and omits empty Python facts.
+    const fromDisk = new Map(analysisByFile);
+    const main = analysisByFile.get('main.go')!;
+    fromDisk.set('main.go', { ...main, receiverTypeBindings: [] });
+    const replay = (current: RelationshipAnalysisEvidence) => buildRelationshipDelta({
+        previousRegistry: nextRegistry,
+        registry: nextRegistry,
+        existingRecords: delta.records,
+        analysisByFile: new Map(analysisByFile).set('main.go', current),
+        previousAnalysisByFile: fromDisk,
+        changedFiles: new Set(),
+        mode: { kind: 'qualification', enabledUnpromotedCallLanguages: new Set(['go']) },
+        semanticEvidenceByLanguage: new Map([['go', freshEvidence]]),
+    });
+    const equivalent = replay({ ...main, pythonFlowFacts: [] });
+    assert.deepEqual(equivalent.records, delta.records);
+    assert.deepEqual(equivalent.filesToRewrite, []);
+    fromDisk.set('main.go', { ...main, receiverTypeBindings: [], resolutionClaims: [] });
+    assert.deepEqual(replay(main).filesToRewrite, ['main.go']);
 });
 
 

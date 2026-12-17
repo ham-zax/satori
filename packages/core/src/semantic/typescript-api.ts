@@ -21,6 +21,7 @@ export const {
     isGetAccessorDeclaration,
     isSetAccessorDeclaration,
     isVariableDeclaration,
+    isVariableStatement,
     isPropertyDeclaration,
     isFunctionLikeDeclaration,
     isSourceFile,

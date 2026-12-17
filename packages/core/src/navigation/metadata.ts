@@ -224,6 +224,10 @@ function appendSymbolMetadataCorpusRange(builder: SymbolMetadataCorpusBuilder, s
     }
 }
 
+export function metadataIdf(count: number, df: number) {
+    return Math.log(1 + (count - df + 0.5) / (df + 0.5));
+}
+
 function finishSymbolMetadataCorpus(builder: SymbolMetadataCorpusBuilder, manifestHash: string): SymbolMetadataCorpus {
     const { docs, docLengths, postings } = builder;
     const idf = new Map<string, number>();
@@ -231,7 +235,7 @@ function finishSymbolMetadataCorpus(builder: SymbolMetadataCorpusBuilder, manife
         const df = posting.length;
         // Positive Robertson-Sparck Jones IDF with the conventional +1
         // inside the logarithm: every matching term contributes >= 0.
-        idf.set(term, Math.log(1 + (docs.length - df + 0.5) / (df + 0.5)));
+        idf.set(term, metadataIdf(docs.length, df));
     }
     return {
         manifestHash,

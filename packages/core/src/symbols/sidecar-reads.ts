@@ -1,3 +1,4 @@
+import { compareRelationshipRecords, compareStrings } from '../relationships/shard-format';
 import { NavigationPack } from './navigation-pack';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -226,10 +227,7 @@ export type ReadRelationshipSidecarResult =
         warnings?: undefined;
     };
 
-// Shared path and file helpers
-export function compareStrings(a: string, b: string): number {
-    return a < b ? -1 : a > b ? 1 : 0;
-}
+export { compareRelationshipRecords, compareStrings };
 
 function normalizeRootPath(rootPath: string): string {
     const normalized = path.resolve(rootPath).replace(/\\/g, '/');
@@ -273,20 +271,6 @@ export function serializeShardJson(value: unknown): string {
 // The relationship manifest hash identifies a Publication's relationship graph.
 export function hashSerializedString(serialized: string): string {
     return crypto.createHash('sha256').update(serialized, 'utf8').digest('hex');
-}
-
-// Deterministic relationship record ordering
-export function compareRelationshipRecords(a: RelationshipRecord, b: RelationshipRecord): number {
-    if (a.file !== b.file) return compareStrings(a.file, b.file);
-    if (a.type !== b.type) return compareStrings(a.type, b.type);
-    if (a.sourceKey !== b.sourceKey) return compareStrings(a.sourceKey, b.sourceKey);
-    const aTarget = a.targetKey || a.targetInstanceId || a.targetPath || '';
-    const bTarget = b.targetKey || b.targetInstanceId || b.targetPath || '';
-    if (aTarget !== bTarget) return compareStrings(aTarget, bTarget);
-    const aLine = a.span?.startLine ?? 0;
-    const bLine = b.span?.startLine ?? 0;
-    if (aLine !== bLine) return aLine - bLine;
-    return compareStrings(a.sourceInstanceId || '', b.sourceInstanceId || '');
 }
 
 // Symbol registry reads

@@ -224,8 +224,20 @@ const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_
     return out ? out : source;
 }
 
+#ifdef SATORI_NATIVE
+#include <pthread.h>
+#include <stdatomic.h>
+static pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;
+#define LOCK_TREES() pthread_mutex_lock(&tree_lock)
+#define UNLOCK_TREES() pthread_mutex_unlock(&tree_lock)
+#else
+#define LOCK_TREES() ((void)0)
+#define UNLOCK_TREES() ((void)0)
+#endif
+
 static TSTree *satori_parse_source(TSParser *parser, const SatoriSourceFile *sf) {
     const TSLanguage *language = ts_parser_language(parser);
+    LOCK_TREES();
     if (language != s_tree_cache_language) {
         satori_clear_tree_cache();
         s_tree_cache_language = language;
@@ -234,8 +246,11 @@ static TSTree *satori_parse_source(TSParser *parser, const SatoriSourceFile *sf)
     SatoriTreeCacheEntry *entry = satori_tree_cache_lookup(language, sf, &empty_slot);
     if (entry && entry->source_len == sf->source_len
         && memcmp(entry->bytes + entry->path_len, sf->source, sf->source_len) == 0) {
-        return ts_tree_copy(entry->tree);
+        TSTree *copy = ts_tree_copy(entry->tree);
+        UNLOCK_TREES();
+        return copy;
     }
+    UNLOCK_TREES();
 
     CBMArena mask_arena;
     cbm_arena_init(&mask_arena);
@@ -263,6 +278,11 @@ static TSTree *satori_parse_source(TSParser *parser, const SatoriSourceFile *sf)
     }
     cbm_arena_destroy(&mask_arena);
     uint64_t bytes = (uint64_t)sf->path_len + sf->source_len;
+    LOCK_TREES();
+#ifdef SATORI_NATIVE
+    /* Another parser may have filled this slot while we were parsing. */
+    entry = satori_tree_cache_lookup(language, sf, &empty_slot);
+#endif
     if (!entry && empty_slot != UINT32_MAX) entry = &s_tree_cache[empty_slot];
     uint64_t old_bytes = entry && entry->tree
         ? (uint64_t)entry->path_len + entry->source_len
@@ -283,6 +303,7 @@ static TSTree *satori_parse_source(TSParser *parser, const SatoriSourceFile *sf)
             s_tree_cache_bytes = s_tree_cache_bytes - old_bytes + bytes;
         }
     }
+    UNLOCK_TREES();
     return tree;
 }
 
@@ -2163,9 +2184,220 @@ static int append_semantic_results(SatoriSession *s, const SatoriSourceFile *sou
         source_authority_root, resolved_calls, def_locs, NULL, NULL);
 }
 
+/* The caller owns result serialization and limits. Workers only walk distinct
+ * trees against finalized registries. Bound the lifetime of scratch arenas. */
+#ifdef SATORI_NATIVE
+#define WALK_BATCH 32
+#else
+#define WALK_BATCH 1
+#endif
+typedef struct {
+    CBMArena arena;
+    CBMResolvedCallArray calls;
+    int status;
+    const char *error_detail;
+} FileWalk;
+
+typedef struct WalkBatch {
+    FileWalk files[WALK_BATCH];
+    uint32_t begin, end;
+    SatoriSession *session;
+    TSTree **trees;
+    TSParser *parser;
+    const TSLanguage *language;
+    void *meta;
+    CBMTypeRegistry *registry;
+    SatoriDefLocArray *locations;
+    SatoriLspDefArray *defs;
+    CBMPHPCrossRegistry *php;
+    SatoriGoPackageTable *packages;
+    void (*walk)(struct WalkBatch *, uint32_t, FileWalk *, TSParser *);
+#ifdef SATORI_NATIVE
+    atomic_uint next;
+#endif
+} WalkBatch;
+
+static void release_walks(WalkBatch *batch) {
+    for (uint32_t i = batch->begin; i < batch->end; i++)
+        cbm_arena_destroy(&batch->files[i - batch->begin].arena);
+}
+
+#ifdef SATORI_NATIVE
+static void *run_walks(void *arg) {
+    WalkBatch *batch = arg;
+    TSParser *parser = ts_parser_new();
+    if (parser && ts_parser_set_language(parser, batch->language)) {
+        for (;;) {
+            uint32_t i = atomic_fetch_add(&batch->next, 1);
+            if (i >= batch->end) break;
+            batch->walk(batch, i, &batch->files[i - batch->begin], parser);
+        }
+    }
+    if (parser) ts_parser_delete(parser);
+    return NULL;
+}
+#endif
+
+static FileWalk *walk_file(WalkBatch *batch, uint32_t index) {
+    if (index >= batch->end) {
+        release_walks(batch);
+        batch->begin = index;
+        batch->end = index + WALK_BATCH;
+        if (batch->end > batch->session->source_count) batch->end = batch->session->source_count;
+        memset(batch->files, 0, sizeof(batch->files));
+        for (uint32_t i = index; i < batch->end; i++)
+            cbm_arena_init(&batch->files[i - index].arena);
+#ifdef SATORI_NATIVE
+        atomic_store(&batch->next, index);
+        pthread_t workers[3];
+        int started = 0;
+        while (started < 3 && batch->end - index >= 4 &&
+               !pthread_create(&workers[started], NULL, run_walks, batch)) started++;
+        for (;;) {
+            uint32_t i = atomic_fetch_add(&batch->next, 1);
+            if (i >= batch->end) break;
+            batch->walk(batch, i, &batch->files[i - index], batch->parser);
+        }
+        for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
+#else
+        batch->walk(batch, index, batch->files, batch->parser);
+#endif
+    }
+    FileWalk *file = &batch->files[index - batch->begin];
+    if (file->status) {
+        // Report only when consuming results, after any worker threads joined.
+        const char *message = file->error_detail;
+        if (!message) {
+            switch (file->status) {
+                case SATORI_SEMANTIC_ERR_PARSE_FAILED:
+                    message = "Tree-sitter parser failed to parse source file";
+                    break;
+                case SATORI_SEMANTIC_ERR_OUT_OF_MEMORY:
+                    message = "Out of memory resolving source file";
+                    break;
+                default:
+                    message = "Semantic resolution failed for source file";
+            }
+        }
+        set_session_error(batch->session, message);
+    }
+    return file;
+}
+
+static void walk_java(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriJavaSourceMeta *meta = batch->meta;
+    if (!meta[i].calls_eligible) return;
+    CBMTypeRegistry *registry = batch->registry;
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    TSNode root = ts_tree_root_node(trees[i]);
+    /* Collect single-type imports verified uniquely in this authority root
+     * so 0fe8b0cf's CBM_JAVA_IMPORT_IDENTITY contract resolves cross-package
+     * project types while keeping unverified, wildcard, and conflicting
+     * explicit single-type imports closed (JLS 7.5.1). */
+    typedef struct {
+        const char *local_name;
+        const char *imp_path;
+        bool conflicted;
+    } SatoriJavaRawImport;
+    SatoriJavaRawImport *raw_imports = NULL;
+    int raw_import_count = 0;
+    int raw_import_cap = 0;
+    uint32_t child_count = ts_node_named_child_count(root);
+    for (uint32_t c = 0; c < child_count; c++) {
+        TSNode imp = ts_node_named_child(root, c);
+        if (strcmp(ts_node_type(imp), "import_declaration") != 0) continue;
+        bool is_static = false;
+        bool is_wildcard = false;
+        const char *imp_path = NULL;
+        uint32_t icn = ts_node_child_count(imp);
+        for (uint32_t j = 0; j < icn; j++) {
+            TSNode ic = ts_node_child(imp, j);
+            if (!ts_node_is_named(ic)) {
+                char *tok = cbm_node_text(&file->arena, ic, s->sources[i].source);
+                if (tok && strcmp(tok, "static") == 0) is_static = true;
+                if (tok && strcmp(tok, "*") == 0) is_wildcard = true;
+            } else {
+                const char *ik = ts_node_type(ic);
+                if (strcmp(ik, "asterisk") == 0) is_wildcard = true;
+                else if (strcmp(ik, "scoped_identifier") == 0 || strcmp(ik, "identifier") == 0) {
+                    imp_path = cbm_node_text(&file->arena, ic, s->sources[i].source);
+                }
+            }
+        }
+        if (is_static || is_wildcard || !imp_path || !imp_path[0]) continue;
+        const char *dot = strrchr(imp_path, '.');
+        const char *local_name = dot ? dot + 1 : imp_path;
+        bool found = false;
+        for (int r = 0; r < raw_import_count; r++) {
+            if (strcmp(raw_imports[r].local_name, local_name) == 0) {
+                if (strcmp(raw_imports[r].imp_path, imp_path) != 0) {
+                    raw_imports[r].conflicted = true;
+                }
+                found = true;
+                break;
+            }
+        }
+        if (found) continue;
+        if (raw_import_count >= raw_import_cap) {
+            int new_cap = raw_import_cap == 0 ? 16 : raw_import_cap * 2;
+            SatoriJavaRawImport *nr = (SatoriJavaRawImport *)cbm_arena_alloc(
+                &file->arena, (size_t)new_cap * sizeof(SatoriJavaRawImport));
+            if (!nr) break;
+            if (raw_import_count > 0) {
+                memcpy(nr, raw_imports, (size_t)raw_import_count * sizeof(SatoriJavaRawImport));
+            }
+            raw_imports = nr;
+            raw_import_cap = new_cap;
+        }
+        raw_imports[raw_import_count].local_name = local_name;
+        raw_imports[raw_import_count].imp_path = imp_path;
+        raw_imports[raw_import_count].conflicted = false;
+        raw_import_count++;
+    }
+    const char **import_names = NULL;
+    const char **import_qns = NULL;
+    int import_count = 0;
+    if (raw_import_count > 0) {
+        import_names = (const char **)cbm_arena_alloc(
+            &file->arena, (size_t)raw_import_count * sizeof(const char *));
+        import_qns = (const char **)cbm_arena_alloc(
+            &file->arena, (size_t)raw_import_count * sizeof(const char *));
+        for (int r = 0; import_names && import_qns && r < raw_import_count; r++) {
+            if (raw_imports[r].conflicted) continue;
+            const char *imp_path = raw_imports[r].imp_path;
+            const SatoriDefLoc *imp_target = NULL;
+            if (def_locs_find_unique(batch->locations, imp_path, meta[i].authority_root, &imp_target) !=
+                    SATORI_DEF_LOOKUP_UNIQUE ||
+                !imp_target || imp_target->target_kind != SATORI_TARGET_NONE ||
+                !cbm_registry_lookup_type(registry, imp_path)) {
+                continue;
+            }
+            import_names[import_count] = raw_imports[r].local_name;
+            import_qns[import_count] = imp_path;
+            import_count++;
+        }
+    }
+
+    CBMFileResult empty_result;
+    memset(&empty_result, 0, sizeof(empty_result));
+    cbm_run_java_lsp_cross_with_registry(&file->arena, &empty_result,
+                                         s->sources[i].source, (int)s->sources[i].source_len,
+                                         meta[i].module_qn, registry,
+                                         import_names, import_qns, import_count,
+                                         trees[i], NULL, &file->calls);
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
+}
+
 static int resolve_java_project(SatoriSession *s) {
     int status = SATORI_SEMANTIC_OK;
     TSParser *parser = NULL;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     SatoriJavaSourceMeta *meta = NULL;
     uint64_t retained_bytes = 0;
@@ -2324,121 +2556,21 @@ static int resolve_java_project(SatoriSession *s) {
         }
 
         uint64_t total_call_sites = 0;
+        batch.session = s;
+        batch.trees = trees;
+        batch.parser = parser;
+        batch.language = ts_parser_language(parser);
+        batch.locations = &def_locs;
+        batch.meta = meta;
+        batch.walk = walk_java;
+        batch.registry = registry;
         for (uint32_t i = 0; i < s->source_count; i++) {
+            FileWalk *file = walk_file(&batch, i);
+            if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
             if (!meta[i].calls_eligible) continue;
-            /* The walk reads the shared registry through an overlay, so per-file
-             * resolver state and the parse tree can go with the file. */
-            CBMArena file_arena;
-            cbm_arena_init(&file_arena);
-            CBMResolvedCallArray resolved;
-            memset(&resolved, 0, sizeof(resolved));
-            if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
-                cbm_arena_destroy(&file_arena);
-                set_session_error(s, "Java Tree-sitter parser failed to parse source file");
-                status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-                goto cleanup;
-            }
-            TSNode root = ts_tree_root_node(trees[i]);
-            /* Collect single-type imports verified uniquely in this authority root
-             * so 0fe8b0cf's CBM_JAVA_IMPORT_IDENTITY contract resolves cross-package
-             * project types while keeping unverified, wildcard, and conflicting
-             * explicit single-type imports closed (JLS 7.5.1). */
-            typedef struct {
-                const char *local_name;
-                const char *imp_path;
-                bool conflicted;
-            } SatoriJavaRawImport;
-            SatoriJavaRawImport *raw_imports = NULL;
-            int raw_import_count = 0;
-            int raw_import_cap = 0;
-            uint32_t child_count = ts_node_named_child_count(root);
-            for (uint32_t c = 0; c < child_count; c++) {
-                TSNode imp = ts_node_named_child(root, c);
-                if (strcmp(ts_node_type(imp), "import_declaration") != 0) continue;
-                bool is_static = false;
-                bool is_wildcard = false;
-                const char *imp_path = NULL;
-                uint32_t icn = ts_node_child_count(imp);
-                for (uint32_t j = 0; j < icn; j++) {
-                    TSNode ic = ts_node_child(imp, j);
-                    if (!ts_node_is_named(ic)) {
-                        char *tok = cbm_node_text(&file_arena, ic, s->sources[i].source);
-                        if (tok && strcmp(tok, "static") == 0) is_static = true;
-                        if (tok && strcmp(tok, "*") == 0) is_wildcard = true;
-                    } else {
-                        const char *ik = ts_node_type(ic);
-                        if (strcmp(ik, "asterisk") == 0) is_wildcard = true;
-                        else if (strcmp(ik, "scoped_identifier") == 0 || strcmp(ik, "identifier") == 0) {
-                            imp_path = cbm_node_text(&file_arena, ic, s->sources[i].source);
-                        }
-                    }
-                }
-                if (is_static || is_wildcard || !imp_path || !imp_path[0]) continue;
-                const char *dot = strrchr(imp_path, '.');
-                const char *local_name = dot ? dot + 1 : imp_path;
-                bool found = false;
-                for (int r = 0; r < raw_import_count; r++) {
-                    if (strcmp(raw_imports[r].local_name, local_name) == 0) {
-                        if (strcmp(raw_imports[r].imp_path, imp_path) != 0) {
-                            raw_imports[r].conflicted = true;
-                        }
-                        found = true;
-                        break;
-                    }
-                }
-                if (found) continue;
-                if (raw_import_count >= raw_import_cap) {
-                    int new_cap = raw_import_cap == 0 ? 16 : raw_import_cap * 2;
-                    SatoriJavaRawImport *nr = (SatoriJavaRawImport *)cbm_arena_alloc(
-                        &file_arena, (size_t)new_cap * sizeof(SatoriJavaRawImport));
-                    if (!nr) break;
-                    if (raw_import_count > 0) {
-                        memcpy(nr, raw_imports, (size_t)raw_import_count * sizeof(SatoriJavaRawImport));
-                    }
-                    raw_imports = nr;
-                    raw_import_cap = new_cap;
-                }
-                raw_imports[raw_import_count].local_name = local_name;
-                raw_imports[raw_import_count].imp_path = imp_path;
-                raw_imports[raw_import_count].conflicted = false;
-                raw_import_count++;
-            }
-            const char **import_names = NULL;
-            const char **import_qns = NULL;
-            int import_count = 0;
-            if (raw_import_count > 0) {
-                import_names = (const char **)cbm_arena_alloc(
-                    &file_arena, (size_t)raw_import_count * sizeof(const char *));
-                import_qns = (const char **)cbm_arena_alloc(
-                    &file_arena, (size_t)raw_import_count * sizeof(const char *));
-                for (int r = 0; import_names && import_qns && r < raw_import_count; r++) {
-                    if (raw_imports[r].conflicted) continue;
-                    const char *imp_path = raw_imports[r].imp_path;
-                    const SatoriDefLoc *imp_target = NULL;
-                    if (def_locs_find_unique(&def_locs, imp_path, meta[i].authority_root, &imp_target) !=
-                            SATORI_DEF_LOOKUP_UNIQUE ||
-                        !imp_target || imp_target->target_kind != SATORI_TARGET_NONE ||
-                        !cbm_registry_lookup_type(registry, imp_path)) {
-                        continue;
-                    }
-                    import_names[import_count] = raw_imports[r].local_name;
-                    import_qns[import_count] = imp_path;
-                    import_count++;
-                }
-            }
-
-            CBMFileResult empty_result;
-            memset(&empty_result, 0, sizeof(empty_result));
-            cbm_run_java_lsp_cross_with_registry(&file_arena, &empty_result,
-                                                 s->sources[i].source, (int)s->sources[i].source_len,
-                                                 meta[i].module_qn, registry,
-                                                 import_names, import_qns, import_count,
-                                                 trees[i], NULL, &resolved);
-            ts_tree_delete(trees[i]);
-            trees[i] = NULL;
+            CBMResolvedCallArray resolved = file->calls;
             if (resolved.count < 0 ||
                 (uint64_t)resolved.count > SATORI_MAX_CALL_SITES - total_call_sites) {
-                cbm_arena_destroy(&file_arena);
                 set_session_error(s, "Resource limit exceeded: max Java call sites exceeded");
                 status = SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
                 goto cleanup;
@@ -2447,12 +2579,12 @@ static int resolve_java_project(SatoriSession *s) {
             status = append_semantic_results_with_visibility(s, &s->sources[i], meta[i].module_qn,
                                              meta[i].authority_root, &resolved, &def_locs,
                                              &meta[i].exclusions, NULL);
-            cbm_arena_destroy(&file_arena);
             if (status != SATORI_SEMANTIC_OK) goto cleanup;
         }
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) ts_tree_delete(trees[i]);
@@ -2743,10 +2875,55 @@ static void dedupe_resolved_calls(CBMResolvedCallArray *calls) {
 
 typedef enum { SATORI_SCOPED_KOTLIN, SATORI_SCOPED_PHP } SatoriScopedLanguage;
 
+static void walk_scoped(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriScopedSourceMeta *meta = batch->meta;
+    if (!meta[i].eligible) return;
+    CBMPHPCrossRegistry *shared_php = batch->php;
+    const bool kotlin = !shared_php;
+    CBMTypeRegistry registry;
+    cbm_registry_init(&registry, &file->arena);
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    TSNode root = ts_tree_root_node(trees[i]);
+    if (kotlin) {
+        cbm_kotlin_stdlib_register(&registry, &file->arena);
+        struct CBMHashTable *field_map = NULL;
+        cbm_kotlin_register_lsp_defs(&file->arena, &registry, batch->defs->items, (int)batch->defs->count, &field_map);
+        cbm_registry_finalize(&registry);
+        /* Own-file overlay (CBM 67ff40d5): the project registry holds this
+         * file's classes from definitions without property types. The walk
+         * re-registers them from the AST with typed fields, so they must
+         * shadow the definition-built entries of the same QN. */
+        CBMTypeRegistry overlay;
+        cbm_registry_init(&overlay, &file->arena);
+        overlay.fallback = &registry;
+        overlay.tail_arena = &file->arena;
+        KotlinLSPContext ctx;
+        kotlin_lsp_init(&ctx, &file->arena, s->sources[i].source, (int)s->sources[i].source_len,
+                        &overlay, meta[i].scope_qn, meta[i].scope_qn, "", NULL, &file->calls);
+        ctx.overlay_index_arena = &file->arena;
+        kotlin_lsp_process_file(&ctx, root);
+        cbm_ht_free(field_map);
+    } else {
+        registry.fallback = &shared_php->reg;
+        cbm_run_php_lsp_cross_with_registry(&file->arena, s->sources[i].source,
+                                            (int)s->sources[i].source_len, meta[i].scope_qn,
+                                            &registry, shared_php, NULL, 0, NULL, NULL, 0,
+                                            trees[i], &file->calls, NULL);
+    }
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
+}
+
 static int resolve_scoped_project(SatoriSession *s, SatoriScopedLanguage language) {
     const bool kotlin = language == SATORI_SCOPED_KOTLIN;
     int status = SATORI_SEMANTIC_OK;
     TSParser *parser = NULL;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     SatoriScopedSourceMeta *meta = NULL;
     uint64_t retained_bytes = 0;
@@ -2828,51 +3005,21 @@ static int resolve_scoped_project(SatoriSession *s, SatoriScopedLanguage languag
         }
     }
     uint64_t total_call_sites = 0;
+    batch.session = s;
+    batch.trees = trees;
+    batch.parser = parser;
+    batch.language = ts_parser_language(parser);
+    batch.locations = &def_locs;
+    batch.meta = meta;
+    batch.walk = walk_scoped;
+    batch.defs = &defs;
+    batch.php = shared_php;
     for (uint32_t i = 0; i < s->source_count; i++) {
+        FileWalk *file = walk_file(&batch, i);
+        if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
         if (!meta[i].eligible) continue;
-        CBMArena file_arena;
-        cbm_arena_init(&file_arena);
-        CBMTypeRegistry registry;
-        cbm_registry_init(&registry, &file_arena);
-        CBMResolvedCallArray resolved;
-        memset(&resolved, 0, sizeof(resolved));
-        if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
-            cbm_arena_destroy(&file_arena);
-            set_session_error(s, "Tree-sitter parser failed to parse source file");
-            status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-            goto cleanup;
-        }
-        TSNode root = ts_tree_root_node(trees[i]);
-        if (kotlin) {
-            cbm_kotlin_stdlib_register(&registry, &file_arena);
-            struct CBMHashTable *field_map = NULL;
-            cbm_kotlin_register_lsp_defs(&file_arena, &registry, defs.items, (int)defs.count, &field_map);
-            cbm_registry_finalize(&registry);
-            /* Own-file overlay (CBM 67ff40d5): the project registry holds this
-             * file's classes from definitions without property types. The walk
-             * re-registers them from the AST with typed fields, so they must
-             * shadow the definition-built entries of the same QN. */
-            CBMTypeRegistry overlay;
-            cbm_registry_init(&overlay, &file_arena);
-            overlay.fallback = &registry;
-            overlay.tail_arena = &file_arena;
-            KotlinLSPContext ctx;
-            kotlin_lsp_init(&ctx, &file_arena, s->sources[i].source, (int)s->sources[i].source_len,
-                            &overlay, meta[i].scope_qn, meta[i].scope_qn, "", NULL, &resolved);
-            ctx.overlay_index_arena = &file_arena;
-            kotlin_lsp_process_file(&ctx, root);
-            cbm_ht_free(field_map);
-        } else {
-            registry.fallback = &shared_php->reg;
-            cbm_run_php_lsp_cross_with_registry(&file_arena, s->sources[i].source,
-                                                (int)s->sources[i].source_len, meta[i].scope_qn,
-                                                &registry, shared_php, NULL, 0, NULL, NULL, 0,
-                                                trees[i], &resolved, NULL);
-        }
-        ts_tree_delete(trees[i]);
-        trees[i] = NULL;
+        CBMResolvedCallArray resolved = file->calls;
         if (resolved.count < 0 || (uint64_t)resolved.count > SATORI_MAX_CALL_SITES - total_call_sites) {
-            cbm_arena_destroy(&file_arena);
             set_session_error(s, "Resource limit exceeded: max call sites exceeded");
             status = SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
             goto cleanup;
@@ -2883,12 +3030,12 @@ static int resolve_scoped_project(SatoriSession *s, SatoriScopedLanguage languag
          * per-file arena can go right after. */
         status = append_semantic_results(s, &s->sources[i], meta[i].scope_qn, meta[i].authority_root,
                                          &resolved, &def_locs);
-        cbm_arena_destroy(&file_arena);
         if (status != SATORI_SEMANTIC_OK) goto cleanup;
     }
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) ts_tree_delete(trees[i]);
@@ -3147,9 +3294,28 @@ static int csharp_collect_definitions(CBMArena *arena, SatoriLspDefArray *defs,
     return SATORI_SEMANTIC_OK;
 }
 
+static void walk_csharp(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriCSharpSourceMeta *meta = batch->meta;
+    if (!meta[i].eligible) return;
+    CBMTypeRegistry *registry = batch->registry;
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    cbm_run_cs_lsp_cross_with_registry(&file->arena, s->sources[i].source,
+                                       (int)s->sources[i].source_len,
+                                       meta[i].module_qn, registry,
+                                       NULL, 0, trees[i], &file->calls);
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
+}
+
 static int resolve_csharp_project(SatoriSession *s) {
     int status = SATORI_SEMANTIC_OK;
     TSParser *parser = NULL;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     SatoriCSharpSourceMeta *meta = NULL;
     uint64_t retained_bytes = 0;
@@ -3245,29 +3411,21 @@ static int resolve_csharp_project(SatoriSession *s) {
             goto cleanup;
         }
         uint64_t total_call_sites = 0;
+        batch.session = s;
+        batch.trees = trees;
+        batch.parser = parser;
+        batch.language = ts_parser_language(parser);
+        batch.locations = &def_locs;
+        batch.meta = meta;
+        batch.walk = walk_csharp;
+        batch.registry = registry;
         for (uint32_t i = 0; i < s->source_count; i++) {
+            FileWalk *file = walk_file(&batch, i);
+            if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
             if (!meta[i].eligible) continue;
-            /* The walk reads the registry through a const pointer, so per-file
-             * resolver state and the parse tree can go with the file. */
-            CBMArena file_arena;
-            cbm_arena_init(&file_arena);
-            CBMResolvedCallArray resolved;
-            memset(&resolved, 0, sizeof(resolved));
-            if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
-                cbm_arena_destroy(&file_arena);
-                set_session_error(s, "C# Tree-sitter parser failed to parse source file");
-                status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-                goto cleanup;
-            }
-            cbm_run_cs_lsp_cross_with_registry(&file_arena, s->sources[i].source,
-                                               (int)s->sources[i].source_len,
-                                               meta[i].module_qn, registry,
-                                               NULL, 0, trees[i], &resolved);
-            ts_tree_delete(trees[i]);
-            trees[i] = NULL;
+            CBMResolvedCallArray resolved = file->calls;
             if (resolved.count < 0 ||
                 (uint64_t)resolved.count > SATORI_MAX_CALL_SITES - total_call_sites) {
-                cbm_arena_destroy(&file_arena);
                 set_session_error(s, "Resource limit exceeded: max C# call sites exceeded");
                 status = SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
                 goto cleanup;
@@ -3276,12 +3434,12 @@ static int resolve_csharp_project(SatoriSession *s) {
             status = append_semantic_results_with_visibility(s, &s->sources[i], meta[i].module_qn,
                                              meta[i].authority_root, &resolved, &def_locs,
                                              &meta[i].exclusions, NULL);
-            cbm_arena_destroy(&file_arena);
             if (status != SATORI_SEMANTIC_OK) goto cleanup;
         }
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) ts_tree_delete(trees[i]);
@@ -3804,9 +3962,27 @@ static uint32_t cpp_include_closure(const SatoriCppSourceMeta *files, uint32_t c
     return count;
 }
 
+static void walk_cpp(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriCppSourceMeta *meta = batch->meta;
+    CBMTypeRegistry *registry = batch->registry;
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    cbm_run_c_lsp_cross_with_registry(&file->arena, s->sources[i].source,
+                                      (int)s->sources[i].source_len,
+                                      "", true, registry, NULL, NULL, 0,
+                                      trees[i], &file->calls);
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
+}
+
 static int resolve_cpp_project(SatoriSession *s) {
     int status = SATORI_SEMANTIC_OK;
     TSParser *parser = NULL;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     SatoriCppSourceMeta *meta = NULL;
     bool *visited = NULL;
@@ -3887,28 +4063,20 @@ static int resolve_cpp_project(SatoriSession *s) {
             goto cleanup;
         }
         uint64_t total_call_sites = 0;
+        batch.session = s;
+        batch.trees = trees;
+        batch.parser = parser;
+        batch.language = ts_parser_language(parser);
+        batch.locations = &def_locs;
+        batch.meta = meta;
+        batch.walk = walk_cpp;
+        batch.registry = registry;
         for (uint32_t i = 0; i < s->source_count; i++) {
-            /* The registry is read-only here, so per-file resolver state can
-             * go with the file instead of growing the session arena. */
-            CBMArena file_arena;
-            cbm_arena_init(&file_arena);
-            CBMResolvedCallArray resolved;
-            memset(&resolved, 0, sizeof(resolved));
-            if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
-                cbm_arena_destroy(&file_arena);
-                set_session_error(s, "C++ Tree-sitter parser failed to parse source file");
-                status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-                goto cleanup;
-            }
-            cbm_run_c_lsp_cross_with_registry(&file_arena, s->sources[i].source,
-                                              (int)s->sources[i].source_len,
-                                              "", true, registry, NULL, NULL, 0,
-                                              trees[i], &resolved);
-            ts_tree_delete(trees[i]);
-            trees[i] = NULL;
+            FileWalk *file = walk_file(&batch, i);
+            if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
+            CBMResolvedCallArray resolved = file->calls;
             if (resolved.count < 0 ||
                 (uint64_t)resolved.count > SATORI_MAX_CALL_SITES - total_call_sites) {
-                cbm_arena_destroy(&file_arena);
                 set_session_error(s, "Resource limit exceeded: max C++ call sites exceeded");
                 status = SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
                 goto cleanup;
@@ -3920,12 +4088,12 @@ static int resolve_cpp_project(SatoriSession *s) {
             };
             status = append_semantic_results_with_visibility(s, &s->sources[i], "", NULL,
                                                                   &resolved, &def_locs, &meta[i].exclusions, &visibility);
-            cbm_arena_destroy(&file_arena);
             if (status != SATORI_SEMANTIC_OK) goto cleanup;
         }
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) ts_tree_delete(trees[i]);
@@ -4250,9 +4418,30 @@ static int rust_collect_definitions(CBMArena *arena, SatoriLspDefArray *defs,
     return SATORI_SEMANTIC_OK;
 }
 
+static void walk_rust(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriRustSourceMeta *meta = batch->meta;
+    if (!meta[i].eligible) return;
+    CBMTypeRegistry *registry = batch->registry;
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    cbm_run_rust_lsp_cross_with_registry(&file->arena, s->sources[i].source,
+                                         (int)s->sources[i].source_len,
+                                         meta[i].module_qn, registry,
+                                         NULL, NULL, 0, trees[i],
+                                         meta[i].crate ? &meta[i].crate->manifest : NULL,
+                                         &file->calls, NULL);
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
+}
+
 static int resolve_rust_project(SatoriSession *s) {
     int status = SATORI_SEMANTIC_OK;
     TSParser *parser = NULL;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     SatoriRustSourceMeta *meta = NULL;
     uint64_t retained_bytes = 0;
@@ -4337,31 +4526,21 @@ static int resolve_rust_project(SatoriSession *s) {
             goto cleanup;
         }
         uint64_t total_call_sites = 0;
+        batch.session = s;
+        batch.trees = trees;
+        batch.parser = parser;
+        batch.language = ts_parser_language(parser);
+        batch.locations = &def_locs;
+        batch.meta = meta;
+        batch.walk = walk_rust;
+        batch.registry = registry;
         for (uint32_t i = 0; i < s->source_count; i++) {
+            FileWalk *file = walk_file(&batch, i);
+            if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
             if (!meta[i].eligible) continue;
-            /* The registry is const here, so per-file resolver state and the
-             * parse tree can go with the file. */
-            CBMArena file_arena;
-            cbm_arena_init(&file_arena);
-            CBMResolvedCallArray resolved;
-            memset(&resolved, 0, sizeof(resolved));
-            if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
-                cbm_arena_destroy(&file_arena);
-                set_session_error(s, "Rust Tree-sitter parser failed to parse source file");
-                status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-                goto cleanup;
-            }
-            cbm_run_rust_lsp_cross_with_registry(&file_arena, s->sources[i].source,
-                                                 (int)s->sources[i].source_len,
-                                                 meta[i].module_qn, registry,
-                                                 NULL, NULL, 0, trees[i],
-                                                 meta[i].crate ? &meta[i].crate->manifest : NULL,
-                                                 &resolved, NULL);
-            ts_tree_delete(trees[i]);
-            trees[i] = NULL;
+            CBMResolvedCallArray resolved = file->calls;
             if (resolved.count < 0 ||
                 (uint64_t)resolved.count > SATORI_MAX_CALL_SITES - total_call_sites) {
-                cbm_arena_destroy(&file_arena);
                 set_session_error(s, "Resource limit exceeded: max Rust call sites exceeded");
                 status = SATORI_SEMANTIC_ERR_RESOURCE_LIMIT_EXCEEDED;
                 goto cleanup;
@@ -4369,12 +4548,12 @@ static int resolve_rust_project(SatoriSession *s) {
             total_call_sites += (uint64_t)resolved.count;
             status = append_semantic_results(s, &s->sources[i], meta[i].module_qn,
                                              NULL, &resolved, &def_locs);
-            cbm_arena_destroy(&file_arena);
             if (status != SATORI_SEMANTIC_OK) goto cleanup;
         }
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) ts_tree_delete(trees[i]);
@@ -4388,6 +4567,30 @@ cleanup:
     if (parser) ts_parser_delete(parser);
     return status;
 }
+
+#ifdef SATORI_NATIVE
+typedef struct {
+    SatoriSession *session;
+    const TSLanguage *language;
+    atomic_uint next;
+    uint32_t count;
+} SatoriParseBatch;
+
+static void *prepare_batch(void *arg) {
+    SatoriParseBatch *batch = arg;
+    TSParser *parser = ts_parser_new();
+    if (parser && ts_parser_set_language(parser, batch->language)) {
+        for (;;) {
+            uint32_t i = atomic_fetch_add(&batch->next, 1);
+            if (i >= batch->count) break;
+            TSTree *tree = satori_parse_source(parser, &batch->session->sources[i]);
+            if (tree) ts_tree_delete(tree);
+        }
+    }
+    if (parser) ts_parser_delete(parser);
+    return NULL;
+}
+#endif
 
 int satori_semantic_prepare(SatoriSemanticHandle handle) {
     SatoriSession *s = find_session(handle);
@@ -4405,6 +4608,24 @@ int satori_semantic_prepare(SatoriSemanticHandle handle) {
     else if (strcmp(s->language, "kotlin") == 0) language = tree_sitter_kotlin();
     else if (strcmp(s->language, "php") == 0) language = tree_sitter_php_only();
 
+#ifdef SATORI_NATIVE
+    /* Only warm a corpus that fits. Resolution checks every cache miss itself. */
+    if (s->source_count >= 4) {
+        SatoriParseBatch batch = {s, language, 0, 0};
+        uint64_t bytes = 0;
+        while (batch.count < s->source_count) {
+            bytes += s->sources[batch.count].source_len;
+            if (bytes > SATORI_TREE_CACHE_BYTES) break;
+            batch.count++;
+        }
+        pthread_t workers[3];
+        int started = 0;
+        while (started < 3 && !pthread_create(&workers[started], NULL, prepare_batch, &batch)) started++;
+        prepare_batch(&batch);
+        for (int i = 0; i < started; i++) pthread_join(workers[i], NULL);
+    }
+    return SATORI_SEMANTIC_OK;
+#endif
     TSParser *parser = ts_parser_new();
     if (!parser || !language || !ts_parser_set_language(parser, language)) {
         set_session_error(s, "Failed to configure Tree-sitter parser for preparation");
@@ -4422,6 +4643,35 @@ int satori_semantic_prepare(SatoriSemanticHandle handle) {
     }
     ts_parser_delete(parser);
     return SATORI_SEMANTIC_OK;
+}
+
+static void walk_go(WalkBatch *batch, uint32_t i, FileWalk *file, TSParser *parser) {
+    SatoriSession *s = batch->session;
+    TSTree **trees = batch->trees;
+    SatoriGoSourceMeta *meta = batch->meta;
+    if (!meta[i].calls_eligible) return;
+    SatoriSourceFile *sf = &s->sources[i];
+    if (!satori_retained_or_parsed_tree(parser, &trees[i], &s->sources[i])) {
+        file->status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
+        return;
+    }
+    TSNode root = ts_tree_root_node(trees[i]);
+    CBMResolvedCallArray resolved_calls;
+    memset(&file->calls, 0, sizeof(resolved_calls));
+
+    GoLSPContext ctx;
+    go_lsp_init(&ctx, &file->arena, sf->source, sf->source_len, batch->registry,
+                meta[i].package_qn, &file->calls);
+    file->status = extract_ast_imports(&ctx, root, sf->source, batch->packages);
+    if (file->status) {
+        if (file->status == SATORI_SEMANTIC_ERR_OUT_OF_MEMORY)
+            file->error_detail = "Out of memory extracting Go imports";
+        return;
+    }
+    go_lsp_process_file(&ctx, root);
+
+    ts_tree_delete(trees[i]);
+    trees[i] = NULL;
 }
 
 int satori_semantic_resolve(SatoriSemanticHandle handle) {
@@ -4470,6 +4720,7 @@ int satori_semantic_resolve(SatoriSemanticHandle handle) {
     }
 
     int status = SATORI_SEMANTIC_OK;
+    WalkBatch batch = {0};
     TSTree **trees = NULL;
     TSParser *parser = NULL;
     SatoriGoSourceMeta *source_meta = NULL;
@@ -4665,36 +4916,21 @@ int satori_semantic_resolve(SatoriSemanticHandle handle) {
     cbm_registry_finalize(&reg);
 
     // Phase 3: Resolve calls only from authoritative files against the authoritative registry.
+    batch.session = s;
+    batch.trees = trees;
+    batch.parser = parser;
+    batch.language = ts_parser_language(parser);
+    batch.locations = &def_locs;
+    batch.meta = source_meta;
+    batch.walk = walk_go;
+    batch.packages = &packages;
+    batch.registry = &reg;
     for (uint32_t i = 0; i < s->source_count; i++) {
-        if (!source_meta[i].calls_eligible) {
-            if (trees[i]) ts_tree_delete(trees[i]);
-            trees[i] = NULL;
-            continue;
-        }
-
+        FileWalk *file = walk_file(&batch, i);
+        if ((status = file->status) != SATORI_SEMANTIC_OK) goto cleanup;
+        if (!source_meta[i].calls_eligible) continue;
         SatoriSourceFile *sf = &s->sources[i];
-        if (!satori_retained_or_parsed_tree(parser, &trees[i], sf)) {
-            set_session_error(s, "Tree-sitter parser failed to parse source file");
-            status = SATORI_SEMANTIC_ERR_PARSE_FAILED;
-            goto cleanup;
-        }
-        TSNode root = ts_tree_root_node(trees[i]);
-        CBMResolvedCallArray resolved_calls;
-        memset(&resolved_calls, 0, sizeof(resolved_calls));
-
-        GoLSPContext ctx;
-        go_lsp_init(&ctx, &s->arena, sf->source, sf->source_len, &reg,
-                    source_meta[i].package_qn, &resolved_calls);
-        status = extract_ast_imports(&ctx, root, sf->source, &packages);
-        if (status != SATORI_SEMANTIC_OK) {
-            set_session_error(s, "Out of memory extracting Go imports");
-            goto cleanup;
-        }
-        go_lsp_process_file(&ctx, root);
-
-        ts_tree_delete(trees[i]);
-        trees[i] = NULL;
-
+        CBMResolvedCallArray resolved_calls = file->calls;
         if (resolved_calls.count < 0 ||
             (uint64_t)resolved_calls.count > SATORI_MAX_CALL_SITES - total_call_sites) {
             set_session_error(s, "Resource limit exceeded: max call sites exceeded");
@@ -4826,6 +5062,7 @@ int satori_semantic_resolve(SatoriSemanticHandle handle) {
     }
 
 cleanup:
+    release_walks(&batch);
     if (trees) {
         for (uint32_t i = 0; i < s->source_count; i++) {
             if (trees[i]) {

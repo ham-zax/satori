@@ -2,10 +2,17 @@
   "abiVersion": 1,
   "upstreamCommit": "9a4da7a314833d8d965b74612e1f25fef5371861",
   "emscriptenVersion": "3.1.64",
-  "semanticSourceDigest": "2b4de06dc2200a965957b9d614d921a8f0159b9fa8c998f9065bc901f50d6d16",
+  "semanticSourceDigest": "564a452eddba2d29581327e998a02f0f62c37756cb5cda481dd320d4d4ceac1d",
   "buildRecipeDigest": "10486f35c80a77adf01caf051265425c058d17dfda15b2bec61dc467b4214d59",
   "jsSha256": "2def74d7edcd1545d662151ad71129fce793bd2411079f0e9d74e98aea3cbe66",
-  "wasmSha256": "72283cbd9a5418280484115c62fe0033b1129d9d35d19106ab42700d9563fd5b",
+  "wasmSha256": "75241e5f0504243ff6c10c2bfa51104d45a571e6e1161be597f0774fa0990792",
+  "wasm": {
+    "compressedFile": "satori-semantic-engine.wasm.br",
+    "compressedSizeBytes": 1659178,
+    "compressedSha256": "320b00ee00420ff40fa1c090b5223dfafec5ead4308e262653f73742156a3e56",
+    "uncompressedSizeBytes": 17314632,
+    "uncompressedSha256": "75241e5f0504243ff6c10c2bfa51104d45a571e6e1161be597f0774fa0990792"
+  },
   "languages": {
     "go": {
       "semanticRevision": "go-v5",
@@ -35,12 +42,5 @@
       "semanticRevision": "php-v4",
       "grammar": "tree-sitter-php"
     }
-  },
-  "wasm": {
-    "compressedFile": "satori-semantic-engine.wasm.br",
-    "compressedSizeBytes": 1659771,
-    "compressedSha256": "f41393eb056528a2fd0aea3ce73050068d603f5b27d92f5c7ff1fad703ec4291",
-    "uncompressedSizeBytes": 17313112,
-    "uncompressedSha256": "72283cbd9a5418280484115c62fe0033b1129d9d35d19106ab42700d9563fd5b"
   }
 }

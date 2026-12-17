@@ -18,7 +18,7 @@ import type {
 import { resolveSemanticEngineDir } from '../../language-analysis/language-runtime-assets';
 import { Utf8SourceMap } from '../../language-analysis/source-map';
 import { defaultSemanticLanguageRegistry, type SemanticLanguageRegistry } from '../descriptor';
-import { WasmSemanticEngine } from './wasm-engine';
+import { WasmSemanticEngine, type WasmSemanticSession } from './wasm-engine';
 import { ReceiverBindingKind, SATORI_SEMANTIC_DIAG_PARTIAL_SOURCE, SATORI_SEMANTIC_DIAG_UNMODELED_SOURCE, SemanticDecision as WasmSemanticDecision, SemanticStrategy as WasmSemanticStrategy } from './wasm-types';
 
 function loadEngineManifestLanguages(): Set<string> {
@@ -50,12 +50,17 @@ export const DEFAULT_MAX_SEMANTIC_SOURCE_BYTES = 1_048_576;
 export const NATIVE_MAX_SESSION_SOURCES = 20_000;
 export const NATIVE_MAX_SESSION_SOURCE_BYTES = 100 * 1024 * 1024;
 
+export interface SemanticEngine {
+    createSession(language: string): Promise<Pick<WasmSemanticSession,
+        'addSource' | 'addAuxiliary' | 'prepare' | 'resolve' | 'diagnostics' | 'destroy'>>;
+}
+
 export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
     private readonly compiledNativeLanguages: Set<string>;
     private readonly maxSourceBytes: number;
 
     constructor(
-        private readonly engineProvider: () => Promise<WasmSemanticEngine> = () => WasmSemanticEngine.create(),
+        private readonly engineProvider: () => Promise<SemanticEngine> = () => WasmSemanticEngine.create(),
         private readonly languageRegistry: SemanticLanguageRegistry = defaultSemanticLanguageRegistry,
         compiledNativeLanguages?: readonly string[],
         /**
@@ -122,6 +127,13 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
     }
 
     async analyze(input: SemanticProjectInput): Promise<SemanticProjectEvidence> {
+        return this.analyzeProject(input);
+    }
+
+    async analyzeProject(input: SemanticProjectInput, disk?: {
+        sizes: ReadonlyMap<string, number>;
+        load: (paths: string[]) => Promise<Map<string, string>>;
+    }): Promise<SemanticProjectEvidence> {
         if (!this.supportsLanguage(input.language)) {
             return {
                 language: input.language,
@@ -134,10 +146,17 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
 
         try {
             const sourceMapByFile = new Map<string, Utf8SourceMap>();
+            let sources = new Map<string, string>();
+            const sourceMap = (file: string) => {
+                if (!sourceMapByFile.has(file)) {
+                    const source = sources.get(file);
+                    if (source !== undefined) sourceMapByFile.set(file, new Utf8SourceMap(source));
+                }
+                return sourceMapByFile.get(file);
+            };
             const skippedFiles: SemanticSkippedFile[] = [];
             const partialFiles: SemanticPartialFile[] = [];
-            const skipOverBudget = (kind: string, filePath: string, source: string): boolean => {
-                const bytes = Buffer.byteLength(source, 'utf8');
+            const skipOverBudget = (kind: string, filePath: string, bytes: number): boolean => {
                 if (bytes <= this.maxSourceBytes) return false;
                 skippedFiles.push({ path: filePath, reason: 'source_too_large', bytes });
                 console.warn(
@@ -148,22 +167,30 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
             };
 
             for (const aux of input.auxiliaryFiles) {
-                if (skipOverBudget('auxiliary file', aux.path, aux.source)) continue;
+                if (skipOverBudget('auxiliary file', aux.path, Buffer.byteLength(aux.source))) continue;
                 session.addAuxiliary(aux.role, aux.path, aux.source);
             }
 
             for (const src of input.sourceFiles) {
-                if (skipOverBudget('source file', src.path, src.source)) continue;
-                session.addSource(src.path, src.source);
-                sourceMapByFile.set(src.path, new Utf8SourceMap(src.source));
+                if (skipOverBudget('source file', src.path, disk?.sizes.get(src.path) ?? Buffer.byteLength(src.source))) continue;
+                session.addSource(src.path, disk ? src.sourceHash : src.source);
+                if (!disk) sources.set(src.path, src.source);
             }
 
             const rawResults = await session.resolve();
+            if (disk) {
+                const paths = new Set<string>();
+                for (const raw of rawResults) {
+                    paths.add(raw.sourceFile);
+                    if (raw.targetFile) paths.add(raw.targetFile);
+                }
+                sources = await disk.load([...paths]);
+            }
             const rawDiagnostics = session.diagnostics();
             if (rawDiagnostics.length > 0) {
                 const sourceBytesByPath = new Map<string, number>();
                 for (const src of input.sourceFiles) {
-                    sourceBytesByPath.set(src.path, Buffer.byteLength(src.source, 'utf8'));
+                    sourceBytesByPath.set(src.path, disk?.sizes.get(src.path) ?? Buffer.byteLength(src.source, 'utf8'));
                 }
                 const seenSkipped = new Set(skippedFiles.map((file) => file.path));
                 const seenPartial = new Set<string>();
@@ -187,7 +214,7 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
 
             for (const raw of rawResults) {
                 const occurrences = occurrencesByFile.get(raw.sourceFile) ?? [];
-                const srcMap = sourceMapByFile.get(raw.sourceFile) ?? new Utf8SourceMap('');
+                const srcMap = sourceMap(raw.sourceFile) ?? new Utf8SourceMap('');
 
                 let strategy: SemanticStrategy = 'unknown';
                 if (raw.strategy === WasmSemanticStrategy.DIRECT_CALL) strategy = 'direct_call';
@@ -208,7 +235,7 @@ export class WasmSemanticProjectAnalyzer implements SemanticProjectAnalyzer {
                 else if (raw.receiverBindingKind === ReceiverBindingKind.RANGE_VARIABLE) receiverKind = 'range_variable';
                 else if (raw.receiverBindingKind === ReceiverBindingKind.EMBEDDED_PROMOTED) receiverKind = 'embedded_promoted';
 
-                const targetMap = raw.targetFile ? sourceMapByFile.get(raw.targetFile) : undefined;
+                const targetMap = raw.targetFile ? sourceMap(raw.targetFile) : undefined;
                 const targetKind: SemanticTargetKind = raw.targetKind === 2 ? 'method' : (raw.targetKind === 1 ? 'function' : 'none');
 
                 let targetProvenance: SemanticTargetProvenance | undefined;

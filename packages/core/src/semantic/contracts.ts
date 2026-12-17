@@ -14,6 +14,8 @@ export interface SemanticAuxiliaryFile {
 }
 
 export interface SemanticProjectInput {
+    /** The root of hash-checked source observations, when available. */
+    readonly sourceRoot?: string;
     readonly language: string;
     readonly sourceFiles: readonly SemanticSourceFile[];
     readonly auxiliaryFiles: readonly SemanticAuxiliaryFile[];
@@ -110,6 +112,8 @@ export interface SemanticProviderCoverage {
 }
 
 export interface SemanticProjectEvidence {
+    /** Omission requires rebuilding every source of this language. */
+    readonly affectedSourceFiles?: ReadonlySet<string>;
     readonly language: string;
     readonly occurrencesByFile: ReadonlyMap<string, readonly SemanticResolvedOccurrence[]>;
     /**

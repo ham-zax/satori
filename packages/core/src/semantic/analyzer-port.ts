@@ -1,4 +1,4 @@
-import type { SemanticProjectInput, SemanticProjectEvidence } from './contracts';
+import type { SemanticProjectInput, SemanticProjectEvidence, SemanticSourceFile } from './contracts';
 
 export interface SemanticProjectAnalyzer {
     /** Releases an idle execution scope without disabling subsequent analysis. */
@@ -11,6 +11,8 @@ export interface SemanticProjectAnalyzer {
      */
     provableLimitFailure?(language: string, sourceFileBytes: readonly number[]): string | undefined;
     prepareSourceTrees?(input: SemanticProjectInput, signal?: AbortSignal): Promise<void>;
-    analyze(input: SemanticProjectInput): Promise<SemanticProjectEvidence>;
+    /** Warm the execution scope, loading verified sources only if it can reuse their trees. */
+    prepareSourceTreesLazy?(language: string, load: () => readonly SemanticSourceFile[], signal?: AbortSignal): Promise<void>;
+    analyze(input: SemanticProjectInput, signal?: AbortSignal): Promise<SemanticProjectEvidence>;
     dispose?(): Promise<void>;
 }

@@ -5,6 +5,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import workerThreads from 'node:worker_threads';
 import { ThreadedWasmSemanticProjectAnalyzer } from './wasm-threaded-analyzer';
 import { DEFAULT_MAX_SEMANTIC_SOURCE_BYTES } from './wasm-analyzer';
+import type { WasmWorkerRequest } from './wasm-worker-runner';
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -21,7 +22,7 @@ function controlledWorkers(t: import('node:test').TestContext, postFailure?: { w
     const workers: FakeWorker[] = [];
     class FakeWorker extends EventEmitter {
         readonly exitGate = deferred<number>();
-        readonly requests: Array<{ id: number; prepareOnly?: true }> = [];
+        readonly requests: WasmWorkerRequest[] = [];
         terminateCalls = 0;
         postError?: Error;
         constructor() {
@@ -29,7 +30,7 @@ function controlledWorkers(t: import('node:test').TestContext, postFailure?: { w
             workers.push(this);
             if (workers.length === postFailure?.worker) this.postError = postFailure.error;
         }
-        postMessage(request: { id: number; prepareOnly?: true }) {
+        postMessage(request: WasmWorkerRequest) {
             if (this.postError) throw this.postError;
             this.requests.push(request);
         }
@@ -77,6 +78,57 @@ test('preparation succeeds without retiring the worker and removes its abort lis
     workers[0].exitGate.resolve(0);
     await analyzer.dispose();
     assertNoPending(analyzer);
+});
+
+test('native standby reaches the ready worker without loading source files', async t => {
+    const { analyzer, workers } = controlledWorkers(t);
+    const preparation = analyzer.prepareSourceTreesLazy('go', () => {
+        assert.fail('native standby must not open source files');
+    });
+    await flushMicrotasks();
+    const [worker] = workers;
+    assert.equal(worker.requests.length, 1);
+    assert.equal(worker.requests[0].prepareOnly, true);
+    assert.equal(worker.requests[0].lazyPreparation, true);
+    assert.deepEqual(worker.requests[0].input.sourceFiles, []);
+    worker.succeed();
+    await preparation;
+    assert.equal(analyzer.hasLiveWorker(), true);
+});
+
+test('WASM standby loads verified source files only after the worker requests them', async t => {
+    const { analyzer, workers } = controlledWorkers(t);
+    let reads = 0;
+    const preparation = analyzer.prepareSourceTreesLazy('go', () => {
+        reads++;
+        return SMALL_GO_PROJECT.sourceFiles;
+    });
+    await flushMicrotasks();
+    const [worker] = workers;
+    const [{ id }] = worker.requests;
+    assert.equal(reads, 0);
+    worker.emit('message', { id, needsPreparationSources: true });
+    assert.equal(reads, 1);
+    assert.equal(worker.requests[1].id, id);
+    assert.equal(worker.requests[1].prepareOnly, true);
+    assert.equal(worker.requests[1].lazyPreparation, undefined);
+    assert.deepEqual(worker.requests[1].input.sourceFiles, SMALL_GO_PROJECT.sourceFiles);
+    worker.succeed(id);
+    await preparation;
+});
+
+test('cancelling standby never runs a queued source read', async t => {
+    const { analyzer, workers } = controlledWorkers(t);
+    const signal = new AbortController();
+    const result = assert.rejects(analyzer.prepareSourceTreesLazy('go', () => {
+        assert.fail('retired worker must not open source files');
+    }, signal.signal), { name: 'AbortError' });
+    await flushMicrotasks();
+    const [worker] = workers;
+    signal.abort();
+    worker.emit('message', { id: worker.requests[0].id, needsPreparationSources: true });
+    worker.exitGate.resolve(0);
+    await result;
 });
 
 for (const failure of ['abort', 'failure'] as const) {
@@ -595,4 +647,43 @@ test('explicit idle semantic release awaits exit and preserves subsequent eviden
         const actual = await analyzer.analyze(SMALL_GO_PROJECT);
         assert.deepEqual(actual, expected);
     } finally { await analyzer.dispose(); }
+});
+
+test('retired worker closes stale source and native request ports', async t => {
+    const { analyzer, workers } = controlledWorkers(t);
+    const abort = new AbortController();
+    const result = assert.rejects(analyzer.analyze(SMALL_GO_PROJECT, abort.signal), { name: 'AbortError' });
+    await flushMicrotasks();
+    const [worker] = workers;
+    const [{ id }] = worker.requests;
+    abort.abort();
+
+    let sourceClosed = false;
+    let nativeClosed = false;
+    worker.emit('message', { id, paths: ['main.go'], port: { close: () => { sourceClosed = true; } } });
+    worker.emit('message', { id, input: new Uint8Array(), port: { close: () => { nativeClosed = true; } } });
+    assert.equal(sourceClosed, true);
+    assert.equal(nativeClosed, true);
+
+    worker.exitGate.resolve(0);
+    await result;
+});
+
+test('aborting analysis joins the native child before retiring the worker', async t => {
+    const { analyzer, workers } = controlledWorkers(t);
+    const abort = new AbortController();
+    const result = analyzer.analyze(SMALL_GO_PROJECT, abort.signal);
+    await flushMicrotasks();
+    const controller = new AbortController();
+    const child = deferred<void>();
+    const request = analyzer['pendingRequests'].get(workers[0].requests[0].id)!;
+    request.native = { controller, closed: child.promise };
+    abort.abort();
+    await flushMicrotasks();
+    assert.equal(controller.signal.aborted, true);
+    assert.equal(workers[0].terminateCalls, 0);
+    child.resolve();
+    workers[0].exitGate.resolve(0);
+    await assert.rejects(result, { name: 'AbortError' });
+    assertNoPending(analyzer);
 });

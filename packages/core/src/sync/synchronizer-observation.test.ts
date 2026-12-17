@@ -104,3 +104,38 @@ test('final source refusal bounds and sorts path details without committing a ch
         fs.rmSync(root, { recursive: true, force: true });
     }
 });
+
+test('batch comparisons follow same-size edits, deletions, additions and restores without committing', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-batch-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const files = ['a.ts', 'b.ts', 'c.ts'];
+    const write = (file: string, value: string) => fs.writeFileSync(path.join(root, file), value);
+    write('a.ts', 'aaa');
+    write('b.ts', 'bbb');
+    const sync = new FileSynchronizer(root, [], ['.ts']);
+    await (await sync.prepareChanges()).commit();
+
+    async function check(status: 'matches' | 'differs') {
+        const paths = [...files].reverse();
+        assert.deepEqual(await sync.comparePathsToOwnedCheckpoint(paths), { status });
+        assert.deepEqual(await sync.comparePathsToOwnedCheckpointFastPath(paths), {
+            status: 'compared', comparison: { status },
+        });
+    }
+    await check('matches');
+    write('a.ts', 'zzz');
+    fs.unlinkSync(path.join(root, 'b.ts'));
+    write('c.ts', 'ccc');
+    await check('differs');
+    const delta = await sync.prepareChanges();
+    assert.deepEqual(delta.changes.modified, ['a.ts']);
+    assert.deepEqual(delta.changes.removed, ['b.ts']);
+    assert.deepEqual(delta.changes.added, ['c.ts']);
+    assert.deepEqual(delta.fileHashes, new Map([['a.ts', 'zzz'], ['c.ts', 'ccc']].map(([file, value]) =>
+        [file, createHash('sha256').update(value).digest('hex')])));
+    write('a.ts', 'aaa');
+    fs.unlinkSync(path.join(root, 'c.ts'));
+    await check('differs');
+    write('b.ts', 'bbb');
+    await check('matches');
+});

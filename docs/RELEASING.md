@@ -57,6 +57,27 @@ Before publishing, the packed-release smoke verifies:
 Do not replace these exact dependencies with ranges. The upgrade command rejects
 incomplete, mismatched, out-of-root, or downgrade-producing closures.
 
+## Native verification for Core 0.19.3
+
+On 2026-12-18 the release candidate passed on Linux x64 under WSL and on
+native AArch64 hardware via ARM WebHarness (OCI, job 301, Node 24.19.0,
+hardware SHA2 available). Each packaged local-query binary matched 20
+independent SHA-256 cases. Native semantic results and diagnostics matched
+WASM for Go, Java, C#, C++, Rust, Kotlin and PHP. The fixtures also checked
+known targets independently, including four explicit Java imports.
+
+The runs used packages assembled before the version bump. Compare the SHA-256
+digests of the extracted binaries when repacking. Repeat the hardware checks
+if the executable bytes change.
+
+| Asset | SHA-256 |
+|---|---|
+| native-linux-x64/assets/local-query/query | f1a37a9d5ebbdfad16a179abed26a5d3281bf106eacf4f4f80e6e85d9120734f |
+| native-linux-x64/assets/semantic-engine/semantic | 3218aefd3e2f1b5fbc3825f36594034e1e52ccc261dfd45e63fd87048ef7e1be |
+| native-linux-arm64/assets/local-query/query | 034fbbdfda3c5f776aa8d88ffbcdff1208f62f0d1377b3cbea3d66c36020d396 |
+| native-linux-arm64/assets/semantic-engine/semantic | c5c633e5aacee379f652100de487a64b1b128b2982324c3d0a5ef04ce9391bbe |
+| Semantic WASM (uncompressed) | 3cfe6b442f7635b63894539ae111c2a6e7fb104ccd9659b292bf4cae5f659c90 |
+
 ## Release Procedure
 
 ### GitHub Actions with npm trusted publishing

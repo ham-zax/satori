@@ -760,7 +760,7 @@ typedef struct {
     SatoriDefLoc *items;
     uint32_t count;
     uint32_t cap;
-    bool sorted; /* by qualified_name, maintained lazily by def_locs_find_unique */
+    bool sorted; /* by qualified_name */
 } SatoriDefLocArray;
 
 typedef enum {
@@ -828,6 +828,12 @@ static int def_loc_compare(const void *left, const void *right) {
     return order;
 }
 
+static void def_locs_sort(SatoriDefLocArray *arr) {
+    if (arr->sorted) return;
+    if (arr->count > 1) qsort(arr->items, arr->count, sizeof(SatoriDefLoc), def_loc_compare);
+    arr->sorted = true;
+}
+
 /* Finds the one definition named `qn`. With an authority root, only
  * definitions in that root count, so the same name in another project of the
  * batch neither resolves nor makes a local target ambiguous. Sorted once by
@@ -838,10 +844,7 @@ static SatoriDefLookupState def_locs_find_unique(SatoriDefLocArray *arr, const c
                                                   const SatoriDefLoc **out) {
     if (out) *out = NULL;
     if (!arr || !qn || arr->count == 0) return SATORI_DEF_LOOKUP_NONE;
-    if (!arr->sorted) {
-        qsort(arr->items, arr->count, sizeof(SatoriDefLoc), def_loc_compare);
-        arr->sorted = true;
-    }
+    def_locs_sort(arr);
     uint32_t lo = 0, hi = arr->count;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
@@ -2554,6 +2557,10 @@ static int resolve_java_project(SatoriSession *s) {
             status = SATORI_SEMANTIC_ERR_OUT_OF_MEMORY;
             goto cleanup;
         }
+
+        /* Explicit imports look up this shared array during the parallel walk.
+         * Finish sorting here so that no worker can mutate it on first use. */
+        def_locs_sort(&def_locs);
 
         uint64_t total_call_sites = 0;
         batch.session = s;

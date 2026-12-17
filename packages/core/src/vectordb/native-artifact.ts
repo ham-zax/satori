@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { verifiedExecutable } from '../utils/native-executable';
 import { POTION_DIMENSION } from '../runtime-contract';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import type { CandidatePathsForTermsResult, IndexedVectorDocument, VectorDocument, VectorFilterField } from './types';
@@ -88,37 +89,14 @@ type RecordLocation = Fields & {
 const localRequire = createRequire(__filename);
 
 export function queryExecutable(): string {
-    const invalid = (cause?: unknown): Error => new Error(
-        'Invalid or missing native query executable. Reinstall Satori.',
-        cause === undefined ? undefined : { cause },
-    );
-    let directory: string;
     try {
         const packageJsonPath = localRequire.resolve(
             `@satori-code/native-${process.platform}-${process.arch}/package.json`,
         );
-        directory = path.join(path.dirname(packageJsonPath), 'assets', 'local-query');
-    } catch (error) {
-        throw invalid(error);
+        return verifiedExecutable(path.join(path.dirname(packageJsonPath), 'assets', 'local-query', 'query'));
+    } catch (cause) {
+        throw new Error('Invalid or missing native query executable. Reinstall Satori.', { cause });
     }
-    const file = path.join(directory, 'query');
-    let sha256: string;
-    try {
-        ({ sha256 } = JSON.parse(fs.readFileSync(path.join(directory, 'manifest.json'), 'utf8')));
-    } catch (error) {
-        throw invalid(error);
-    }
-    let bytes: Buffer;
-    try {
-        bytes = fs.readFileSync(file);
-    } catch (error) {
-        throw invalid(error);
-    }
-    if (!sha256 || createHash('sha256').update(bytes).digest('hex') !== sha256) {
-        throw invalid();
-    }
-    if (!(fs.statSync(file).mode & 0o111)) fs.chmodSync(file, 0o755);
-    return file;
 }
 
 export function terms(text: string): string {
@@ -471,17 +449,21 @@ export class NativeCandidate {
                 const vectors = new BufferedFdWriter(vectorsFd);
                 const lexical = new BufferedFdWriter(lexicalFd);
                 const records = new BufferedFdWriter(recordsFd);
+                const rows = this.ordered();
+                if (this.source) lexical.writeString('!runs\n');
+                // The parent stays pinned through seal. A run selects the same ordinals
+                // for vectors, postings, document payloads and their filter fields.
                 const fields: Fields[] = [];
-                const isFork = this.source !== undefined;
-                for (const row of this.ordered()) {
-                    const key = String(fields.length).padStart(10, '0') + '\t';
-                    if (isFork && row.ordinal !== undefined) {
-                        // Fork mode copies unchanged vectors, inv_norms, postings, and nav
-                        // payloads directly from /proc/self/fd/3 in Rust.
-                        const ref = '@' + row.ordinal + '\n';
-                        lexical.writeString(ref);
-                        records.writeString(key + ref);
-                    } else if (
+                for (let i = 0; i < rows.length; i++) {
+                    const row = rows[i];
+                    if (this.source && row.ordinal !== undefined) {
+                        const start = i;
+                        while (i + 1 < rows.length && rows[i + 1].ordinal === row.ordinal + i + 1 - start) i++;
+                        lexical.writeString('@' + row.ordinal + ':' + (i - start + 1) + '\n');
+                        continue;
+                    }
+                    const key = String(i).padStart(10, '0') + '\t';
+                    if (
                         row.termsPosition
                         && row.position.offset === row.vectorOffset + VECTOR_BYTES
                         && row.termsPosition.offset === row.position.offset + row.position.length
@@ -510,7 +492,13 @@ export class NativeCandidate {
                     fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
                         lexicalSourceHash: row.lexicalSourceHash });
                 }
-                records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
+                if (this.source) {
+                    records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension }).slice(0, -1)
+                        + ',"fields":[\n');
+                    for (const field of fields) records.writeString(JSON.stringify(field) + '\n');
+                } else {
+                    records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
+                }
                 vectors.flush();
                 lexical.flush();
                 records.flush();

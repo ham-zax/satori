@@ -192,3 +192,27 @@ test('staged append retries after validation fails with buffered and flushed row
         ['committed', 'new content']);
     assert.equal(vectorAt(rows[1]!).readFloatLE(4), 1);
 });
+
+test('compact forks preserve complete artifact bytes across retained runs and escaped fields', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-fork-runs-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const ids = ['a', 'b},{"id":"z', 'c', 'd', 'é', '猫'];
+    const docs = ids.map(id => indexedDocument(id, id));
+    const added = indexedDocument('cc', 'new');
+    const seal = async (dir: string, fresh: IndexedVectorDocument[], parent?: string) => {
+        const directory = path.join(root, dir);
+        fs.mkdirSync(directory);
+        const candidate = new NativeCandidate(directory, 2, parent ? openArtifact(parent, 'same') : undefined);
+        try {
+            if (parent) candidate.entries.delete('c');
+            await candidate.append(fresh);
+            await candidate.seal('same');
+            return path.join(directory, 'index');
+        } finally { candidate.close(); }
+    };
+    const parent = await seal('base', docs);
+    const delta = await seal('delta', [added], parent);
+    const full = await seal('full', [...docs.filter(doc => doc.document.id !== 'c'), added]);
+    assert.deepEqual(fs.readFileSync(delta), fs.readFileSync(full));
+    assert.deepEqual(fs.readFileSync(await seal('again', [], delta)), fs.readFileSync(full));
+});

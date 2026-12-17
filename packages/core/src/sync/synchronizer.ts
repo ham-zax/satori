@@ -19,6 +19,7 @@ import {
     normalizeSynchronizerRelPath,
     observeSynchronizerPath,
     observeSynchronizerPathWithSensitivity,
+    runBoundedWorkers,
     scanSynchronizerState,
 } from './sync-scan';
 import type {
@@ -481,25 +482,21 @@ export class FileSynchronizer {
     private async compareObservedPaths(
         observedPaths: readonly string[],
         checkpointVersionBefore: number,
-        firstObservations?: ReadonlyMap<string, ExactPathObservation>,
+        firstObservations?: readonly ExactPathObservation[],
     ): Promise<SourceFreshnessPathComparison> {
         const expectedHashes = new Map(
             observedPaths.map((relativePath) => [relativePath, this.fileHashes.get(relativePath)]),
         );
-        const first = new Map<string, ExactPathObservation>(firstObservations);
         const observationContext = this.buildScanContext(false, new Map(), new Map());
+        const observe = (index: number) => observeSynchronizerPath(observationContext, observedPaths[index]);
+        let first: readonly ExactPathObservation[];
         try {
-            for (const relativePath of observedPaths) {
-                if (!first.has(relativePath)) {
-                    first.set(relativePath, await observeSynchronizerPath(observationContext, relativePath));
-                }
-            }
-            for (const relativePath of observedPaths) {
-                const firstObservation = first.get(relativePath);
-                const second = await observeSynchronizerPath(observationContext, relativePath);
-                if (!firstObservation || JSON.stringify(firstObservation) !== JSON.stringify(second)) {
-                    return { status: 'unavailable' };
-                }
+            // Keep a barrier between passes so every path has an overlapping observation window.
+            const concurrency = observationContext.hashConcurrency;
+            first = firstObservations ?? await runBoundedWorkers(concurrency, observedPaths.length, observe);
+            const second = await runBoundedWorkers(concurrency, observedPaths.length, observe);
+            if (first.some((value, index) => JSON.stringify(value) !== JSON.stringify(second[index]))) {
+                return { status: 'unavailable' };
             }
         } catch {
             return { status: 'unavailable' };
@@ -507,8 +504,8 @@ export class FileSynchronizer {
         if (checkpointVersionBefore !== this.checkpointVersion) {
             return { status: 'unavailable' };
         }
-        for (const relativePath of observedPaths) {
-            const current = first.get(relativePath);
+        for (const [index, relativePath] of observedPaths.entries()) {
+            const current = first[index];
             const currentHash = current?.kind === 'indexed' ? current.hash : undefined;
             if (expectedHashes.get(relativePath) !== currentHash) {
                 return { status: 'differs' };
@@ -553,22 +550,27 @@ export class FileSynchronizer {
             return { status: 'compared', comparison: { status: 'matches' } };
         }
         const observationContext = this.buildScanContext(false, new Map(), new Map());
-        const firstObservations = new Map<string, ExactPathObservation>();
-        try {
-            for (const relativePath of prepared.observedPaths) {
-                // Sensitivity is derived from this very observation pass, so
-                // it cannot describe a different file state than `first`: a
-                // mutation during the descriptor read throws instead and is
-                // reported unavailable below, never as a proven comparison.
-                const { observation: first, additionalControlCouldAffect } =
-                    await observeSynchronizerPathWithSensitivity(observationContext, relativePath);
-                firstObservations.set(relativePath, first);
-                if (additionalControlCouldAffect) {
-                    return { status: 'additional-controls-required' };
-                }
-            }
-        } catch {
-            return { status: 'compared', comparison: { status: 'unavailable' } };
+        const firstObservations: ExactPathObservation[] = [];
+        let stop = false;
+        const observations = await runBoundedWorkers(
+            observationContext.hashConcurrency,
+            prepared.observedPaths.length,
+            async (index) => {
+                // Workers claim ascending indices. Once a decisive result is known,
+                // only already claimed paths can still affect the ordered decision.
+                if (stop) return undefined;
+                const result = await observeSynchronizerPathWithSensitivity(observationContext, prepared.observedPaths[index])
+                    .catch(() => undefined);
+                if (!result || result.additionalControlCouldAffect) stop = true;
+                return result;
+            },
+        );
+        // Resolve failures and control sensitivity in canonical path order, even
+        // when a later path fails before an earlier one requests full controls.
+        for (const result of observations) {
+            if (!result) return { status: 'compared', comparison: { status: 'unavailable' } };
+            if (result.additionalControlCouldAffect) return { status: 'additional-controls-required' };
+            firstObservations.push(result.observation);
         }
         return {
             status: 'compared',

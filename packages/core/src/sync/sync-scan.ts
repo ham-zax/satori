@@ -16,6 +16,7 @@ import {
     openDirectoryInsideRootSync,
     openRegularFileAtDirectoryDescriptorSync,
     openRegularFileInsideRoot,
+    openRegularFileInsideRootSync,
     RootBoundFileError,
 } from './root-bound-fs';
 import type { SnapshotFileStatSignature } from './snapshot-codec';
@@ -236,15 +237,20 @@ async function hashFileBytes(
             };
         }
         const hasher = crypto.createHash('sha256');
-        // `end` is inclusive: read at most one byte past the observed size so a
-        // concurrently growing file fails the size check instead of streaming on.
-        const stream = handle.createReadStream({ autoClose: false, start: 0, end: before.size });
-        for await (const chunk of stream) {
-            hasher.update(chunk as Buffer);
+        // Keep one bounded read window per worker, including a byte to detect growth.
+        const buffer = Buffer.allocUnsafe(Math.min(before.size + 1, 64 * 1024));
+        let offset = 0;
+        while (offset <= before.size) {
+            const length = Math.min(buffer.length, before.size + 1 - offset);
+            const { bytesRead } = await handle.read(buffer, 0, length, offset);
+            if (!bytesRead) break;
+            hasher.update(buffer.subarray(0, bytesRead));
+            offset += bytesRead;
         }
         const after = await handle.stat();
         if (
-            after.dev !== before.dev
+            offset !== before.size
+            || after.dev !== before.dev
             || after.ino !== before.ino
             || after.size !== before.size
             || after.mtimeMs !== before.mtimeMs
@@ -252,14 +258,14 @@ async function hashFileBytes(
         ) {
             throw new Error(`File changed while being hashed: ${filePath}`);
         }
-        const currentPathHandle = await openRegularFileInsideRoot(filePath, context.rootDir);
+        const currentFd = openRegularFileInsideRootSync(filePath, context.rootDir);
         try {
-            const currentPathStat = await currentPathHandle.stat();
+            const currentPathStat = fsSync.fstatSync(currentFd);
             if (currentPathStat.dev !== after.dev || currentPathStat.ino !== after.ino) {
                 throw new Error(`File path was replaced while being hashed: ${filePath}`);
             }
         } finally {
-            await currentPathHandle.close().catch(() => undefined);
+            fsSync.closeSync(currentFd);
         }
         return {
             hash: hasher.digest('hex'),
@@ -305,7 +311,14 @@ export async function runBoundedWorkers<T>(
             results[currentIndex] = await worker(currentIndex);
         }
     });
-    await Promise.all(workers);
+    try {
+        await Promise.all(workers);
+    } catch (error) {
+        // Stop assigning work and release all in-flight descriptors before returning.
+        cursor = workCount;
+        await Promise.allSettled(workers);
+        throw error;
+    }
     return results as T[];
 }
 

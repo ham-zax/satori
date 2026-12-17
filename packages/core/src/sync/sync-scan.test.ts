@@ -471,7 +471,7 @@ test('observeSynchronizerPath reads at most one byte past the observed size of a
         const original = 'export const grow = 1;\n';
         fs.writeFileSync(targetPath, original, 'utf8');
 
-        // createHash runs after the size was observed and before the stream opens,
+        // createHash runs after the size was observed and before the first read,
         // so growing the file here models a writer racing the hash read.
         const realCreateHash = crypto.createHash;
         let hashedBytes = 0;
@@ -705,4 +705,15 @@ test('observeSynchronizerPath does not index a path below a symlinked directory'
         const scanned = await scanSynchronizerState(context);
         assert.deepEqual([...scanned.fileHashes.keys()], ['real/a.ts']);
     });
+});
+
+test('runBoundedWorkers drains active observations before reporting failure', async () => {
+    let finished = false;
+    const failure = new Error('failed observation');
+    await assert.rejects(runBoundedWorkers(2, 2, async (index) => {
+        if (index === 0) throw failure;
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        finished = true;
+    }), failure);
+    assert.equal(finished, true);
 });

@@ -117,7 +117,10 @@ interface ProjectSnapshot {
  * What one analysis of a root leaves for the next delta. It is valid only as
  * the base of a delta from the exact registry it was computed for.
  */
+export class TypeScriptShardsRequired extends Error {}
+
 interface RootResolutionState {
+    readonly unsharded?: boolean;
     readonly registryDigest: string;
     readonly snapshots: ReadonlyMap<string, ProjectSnapshot>;
     readonly fileToProject: ReadonlyMap<string, string>;
@@ -509,11 +512,19 @@ function controlIdentity(
     rootPath: string,
     controlFiles: readonly string[],
     boundary?: TypeScriptFsBoundary,
+    hashCache?: Map<string, string>,
 ): readonly [string, string][] {
-    return controlFiles.map((absolutePath) => [
-        relativeInsideRoot(rootPath, absolutePath) ?? normalizeAbsolute(absolutePath),
-        fileContentHash(absolutePath, TYPESCRIPT_METADATA_FILE_BYTES, boundary),
-    ] as const);
+    return controlFiles.map((absolutePath) => {
+        let digest = hashCache?.get(absolutePath);
+        if (digest === undefined) {
+            digest = fileContentHash(absolutePath, TYPESCRIPT_METADATA_FILE_BYTES, boundary);
+            hashCache?.set(absolutePath, digest);
+        }
+        return [
+            relativeInsideRoot(rootPath, absolutePath) ?? normalizeAbsolute(absolutePath),
+            digest,
+        ] as const;
+    });
 }
 
 function projectSetEnvironmentConfigId(
@@ -1027,12 +1038,15 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
     }
 
     /** `analyze`, plus where a resource-limit failure was met, for merging shards. */
-    async analyzeShard(input: ResolutionProjectInput): Promise<TypeScriptShardEvidence> {
+    async analyzeShard(
+        input: ResolutionProjectInput,
+        options?: { readonly unsharded?: boolean },
+    ): Promise<TypeScriptShardEvidence> {
         clearTimeout(this.idleReleaseTimer);
         this.activeAnalyses += 1;
         this.projectFailureRank = [0, 0];
         try {
-            return await this.analyzeProjects(input);
+            return await this.analyzeProjects(input, options);
         } finally {
             this.activeAnalyses -= 1;
             this.scheduleIdleRelease();
@@ -1049,7 +1063,10 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         this.idleReleaseTimer.unref?.();
     }
 
-    private async analyzeProjects(input: ResolutionProjectInput): Promise<TypeScriptShardEvidence> {
+    private async analyzeProjects(
+        input: ResolutionProjectInput,
+        options?: { readonly unsharded?: boolean },
+    ): Promise<TypeScriptShardEvidence> {
         const language = normalizeCompilerLanguage(input.language);
         if (!language) {
             throw new Error(`Unsupported resolution language '${input.language}'.`);
@@ -1091,9 +1108,14 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             if (!(error instanceof TypeScriptReadLimitError)) throw error;
             discoveryFailure = `TypeScript semantic metadata is ${error.bytes} bytes, exceeding the ${TYPESCRIPT_METADATA_FILE_BYTES} byte per-file budget.`;
         }
+        // A single changed control or shared import can invalidate every plan.
+        // Hand the delta back before either compiler pass can evict its own sessions.
+        if (options?.unsharded && this.options.shard && plans.length > this.maxSessions) {
+            throw new TypeScriptShardsRequired();
+        }
         if (language === 'javascript' && !discoveryFailure && plans.length === 0) {
             const previousState = input.changedFiles
-                ? this.previousRootState(rootPath, input.previousRegistry, language)
+                ? this.previousRootState(rootPath, input.previousRegistry, language, options?.unsharded === true)
                 : undefined;
             const manifestPaths = new Set(input.registry.manifest.files.map((file) => normalizeRelative(file.path)));
             const formerOwnedFiles = new Set<string>();
@@ -1103,12 +1125,13 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 }
             }
             const emptyState: RootResolutionState = {
+                unsharded: options?.unsharded,
                 registryDigest: registryDigest(input.registry),
                 snapshots: new Map(),
                 fileToProject: new Map(),
             };
             this.rootStates.set(this.rootStateMapKey(rootPath, language), emptyState);
-            this.persistRootState(rootPath, emptyState, language);
+            this.persistRootState(rootPath, emptyState, language, options?.unsharded === true);
             return { evidence: {
                 language,
                 providerId,
@@ -1129,9 +1152,9 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 },
             } };
         }
-        const shard = this.options.shard;
+        const shard = options?.unsharded ? undefined : this.options.shard;
         const shardOwner = shard ? assignProjectShards(plans, shard.count) : undefined;
-        const owns = (plan: ProjectPlan) => this.options.projectKey !== undefined
+        const owns = (plan: ProjectPlan) => !options?.unsharded && this.options.projectKey !== undefined
             ? plan.key === this.options.projectKey
             : !shard || shardOwner!.get(plan.key) === shard.index;
         const planIndex = new Map(plans.map((plan, index) => [plan.key, index]));
@@ -1182,7 +1205,9 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         const changedFiles = input.changedFiles
             ? new Set([...input.changedFiles].map(normalizeRelative))
             : undefined;
-        const previousState = changedFiles ? this.previousRootState(rootPath, input.previousRegistry, language) : undefined;
+        const previousState = changedFiles
+            ? this.previousRootState(rootPath, input.previousRegistry, language, options?.unsharded === true)
+            : undefined;
         const manifestPaths = new Set(input.registry.manifest.files.map((file) => normalizeRelative(file.path)));
         const previousManifestPaths = new Set(
             input.previousRegistry?.manifest.files.map((file) => normalizeRelative(file.path)) ?? [],
@@ -1527,12 +1552,13 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         }
 
         const state: RootResolutionState = {
+            unsharded: options?.unsharded,
             registryDigest: registryDigest(input.registry),
             snapshots: currentSnapshots,
             fileToProject: currentFileToProject,
         };
         this.rootStates.set(this.rootStateMapKey(rootPath, language), state);
-        this.persistRootState(rootPath, state, language);
+        this.persistRootState(rootPath, state, language, options?.unsharded === true);
 
         // Unsharded, every TypeScript file belongs to one of the plans; for JavaScript,
         // only files inside explicitly JS-enabled configured projects are owned here.
@@ -1541,7 +1567,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             : undefined;
         const sourceFileCount = language === 'javascript'
             ? ownedSourceFileCount
-            : shard || this.options.projectKey !== undefined
+            : shard || (!options?.unsharded && this.options.projectKey !== undefined)
                 ? ownedSourceFileCount
                 : typeScriptFiles.length;
         return { evidence: {
@@ -1622,12 +1648,39 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         rootPath: string,
         previousRegistry: ResolutionProjectInput['previousRegistry'],
         language: CompilerSemanticLanguage = 'typescript',
+        unsharded = false,
     ): RootResolutionState | undefined {
         if (!previousRegistry) return undefined;
         const digest = registryDigest(previousRegistry);
         const inMemory = this.rootStates.get(this.rootStateMapKey(rootPath, language));
-        if (inMemory?.registryDigest === digest) return inMemory;
-        if (!this.options.stateDirectory) return undefined;
+        if (inMemory?.registryDigest === digest && (!unsharded || !this.options.shard || inMemory.unsharded)) return inMemory;
+        if (!this.options.stateDirectory) return inMemory?.registryDigest === digest ? inMemory : undefined;
+        if (unsharded && this.options.shard) {
+            const snapshots = new Map<string, ProjectSnapshot>();
+            let merged: RootResolutionState | undefined;
+            const loadCandidate = (candidate: RootResolutionState | undefined) => {
+                if (!candidate || candidate.registryDigest !== digest) return;
+                merged = candidate;
+                for (const [key, snapshot] of candidate.snapshots) {
+                    if (!snapshots.has(key) || snapshot.referenceAuthorityReady !== undefined) {
+                        snapshots.set(key, snapshot);
+                    }
+                }
+            };
+            loadCandidate(inMemory);
+            for (let index = 0; index < this.options.shard.count; index += 1) {
+                try {
+                    const text = fs.readFileSync(
+                        this.rootStatePath(rootPath, language, { index, count: this.options.shard.count }),
+                        'utf8',
+                    );
+                    loadCandidate(parseRootState(text, rootPath));
+                } catch {
+                    // Missing shard state falls back to rebuilding only that shard's projects.
+                }
+            }
+            return merged ? { ...merged, snapshots } : undefined;
+        }
         let text: string;
         try {
             text = fs.readFileSync(this.rootStatePath(rootPath, language), 'utf8');
@@ -1643,22 +1696,47 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         rootPath: string,
         state: RootResolutionState,
         language: CompilerSemanticLanguage = 'typescript',
+        unsharded = false,
     ): void {
         if (!this.options.stateDirectory) return;
-        const target = this.rootStatePath(rootPath, language);
-        const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+        const targets = unsharded && this.options.shard
+            ? Array.from({ length: this.options.shard.count }, (_, index) =>
+                this.rootStatePath(rootPath, language, { index, count: this.options.shard!.count }),
+            )
+            : [this.rootStatePath(rootPath, language)];
+        const serialized = serializeRootState(rootPath, state);
         try {
             fs.mkdirSync(this.options.stateDirectory, { recursive: true });
-            fs.writeFileSync(temporary, serializeRootState(rootPath, state));
-            fs.renameSync(temporary, target);
+            // All shard paths point at one immutable state until individually
+            // replaced by a sharded run. Link from our private file, never a rival writer.
+            const source = `${targets[0]}.${process.pid}.${randomUUID()}.tmp`;
+            try {
+                fs.writeFileSync(source, serialized);
+                for (const target of targets.slice(1)) {
+                    const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
+                    try {
+                        fs.linkSync(source, temporary);
+                        fs.renameSync(temporary, target);
+                    } finally {
+                        fs.rmSync(temporary, { force: true });
+                    }
+                }
+                fs.renameSync(source, targets[0]);
+            } catch (error) {
+                fs.rmSync(source, { force: true });
+                throw error;
+            }
         } catch (error) {
-            fs.rmSync(temporary, { force: true });
             console.warn(`[TypeScriptResolution] Could not persist resolution state for '${rootPath}': ${error instanceof Error ? error.message : String(error)}`);
         }
     }
 
-    private rootStatePath(rootPath: string, language: CompilerSemanticLanguage = 'typescript'): string {
-        const shard = this.options.shard;
+    private rootStatePath(
+        rootPath: string,
+        language: CompilerSemanticLanguage = 'typescript',
+        shardOverride?: Readonly<{ index: number; count: number }>,
+    ): string {
+        const shard = shardOverride ?? this.options.shard;
         const langSuffix = language === 'typescript' ? '' : `.${language}`;
         const suffix = shard ? `.shard-${shard.index}-of-${shard.count}` : '';
         return path.join(this.options.stateDirectory!, `${createHash('sha256').update(rootPath).digest('hex')}${langSuffix}${suffix}.json`);
@@ -1695,6 +1773,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         // the next candidate or the inferred group. It stays a control file of those plans, so fixing
         // it changes their environment identity.
         const unreadableConfigs = shared.unreadableConfigs;
+        const controlHashCache = new Map<string, string>();
         const load = (configPath: string): TypeScriptConfiguredProject | undefined => {
             const normalized = normalizeAbsolute(configPath);
             if (!boundary.isInsideRepoRoot(normalized)) return undefined;
@@ -1772,7 +1851,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                     compilerOptions: normalizedCompilerOptions(project.options),
                     registryFiles: sortedFiles,
                     configErrors: diagnosticIdentity(project.errors),
-                    controls: controlIdentity(normalizedRoot, control.controls, boundary),
+                    controls: controlIdentity(normalizedRoot, control.controls, boundary, controlHashCache),
                     semanticResourceBudget: this.resourceBudget,
                 })}`;
             plans.push({
@@ -1810,7 +1889,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                     rootPath: normalizedRoot,
                     compilerOptions: normalizedCompilerOptions(options),
                     registryFiles: sortedFiles,
-                    controls: controlIdentity(normalizedRoot, controls, boundary),
+                    controls: controlIdentity(normalizedRoot, controls, boundary, controlHashCache),
                     semanticResourceBudget: this.resourceBudget,
                 })}`;
             plans.push({

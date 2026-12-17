@@ -71,23 +71,19 @@ function isSymbolSpan(value: unknown): boolean {
     if (value.endLine < value.startLine) {
         return false;
     }
-    for (const field of ['startByte', 'endByte', 'startColumn', 'endColumn']) {
-        if (value[field] !== undefined && !isNonNegativeInteger(value[field])) {
-            return false;
-        }
-    }
-    if (
-        typeof value.startByte === 'number'
-        && typeof value.endByte === 'number'
-        && value.endByte < value.startByte
-    ) {
+    const { startByte, endByte, startColumn, endColumn } = value;
+    if (startByte !== undefined && !isNonNegativeInteger(startByte)) return false;
+    if (endByte !== undefined && !isNonNegativeInteger(endByte)) return false;
+    if (startColumn !== undefined && !isNonNegativeInteger(startColumn)) return false;
+    if (endColumn !== undefined && !isNonNegativeInteger(endColumn)) return false;
+    if (typeof startByte === 'number' && typeof endByte === 'number' && endByte < startByte) {
         return false;
     }
     if (
         value.startLine === value.endLine
-        && typeof value.startColumn === 'number'
-        && typeof value.endColumn === 'number'
-        && value.endColumn < value.startColumn
+        && typeof startColumn === 'number'
+        && typeof endColumn === 'number'
+        && endColumn < startColumn
     ) {
         return false;
     }
@@ -116,20 +112,18 @@ export function isSymbolRecord(value: unknown): value is SymbolRecord {
     if (!isRecord(value)) {
         return false;
     }
-    for (const field of [
-        'symbolKey',
-        'symbolInstanceId',
-        'language',
-        'name',
-        'qualifiedName',
-        'label',
-        'file',
-        'fileHash',
-        'extractorVersion',
-    ]) {
-        if (!isNonEmptyString(value[field])) {
-            return false;
-        }
+    if (
+        !isNonEmptyString(value.symbolKey)
+        || !isNonEmptyString(value.symbolInstanceId)
+        || !isNonEmptyString(value.language)
+        || !isNonEmptyString(value.name)
+        || !isNonEmptyString(value.qualifiedName)
+        || !isNonEmptyString(value.label)
+        || !isNonEmptyString(value.file)
+        || !isNonEmptyString(value.fileHash)
+        || !isNonEmptyString(value.extractorVersion)
+    ) {
+        return false;
     }
     if (!isSymbolKind(value.kind)) {
         return false;
@@ -190,31 +184,65 @@ export function isRelationshipRecord(value: unknown): value is RelationshipRecor
 
 function isSourceSpan(value: unknown): boolean {
     if (!isSymbolSpan(value) || !isRecord(value)) return false;
-    return ['startByte', 'endByte', 'startColumn', 'endColumn']
-        .every((field) => isNonNegativeInteger(value[field]));
+    return isNonNegativeInteger(value.startByte)
+        && isNonNegativeInteger(value.endByte)
+        && isNonNegativeInteger(value.startColumn)
+        && isNonNegativeInteger(value.endColumn);
 }
 
 const PYTHON_FLOW_VALUE_KINDS = new Set(['constructor', 'call', 'member', 'identifier', 'unknown']);
+const ASSIGNMENT_ORIGIN_KEYS = new Set([
+    'kind',
+    'targetText',
+    'valueText',
+    'valueKind',
+    'constructorTypeName',
+    'calleeName',
+    'globalRebind',
+    'span',
+    'contextSpan',
+]);
+const CALL_ARGUMENT_KEYS = new Set([
+    'kind',
+    'calleeText',
+    'argumentName',
+    'argumentIndex',
+    'valueText',
+    'span',
+    'contextSpan',
+]);
+const CALLABLE_SIGNATURE_KEYS = new Set([
+    'kind',
+    'callableName',
+    'parameterNames',
+    'positionalExact',
+    'decorated',
+    'overload',
+    'span',
+    'contextSpan',
+]);
+const CLASS_BASES_KEYS = new Set(['kind', 'className', 'baseNames', 'span', 'contextSpan']);
+const RELATIONSHIP_ANALYSIS_EVIDENCE_KEYS = new Set([
+    'moduleBindings',
+    'callSites',
+    'receiverTypeBindings',
+    'pythonFlowFacts',
+    'resolutionClaims',
+]);
 
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-    const allowed = new Set(keys);
-    return Object.keys(value).every((key) => allowed.has(key));
+function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+    for (const key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key) && !allowed.has(key)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 export function isPythonFlowFact(value: unknown): value is PythonFlowFact {
     if (!isRecord(value) || typeof value.kind !== 'string') return false;
     if (value.kind === 'assignment_origin') {
-        return hasOnlyKeys(value, [
-            'kind',
-            'targetText',
-            'valueText',
-            'valueKind',
-            'constructorTypeName',
-            'calleeName',
-            'globalRebind',
-            'span',
-            'contextSpan',
-        ])
+        return hasOnlyKeys(value, ASSIGNMENT_ORIGIN_KEYS)
             && isNonEmptyString(value.targetText)
             && isNonEmptyString(value.valueText)
             && typeof value.valueKind === 'string'
@@ -226,15 +254,7 @@ export function isPythonFlowFact(value: unknown): value is PythonFlowFact {
             && isSourceSpan(value.contextSpan);
     }
     if (value.kind === 'call_argument') {
-        return hasOnlyKeys(value, [
-            'kind',
-            'calleeText',
-            'argumentName',
-            'argumentIndex',
-            'valueText',
-            'span',
-            'contextSpan',
-        ])
+        return hasOnlyKeys(value, CALL_ARGUMENT_KEYS)
             && isNonEmptyString(value.calleeText)
             && isOptionalNonEmptyString(value.argumentName)
             && (value.argumentIndex === undefined || isNonNegativeInteger(value.argumentIndex))
@@ -243,16 +263,7 @@ export function isPythonFlowFact(value: unknown): value is PythonFlowFact {
             && isSourceSpan(value.contextSpan);
     }
     if (value.kind === 'callable_signature') {
-        return hasOnlyKeys(value, [
-            'kind',
-            'callableName',
-            'parameterNames',
-            'positionalExact',
-            'decorated',
-            'overload',
-            'span',
-            'contextSpan',
-        ])
+        return hasOnlyKeys(value, CALLABLE_SIGNATURE_KEYS)
             && isNonEmptyString(value.callableName)
             && Array.isArray(value.parameterNames)
             && value.parameterNames.every(isNonEmptyString)
@@ -263,7 +274,7 @@ export function isPythonFlowFact(value: unknown): value is PythonFlowFact {
             && isSourceSpan(value.contextSpan);
     }
     if (value.kind !== 'class_bases') return false;
-    return hasOnlyKeys(value, ['kind', 'className', 'baseNames', 'span', 'contextSpan'])
+    return hasOnlyKeys(value, CLASS_BASES_KEYS)
         && isNonEmptyString(value.className)
         && Array.isArray(value.baseNames)
         && value.baseNames.every(isNonEmptyString)
@@ -279,7 +290,7 @@ export function isResolutionClaim(value: unknown): value is ResolutionClaim {
 export function isRelationshipAnalysisEvidence(value: unknown): value is RelationshipAnalysisEvidence {
     if (
         !isRecord(value)
-        || !hasOnlyKeys(value, ['moduleBindings', 'callSites', 'receiverTypeBindings', 'pythonFlowFacts', 'resolutionClaims'])
+        || !hasOnlyKeys(value, RELATIONSHIP_ANALYSIS_EVIDENCE_KEYS)
         || !Array.isArray(value.moduleBindings)
         || !Array.isArray(value.callSites)
         || !Array.isArray(value.receiverTypeBindings)
@@ -290,8 +301,10 @@ export function isRelationshipAnalysisEvidence(value: unknown): value is Relatio
         if (!isRecord(binding)) return false;
         if (binding.kind !== 'import' && binding.kind !== 'reexport' && binding.kind !== 'export') return false;
         if (typeof binding.typeOnly !== 'boolean' || !isSourceSpan(binding.span)) return false;
-        return ['moduleSpecifier', 'importedName', 'localName', 'exportedName']
-            .every((field) => isOptionalNonEmptyString(binding[field]));
+        return isOptionalNonEmptyString(binding.moduleSpecifier)
+            && isOptionalNonEmptyString(binding.importedName)
+            && isOptionalNonEmptyString(binding.localName)
+            && isOptionalNonEmptyString(binding.exportedName);
     });
     const callsValid = value.callSites.every((call) => (
         isRecord(call)

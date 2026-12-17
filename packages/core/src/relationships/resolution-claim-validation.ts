@@ -47,9 +47,42 @@ function isRecord(value: unknown): value is Record<string, unknown> {
     return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function hasOnlyKeys(value: Record<string, unknown>, keys: readonly string[]): boolean {
-    const allowed = new Set(keys);
-    return Object.keys(value).every((key) => allowed.has(key));
+const OBSERVATION_KEYS = new Set([
+    'kind',
+    'calleeName',
+    'calleeText',
+    'receiverText',
+    'receiverType',
+    'construct',
+    'candidates',
+]);
+const CANDIDATE_KEYS = new Set(['file', 'span', 'name', 'qualifiedName', 'symbolInstanceId']);
+const PROOF_STEP_KEYS = new Set(['kind', 'subject', 'detail', 'span', 'hop']);
+const CLAIM_KEYS = new Set([
+    'providerId',
+    'providerVersion',
+    'environmentConfigId',
+    'sourceFile',
+    'sourceInstanceId',
+    'targetInstanceId',
+    'targetSymbol',
+    'callSpan',
+    'observation',
+    'decision',
+    'relationshipType',
+    'resolutionAuthority',
+    'proofSteps',
+    'dependencyKeys',
+    'flowHops',
+]);
+
+function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
+    for (const key in value) {
+        if (Object.prototype.hasOwnProperty.call(value, key) && !allowed.has(key)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 function isNonEmptyString(value: unknown): value is string {
@@ -61,38 +94,31 @@ function isOptionalNonEmptyString(value: unknown): boolean {
 }
 
 function isNonNegativeInteger(value: unknown): value is number {
-    return Number.isInteger(value) && Number(value) >= 0;
+    return typeof value === 'number' && Number.isInteger(value) && value >= 0;
 }
 
 function isPositiveInteger(value: unknown): value is number {
-    return Number.isInteger(value) && Number(value) >= 1;
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1;
 }
 
 function isSourceSpan(value: unknown): boolean {
     if (!isRecord(value)
         || !isPositiveInteger(value.startLine)
         || !isPositiveInteger(value.endLine)
-        || value.endLine < value.startLine) {
+        || value.endLine < value.startLine
+        || !isNonNegativeInteger(value.startByte)
+        || !isNonNegativeInteger(value.endByte)
+        || !isNonNegativeInteger(value.startColumn)
+        || !isNonNegativeInteger(value.endColumn)) {
         return false;
     }
-    for (const field of ['startByte', 'endByte', 'startColumn', 'endColumn']) {
-        if (!isNonNegativeInteger(value[field])) return false;
-    }
-    return Number(value.endByte) >= Number(value.startByte)
-        && (value.startLine !== value.endLine || Number(value.endColumn) >= Number(value.startColumn));
+    return value.endByte >= value.startByte
+        && (value.startLine !== value.endLine || value.endColumn >= value.startColumn);
 }
 
 export function isResolutionCallObservation(value: unknown): value is ResolutionCallObservation {
     if (!isRecord(value)
-        || !hasOnlyKeys(value, [
-            'kind',
-            'calleeName',
-            'calleeText',
-            'receiverText',
-            'receiverType',
-            'construct',
-            'candidates',
-        ])
+        || !hasOnlyKeys(value, OBSERVATION_KEYS)
         || value.kind !== 'call'
         || !isNonEmptyString(value.calleeName)
         || !isNonEmptyString(value.calleeText)
@@ -105,7 +131,7 @@ export function isResolutionCallObservation(value: unknown): value is Resolution
     }
     return value.candidates.every((candidate) => (
         isRecord(candidate)
-        && hasOnlyKeys(candidate, ['file', 'span', 'name', 'qualifiedName', 'symbolInstanceId'])
+        && hasOnlyKeys(candidate, CANDIDATE_KEYS)
         && isRepositoryRelativePath(candidate.file)
         && isSourceSpan(candidate.span)
         && isNonEmptyString(candidate.name)
@@ -116,7 +142,7 @@ export function isResolutionCallObservation(value: unknown): value is Resolution
 
 export function isResolutionProofStep(value: unknown): value is ResolutionProofStep {
     if (!isRecord(value)
-        || !hasOnlyKeys(value, ['kind', 'subject', 'detail', 'span', 'hop'])
+        || !hasOnlyKeys(value, PROOF_STEP_KEYS)
         || typeof value.kind !== 'string'
         || !RESOLUTION_PROOF_STEP_KINDS.has(value.kind)
         || !isNonEmptyString(value.subject)
@@ -130,23 +156,7 @@ export function isResolutionProofStep(value: unknown): value is ResolutionProofS
 
 export function isCanonicalResolutionClaim(value: unknown): value is ResolutionClaim {
     if (!isRecord(value)
-        || !hasOnlyKeys(value, [
-            'providerId',
-            'providerVersion',
-            'environmentConfigId',
-            'sourceFile',
-            'sourceInstanceId',
-            'targetInstanceId',
-            'targetSymbol',
-            'callSpan',
-            'observation',
-            'decision',
-            'relationshipType',
-            'resolutionAuthority',
-            'proofSteps',
-            'dependencyKeys',
-            'flowHops',
-        ])
+        || !hasOnlyKeys(value, CLAIM_KEYS)
         || !isNonEmptyString(value.providerId)
         || !isNonEmptyString(value.providerVersion)
         || !isNonEmptyString(value.environmentConfigId)

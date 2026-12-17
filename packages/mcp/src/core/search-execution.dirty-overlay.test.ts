@@ -109,7 +109,7 @@ test('dirty overlay contributes one fusion pass weight even when primary and exp
     assert.equal(dirty.fusionScore, expected, 'dirty overlay rank 1 must score 1/(K+1), not twice that');
 });
 
-test('indexed results are dropped only for dirty files the overlay re-read', async () => {
+test('indexed results are suppressed for both reread and unread dirty files', async () => {
     const host: SearchExecutionHost = {
         // The overlay re-read src/reread.ts and found no match; src/unread.ts was over its bounds.
         searchQuerySupport: buildSupport([], new Set(['src/unread.ts'])),
@@ -131,5 +131,6 @@ test('indexed results are dropped only for dirty files the overlay re-read', asy
     );
 
     assert.equal(outcome.kind, 'ok');
-    assert.deepEqual(outcome.scored.map((candidate) => candidate.result.relativePath), ['src/unread.ts']);
+    assert.deepEqual(outcome.scored, []);
+    assert.deepEqual(outcome.overlaidPaths, ['src/reread.ts']);
 });

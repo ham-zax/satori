@@ -12,8 +12,7 @@ import {
     isSearchableLanguageSource,
     openRegularFileInsideRoot,
     pathDeterminedLanguageId,
-    finishSourceMeasurementObservation,
-    recordSourceIo,
+    readFileHandleExactly,
     recordSourceProcessing,
     sourceIoOwnerForCurrentOperation,
     type SourceMeasurementObservation,
@@ -51,12 +50,34 @@ const SEARCH_LIVE_PATH_SUPPLEMENT_MAX_FILES = 8;
 const SEARCH_LIVE_PATH_SUPPLEMENT_MAX_RESULTS = 8;
 const SEARCH_LIVE_PATH_SUPPLEMENT_CONTEXT_LINES = 2;
 const SEARCH_DIRTY_OVERLAY_MAX_BYTES = 256 * 1024;
-// The overlay costs about 3 ms per file (trufflehog probe, 22 October 2026), so
-// 32 files keep it near 100 ms per search. Every search pays it while the dirty
-// set comes from `git status`.
-const SEARCH_DIRTY_OVERLAY_MAX_FILES = 32;
+const SEARCH_DIRTY_OVERLAY_MAX_FILES = 512;
 const SEARCH_DIRTY_OVERLAY_MAX_RESULTS = 32;
-const SEARCH_DIRTY_OVERLAY_TOTAL_BYTES = 2 * 1024 * 1024;
+const SEARCH_DIRTY_OVERLAY_TOTAL_BYTES = 16 * 1024 * 1024;
+const SEARCH_DIRTY_OVERLAY_IO_CONCURRENCY = 16;
+const SEARCH_DIRTY_OVERLAY_ABSENCE_CONCURRENCY = 32;
+async function isDirtyPathAbsent(root: string, relativePath: string): Promise<boolean> {
+    // Pin each parent before probing its child. A symlink or inaccessible
+    // directory is unread, never proof that the indexed file was deleted.
+    let parent: fs.promises.FileHandle | undefined;
+    try {
+        const parts = relativePath.split("/");
+        let directory = root;
+        for (const part of parts.slice(0, -1)) {
+            const next = await fs.promises.open(path.join(directory, part),
+                fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+            const previous = parent;
+            parent = next;
+            await previous?.close();
+            directory = `/proc/self/fd/${next.fd}`;
+        }
+        await fs.promises.lstat(path.join(directory, parts[parts.length - 1]));
+        return false;
+    } catch (error) {
+        return isRecord(error) && error.code === "ENOENT";
+    } finally {
+        await parent?.close();
+    }
+}
 const SEARCH_TRACKED_LEXICAL_MAX_BYTES = 192 * 1024;
 const SEARCH_TRACKED_LEXICAL_MAX_FILES = 128;
 const SEARCH_TRACKED_LEXICAL_MAX_RESULTS = 16;
@@ -104,26 +125,7 @@ async function readMeasuredSearchSource(
         logicalBytesRequested: stat.size,
         scanKind: "complete",
     });
-    let sourceBytes: Buffer;
-    try {
-        sourceBytes = await handle.readFile();
-        recordSourceIo({
-            observation,
-            startByte: 0,
-            endByte: sourceBytes.length,
-            basis: "descriptor_read",
-        });
-        finishSourceMeasurementObservation({
-            observation,
-            status: sourceBytes.length === stat.size ? "completed" : "partial",
-        });
-    } catch (error) {
-        finishSourceMeasurementObservation({
-            observation,
-            status: "failed",
-        });
-        throw error;
-    }
+    const sourceBytes = await readFileHandleExactly(handle, stat.size, observation);
     const processingStartedAt = performance.now();
     let processingOutcome: "success" | "failed" = "failed";
     let content: string;
@@ -426,17 +428,16 @@ export class SearchQuerySupport {
         queryPlan: SearchQueryPlan;
         changedFiles: Set<string>;
     }): Promise<DirtyFileSearchResults> {
+        const activeIgnoreMatcher = this.buildActiveIgnoreMatcher(input.effectiveRoot);
         const dirtyPaths = [...new Set(
             [...input.changedFiles]
                 .map((relativePath) => this.normalizeRelativePathForIgnoreCheck(relativePath))
                 .filter((relativePath): relativePath is string => relativePath !== null),
-        )].sort(compareContractStrings);
-        // Paths whose current source this overlay did not read. Their indexed
-        // results are kept, because nothing current can replace them.
-        const unreadPaths = new Set(dirtyPaths.slice(SEARCH_DIRTY_OVERLAY_MAX_FILES));
+        )].filter(file => this.mayBeSearchableLanguagePath(file) && !activeIgnoreMatcher?.(file))
+            .sort(compareContractStrings);
         const unread = (): DirtyFileSearchResults => ({ results: [], unreadPaths: new Set(dirtyPaths) });
-        if (dirtyPaths.length === 0 || input.queryPlan.lexicalTerms.length === 0) {
-            return unread();
+        if (dirtyPaths.length === 0) {
+            return { results: [], unreadPaths: new Set() };
         }
 
         let canonicalRoot: string;
@@ -445,151 +446,211 @@ export class SearchQuerySupport {
         } catch {
             return unread();
         }
-        const activeIgnoreMatcher = this.buildActiveIgnoreMatcher(input.effectiveRoot);
-        const analyzer = createLanguageAnalysisService({
-            chunkSize: SEARCH_DIRTY_OVERLAY_MAX_BYTES + 1,
-            chunkOverlap: 0,
-        });
+
+        const unreadPaths = new Set<string>();
+        const markUnreadUnlessAbsent = async (paths: readonly string[]): Promise<void> => {
+            for (let offset = 0; offset < paths.length; offset += SEARCH_DIRTY_OVERLAY_ABSENCE_CONCURRENCY) {
+                const batch = paths.slice(offset, offset + SEARCH_DIRTY_OVERLAY_ABSENCE_CONCURRENCY);
+                const statuses = await Promise.all(batch.map(async (relativePath) => {
+                    const logicalPath = path.resolve(canonicalRoot, relativePath);
+                    if (!isPathInsideRoot(logicalPath, canonicalRoot)) {
+                        return { relativePath, absent: false };
+                    }
+                    return { relativePath, absent: await isDirtyPathAbsent(canonicalRoot, relativePath) };
+                }));
+                for (const { relativePath, absent } of statuses) {
+                    if (!absent) {
+                        unreadPaths.add(relativePath);
+                    }
+                }
+            }
+        };
+
+        if (!input.queryPlan.quotedLiteralPhrases.length && !input.queryPlan.lexicalTerms.length) {
+            // Even without lexical terms, deleted files must never retain stale indexed hits.
+            await markUnreadUnlessAbsent(dirtyPaths);
+            return { results: [], unreadPaths };
+        }
+        let analyzer: ReturnType<typeof createLanguageAnalysisService> | undefined;
         const results: SearchResultLike[] = [];
         const seen = new Set<string>();
         let bytesRead = 0;
+        const overflowPaths: string[] = dirtyPaths.slice(SEARCH_DIRTY_OVERLAY_MAX_FILES);
 
+        const eligiblePaths: Array<{ relativePath: string; logicalPath: string }> = [];
         for (const relativePath of dirtyPaths.slice(0, SEARCH_DIRTY_OVERLAY_MAX_FILES)) {
-            if (bytesRead >= SEARCH_DIRTY_OVERLAY_TOTAL_BYTES) {
-                unreadPaths.add(relativePath);
-                continue;
-            }
-            if (!this.mayBeSearchableLanguagePath(relativePath) || activeIgnoreMatcher?.(relativePath)) {
-                continue;
-            }
             const logicalPath = path.resolve(canonicalRoot, relativePath);
             if (!isPathInsideRoot(logicalPath, canonicalRoot)) {
                 continue;
             }
+            eligiblePaths.push({ relativePath, logicalPath });
+        }
 
-            let handle: Awaited<ReturnType<typeof openRegularFileInsideRoot>> | undefined;
-            let stat: fs.Stats;
-            let content: string;
-            let sourceHash: string;
-            let sourceObservation: SourceMeasurementObservation | undefined;
-            try {
-                handle = await openRegularFileInsideRoot(logicalPath, canonicalRoot);
-                stat = await handle.stat();
-                if (!stat.isFile()) {
+        type ObservedDirtyFile =
+            | { kind: "skip"; relativePath: string }
+            | { kind: "unread"; relativePath: string }
+            | {
+                kind: "read";
+                relativePath: string;
+                content: string;
+                sourceHash: string;
+                sourceObservation?: SourceMeasurementObservation;
+            };
+
+        for (let offset = 0; offset < eligiblePaths.length;) {
+            if (bytesRead >= SEARCH_DIRTY_OVERLAY_TOTAL_BYTES) {
+                for (let rest = offset; rest < eligiblePaths.length; rest += 1) {
+                    overflowPaths.push(eligiblePaths[rest]!.relativePath);
+                }
+                break;
+            }
+            // Reserve a full file per concurrent slot. Near the limit, check
+            // one descriptor at a time so admission stays in canonical order.
+            const remaining = SEARCH_DIRTY_OVERLAY_TOTAL_BYTES - bytesRead;
+            const width = Math.min(SEARCH_DIRTY_OVERLAY_IO_CONCURRENCY,
+                Math.max(1, Math.floor(remaining / SEARCH_DIRTY_OVERLAY_MAX_BYTES)));
+            const batch = eligiblePaths.slice(offset, offset + width);
+            offset += batch.length;
+            const observedBatch = await Promise.all(batch.map(async ({ relativePath, logicalPath }): Promise<ObservedDirtyFile> => {
+                let handle: Awaited<ReturnType<typeof openRegularFileInsideRoot>> | undefined;
+                try {
+                    handle = await openRegularFileInsideRoot(logicalPath, canonicalRoot);
+                    const stat = await handle.stat();
+                    if (!stat.isFile()) {
+                        return { kind: "skip", relativePath };
+                    }
+                    if (stat.size > SEARCH_DIRTY_OVERLAY_MAX_BYTES || stat.size > remaining) {
+                        return { kind: "unread", relativePath };
+                    }
+                    bytesRead += stat.size;
+                    const { content, sourceHash, observation } = await readMeasuredSearchSource(
+                        handle,
+                        stat,
+                        logicalPath,
+                    );
+                    return {
+                        kind: "read",
+                        relativePath,
+                        content,
+                        sourceHash,
+                        sourceObservation: observation,
+                    };
+                } catch {
+                    // The root-bound opener loses errno. Distinguish absence from
+                    // unread files for coverage reporting. Neither can supply a hit.
+                    const absent = await isDirtyPathAbsent(canonicalRoot, relativePath);
+                    return absent ? { kind: "skip", relativePath } : { kind: "unread", relativePath };
+                } finally {
+                    await handle?.close().catch(() => undefined);
+                }
+            }));
+
+            for (const observed of observedBatch) {
+                if (observed.kind === "skip") {
                     continue;
                 }
-                if (stat.size > SEARCH_DIRTY_OVERLAY_MAX_BYTES || bytesRead + stat.size > SEARCH_DIRTY_OVERLAY_TOTAL_BYTES) {
-                    unreadPaths.add(relativePath);
+                if (observed.kind === "unread") {
+                    unreadPaths.add(observed.relativePath);
                     continue;
                 }
-                ({ content, sourceHash, observation: sourceObservation } = await readMeasuredSearchSource(
-                    handle,
-                    stat,
-                    logicalPath,
-                ));
-            } catch {
-                // Only a deleted path proves the indexed copy is gone. Any other
-                // failure (permissions, I/O, root escape) leaves the indexed
-                // results in place rather than silently suppressing them. The
-                // root-bound opener does not preserve errno, so probe absence.
-                const absent = await fs.promises.lstat(logicalPath).then(
-                    () => false,
-                    (error: unknown) => isRecord(error) && (error.code === 'ENOENT' || error.code === 'ENOTDIR'),
-                );
-                if (!absent) {
-                    unreadPaths.add(relativePath);
+                const { relativePath, content, sourceHash, sourceObservation } = observed;
+                if (!isSearchableLanguageSource(relativePath, content)) {
+                    continue;
                 }
-                continue;
-            } finally {
-                await handle?.close().catch(() => undefined);
-            }
-            bytesRead += stat.size;
-            if (!isSearchableLanguageSource(relativePath, content)) {
-                continue;
-            }
-            const language = detectLanguageId(relativePath, content);
-            let chunks: Awaited<ReturnType<typeof analyzer.analyze>>["chunks"];
-            const parserStartedAt = performance.now();
-            let parserOutcome: "success" | "failed" = "failed";
-            try {
-                chunks = (await analyzer.analyze({ content, language, relativePath })).chunks;
-                parserOutcome = "success";
-            } catch {
-                chunks = [];
-            } finally {
-                recordSourceProcessing({
-                    observation: sourceObservation,
-                    owner: "parser",
-                    inputBytesProcessed: Buffer.byteLength(content, "utf8"),
-                    basis: "parser_input",
-                    outcome: parserOutcome,
-                    durationMs: performance.now() - parserStartedAt,
+                // Labels can contain searchable text absent from source, including
+                // fragments of generated kind names. Only the scorer can rule them out.
+                const language = detectLanguageId(relativePath, content);
+                analyzer ??= createLanguageAnalysisService({
+                    chunkSize: SEARCH_DIRTY_OVERLAY_MAX_BYTES + 1,
+                    chunkOverlap: 0,
                 });
-            }
+                let chunks: Awaited<ReturnType<typeof analyzer.analyze>>["chunks"];
+                const parserStartedAt = performance.now();
+                let parserOutcome: "success" | "failed" = "failed";
+                try {
+                    chunks = (await analyzer.analyze({ content, language, relativePath })).chunks;
+                    parserOutcome = "success";
+                } catch {
+                    chunks = [];
+                } finally {
+                    recordSourceProcessing({
+                        observation: sourceObservation,
+                        owner: "parser",
+                        inputBytesProcessed: Buffer.byteLength(content, "utf8"),
+                        basis: "parser_input",
+                        outcome: parserOutcome,
+                        durationMs: performance.now() - parserStartedAt,
+                    });
+                }
 
-            let fileMatched = false;
-            for (const chunk of chunks) {
-                const candidate: SearchResultLike = {
-                    content: chunk.content,
-                    relativePath,
-                    dirtyOverlaySourceHash: sourceHash,
-                    startLine: chunk.metadata.startLine,
-                    endLine: chunk.metadata.endLine,
-                    language,
-                    ...(chunk.metadata.symbolLabel ? { symbolLabel: chunk.metadata.symbolLabel } : {}),
-                    ...(chunk.metadata.symbolKind ? { symbolKind: chunk.metadata.symbolKind } : {}),
-                    score: 1,
-                    backendScore: 1,
-                    backendScoreKind: "lexical_rank",
-                };
-                if (!this.detectSearchLexicalEvidence(input.queryPlan, candidate).hasLexicalEvidence) {
+                let fileMatched = false;
+                for (const chunk of chunks) {
+                    const candidate: SearchResultLike = {
+                        content: chunk.content,
+                        relativePath,
+                        dirtyOverlaySourceHash: sourceHash,
+                        startLine: chunk.metadata.startLine,
+                        endLine: chunk.metadata.endLine,
+                        language,
+                        ...(chunk.metadata.symbolLabel ? { symbolLabel: chunk.metadata.symbolLabel } : {}),
+                        ...(chunk.metadata.symbolKind ? { symbolKind: chunk.metadata.symbolKind } : {}),
+                        score: 1,
+                        backendScore: 1,
+                        backendScoreKind: "lexical_rank",
+                    };
+                    if (!this.detectSearchLexicalEvidence(input.queryPlan, candidate).hasLexicalEvidence) {
+                        continue;
+                    }
+                    const key = `${relativePath}:${candidate.startLine}:${candidate.endLine}:${candidate.symbolLabel || ""}`;
+                    if (seen.has(key)) {
+                        continue;
+                    }
+                    seen.add(key);
+                    results.push(candidate);
+                    fileMatched = true;
+                }
+
+                if (fileMatched) {
                     continue;
                 }
-                const key = `${relativePath}:${candidate.startLine}:${candidate.endLine}:${candidate.symbolLabel || ""}`;
-                if (seen.has(key)) {
+                const exactWindow = this.findExactTrackedLexicalWindowMatch(relativePath, content, input.queryPlan);
+                if (exactWindow) {
+                    results.push({
+                        content: exactWindow.windowContent,
+                        relativePath,
+                        dirtyOverlaySourceHash: sourceHash,
+                        startLine: exactWindow.startLine,
+                        endLine: exactWindow.endLine,
+                        language,
+                        score: 1,
+                        backendScore: 1,
+                        backendScoreKind: "lexical_rank",
+                    });
                     continue;
                 }
-                seen.add(key);
-                results.push(candidate);
-                fileMatched = true;
-            }
-
-            if (fileMatched) {
-                continue;
-            }
-            const exactWindow = this.findExactTrackedLexicalWindowMatch(relativePath, content, input.queryPlan);
-            if (exactWindow) {
+                const lines = content.split(/\r?\n/);
+                const lineIndex = this.findBestLivePathLexicalLineIndex(lines, input.queryPlan.lexicalTerms);
+                if (lineIndex < 0) {
+                    continue;
+                }
+                const startLine = Math.max(1, lineIndex + 1 - SEARCH_LIVE_PATH_SUPPLEMENT_CONTEXT_LINES);
+                const endLine = Math.min(lines.length, lineIndex + 1 + SEARCH_LIVE_PATH_SUPPLEMENT_CONTEXT_LINES);
                 results.push({
-                    content: exactWindow.windowContent,
+                    content: lines.slice(startLine - 1, endLine).join("\n"),
                     relativePath,
                     dirtyOverlaySourceHash: sourceHash,
-                    startLine: exactWindow.startLine,
-                    endLine: exactWindow.endLine,
+                    startLine,
+                    endLine,
                     language,
                     score: 1,
                     backendScore: 1,
                     backendScoreKind: "lexical_rank",
                 });
-                continue;
             }
-            const lines = content.split(/\r?\n/);
-            const lineIndex = this.findBestLivePathLexicalLineIndex(lines, input.queryPlan.lexicalTerms);
-            if (lineIndex < 0) {
-                continue;
-            }
-            const startLine = Math.max(1, lineIndex + 1 - SEARCH_LIVE_PATH_SUPPLEMENT_CONTEXT_LINES);
-            const endLine = Math.min(lines.length, lineIndex + 1 + SEARCH_LIVE_PATH_SUPPLEMENT_CONTEXT_LINES);
-            results.push({
-                content: lines.slice(startLine - 1, endLine).join("\n"),
-                relativePath,
-                dirtyOverlaySourceHash: sourceHash,
-                startLine,
-                endLine,
-                language,
-                score: 1,
-                backendScore: 1,
-                backendScoreKind: "lexical_rank",
-            });
+        }
+
+        if (overflowPaths.length > 0) {
+            await markUnreadUnlessAbsent(overflowPaths);
         }
 
         // Rank across every read file before capping, so the strongest current

@@ -82,6 +82,8 @@ export interface PrepareFileChangesOptions {
     }>;
     /** Rejections from the same full-index scan; see IndexPolicyProbeRejections. */
     probeRejections?: IndexPolicyProbeRejections;
+    /** Only an active writer can use the opt-in native final source check. */
+    publicationSignal?: AbortSignal;
 }
 
 export type SourceFreshnessPathComparison =
@@ -283,10 +285,12 @@ export class FileSynchronizer {
         forceFullHash: boolean,
         excludedPaths: ReadonlySet<string> = new Set(),
         probeRejections?: IndexPolicyProbeRejections,
+        publicationSignal?: AbortSignal,
     ): Promise<{ effective: EffectiveState; hashedCount: number }> {
         const output = await scanSynchronizerState({
             ...this.buildScanContext(forceFullHash, previousHashes, previousStats, excludedPaths),
             probeRejections: probeRejections?.bind(this.supportedExtensions) ? probeRejections : undefined,
+            publicationSignal,
         });
         return {
             effective: {
@@ -417,6 +421,7 @@ export class FileSynchronizer {
                     false,
                     new Set(nextState.unprocessedPaths),
                     options.probeRejections,
+                    options.publicationSignal,
                 );
                 if (
                     observed.effective.partialScan

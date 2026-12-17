@@ -1,5 +1,8 @@
 {
   "target": "aarch64-unknown-linux-musl",
-  "source": "f7332bbbd4fa1e04dc2c8181cdfcb3ca0fe8a89a1aace8b45ac9b1346f3f9b61",
-  "sha256": "034fbbdfda3c5f776aa8d88ffbcdff1208f62f0d1377b3cbea3d66c36020d396"
+  "source": "ccd6a36f8ff3ab8782a3be7669c1fb1e226955e0a4a304e5aff3561e8d7176a5",
+  "modules": {
+    "native/source-observation.rs": "0e0e4520092f447c7ac1d4efdcc1a7aa5099c7a47c13908230b599ea669a4db1"
+  },
+  "sha256": "3ecf0076b17a89421dc7b83d063bb39ff97e356310e1de0a3c24c1f963cc1736"
 }

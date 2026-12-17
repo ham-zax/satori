@@ -21,8 +21,11 @@ import {
 } from './root-bound-fs';
 import type { SnapshotFileStatSignature } from './snapshot-codec';
 import { buildCapturedSourceStatSignature, isSourceStatWitnessCurrent } from './source-stat-witness';
+import type { NativeSourceObservation } from '../vectordb/native-source-observation';
+import { perfTrace } from '../utils/perf-trace';
 
 export type FileStatSignature = SnapshotFileStatSignature;
+type DescriptorStat = Pick<fsSync.Stats, 'size' | 'mtimeMs' | 'ctimeMs' | 'dev' | 'ino'>;
 
 /**
  * Everything the synchronizer scan needs from its caller. The caller retains
@@ -43,6 +46,7 @@ export interface SynchronizerScanContext {
     hashConcurrency: number;
     previousHashes: ReadonlyMap<string, string>;
     previousStats: ReadonlyMap<string, FileStatSignature>;
+    publicationSignal?: AbortSignal;
 }
 
 /** Immutable scan results. The caller may copy them into its own state. */
@@ -157,7 +161,7 @@ async function isSupportedFile(
     context: SynchronizerScanContext,
     relativePath: string,
     descriptorFilePath: string,
-    stat: fsSync.Stats,
+    stat: DescriptorStat,
 ): Promise<boolean> {
     if (context.additionalObservablePaths?.has(relativePath)) return true;
     // Auxiliary files are observable whatever the indexability scan decided.
@@ -328,11 +332,55 @@ function markUnscannedDir(relativeDir: string, result: ScanResult): void {
     }
 }
 
+async function observeDirectoryFiles(
+    context: SynchronizerScanContext,
+    entries: readonly fsSync.Dirent[],
+    observation: NativeSourceObservation,
+    dirFd: number,
+    relativeDirectoryPath: string,
+): Promise<Map<string, DescriptorStat>> {
+    const accepted = new Map<string, DescriptorStat>();
+    context.publicationSignal?.throwIfAborted();
+    const names = entries.flatMap(entry => {
+        if (!entry.isFile() || !isRepositoryRelativePath(entry.name)) return [];
+        const relative = relativeDirectoryPath ? `${relativeDirectoryPath}/${entry.name}` : entry.name;
+        return normalizeSynchronizerRelPath(context.rootDir,relative) === relative
+            && !shouldIgnore(context,relative,false) ? [entry.name] : [];
+    });
+    // A small direct lstat is cheaper than the round trip for tiny directories.
+    if (names.length < 4) return accepted;
+    let parent: fsSync.BigIntStats;
+    try { parent = fsSync.fstatSync(dirFd,{bigint:true}); }
+    catch { return accepted; }
+    const toMs = (ns: bigint) => Number(ns / 1_000_000n) + Number(ns % 1_000_000n) / 1_000_000;
+    for (let start = 0; start < names.length; start += observation.batchLimit) {
+        const began = performance.now();
+        const batch = await observation.observe(
+            relativeDirectoryPath, parent, names.slice(start, start + observation.batchLimit), context.publicationSignal,
+        );
+        if (!batch) {
+            perfTrace('sync.native_observation',performance.now()-began,{accepted:false,files:0});
+            break;
+        }
+        let usable = 0;
+        for (const [name, stat] of batch) {
+            const size = Number(stat.size), dev = Number(stat.dev), ino = Number(stat.ino);
+            const mtimeMs = toMs(stat.mtimeNs), ctimeMs = toMs(stat.ctimeNs);
+            if (![size,dev,ino].every(Number.isSafeInteger) || !Number.isFinite(mtimeMs) || !Number.isFinite(ctimeMs)) continue;
+            accepted.set(name,{size,dev,ino,mtimeMs,ctimeMs});
+            usable++;
+        }
+        perfTrace('sync.native_observation',performance.now()-began,{accepted:usable>0,files:usable});
+    }
+    return accepted;
+}
+
 async function inspectDirectoryEntries(
     context: SynchronizerScanContext,
     entries: fsSync.Dirent[],
     descriptorPath: string,
     relativeDirectoryPath: string,
+    nativeStats?: ReadonlyMap<string,DescriptorStat>,
 ): Promise<DirectoryEntryObservation[]> {
     return runBoundedWorkers(
         context.hashConcurrency,
@@ -356,29 +404,30 @@ async function inspectDirectoryEntries(
                 return { kind: 'skip' };
             }
 
-            let stat: fsSync.Stats;
-            try {
-                stat = fsSync.lstatSync(absolutePath);
-            } catch (error: unknown) {
-                return {
-                    kind: 'unreadable',
-                    relativePath,
-                    directory: entry.isDirectory(),
-                    message: errorMessage(error),
-                };
-            }
+            let stat = nativeStats?.get(entry.name);
+            if (!stat) {
+                let fallback: fsSync.Stats;
+                try {
+                    fallback = fsSync.lstatSync(absolutePath);
+                } catch (error: unknown) {
+                    return {
+                        kind: 'unreadable',
+                        relativePath,
+                        directory: entry.isDirectory(),
+                        message: errorMessage(error),
+                    };
+                }
 
-            if (stat.isSymbolicLink()) {
-                return { kind: 'skip' };
+                if (fallback.isSymbolicLink()) return { kind: 'skip' };
+                if (fallback.isDirectory()) {
+                    return shouldIgnore(context, relativePath, true)
+                        ? { kind: 'skip' }
+                        : { kind: 'directory', relativePath, absolutePath };
+                }
+                if (!fallback.isFile()) return { kind: 'skip' };
+                stat = fallback;
             }
-            if (stat.isDirectory()) {
-                return shouldIgnore(context, relativePath, true)
-                    ? { kind: 'skip' }
-                    : { kind: 'directory', relativePath, absolutePath };
-            }
-            if (!stat.isFile() || shouldIgnore(context, relativePath, false)) {
-                return { kind: 'skip' };
-            }
+            if (shouldIgnore(context, relativePath, false)) return { kind: 'skip' };
 
             // The entry is a regular file under the verified directory
             // descriptor, so its real path is the directory's real path plus the
@@ -440,8 +489,10 @@ async function scanDirectory(
     directoryPath: string,
     relativeDirectoryPath: string,
     result: ScanResult,
+    parentObservation?: NativeSourceObservation,
 ): Promise<void> {
     let openedDirectory;
+    let ownedObservation: NativeSourceObservation | undefined;
     try {
         openedDirectory = openDirectoryInsideRootSync(directoryPath, context.rootDir);
     } catch (error: unknown) {
@@ -479,6 +530,18 @@ async function scanDirectory(
 
         entries.sort((a, b) => compareContractStrings(a.name, b.name));
 
+        // Read-side freshness and discovery can run on every search or no-op sync.
+        // Only the final source check owned by a real writer starts a worker.
+        if (!relativeDirectoryPath && context.publicationSignal && process.env.SATORI_RUST_SOURCE_OBSERVE === '1') {
+            const { openNativeSourceObservation } = await import('../vectordb/native-source-observation.js');
+            ownedObservation = openNativeSourceObservation(openedDirectory.fd);
+        }
+        const observation = ownedObservation ?? parentObservation;
+        const nativeStats = observation && await observeDirectoryFiles(
+            context,entries,observation,openedDirectory.fd,relativeDirectoryPath,
+        );
+        // Only metadata came from Rust. The same TS admission, proof-age,
+        // content hashes and later publication validation still decide.
         // Filesystem checks within one directory are independent. Resolve them
         // concurrently, then apply observations in canonical entry order so the
         // resulting maps, diagnostics, and recursive traversal remain stable.
@@ -487,6 +550,7 @@ async function scanDirectory(
             entries,
             openedDirectory.descriptorPath,
             relativeDirectoryPath,
+            nativeStats,
         );
         // One descriptor check covers every file entry inspected above: if the
         // directory moved, none of them resolves to its indexed root entry.
@@ -520,6 +584,7 @@ async function scanDirectory(
                     observation.absolutePath,
                     observation.relativePath,
                     result,
+                    ownedObservation ?? parentObservation,
                 );
                 continue;
             }
@@ -550,9 +615,13 @@ async function scanDirectory(
         }
     } finally {
         try {
-            fsSync.closeSync(openedDirectory.fd);
-        } catch {
-            // Closing a read-only directory descriptor cannot lose data.
+            if (ownedObservation) await ownedObservation.close();
+        } finally {
+            try {
+                fsSync.closeSync(openedDirectory.fd);
+            } catch {
+                // Closing a read-only directory descriptor cannot lose data.
+            }
         }
     }
 }

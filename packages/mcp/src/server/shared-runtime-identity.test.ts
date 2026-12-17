@@ -58,6 +58,15 @@ test("shared offline eligibility supports Linux x64 and arm64", () => {
     assert.equal(isSharedOfflineRuntimeEligible(env, "darwin", "arm64"), false);
 });
 
+test("only explicit native source observation changes the warm host identity", () => {
+    const env = offlineEnv("/tmp/satori-shared-native-source-observation-identity");
+    const untoggled = buildSharedRuntimeIdentity(runtimeEntry,env);
+    const off = buildSharedRuntimeIdentity(runtimeEntry,{ ...env,SATORI_RUST_SOURCE_OBSERVE:"0" });
+    const on = buildSharedRuntimeIdentity(runtimeEntry,{ ...env,SATORI_RUST_SOURCE_OBSERVE:"1" });
+    assert.equal(off.hash,untoggled.hash);
+    assert.notEqual(on.hash,untoggled.hash);
+});
+
 test("shared runtime identity is exact, non-secret, and bounded to eligible Linux configurations", (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-identity-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { verifiedExecutable } from '../../utils/native-executable';
 import type { SemanticEngine } from './wasm-analyzer';
 import { decodeResults, decodeDiagnostics } from './wasm-engine';
@@ -83,21 +83,32 @@ export class NativeUnavailable extends Error {}
 export function runNative(executable: string, input: Uint8Array, signal: AbortSignal): Promise<Buffer> {
     return new Promise((resolve, reject) => {
         signal.throwIfAborted();
-        const child = spawn(executable, []);
+        const unavailable = (error: unknown) =>
+            new NativeUnavailable(error instanceof Error ? error.message : String(error), { cause: error });
+        let child: ChildProcessWithoutNullStreams;
+        try {
+            child = spawn(executable, []);
+        } catch (error) {
+            reject(unavailable(error));
+            return;
+        }
         const output: Buffer[] = [];
         let bytes = 0;
         let diagnostic = '';
-        let failure: Error | undefined;
+        let outputFailure: Error | undefined;
+        let transportFailure: NativeUnavailable | undefined;
         const kill = () => { child.kill('SIGKILL'); };
         signal.addEventListener('abort', kill, { once: true });
-        child.on('error', error => { failure = new NativeUnavailable(error.message); });
-        child.stdin.on('error', error => { failure ??= error; });
+        const brokenTransport = (error: Error) => { transportFailure ??= unavailable(error); };
+        child.on('error', brokenTransport);
+        child.stdin.on('error', brokenTransport);
         child.stderr.on('data', chunk => { if (diagnostic.length < 4096) diagnostic += chunk; });
         child.stdout.on('data', chunk => {
+            if (outputFailure) return;
             bytes += chunk.length;
             if (bytes <= 100 * 1024 * 1024) output.push(chunk);
             else {
-                failure = new Error('Native semantic output exceeds limit');
+                outputFailure = new Error('Native semantic output exceeds limit');
                 kill();
             }
         });
@@ -106,9 +117,12 @@ export function runNative(executable: string, input: Uint8Array, signal: AbortSi
             if (signal.aborted) reject(signal.reason);
             else if (code === 5) reject(new DiskObservationChanged('Source observation changed'));
             else if (code === 2 || code === 3) reject(new Error(diagnostic.trim() || 'Invalid semantic input'));
-            else if (failure) reject(failure);
-            else if (crash) reject(new NativeUnavailable('Semantic engine terminated by ' + crash));
-            else if (code !== 0) reject(new Error('Semantic engine exited with status ' + code));
+            // An early EPIPE can precede the real exit status. The explicit
+            // input, disk and output-limit outcomes above are not retryable.
+            else if (outputFailure) reject(outputFailure);
+            else if (crash) reject(new NativeUnavailable('Semantic engine terminated by ' + crash, { cause: transportFailure }));
+            else if (transportFailure) reject(transportFailure);
+            else if (code !== 0) reject(new NativeUnavailable('Semantic engine exited with status ' + code));
             else {
                 const result = Buffer.allocUnsafeSlow(bytes);
                 let offset = 0;

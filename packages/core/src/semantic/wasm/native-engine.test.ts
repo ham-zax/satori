@@ -168,3 +168,37 @@ test('verified disk sources match inline observations and decline stale bytes an
     await assert.rejects(session.resolve(), /observation changed/);
     session.destroy();
 });
+
+const javaOrderProbe = process.env.SATORI_JAVA_SORT_TEST_BINARY ?? executable;
+test('native Java resolves explicit imports across a four-caller batch', { skip: !javaOrderProbe }, async () => {
+    const native = nativeSemanticEngine(javaOrderProbe!, 30_000);
+    const session = await native.createSession('java');
+    const callers = [
+        ['Fourth', 'toolkit.special', 'src/toolkit/special/Shared.java'],
+        ['Second', 'toolkit.basic', 'src/toolkit/basic/Shared.java'],
+        ['Third', 'toolkit.special', 'src/toolkit/special/Shared.java'],
+        ['First', 'toolkit.basic', 'src/toolkit/basic/Shared.java'],
+    ] as const;
+    try {
+        session.addAuxiliary('manifest', 'pom.xml', '<project />');
+        // Four explicit users enter the same native worker batch before the
+        // imported definitions, whose insertion order is intentionally unsorted.
+        for (const [name, pkg] of callers) {
+            session.addSource('src/client/' + name + '.java',
+                'package client; import ' + pkg + '.Shared; class ' + name
+                + ' { static int result() { return Shared.ping(); } }');
+        }
+        for (const pkg of ['toolkit.special','toolkit.basic']) {
+            session.addSource('src/' + pkg.replace('.', '/') + '/Shared.java',
+                'package ' + pkg + '; public class Shared { public static int ping() { return 7; } }');
+        }
+        const raw = await session.resolve();
+        for (const [name, , expected] of callers) {
+            const hits = raw.filter(row => row.sourceFile === 'src/client/' + name + '.java' && row.targetName === 'ping');
+            assert.deepEqual(hits.map(row => [row.targetFile, row.decision]), [[expected, 1]], name);
+        }
+        assert.deepEqual(session.diagnostics(), []);
+    } finally {
+        session.destroy();
+    }
+});

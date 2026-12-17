@@ -2,16 +2,16 @@
   "abiVersion": 1,
   "upstreamCommit": "9a4da7a314833d8d965b74612e1f25fef5371861",
   "emscriptenVersion": "3.1.64",
-  "semanticSourceDigest": "564a452eddba2d29581327e998a02f0f62c37756cb5cda481dd320d4d4ceac1d",
+  "semanticSourceDigest": "f257e82fad1b787fac23bc4b9fd5f8caea43e555fdbea0a60771d2be80674590",
   "buildRecipeDigest": "10486f35c80a77adf01caf051265425c058d17dfda15b2bec61dc467b4214d59",
   "jsSha256": "2def74d7edcd1545d662151ad71129fce793bd2411079f0e9d74e98aea3cbe66",
-  "wasmSha256": "75241e5f0504243ff6c10c2bfa51104d45a571e6e1161be597f0774fa0990792",
+  "wasmSha256": "3cfe6b442f7635b63894539ae111c2a6e7fb104ccd9659b292bf4cae5f659c90",
   "wasm": {
     "compressedFile": "satori-semantic-engine.wasm.br",
-    "compressedSizeBytes": 1659178,
-    "compressedSha256": "320b00ee00420ff40fa1c090b5223dfafec5ead4308e262653f73742156a3e56",
-    "uncompressedSizeBytes": 17314632,
-    "uncompressedSha256": "75241e5f0504243ff6c10c2bfa51104d45a571e6e1161be597f0774fa0990792"
+    "compressedSizeBytes": 1659881,
+    "compressedSha256": "b84a3cc878bb61501afcbc09824e62346a8bc50b7fb45e1defe267dd790f1a20",
+    "uncompressedSizeBytes": 17314886,
+    "uncompressedSha256": "3cfe6b442f7635b63894539ae111c2a6e7fb104ccd9659b292bf4cae5f659c90"
   },
   "languages": {
     "go": {

@@ -843,6 +843,54 @@ impl NavPayloads {
 
 // Parent metadata has already been decoded and verified by openArtifact. Copy
 // its exact serialized fields; a quote within a JSON string is always escaped.
+/// Byte ranges of the objects in the top-level `fields` array. Follows JSON
+/// strings and nesting, so neither key order nor field values can move a boundary.
+fn field_objects(json: &[u8]) -> Result<Vec<std::ops::Range<usize>>, String> {
+    std::str::from_utf8(json).map_err(|_| "invalid parent metadata")?;
+    let mut stack = Vec::new();
+    let mut key: &[u8] = b"";
+    let mut in_fields = false;
+    let mut found = false;
+    let mut start = 0;
+    let mut objects = Vec::new();
+    let mut i = 0;
+    while i < json.len() {
+        if in_fields && stack == *b"{[" && !matches!(json[i], b'{' | b']' | b',' | b' ' | b'\n' | b'\r' | b'\t') {
+            return Err("invalid parent fields".into());
+        }
+        match json[i] {
+            b'"' => {
+                let from = i + 1;
+                i = from;
+                while *json.get(i).ok_or("truncated parent metadata")? != b'"' {
+                    i += if json[i] == b'\\' { 2 } else { 1 };
+                }
+                if stack == *b"{" && json.get(i + 1) == Some(&b':') { key = &json[from..i]; }
+            }
+            open @ (b'{' | b'[') => {
+                if stack == *b"{" && open == b'[' && key == b"fields" {
+                    if found { return Err("duplicate parent fields".into()); }
+                    in_fields = true;
+                    found = true;
+                }
+                if in_fields && stack == *b"{[" { start = i; }
+                stack.push(open);
+            }
+            close @ (b'}' | b']') => {
+                if stack.pop() != Some(if close == b'}' { b'{' } else { b'[' }) {
+                    return Err("unbalanced parent metadata".into());
+                }
+                if in_fields && stack == *b"{[" { objects.push(start..i + 1); }
+                if stack == *b"{" { in_fields = false; }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !stack.is_empty() || !found { return Err("invalid parent fields".into()); }
+    Ok(objects)
+}
+
 fn fork_metadata(
     src: &ForkSource, index: &NavPayloads, rows: &[Option<u32>],
     reader: &mut impl BufRead, line: &mut Vec<u8>,
@@ -853,19 +901,12 @@ fn fork_metadata(
     let (off, len) = index.get(count)?;
     let mut bytes = vec![0; len as usize];
     src.file.read_exact_at(&mut bytes, off).map_err(|e| e.to_string())?;
-    let text = std::str::from_utf8(&bytes).map_err(|_| "invalid parent metadata")?;
-    let fields = text.split_once("\"fields\":[").and_then(|(_, s)| s.strip_suffix("]}"))
-        .ok_or("invalid parent fields")?;
-    let mut starts = vec![0];
-    starts.extend(fields.match_indices("},{\"id\":").map(|(i, _)| i + 2));
-    if count == 0 && fields.is_empty() { starts.clear(); }
-    if starts.len() != count { return Err("invalid parent field count".into()); }
-    starts.push(fields.len() + 1);
+    let fields = field_objects(&bytes)?;
+    if fields.len() != count { return Err("invalid parent field count".into()); }
     for (i, row) in rows.iter().enumerate() {
         if i > 0 { line.push(b','); }
         if let Some(id) = row {
-            let j = *id as usize;
-            line.extend_from_slice(&fields.as_bytes()[starts[j]..starts[j + 1] - 1]);
+            line.extend_from_slice(&bytes[fields[*id as usize].clone()]);
         } else {
             if reader.read_until(b'\n', line).map_err(|e| e.to_string())? == 0
                 || line.pop() != Some(b'\n') { return Err("missing fresh fork field".into()); }
@@ -2792,6 +2833,28 @@ mod tests {
             cmd_build(dir, &full, None).unwrap();
             assert_eq!(fs::read(child).unwrap(), fs::read(full).unwrap());
         });
+    }
+
+    #[test]
+    fn parent_fields_split_on_structure_not_text() {
+        let split = |json: &str| field_objects(json.as_bytes())
+            .map(|ranges| ranges.into_iter().map(|r| json[r].to_string()).collect::<Vec<_>>());
+        let hostile = r#"{"id":"a\"},{\"id\":]\\","p":"]}"}"#;
+        for (fields, expected) in [
+            (String::new(), vec![]),
+            (format!("{hostile},{}", r#"{"p":"x","id":"b"}"#), vec![hostile, r#"{"p":"x","id":"b"}"#]),
+            (r#"{"n":{"id":"c","l":[{"id":1}]},"id":"d"},{"id":"e"}"#.into(),
+                vec![r#"{"n":{"id":"c","l":[{"id":1}]},"id":"d"}"#, r#"{"id":"e"}"#]),
+        ] {
+            for json in [format!(r#"{{"name":"\"fields\":[{{","dimension":256,"fields":[{fields}]}}"#),
+                format!(r#"{{"fields":[{fields}],"o":{{"fields":[{{}}]}},"dimension":256}}"#)] {
+                assert_eq!(split(&json).unwrap(), expected, "{json}");
+            }
+        }
+        for json in ["", "{}", r#"{"fields":[{"id":"a"}"#, r#"{"fields":["a"]}"#, r#"{"fields":[{"id":"a]}"#,
+            r#"{"fields":[{]}}"#, r#"{"fields":[],"fields":[]}"#] {
+            assert!(split(json).is_err(), "{json}");
+        }
     }
 
     #[test]

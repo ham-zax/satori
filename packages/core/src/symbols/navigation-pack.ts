@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { queryExecutable } from '../vectordb/native-artifact';
+import { NativeIndexTimeoutError, nativeExit } from '../vectordb/native-child';
 import { NAVIGATION_SHARD_ENCODING } from '../runtime-contract';
 
 export const NAVIGATION_PACK = 'contributions.bin';
@@ -153,7 +154,8 @@ export class NavigationPackWriter {
     }
 
     /** Consumes the queued buffers as the native writer accepts each frame. */
-    async publish(root: string, base?: string, preserve?: typeof kinds[number]): Promise<void> {
+    async publish(root: string, base?: string, preserve?: typeof kinds[number], signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
         const target = path.join(root, NAVIGATION_PACK);
         const temp = target + '.' + randomUUID();
         let source: NavigationPack | undefined;
@@ -174,13 +176,15 @@ export class NavigationPackWriter {
             });
             let message = '';
             child.stderr!.setEncoding('utf8').on('data', text => { message += text; });
-            const closed = new Promise<void>((resolve, reject) => {
-                child.once('error', reject);
-                child.once('close', code => code === 0 ? resolve() : reject(new Error(message.trim() || 'Navigation pack failed')));
-            });
-            const [exit, write] = await Promise.allSettled([closed, pipeline(this.frames(source, local, localKeys), child.stdin!)]);
+            const [exit, write] = await Promise.allSettled([
+                nativeExit(child, signal),
+                pipeline(this.frames(source, local, localKeys), child.stdin!),
+            ]);
+            signal?.throwIfAborted();
+            if (exit.status === 'rejected' && exit.reason instanceof NativeIndexTimeoutError) throw exit.reason;
             if (write.status === 'rejected' && write.reason?.code !== 'EPIPE') throw write.reason;
             if (exit.status === 'rejected') throw exit.reason;
+            if (exit.value.code !== 0) throw new Error(message.trim() || 'Navigation pack failed');
             if (write.status === 'rejected') throw write.reason;
             await fs.promises.rename(temp, target);
         } finally {

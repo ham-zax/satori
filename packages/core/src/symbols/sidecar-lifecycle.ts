@@ -71,6 +71,8 @@ export class PublicationNavigationStagingCleanupError extends Error {
 }
 
 export interface StagePublicationNavigationInput {
+    /** Cancels native index work; staging then fails and removes its private directory. */
+    signal?: AbortSignal;
     semanticKeys?: ReadonlyMap<string, string>;
     repositoryVocabularyEnabled?: boolean;
     publicationId: string;
@@ -131,6 +133,7 @@ export interface PublicationNavigationSnapshotInput {
 export async function writePublicationNavigationSnapshot(
     input: PublicationNavigationSnapshotInput,
     pack?: NavigationPackWriter,
+    signal?: AbortSignal,
 ): Promise<boolean> {
     const navigationRoot = path.resolve(input.navigationRoot);
     if (!NavigationDirectory || !resolveNavigationSnapshotPath(navigationRoot, input.publicationId)) return false;
@@ -196,6 +199,7 @@ export async function writePublicationNavigationSnapshot(
         verification,
         adjacency,
         edgeShards,
+        signal,
     });
 }
 
@@ -536,8 +540,9 @@ export async function stagePublicationNavigation(
                 analysisByFile: input.analysisByFile,
                 relationshipManifestHash: relationshipResult.manifestHash,
                 relationshipManifest: relationshipResult.manifest,
-            }, pack);
+            }, pack, input.signal);
         } catch (snapshotError) {
+            input.signal?.throwIfAborted();
             // If the snapshot write already recorded and threw this error
             // in strict mode (payload phase), recording again here is
             // deduped by error identity in the background sink: no
@@ -545,7 +550,7 @@ export async function stagePublicationNavigation(
             recordSnapshotPersistenceFailure(input.publicationId, 'stage-snapshot', snapshotError);
         }
         if (snapshotStartedAt !== undefined) perfTrace('navigation.stage.snapshot', performance.now() - snapshotStartedAt);
-        await pack.publish(buildRoot, reuse?.symbols.sourceRoot);
+        await pack.publish(buildRoot, reuse?.symbols.sourceRoot, undefined, input.signal);
         const fsyncStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         const physical = await fsyncDirectoryTree(buildRoot);
         if (fsyncStartedAt !== undefined) {

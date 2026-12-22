@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import { queryExecutable } from '../vectordb/native-artifact';
+import { nativeExit } from '../vectordb/native-child';
 import type { SymbolRegistry } from '../symbols/registry';
 import type { PackedRows, PackedSnapshot } from './snapshot-index';
 import { metadataIdf } from './metadata';
@@ -45,7 +46,9 @@ type Mapping = ReturnType<typeof spliceRows>;
 export async function queryDirectories(
     claims: Buffer, directory: Buffer, lengths: number[],
     fork?: { parent: PackedSnapshot; symbols: Mapping; edges: Mapping; files: Uint32Array },
+    signal?: AbortSignal,
 ) {
+    signal?.throwIfAborted();
     const docs = Buffer.alloc(lengths.length);
     let count = 0, total = 0;
     for (const [id, length] of lengths.entries()) {
@@ -72,28 +75,23 @@ export async function queryDirectories(
     field(fork?.symbols.oldIds); field(fork?.edges.oldIds); field(fork?.parent.directory);
     field(fork?.symbols.newIds); field(fork?.edges.newIds); field(directory);
     field(docs);
-    const output = await new Promise<Buffer>((resolve, reject) => {
-        const child = spawn(queryExecutable(), ['query-index']);
-        const chunks: Buffer[] = [];
-        let processFailure: Error | undefined;
-        let writeFailure: NodeJS.ErrnoException | undefined;
-        let diagnostic = '';
-        child.stderr.setEncoding('utf8').on('data', text => { diagnostic += text; });
-        child.stdout.on('data', bytes => chunks.push(bytes));
-        child.on('error', cause => { processFailure = cause; });
-        child.stdin.on('error', cause => { writeFailure ??= cause; });
-        child.once('close', (code, signal) => {
-            // A native rejection can break the pipe before its explanation arrives.
-            // Only demote EPIPE when the failed process supplied a diagnostic.
-            if (processFailure) return reject(processFailure);
-            const message = diagnostic.trim();
-            if (writeFailure && (writeFailure.code !== 'EPIPE' || code === 0 || !message)) return reject(writeFailure);
-            if (code !== 0) return reject(new Error(message || `Index builder failed (${signal ?? code})`, { cause: writeFailure }));
-            resolve(Buffer.concat(chunks));
-        });
-        for (const frame of frames) if (frame.length) child.stdin.write(frame);
-        child.stdin.end();
-    });
+    const child = spawn(queryExecutable(), ['query-index']);
+    const chunks: Buffer[] = [];
+    let writeFailure: NodeJS.ErrnoException | undefined;
+    let diagnostic = '';
+    child.stderr.setEncoding('utf8').on('data', text => { diagnostic += text; });
+    child.stdout.on('data', bytes => chunks.push(bytes));
+    child.stdin.on('error', cause => { writeFailure ??= cause; });
+    const exit = nativeExit(child, signal);
+    for (const frame of frames) if (frame.length) child.stdin.write(frame);
+    child.stdin.end();
+    const { code, crash } = await exit;
+    // A native rejection can break the pipe before its explanation arrives.
+    // Only demote EPIPE when the failed process supplied a diagnostic.
+    const message = diagnostic.trim();
+    if (writeFailure && (writeFailure.code !== 'EPIPE' || code === 0 || !message)) throw writeFailure;
+    if (code !== 0) throw new Error(message || `Index builder failed (${crash ?? code})`, { cause: writeFailure });
+    const output = Buffer.concat(chunks);
     const end = 4 + output.readUInt32LE(0);
     if (end + 4 + output.readUInt32LE(end) !== output.length) throw Error('Invalid query directory response');
     return { claims: output.subarray(4, end), directory: output.subarray(end + 4) };

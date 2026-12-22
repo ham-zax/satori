@@ -396,6 +396,7 @@ async function packNavigationSnapshotPayload(input: {
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyInput;
+    signal?: AbortSignal;
 }): Promise<Buffer | null> {
     try {
         if (!input.edgeShards) return null;
@@ -404,8 +405,11 @@ async function packNavigationSnapshotPayload(input: {
             input.verification,
             input.adjacency,
             input.edgeShards,
+            input.signal,
         ));
     } catch (error) {
+        // A skipped index is acceptable; continuing cancelled work is not.
+        input.signal?.throwIfAborted();
         warnSnapshotPersistenceOnce(input.publicationId, 'payload', error);
         return null;
     }
@@ -527,9 +531,9 @@ export async function readNavigationSnapshot(input: {
  * Failures never break reads; temporary files are always cleaned up.
  *
  * Publication creation and sync are the only writers, so this runs on a
- * publication path rather than on a read: no abort signal or currency callback
- * is needed, and a stale witness is what stops an obsolete payload from being
- * published.
+ * publication path rather than on a read: no currency callback is needed, and a
+ * stale witness is what stops an obsolete payload from being published. `signal`
+ * is the publication's own cancellation and is the one failure that propagates.
  */
 export async function writeNavigationSnapshot(input: {
     normalizedRootPath: string;
@@ -541,6 +545,7 @@ export async function writeNavigationSnapshot(input: {
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyInput;
+    signal?: AbortSignal;
 }): Promise<boolean> {
     const resolvedNavRoot = path.resolve(input.navigationRoot);
     const snapshotPath = resolveNavigationSnapshotPath(resolvedNavRoot, input.publicationId);
@@ -594,7 +599,7 @@ export async function writeNavigationSnapshot(input: {
         await source.file.close();
     }
     await writer.add(QUERY_INDEX, payload);
-    await writer.publish(resolvedNavRoot, resolvedNavRoot);
+    await writer.publish(resolvedNavRoot, resolvedNavRoot, undefined, input.signal);
     return writeNavigationReceipt({
         ...input, symbolRegistryManifestHash: input.registry.manifestHash,
         relationshipManifestHash: input.verification.manifestHash,

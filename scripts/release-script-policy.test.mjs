@@ -58,15 +58,18 @@ test('the release command and workflow bind dispatch to the requested master com
 
 test('release workflow fans out qualification and binds publish to the pack job digest', () => {
   const workflow = fs.readFileSync(path.resolve(process.cwd(), '.github/workflows/release.yml'), 'utf8');
-  for (const job of ['workspace-tests', 'script-checks', 'pack-and-smoke', 'publish']) {
+  for (const job of ['workspace-tests', 'script-checks', 'native-rebuild', 'pack-and-smoke', 'publish']) {
     assert.match(workflow, new RegExp(`^  ${job}:`, 'm'), `missing job ${job}`);
   }
-  assert.match(workflow, /needs: \[workspace-tests, script-checks, pack-and-smoke\]/);
+  assert.match(workflow, /needs: \[workspace-tests, script-checks, native-rebuild, pack-and-smoke\]/);
   assert.match(workflow, /actions\/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4\.6\.2/);
   assert.match(workflow, /actions\/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4\.3\.0/);
   assert.match(workflow, /candidate_digest: \$\{\{ steps\.pack\.outputs\.candidate_digest \}\}/);
   assert.match(workflow, /SATORI_TRUSTED_FANOUT_DIGEST: \$\{\{ needs\.pack-and-smoke\.outputs\.candidate_digest \}\}/);
   assert.match(workflow, /packReleaseCandidates/);
+  for (const script of ['build-local-query', 'build-native-semantic']) {
+    assert.match(workflow, new RegExp(`node scripts/${script}\\.mjs --reproduce`), `missing rebuild ${script}`);
+  }
   assert.match(workflow, /cache: 'pnpm'/);
   assert.doesNotMatch(workflow, /actions\/cache@/);
   assert.doesNotMatch(workflow, /qualified\.json/);

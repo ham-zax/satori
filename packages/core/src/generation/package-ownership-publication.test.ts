@@ -11,6 +11,7 @@ import * as path from 'node:path';
 import { Context } from '../core/context';
 import { IndexingPipeline } from '../core/indexing-pipeline';
 import { JsonNavigationStore } from '../navigation/store';
+import { IndexGenerationWorkflow } from './index-generation-workflow';
 import { Embedding, EMBEDDING_NORMALIZATION_POLICY_VERSION } from '../embedding';
 import { resolvePublicationGenerationRoot } from './publication-store';
 import { NativeVectorDatabase } from '../vectordb/native-vectordb';
@@ -830,6 +831,89 @@ test('a file failure while delta embedding is in flight fails the sync only afte
         fs.rmSync(tempRoot, { recursive: true, force: true });
     }
 });
+
+type NavigationDelta = { rebuildNavigationArtifactsForSyncDelta(...args: unknown[]): Promise<unknown> };
+
+for (const outcome of ['both succeed', 'navigation fails', 'the search index fails'] as const) {
+    test(`a delta builds its search index beside navigation: ${outcome}`, async (t) => {
+        const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-delta-overlap-'));
+        const root = path.join(tempRoot, 'repo');
+        writeSmallPythonFiles(root, 'file', 8);
+        const { database, context } = createContext(path.join(tempRoot, 'vectors'));
+        const running = new Set<string>();
+        const failure = new Error(`injected: ${outcome}`);
+        try {
+            await context.indexCodebase(root);
+            const published = context.getCurrentPublication(root);
+            assert.ok(published);
+            const collections = await database.listCollections();
+
+            // Each side waits for the other to start, then the failing side
+            // throws while the surviving one still has a macrotask of work left.
+            const signal = () => {
+                let resolve = () => {};
+                const promise = new Promise<void>((done) => { resolve = done; });
+                return { promise, resolve };
+            };
+            const started = { navigation: signal(), index: signal() };
+            const together = async (name: 'navigation' | 'index') => {
+                running.add(name);
+                started[name].resolve();
+                let timer: NodeJS.Timeout | undefined;
+                const alone = new Promise<never>((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`${name} ran alone`)), 10_000);
+                });
+                try {
+                    await Promise.race([Promise.all([started.navigation.promise, started.index.promise]), alone]);
+                } finally {
+                    clearTimeout(timer);
+                }
+            };
+            const survive = async <T>(name: string, run: () => Promise<T>) => {
+                await new Promise((resolve) => setTimeout(resolve, 50));
+                try { return await run(); } finally { running.delete(name); }
+            };
+            const prototype = IndexGenerationWorkflow.prototype as unknown as NavigationDelta;
+            const rebuild = prototype.rebuildNavigationArtifactsForSyncDelta;
+            t.mock.method(prototype, 'rebuildNavigationArtifactsForSyncDelta', async function (this: unknown, ...args: unknown[]) {
+                await together('navigation');
+                if (outcome === 'navigation fails') {
+                    running.delete('navigation');
+                    throw failure;
+                }
+                return survive('navigation', () => rebuild.apply(this, args));
+            });
+            const finalize = database.finalizeCollectionForSearch.bind(database);
+            t.mock.method(database, 'finalizeCollectionForSearch', async (name: string, signal?: AbortSignal) => {
+                await together('index');
+                if (outcome === 'the search index fails') {
+                    running.delete('index');
+                    throw failure;
+                }
+                return survive('index', () => finalize(name, signal));
+            });
+
+            writeFile(root, 'src/file0.py', 'def renamed():\n    return 0\n');
+            if (outcome === 'both succeed') {
+                await context.reindexByChange(root);
+                const current = context.getCurrentPublication(root);
+                assert.ok(current);
+                assert.notEqual(current.id, published.id);
+                assert.equal(await context.getPublicationNavigationStatus(current), 'valid');
+            } else {
+                await assert.rejects(context.reindexByChange(root), (error) => error === failure);
+                assert.deepEqual([...running], [], 'the sync failed with work still in flight');
+                assert.deepEqual(context.getCurrentPublication(root), published);
+                assert.deepEqual(await database.listCollections(), collections, 'the candidate index was dropped');
+            }
+        } finally {
+            t.mock.restoreAll();
+            await context.dispose();
+            await database.close();
+            fs.rmSync(tempRoot, { recursive: true, force: true });
+        }
+    });
+}
 
 test('publication navigation validation uses shard checksums without hydrating graph and rejects tampered shards/manifests', async () => {
     const crypto = await import('node:crypto');

@@ -15,6 +15,11 @@ import { execReadOnlyGitBuffer, execReadOnlyGitText } from "./read-only-git.js";
 
 /** Maximum serialized detect_changes response size (UTF-8 bytes of the MCP JSON payload). */
 export const DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES = 20 * 1024;
+/** Space kept for the `revision` field that withNavigationRevision adds after trimming (two SHA-256 commits fit). */
+export const DETECT_CHANGES_REVISION_RESERVED_BYTES = 320;
+/** Share of a trimmed response that callers and seeds cannot take from the changed-file list. */
+const CHANGED_FILES_RESERVED_BYTES = 3 * 1024;
+const CHANGED_FILE_ANALYSIS_LIMIT = 50;
 
 export type ChangeImpactInput = {
     /** Scope of the diff: the root or a directory inside it. */
@@ -147,11 +152,14 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
     const seedOmittedFiles: Array<{ file: string; omittedSeedCount: number }> = [];
     const unavailableFiles: Array<{ file: string; reason: string }> = [];
     const warnings = new Set<string>(["IMPACT_GRAPH_ADVISORY", "IMPACT_SNAPSHOT_NOT_ATOMIC"]);
-    let truncated = changedFiles.length > 50;
+    // changedFiles is sorted, so files beyond the limit are its tail and stay named there.
+    const analyzedFileCount = Math.min(changedFiles.length, CHANGED_FILE_ANALYSIS_LIMIT);
+    let truncated = changedFiles.length > analyzedFileCount;
+    if (truncated) warnings.add(`IMPACT_CHANGED_FILES_NOT_ANALYZED:${changedFiles.length - analyzedFileCount}`);
     let seedsDroppedByBudget = false;
     const candidatesByFile: Array<{ file: string; candidates: Array<CallGraphNodeResult & { codebaseRoot: string }> }> = [];
     const publishedSourceByFile = new Map<string, Buffer>();
-    for (const file of changedFiles.slice(0, 50)) {
+    for (const file of changedFiles.slice(0, analyzedFileCount)) {
         signal?.throwIfAborted();
         const source = renamedFrom.get(file);
         let outline = await ports.outline(file);
@@ -771,7 +779,8 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
             completeness: {
                 exhaustive: false,
                 reasons: [...completenessReasons].sort(),
-                changedFileLimit: 50,
+                changedFileLimit: CHANGED_FILE_ANALYSIS_LIMIT,
+                analyzedFileCount,
                 seedLimit: 50,
                 traversalDepth: input.depth,
                 impactedLimit: input.limit,
@@ -817,7 +826,8 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         };
     };
     const responseFits = (candidate: unknown) =>
-        Buffer.byteLength(JSON.stringify(candidate), "utf8") <= DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES;
+        Buffer.byteLength(JSON.stringify(candidate), "utf8")
+            <= DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES - DETECT_CHANGES_REVISION_RESERVED_BYTES;
     const longestFittingCount = (total: number, fitsCount: (count: number) => boolean): number => {
         let low = 0;
         let high = total;
@@ -840,13 +850,22 @@ export async function detectChangeImpact(input: ChangeImpactInput, ports: Change
         } else {
             // Each causal path needs its seed. Keep the longest prefix of
             // complete paths, then fill spare space in seed allocation order.
+            // The changed-file list keeps a reserved share so callers cannot
+            // empty it, unless the fixed metadata alone needs that space.
+            let reservedBytes = 0;
             visibleChangedFileCount = 0;
+            for (const file of changedFiles) {
+                reservedBytes += Buffer.byteLength(JSON.stringify(file), "utf8") + 1;
+                if (reservedBytes > CHANGED_FILES_RESERVED_BYTES) break;
+                visibleChangedFileCount += 1;
+            }
             const selectPaths = (count: number) => {
                 visibleImpactedCount = count;
                 const required = new Set(impactedValues.slice(0, count).map(node => node.seedSymbolId));
                 visibleSeeds = seedValues.filter(seed => required.has(seed.symbolId));
                 return fits();
             };
+            if (!selectPaths(0)) visibleChangedFileCount = 0;
             selectPaths(longestFittingCount(impactedValues.length, selectPaths));
             const linked = new Set(visibleSeeds);
             const fillSeeds = (count: number) => {

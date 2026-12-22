@@ -171,6 +171,69 @@ test("cancel accepts a supervised reindex executor and never force-unlocks", asy
     assert.equal("pendingSync" in payload, false);
 });
 
+test("status diagnostics detail exposes actionable watcher failure and sync retry hints", async () => {
+    const root = os.tmpdir();
+    const builders = new ToolResponseBuilders({} as never);
+    const handler = new ManageMaintenanceHandlers({
+        mutationRuntime: { getActiveMutation: () => undefined, getOperation: () => undefined },
+        prepareStatusTrackedRootRead: async () => ({
+            state: "ready", root: { path: root }, navigationStatus: "valid",
+            publication: {
+                id: "published-1",
+                publication: {
+                    status: "complete",
+                    createdAt: new Date(0).toISOString(),
+                    vector: { indexedFiles: 10, totalChunks: 20, collectionName: "collection" },
+                    policy: { policyHash: "policy" },
+                },
+            },
+        }),
+        context: { inspectSourceFreshnessCheckpoint: async () => ({ status: "valid" }) },
+        syncManager: {
+            assessReadFreshness: async () => ({ sourceFreshness: { state: "unverified", reason: "watcher_failed" } }),
+            getPreparedReadDiagnostics: () => ({
+                configured: true,
+                managerStarted: true,
+                rootRegistered: true,
+                watcherActive: false,
+                lifecycleState: "failed",
+                lastErrorCode: "EWATCH_MANIFEST_CAPACITY",
+                lastErrorMessage: "manifest capacity exceeded",
+                failedAt: "2026-12-22T00:00:00.000Z",
+                nextRetryAt: "2026-12-22T00:00:30.000Z",
+                retryAttempts: 2,
+                activeWatchedCount: 16,
+                maxWatchedCount: 16,
+                checkpointStatus: "valid",
+            }),
+            getBackgroundSyncRetryDiagnostics: () => ({
+                reason: "source_observation_changed",
+                attempts: 1,
+                nextRetryAt: "2026-12-22T00:00:05.000Z",
+            }),
+        },
+        acquirePublicationLease: () => undefined,
+        readPublicationSymbolRegistry: async () => undefined,
+        buildSyncHint: () => ({ tool: "manage_index", args: { action: "sync", path: root } }),
+        buildCompatibilityStatusLines: () => "",
+        manageResponse: (...args: Parameters<ToolResponseBuilders["buildManageResponseEnvelope"]>) => ({
+            content: [{ type: "text", text: JSON.stringify(builders.buildManageResponseEnvelope(...args)) }],
+        }),
+    } as never);
+
+    const summary = JSON.parse((await handler.handleGetIndexingStatus({ path: root, detail: "summary" })).content[0]?.text ?? "{}");
+    assert.equal(summary.hints.watcher, undefined);
+    assert.equal(summary.hints.syncRetry, undefined);
+
+    const diag = JSON.parse((await handler.handleGetIndexingStatus({ path: root, detail: "diagnostics" })).content[0]?.text ?? "{}");
+    assert.equal(diag.hints.watcher.lastErrorCode, "EWATCH_MANIFEST_CAPACITY");
+    assert.equal(diag.hints.watcher.lastErrorMessage, "manifest capacity exceeded");
+    assert.equal(diag.hints.watcher.retryAttempts, 2);
+    assert.equal(diag.hints.syncRetry.reason, "source_observation_changed");
+    assert.match(diag.humanText, /EWATCH_MANIFEST_CAPACITY/);
+    assert.match(diag.humanText, /source_observation_changed/);
+});
+
 test("cancel refuses a create mutation that has no bound supervised executor", async () => {
     let cancellationRequested = false;
     const activeMutation = {

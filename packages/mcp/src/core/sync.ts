@@ -13,6 +13,7 @@ import type {
 import {
     AtomicIncrementalPublicationUnsupportedError,
     computeIndexPolicyControlSignature,
+    isSourceObservationChangedError,
     readFileWitnessSync,
     Context,
     createIndexIgnoreMatcher,
@@ -31,6 +32,11 @@ import {
     BACKGROUND_FRESHNESS_THRESHOLD_MS,
     BACKGROUND_SYNC_INITIAL_DELAY_MS,
     BACKGROUND_SYNC_INTERVAL_MS,
+    CONCURRENT_EDIT_RETRY_BASE_DELAY_MS,
+    CONCURRENT_EDIT_RETRY_MAX_DELAY_MS,
+    DEFAULT_MAX_WATCHED_CODEBASES,
+    WATCHER_RETRY_BASE_DELAY_MS,
+    WATCHER_RETRY_MAX_DELAY_MS,
     WATCHER_SYNC_QUIET_DELAY_MS,
     WATCHER_SYNC_MAX_DELAY_MS,
 } from "../config.js";
@@ -47,6 +53,8 @@ export interface ExternalSyncFlight {
 interface SyncManagerOptions {
     watchEnabled?: boolean;
     sourceObservation?: SourceObservationDriver;
+    /** Maximum active watched roots retained concurrently (LRU eviction when exceeded). */
+    maxWatchedCodebases?: number;
     now?: () => number;
     onSyncCompleted?: (
         codebasePath: string,
@@ -281,12 +289,40 @@ export type PreparedReadWatcherDiagnostics = {
     watcherActive: boolean;
     lifecycleState?: WatcherLifecycleState;
     lastErrorCode?: string;
+    lastErrorMessage?: string;
+    failedAt?: string;
+    nextRetryAt?: string;
+    retryAttempts?: number;
+    activeWatchedCount?: number;
+    maxWatchedCount?: number;
     checkpointStatus:
         | 'valid'
         | 'missing'
         | 'corrupt'
         | 'observation_mismatch'
         | 'unverified';
+};
+
+export type BackgroundSyncRetryReason = 'source_observation_changed' | 'sync_failed';
+
+export type BackgroundSyncRetryDiagnostics = Readonly<{
+    reason: BackgroundSyncRetryReason;
+    attempts: number;
+    nextRetryAt: string;
+}>;
+
+type WatcherErrorRecord = {
+    code: string;
+    message: string;
+    failedAt: number;
+    nextRetryAt: number;
+    attempts: number;
+};
+
+type BackgroundSyncRetryRecord = {
+    retryAt: number;
+    reason: BackgroundSyncRetryReason;
+    attempts: number;
 };
 
 interface SyncExecutionOutcome {
@@ -496,11 +532,13 @@ export class SyncManager {
     private backgroundSyncEnabled = false;
     private backgroundSyncFlight: Promise<void> | null = null;
     private backgroundPendingFirstEventAt: number | null = null;
-    private backgroundSyncRetryAfter = new Map<string, number>();
+    private backgroundSyncRetryState = new Map<string, BackgroundSyncRetryRecord>();
     private watcherModeStarted = false;
     private searchObservationOnly = false;
     private watchEnabled: boolean;
+    private readonly maxWatchedCodebases: number;
     private watchedCodebases: Set<string> = new Set();
+    private readonly watcherLastTouchedAt = new Map<string, number>();
     private provisionalWatchRoots?: Set<string>;
     private readonly unwatchingCodebases = new Map<string, number>();
     private watchers: Map<string, Pick<FSWatcher, 'close'>> = new Map();
@@ -519,6 +557,7 @@ export class SyncManager {
     private watcherCloseFlights: Map<string, Promise<void>> = new Map();
     private watcherLifecycleStates: Map<string, WatcherLifecycleState> = new Map();
     private watcherErrorCodes: Map<string, string> = new Map();
+    private readonly watcherErrorDetails = new Map<string, WatcherErrorRecord>();
     private watcherIgnoreMatchers: Map<string, WatchIgnoreMatcher> = new Map();
     private watcherCandidatePolicies: Map<string, CandidateWatcherPolicy> = new Map();
     private watcherGenerations: Map<string, number> = new Map();
@@ -541,6 +580,7 @@ export class SyncManager {
         this.context = context;
         this.watchEnabled = options.watchEnabled === true;
         this.sourceObservation = options.sourceObservation;
+        this.maxWatchedCodebases = SyncManager.resolveMaxWatchedCodebases(options.maxWatchedCodebases);
         this.now = options.now || (() => Date.now());
         this.onSyncCompleted = options.onSyncCompleted;
         this.mutationRuntime = options.mutationRuntime;
@@ -562,9 +602,47 @@ export class SyncManager {
             ),
             isPreparedReadAvailable: (root) => this.getPreparedReadObservation(root).available,
         });
-        for (const publication of this.context.listCurrentPublications()) {
-            this.watchedCodebases.add(this.canonicalWatcherRoot(publication.publication.canonicalRoot));
+        for (const root of this.selectInitialWatchedRoots(this.context.listCurrentPublications())) {
+            this.watchedCodebases.add(root);
+            this.watcherLastTouchedAt.set(root, this.now());
         }
+    }
+
+    private static resolveMaxWatchedCodebases(configured?: number): number {
+        const raw = configured ?? (() => {
+            const envValue = process.env.SATORI_MAX_WATCHED_CODEBASES?.trim();
+            if (!envValue) return undefined;
+            const parsed = Number.parseInt(envValue, 10);
+            return Number.isFinite(parsed) ? parsed : undefined;
+        })();
+        const candidate = raw ?? DEFAULT_MAX_WATCHED_CODEBASES;
+        return Math.max(1, Math.min(64, Math.floor(candidate)));
+    }
+
+    private selectInitialWatchedRoots(publications: readonly PublicationRef[]): string[] {
+        if (publications.length <= this.maxWatchedCodebases) {
+            return publications.map((publication) => this.canonicalWatcherRoot(publication.publication.canonicalRoot));
+        }
+        const ranked = publications.map((publication, index) => {
+            const root = this.canonicalWatcherRoot(publication.publication.canonicalRoot);
+            const createdAt = typeof publication.publication.createdAt === 'string'
+                ? Date.parse(publication.publication.createdAt)
+                : Number.NaN;
+            return {
+                root,
+                alreadyWatched: this.watchedCodebases.has(root) ? 1 : 0,
+                touchedAt: this.watcherLastTouchedAt.get(root) ?? 0,
+                createdAt: Number.isFinite(createdAt) ? createdAt : 0,
+                index,
+            };
+        });
+        ranked.sort((left, right) => (
+            right.alreadyWatched - left.alreadyWatched
+            || right.touchedAt - left.touchedAt
+            || right.createdAt - left.createdAt
+            || left.index - right.index
+        ));
+        return ranked.slice(0, this.maxWatchedCodebases).map((entry) => entry.root);
     }
 
     private hasCurrentWatcherCapture(
@@ -904,9 +982,16 @@ export class SyncManager {
 
     private hasPendingWatcherObservation(codebasePath: string): boolean {
         const observation = this.watcherObservations.get(this.canonicalWatcherRoot(codebasePath));
-        return observation !== undefined
-            && (observation.observedEventEpoch > observation.comparedThroughEventEpoch
-                || observation.coverageGapSinceEpoch !== undefined);
+        if (
+            !observation
+            || observation.coverage === 'failed'
+            || observation.coverage === 'disabled'
+            || observation.coverage === 'stopped'
+        ) {
+            return false;
+        }
+        return observation.observedEventEpoch > observation.comparedThroughEventEpoch
+            || observation.coverageGapSinceEpoch !== undefined;
     }
 
     private async coverWatcherObservation(codebasePath: string, flightEpoch: number | undefined): Promise<void> {
@@ -1024,13 +1109,16 @@ export class SyncManager {
             ? 'unverified' as const
             : this.sourceObservationState.getCheckpointStatus(root) ?? 'unverified';
         const checkpointObservation = this.sourceObservationState.getCheckpointObservation(root);
-        const registeredCheckpointObservation = this.context.getCurrentPublicationSourceObservation(root);
+        const registeredCheckpointObservation = typeof this.context.getCurrentPublicationSourceObservation === 'function'
+            ? this.context.getCurrentPublicationSourceObservation(root)
+            : undefined;
         const checkpointStatus = checkpointState === 'valid'
             && (!checkpointObservation || registeredCheckpointObservation !== checkpointObservation)
             ? 'observation_mismatch'
             : checkpointState;
         const lifecycleState = this.watcherLifecycleStates.get(root);
         const lastErrorCode = this.watcherErrorCodes.get(root);
+        const errorDetail = this.watcherErrorDetails.get(root);
         return {
             configured: this.watchEnabled,
             managerStarted: this.watcherModeStarted,
@@ -1038,7 +1126,26 @@ export class SyncManager {
             watcherActive: lifecycleState === 'ready' && this.watchers.has(root),
             ...(lifecycleState ? { lifecycleState } : {}),
             ...(lastErrorCode ? { lastErrorCode } : {}),
+            ...(errorDetail ? {
+                lastErrorMessage: errorDetail.message,
+                failedAt: new Date(errorDetail.failedAt).toISOString(),
+                nextRetryAt: new Date(errorDetail.nextRetryAt).toISOString(),
+                retryAttempts: errorDetail.attempts,
+            } : {}),
+            activeWatchedCount: this.watchers.size,
+            maxWatchedCount: this.maxWatchedCodebases,
             checkpointStatus,
+        };
+    }
+
+    public getBackgroundSyncRetryDiagnostics(codebasePath: string): BackgroundSyncRetryDiagnostics | undefined {
+        const root = this.canonicalWatcherRoot(codebasePath);
+        const retry = this.backgroundSyncRetryState.get(root);
+        if (!retry) return undefined;
+        return {
+            reason: retry.reason,
+            attempts: retry.attempts,
+            nextRetryAt: new Date(retry.retryAt).toISOString(),
         };
     }
 
@@ -1818,7 +1925,8 @@ export class SyncManager {
             }
         }
         if (synced) {
-            this.backgroundSyncRetryAfter.delete(codebasePath);
+            this.lastSyncTimes.set(codebasePath, this.now());
+            this.backgroundSyncRetryState.delete(codebasePath);
             await this.coverWatcherObservation(codebasePath, flightEpoch);
             if (committedCheckpoint?.status === 'valid') {
                 this.supersedeFullIndexSourceHandoffAfterSync(
@@ -1845,6 +1953,9 @@ export class SyncManager {
             complete: async () => {
                 this.lastSyncTimes.set(root, this.now());
                 await this.recordCommittedSync(root, true, flightEpoch);
+                if (this.watchEnabled && this.watcherModeStarted && this.watchedCodebases.has(root) && this.watcherErrorDetails.has(root)) {
+                    await this.registerCodebaseWatcher(root, { forceRetry: true });
+                }
                 this.bumpFreshnessEpoch(root);
                 await delegated?.complete();
             },
@@ -2288,25 +2399,66 @@ export class SyncManager {
         // Recent search-driven syncs therefore skip; idle roots still recheck every interval.
         for (const codebasePath of indexedCodebases) {
             if (this.backgroundSyncFlight && !this.backgroundSyncEnabled) return;
-            if ((this.backgroundSyncRetryAfter.get(codebasePath) ?? 0) > this.now()) continue;
+            const root = this.canonicalWatcherRoot(codebasePath);
+            // Automatically retry recoverable watcher failures once their backoff expires.
+            if (
+                this.watchEnabled
+                && this.watcherModeStarted
+                && this.watchedCodebases.has(root)
+                && !this.watchers.has(root)
+            ) {
+                const watcherFailure = this.watcherErrorDetails.get(root);
+                if (watcherFailure && watcherFailure.nextRetryAt <= this.now()) {
+                    await this.registerCodebaseWatcher(root);
+                }
+            }
+            const retryState = this.backgroundSyncRetryState.get(root);
+            if (retryState && retryState.retryAt > this.now()) continue;
+            const thresholdMs = retryState?.reason === 'source_observation_changed'
+                ? 0
+                : BACKGROUND_FRESHNESS_THRESHOLD_MS;
             try {
-                const decision = await this.ensureFreshness(codebasePath, BACKGROUND_FRESHNESS_THRESHOLD_MS);
+                const decision = await this.ensureFreshness(codebasePath, thresholdMs);
                 if (this.backgroundSyncEnabled && (decision.errorMessage
                     || decision.mode === 'skipped_requires_reindex'
                     || decision.mode === 'skipped_source_checkpoint_unavailable'
                     || decision.mode === 'ignore_reload_failed')) {
-                    this.backgroundSyncRetryAfter.set(codebasePath, this.now() + BACKGROUND_SYNC_INTERVAL_MS);
+                    this.recordBackgroundSyncFailure(root, decision.errorMessage);
                 } else {
-                    this.backgroundSyncRetryAfter.delete(codebasePath);
+                    this.backgroundSyncRetryState.delete(root);
                 }
             } catch (e) {
                 // Individual codebase failure shouldn't stop the loop
                 if (this.backgroundSyncEnabled) {
-                    this.backgroundSyncRetryAfter.set(codebasePath, this.now() + BACKGROUND_SYNC_INTERVAL_MS);
+                    this.recordBackgroundSyncFailure(root, e);
                 }
                 console.error(`[SYNC] Periodic sync failed for '${codebasePath}':`, e);
             }
         }
+    }
+
+    private recordBackgroundSyncFailure(root: string, error: unknown): void {
+        const previous = this.backgroundSyncRetryState.get(root);
+        if (isSourceObservationChangedError(error)) {
+            const attempts = previous?.reason === 'source_observation_changed'
+                ? previous.attempts + 1
+                : 1;
+            const delayMs = Math.min(
+                CONCURRENT_EDIT_RETRY_MAX_DELAY_MS,
+                CONCURRENT_EDIT_RETRY_BASE_DELAY_MS * (2 ** Math.min(attempts - 1, 4)),
+            );
+            this.backgroundSyncRetryState.set(root, {
+                retryAt: this.now() + delayMs,
+                reason: 'source_observation_changed',
+                attempts,
+            });
+            return;
+        }
+        this.backgroundSyncRetryState.set(root, {
+            retryAt: this.now() + BACKGROUND_SYNC_INTERVAL_MS,
+            reason: 'sync_failed',
+            attempts: previous?.reason === 'sync_failed' ? previous.attempts + 1 : 1,
+        });
     }
 
     public startBackgroundSync(): void {
@@ -2337,10 +2489,13 @@ export class SyncManager {
             for (const [root, observation] of this.watcherObservations) {
                 if (
                     this.watchedCodebases.has(root)
+                    && observation.coverage !== 'failed'
+                    && observation.coverage !== 'disabled'
+                    && observation.coverage !== 'stopped'
                     && observation.observedEventEpoch > observation.comparedThroughEventEpoch
                     && observation.lastEventAt !== undefined
                 ) {
-                    const retryAt = this.backgroundSyncRetryAfter.get(root);
+                    const retryAt = this.backgroundSyncRetryState.get(root)?.retryAt;
                     if (retryAt !== undefined && retryAt > now) {
                         nextRetryAt = Math.min(nextRetryAt ?? retryAt, retryAt);
                         continue;
@@ -2349,9 +2504,15 @@ export class SyncManager {
                 }
             }
         }
+        // Concurrent-edit aborts must wake promptly even for unwatched or watcher_failed roots.
+        for (const retry of this.backgroundSyncRetryState.values()) {
+            if (retry.reason !== 'source_observation_changed') continue;
+            const wakeAt = Math.max(now, retry.retryAt);
+            nextRetryAt = Math.min(nextRetryAt ?? wakeAt, wakeAt);
+        }
         if (lastEventAt === undefined) {
             this.backgroundPendingFirstEventAt = null;
-            return nextRetryAt === undefined ? undefined : nextRetryAt - now;
+            return nextRetryAt === undefined ? undefined : Math.max(0, nextRetryAt - now);
         }
         this.backgroundPendingFirstEventAt ??= now;
         return Math.max(0, Math.min(
@@ -2393,7 +2554,7 @@ export class SyncManager {
     public stopBackgroundSync(): void {
         this.backgroundSyncEnabled = false;
         this.backgroundPendingFirstEventAt = null;
-        this.backgroundSyncRetryAfter.clear();
+        this.backgroundSyncRetryState.clear();
         if (this.backgroundSyncTimer) {
             clearTimeout(this.backgroundSyncTimer);
             this.backgroundSyncTimer = null;
@@ -2549,11 +2710,24 @@ export class SyncManager {
 
     private async handleWatcherError(codebasePath: string, error: unknown): Promise<void> {
         codebasePath = this.canonicalWatcherRoot(codebasePath);
-        const message = errorMessage(error, "");
+        const message = errorMessage(error, "Unknown watcher error");
         const code = errorCode(error);
         const watcherError = code || 'WATCHER_ERROR';
+        const now = this.now();
+        const attempts = (this.watcherErrorDetails.get(codebasePath)?.attempts ?? 0) + 1;
+        const retryDelayMs = Math.min(
+            WATCHER_RETRY_MAX_DELAY_MS,
+            WATCHER_RETRY_BASE_DELAY_MS * (2 ** Math.min(attempts - 1, 4)),
+        );
         this.setWatcherCoverage(codebasePath, 'failed', watcherError);
         this.watcherErrorCodes.set(codebasePath, watcherError);
+        this.watcherErrorDetails.set(codebasePath, {
+            code: watcherError,
+            message,
+            failedAt: now,
+            nextRetryAt: now + retryDelayMs,
+            attempts,
+        });
         if (code === 'ENOSPC' || message.includes('ENOSPC')) {
             console.error(`[SYNC-WATCH] ENOSPC detected while watching '${codebasePath}'. Disabling watcher mode and relying on periodic/manual sync.`);
             await this.stopWatcherMode();
@@ -2563,6 +2737,57 @@ export class SyncManager {
         console.error(`[SYNC-WATCH] Watcher error for '${codebasePath}':`, error);
         this.bumpFreshnessEpoch(codebasePath);
         await this.unregisterCodebaseWatcher(codebasePath);
+        if (this.backgroundPendingFirstEventAt !== null && !this.backgroundSyncFlight && this.backgroundSyncEnabled) {
+            this.scheduleBackgroundSync(this.pendingWatcherSyncDelay() ?? BACKGROUND_SYNC_INTERVAL_MS);
+        }
+    }
+
+    private async evictExcessWatchedCodebases(protectedRoot: string): Promise<void> {
+        while (this.watchedCodebases.size > this.maxWatchedCodebases) {
+            let victim: string | undefined;
+            let victimScore = Number.POSITIVE_INFINITY;
+            for (const candidate of this.watchedCodebases) {
+                if (
+                    candidate === protectedRoot
+                    || this.activeSyncs.has(candidate)
+                    || this.activeIgnoreReconciles.has(this.normalizeReconcileKey(candidate))
+                    || this.watcherCandidatePolicies.has(candidate)
+                    || this.pendingWatcherRegistrations.has(candidate)
+                    || this.mutationRuntime.getActiveMutation(candidate) !== undefined
+                ) {
+                    continue;
+                }
+                // Prefer evicting failed or quiet idle roots before roots with pending events.
+                const observation = this.watcherObservations.get(candidate);
+                const hasUncomparedEvents = observation !== undefined
+                    && observation.coverage === 'ready'
+                    && observation.observedEventEpoch > observation.comparedThroughEventEpoch;
+                const touchedAt = this.watcherLastTouchedAt.get(candidate) ?? 0;
+                const penalty = hasUncomparedEvents ? 1e15 : 0;
+                const score = penalty + touchedAt;
+                if (score < victimScore) {
+                    victimScore = score;
+                    victim = candidate;
+                }
+            }
+            if (!victim) return;
+            await this.demoteWatchedCodebaseToSnapshot(victim);
+        }
+    }
+
+    private async demoteWatchedCodebaseToSnapshot(codebasePath: string): Promise<void> {
+        const root = this.canonicalWatcherRoot(codebasePath);
+        this.watchedCodebases.delete(root);
+        this.provisionalWatchRoots?.delete(root);
+        this.watcherLastTouchedAt.delete(root);
+        this.pendingSourceObservationCheckpoints.delete(root);
+        await this.unregisterCodebaseWatcher(root);
+        this.watcherObservations.delete(root);
+        this.watcherGenerations.delete(root);
+        this.watcherLifecycleStates.delete(root);
+        this.watcherErrorCodes.delete(root);
+        this.watcherErrorDetails.delete(root);
+        this.bumpFreshnessEpoch(root);
     }
 
     public async touchWatchedCodebase(
@@ -2576,6 +2801,8 @@ export class SyncManager {
         codebasePath = this.canonicalWatcherRoot(codebasePath);
         // A concurrent search takes ownership even if provider promotion later fails.
         this.provisionalWatchRoots?.delete(codebasePath);
+        this.watcherLastTouchedAt.set(codebasePath, this.now());
+        const wasWatched = this.watchedCodebases.has(codebasePath);
         this.watchedCodebases.add(codebasePath);
         this.ensureWatcherObservation(codebasePath, this.watchEnabled ? 'starting' : 'disabled');
         if (candidatePolicy) {
@@ -2594,7 +2821,10 @@ export class SyncManager {
         if (!this.watchEnabled || !this.watcherModeStarted) {
             return;
         }
-        await this.refreshWatchersFromWatchList();
+        if (!wasWatched && this.watchedCodebases.size > this.maxWatchedCodebases) {
+            await this.evictExcessWatchedCodebases(codebasePath);
+        }
+        await this.registerCodebaseWatcher(codebasePath, { forceRetry: Boolean(candidatePolicy) });
     }
 
     /**
@@ -2614,7 +2844,7 @@ export class SyncManager {
         this.watcherCandidatePolicies.delete(root);
         await this.unregisterCodebaseWatcher(root);
         if (this.watchEnabled && this.watcherModeStarted && this.canObserveRoot(root)) {
-            await this.refreshWatchersFromWatchList();
+            await this.registerCodebaseWatcher(root, { forceRetry: true });
         }
         return true;
     }
@@ -2625,7 +2855,8 @@ export class SyncManager {
         this.unwatchingCodebases.set(codebasePath, (this.unwatchingCodebases.get(codebasePath) ?? 0) + 1);
         try {
             this.watchedCodebases.delete(codebasePath);
-            this.backgroundSyncRetryAfter.delete(codebasePath);
+            this.watcherLastTouchedAt.delete(codebasePath);
+            this.backgroundSyncRetryState.delete(codebasePath);
             if (this.backgroundPendingFirstEventAt !== null && !this.backgroundSyncFlight) {
                 this.scheduleBackgroundSync(this.pendingWatcherSyncDelay() ?? BACKGROUND_SYNC_INTERVAL_MS);
             }
@@ -2641,6 +2872,7 @@ export class SyncManager {
             // entry when the flight settles; lifecycle drain must still see it here.
             this.watcherLifecycleStates.delete(codebasePath);
             this.watcherErrorCodes.delete(codebasePath);
+            this.watcherErrorDetails.delete(codebasePath);
         } finally {
             const remaining = this.unwatchingCodebases.get(codebasePath)! - 1;
             if (remaining === 0) this.unwatchingCodebases.delete(codebasePath);
@@ -2748,6 +2980,7 @@ export class SyncManager {
         }
         owner = { lease };
         this.watcherErrorCodes.delete(root);
+        this.watcherErrorDetails.delete(root);
         this.watchers.set(root, lease);
         this.sourceObservationLeases.set(root, owner);
         this.setWatcherCoverage(root, 'starting');
@@ -2835,6 +3068,7 @@ export class SyncManager {
         };
 
         this.watcherErrorCodes.delete(codebasePath);
+        this.watcherErrorDetails.delete(codebasePath);
         this.setWatcherCoverage(codebasePath, 'starting');
         this.watcherGenerations.set(codebasePath, ++this.nextWatcherGeneration);
         this.watchers.set(codebasePath, watcher);
@@ -2856,7 +3090,10 @@ export class SyncManager {
         console.log(`[SYNC-WATCH] Observing '${codebasePath}' for source events.`);
     }
 
-    public async registerCodebaseWatcher(codebasePath: string): Promise<void> {
+    public async registerCodebaseWatcher(
+        codebasePath: string,
+        options: { forceRetry?: boolean } = {},
+    ): Promise<void> {
         codebasePath = this.canonicalWatcherRoot(codebasePath);
         if (!this.watchEnabled || !this.watcherModeStarted) {
             return;
@@ -2868,6 +3105,13 @@ export class SyncManager {
 
         if (this.watchers.has(codebasePath)) {
             return;
+        }
+
+        if (!options.forceRetry) {
+            const failed = this.watcherErrorDetails.get(codebasePath);
+            if (failed && failed.nextRetryAt > this.now()) {
+                return;
+            }
         }
 
         const existing = this.pendingWatcherRegistrations.get(codebasePath);
@@ -3003,10 +3247,13 @@ export class SyncManager {
     public async watchCurrentPublications(): Promise<void> {
         if (!this.watcherModeStarted) return;
         if (this.searchObservationOnly) this.provisionalWatchRoots = new Set();
-        for (const publication of this.context.listCurrentPublications()) {
-            const root = this.canonicalWatcherRoot(publication.publication.canonicalRoot);
+        const selected = this.selectInitialWatchedRoots(this.context.listCurrentPublications());
+        for (const root of selected) {
             if (!this.watchedCodebases.has(root)) this.provisionalWatchRoots?.add(root);
             this.watchedCodebases.add(root);
+            if (!this.watcherLastTouchedAt.has(root)) {
+                this.watcherLastTouchedAt.set(root, this.now());
+            }
         }
         await this.refreshWatchersFromWatchList();
         console.log(`[SYNC-WATCH] Watcher mode enabled.`);
@@ -3042,6 +3289,8 @@ export class SyncManager {
         this.watcherObservations.clear();
         this.sourceObservationState.clearAll();
         this.watchedCodebases.clear();
+        this.watcherLastTouchedAt.clear();
+        this.watcherErrorDetails.clear();
 
         const watchers = Array.from(this.watchers.entries());
         this.watchers.clear();

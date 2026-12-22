@@ -15,6 +15,20 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+pub const ENGINE_STARTUP_TIMEOUT_DEFAULT_MS: u64 = 120_000;
+pub const ATTACH_TIMEOUT_DEFAULT_MS: u64 = 180_000;
+pub const TIMEOUT_MIN_MS: u64 = 1_000;
+pub const TIMEOUT_MAX_MS: u64 = 600_000;
+
+pub fn timeout_ms_from_env(name: &str, default_ms: u64, min_ms: u64, max_ms: u64) -> Duration {
+    let ms = std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(default_ms)
+        .clamp(min_ms, max_ms);
+    Duration::from_millis(ms)
+}
+
 pub fn owned_directory(path: &str) -> Result<(), String> {
     let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
     if !metadata.is_dir() || metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o077 != 0
@@ -70,8 +84,13 @@ pub fn json_frame(value: &Value, maximum: usize, budget: &ByteBudget) -> Result<
     bytes.push(b'\n'); Frame::from_vec(bytes, budget)
 }
 pub fn control_parts(epoch: u64, request_id: Option<&str>, kind: &str, payload: Value, budget: &ByteBudget) -> Result<Vec<Frame>, String> {
+    let maximum = if matches!(kind, "watch.ack" | "restore_checkpoint" | "hibernate_prepared") {
+        protocol::WATCH_PAYLOAD_MAX
+    } else {
+        protocol::METADATA_MAX
+    };
     Ok(vec![json_frame(&json!({"protocolVersion":crate::protocol_version(),"engineEpoch":epoch,
-        "requestId":request_id,"type":kind,"payload":payload}), protocol::METADATA_MAX, budget)?])
+        "requestId":request_id,"type":kind,"payload":payload}), maximum, budget)?])
 }
 pub fn message_parts(epoch: u64, session: &str, token: Option<&str>, message: Frame, budget: &ByteBudget) -> Result<Vec<Frame>, String> {
     // Serialize only the fixed envelope; the message remains an immutable raw slice.
@@ -132,7 +151,13 @@ fn spawn_broker(bootstrap: &Bootstrap) -> Result<(), String> {
 }
 fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String> {
     owned_directory(&bootstrap.paths.metadata_directory)?; owned_directory(&bootstrap.paths.socket_directory)?;
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let attach_timeout = timeout_ms_from_env(
+        "SATORI_NATIVE_ATTACH_TIMEOUT_MS",
+        ATTACH_TIMEOUT_DEFAULT_MS,
+        TIMEOUT_MIN_MS,
+        TIMEOUT_MAX_MS,
+    );
+    let deadline = Instant::now() + attach_timeout;
     let mut spawned = false;
     loop {
         if process::stop_requested() { return Err("native relay stopped during attach".into()); }
@@ -151,8 +176,9 @@ fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String>
                     let mut stream = UnixStream::connect(&bootstrap.paths.socket_path).map_err(|e| e.to_string())?;
                     let peer = unix::verify_peer(&stream, unsafe { libc::geteuid() }).map_err(|e| e.to_string())?;
                     if peer.pid != identity.pid { return Err("native broker peer PID differs from metadata".into()); }
-                    stream.set_read_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
-                    stream.set_write_timeout(Some(Duration::from_secs(10))).map_err(|e| e.to_string())?;
+                    let remaining = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+                    stream.set_read_timeout(Some(remaining)).map_err(|e| e.to_string())?;
+                    stream.set_write_timeout(Some(remaining)).map_err(|e| e.to_string())?;
                     let challenge = process::nonce()?;
                     let policy = &bootstrap.session;
                     let request = json!({"type":"satori-shared-runtime-attach","protocolVersion":crate::shared_protocol_version(),

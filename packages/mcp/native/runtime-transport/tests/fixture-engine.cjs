@@ -103,6 +103,13 @@ function receive(envelope, body) {
                 send("watch.replace", { roots: [{ rootId: "fixture", canonicalRoot: root + "/workspace", directories: ["."] }] },
                     "fixture-watch-replace");
                 response(sessionId, message.id, {});
+            } else if (message.method === "test/upsert-watch") {
+                const { rootId, canonicalRoot, directories } = message.params;
+                send("watch.upsert", { root: { rootId, canonicalRoot, directories } }, "fixture-watch-upsert-" + rootId);
+                response(sessionId, message.id, {});
+            } else if (message.method === "test/remove-watch") {
+                send("watch.remove", { rootId: message.params.rootId }, "fixture-watch-remove-" + message.params.rootId);
+                response(sessionId, message.id, {});
             } else if (message.method === "test/startup-environment") {
                 const entries = fs.readFileSync("/proc/self/environ", "utf8").split("\u0000");
                 response(sessionId, message.id, Object.fromEntries(
@@ -211,6 +218,12 @@ function receive(envelope, body) {
                 send("watch.ack", { stage: "parity", roots: payload.roots }, "fixture-watch-parity");
             }
             return;
+        case "error":
+            if (envelope.requestId && envelope.requestId.startsWith("fixture-watch-")) {
+                record({ kind: "watch-error", requestId: envelope.requestId, code: payload.code, message: payload.message });
+                return;
+            }
+            throw Error("unexpected fixture error " + JSON.stringify(payload));
         default: throw Error("unexpected fixture control " + envelope.type);
     }
 }
@@ -233,5 +246,8 @@ socket.on("data", chunk => {
 socket.on("close", () => process.exit(0));
 socket.on("error", error => { console.error(error); process.exit(1); });
 record({ kind: "owned", role: "engine", identity: identity(process.pid), epoch });
-send("engine.ready", { ...identity(process.pid), nonce: process.env.SATORI_NATIVE_ENGINE_NONCE,
+const readyDelayMs = Number(process.env.SATORI_TEST_READY_DELAY_MS || "0");
+const emitReady = () => send("engine.ready", { ...identity(process.pid), nonce: process.env.SATORI_NATIVE_ENGINE_NONCE,
     runtimeIdentityHash: process.env.SATORI_SHARED_RUNTIME_EXPECTED_HASH });
+if (readyDelayMs > 0) setTimeout(emitReady, readyDelayMs);
+else emitReady();

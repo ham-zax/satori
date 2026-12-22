@@ -14,6 +14,8 @@ import {
     type SymbolQualitySummary,
 } from "@satori-code/core";
 import {
+    type BackgroundSyncRetryDiagnostics,
+    type PreparedReadWatcherDiagnostics,
     type SourceFreshnessAssessment,
     type SyncManager,
 } from "./sync.js";
@@ -66,7 +68,10 @@ type ManageMaintenanceHandlersHost = {
     syncManager: Pick<
         SyncManager,
         "assessReadFreshness" | "captureExternalSyncFlight"
-    >;
+    > & Partial<Pick<
+        SyncManager,
+        "getPreparedReadDiagnostics" | "getBackgroundSyncRetryDiagnostics"
+    >>;
     trackedRootReadiness: Pick<
         TrackedRootReadiness,
         "buildMissingLocalCollectionMessage" | "prepareTrackedRootForRead"
@@ -773,6 +778,40 @@ export class ManageMaintenanceHandlers {
                     // Diagnostic only; never fail status on owner registry issues.
                 }
             }
+            let watcherDiagnosticsLine = "";
+            if (includeDiagnostics) {
+                const watcherDiagnostics: PreparedReadWatcherDiagnostics | undefined =
+                    typeof this.host.syncManager?.getPreparedReadDiagnostics === "function"
+                        ? this.host.syncManager.getPreparedReadDiagnostics(envelopePath)
+                        : undefined;
+                if (watcherDiagnostics) {
+                    envelopeHints = {
+                        ...(envelopeHints || {}),
+                        watcher: watcherDiagnostics,
+                    };
+                    if (watcherDiagnostics.lastErrorCode || watcherDiagnostics.lifecycleState === "failed") {
+                        const parts = [
+                            `state=${watcherDiagnostics.lifecycleState ?? "failed"}`,
+                            ...(watcherDiagnostics.lastErrorCode ? [`code=${watcherDiagnostics.lastErrorCode}`] : []),
+                            ...(watcherDiagnostics.retryAttempts !== undefined ? [`attempts=${watcherDiagnostics.retryAttempts}`] : []),
+                            ...(watcherDiagnostics.nextRetryAt ? [`nextRetryAt=${watcherDiagnostics.nextRetryAt}`] : []),
+                            ...(watcherDiagnostics.lastErrorMessage ? [`message=${watcherDiagnostics.lastErrorMessage}`] : []),
+                        ];
+                        watcherDiagnosticsLine += `\n👁️ Watcher: ${parts.join(" ")}`;
+                    }
+                }
+                const syncRetry: BackgroundSyncRetryDiagnostics | undefined =
+                    typeof this.host.syncManager?.getBackgroundSyncRetryDiagnostics === "function"
+                        ? this.host.syncManager.getBackgroundSyncRetryDiagnostics(envelopePath)
+                        : undefined;
+                if (syncRetry) {
+                    envelopeHints = {
+                        ...(envelopeHints || {}),
+                        syncRetry,
+                    };
+                    watcherDiagnosticsLine += `\n⏱️ Scheduled sync retry: reason=${syncRetry.reason} attempts=${syncRetry.attempts} nextRetryAt=${syncRetry.nextRetryAt}`;
+                }
+            }
 
             const activeMutation = this.host.mutationRuntime.getActiveMutation(envelopePath);
             const activeMutationLine = activeMutation ? `\n${formatActiveMutationStatusLine(activeMutation)}` : "";
@@ -816,7 +855,7 @@ export class ManageMaintenanceHandlers {
                 "status",
                 envelopePath,
                 envelopeStatus,
-                statusMessage + compatibilityStatus + pathInfo + runtimeOwnersLine + activeMutationLine,
+                statusMessage + compatibilityStatus + pathInfo + runtimeOwnersLine + watcherDiagnosticsLine + activeMutationLine,
                 {
                     detail,
                     reason: envelopeReason,

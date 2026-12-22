@@ -105,6 +105,65 @@ export type ProvenSourceFreshnessCheckpointEvidence =
 
 const DEFAULT_HASH_CONCURRENCY = 16;
 
+export const SOURCE_OBSERVATION_CHANGED_ERROR_CODE = 'ESOURCE_OBSERVATION_CHANGED' as const;
+const SOURCE_OBSERVATION_CHANGED_PREFIX = '[Synchronizer] Source observation changed while the candidate Publication was being prepared.';
+
+export type SourceObservationChangedStage =
+    | 'captured_hash_validation'
+    | 'captured_file_set_validation'
+    | 'final_observation';
+
+export class SourceObservationChangedError extends Error {
+    public readonly code = SOURCE_OBSERVATION_CHANGED_ERROR_CODE;
+    public readonly stage: SourceObservationChangedStage;
+    public readonly changedPaths: readonly string[];
+    public readonly partialScan: boolean;
+    public readonly unscannedDirPrefixes: readonly string[];
+
+    constructor(
+        stage: SourceObservationChangedStage,
+        changedPaths: readonly string[],
+        partialScan = false,
+        unscannedDirPrefixes: readonly string[] = [],
+    ) {
+        const limit = 10;
+        const paths = [...changedPaths].sort(compareContractStrings);
+        const prefixes = [...unscannedDirPrefixes].sort(compareContractStrings);
+        super(SOURCE_OBSERVATION_CHANGED_PREFIX + ' Details: ' + JSON.stringify({
+            stage,
+            changedPaths: paths.slice(0, limit),
+            omittedPathCount: Math.max(0, paths.length - limit),
+            partialScan,
+            unscannedDirPrefixes: prefixes.slice(0, limit),
+            omittedPrefixCount: Math.max(0, prefixes.length - limit),
+        }));
+        this.name = 'SourceObservationChangedError';
+        this.stage = stage;
+        this.changedPaths = Object.freeze(paths);
+        this.partialScan = partialScan;
+        this.unscannedDirPrefixes = Object.freeze(prefixes);
+    }
+}
+
+export function isSourceObservationChangedError(error: unknown, depth = 0): boolean {
+    if (!error || depth > 4) return false;
+    if (error instanceof SourceObservationChangedError) return true;
+    if (typeof error === 'object') {
+        const record = error as { code?: unknown; message?: unknown; cause?: unknown };
+        if (record.code === SOURCE_OBSERVATION_CHANGED_ERROR_CODE) return true;
+        if (typeof record.message === 'string' && record.message.includes(SOURCE_OBSERVATION_CHANGED_PREFIX)) {
+            return true;
+        }
+        if (record.cause !== undefined && isSourceObservationChangedError(record.cause, depth + 1)) {
+            return true;
+        }
+    }
+    if (typeof error === 'string' && error.includes(SOURCE_OBSERVATION_CHANGED_PREFIX)) {
+        return true;
+    }
+    return false;
+}
+
 export class FileSynchronizer {
     private fileHashes: Map<string, string>;
     private fileStats: Map<string, FileStatSignature>;
@@ -242,22 +301,12 @@ export class FileSynchronizer {
     }
 
     private sourceObservationChangedError(
-        stage: 'captured_hash_validation' | 'captured_file_set_validation' | 'final_observation',
+        stage: SourceObservationChangedStage,
         changedPaths: readonly string[],
         partialScan = false,
         unscannedDirPrefixes: readonly string[] = [],
-    ): Error {
-        const limit = 10;
-        const paths = [...changedPaths].sort(compareContractStrings);
-        const prefixes = [...unscannedDirPrefixes].sort(compareContractStrings);
-        return new Error('[Synchronizer] Source observation changed while the candidate Publication was being prepared. Details: ' + JSON.stringify({
-            stage,
-            changedPaths: paths.slice(0, limit),
-            omittedPathCount: Math.max(0, paths.length - limit),
-            partialScan,
-            unscannedDirPrefixes: prefixes.slice(0, limit),
-            omittedPrefixCount: Math.max(0, prefixes.length - limit),
-        }));
+    ): SourceObservationChangedError {
+        return new SourceObservationChangedError(stage, changedPaths, partialScan, unscannedDirPrefixes);
     }
 
     private buildScanContext(

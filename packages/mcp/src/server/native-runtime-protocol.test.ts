@@ -81,3 +81,18 @@ test("native header encoder enforces framing and preserves numeric/string JSON-R
     assert.deepEqual(decoder.push(Buffer.concat(messages.map(encodeNativeHeader))).map(v => v.envelope), messages);
     decoder.finish();
 });
+
+test("watch.upsert and watch.remove permit watch payloads above 64 KiB while ordinary metadata stays bounded", () => {
+    const largeDirectories = Array.from({ length: 1600 }, (_, i) => `nested/package-segment-for-large-manifest-${i.toString().padStart(4, "0")}`);
+    const upsert = envelope("watch.upsert", { root: { rootId: "a".repeat(64), canonicalRoot: "/repo", directories: [".", ...largeDirectories] } });
+    const remove = envelope("watch.remove", { rootId: "a".repeat(64) });
+    const encodedUpsert = encodeNativeHeader(upsert);
+    assert.ok(encodedUpsert.length > 64 * 1024);
+    const decoder = new NativeFrameDecoder(7);
+    const frames = decoder.push(Buffer.concat([encodedUpsert, encodeNativeHeader(remove)]));
+    decoder.finish();
+    assert.deepEqual(frames.map(f => f.envelope.type), ["watch.upsert", "watch.remove"]);
+
+    const oversizedMetadata = envelope("engine.plan", { plans: ["x".repeat(70 * 1024)] });
+    assert.throws(() => encodeNativeHeader(oversizedMetadata), /byte limit/i);
+});

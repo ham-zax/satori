@@ -1,4 +1,4 @@
-use crate::protocol::{absolute, MAX_SAFE_INTEGER, METADATA_MAX};
+use crate::protocol::{absolute, MAX_SAFE_INTEGER, WATCH_PAYLOAD_MAX};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::CString;
@@ -32,6 +32,28 @@ pub struct WatchEvent {
     pub relative_path: Option<String>,
     pub kind: String,
 }
+#[derive(Clone, Debug)]
+pub struct WatchError {
+    pub code: &'static str,
+    pub message: String,
+}
+impl WatchError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+    pub fn from_io(prefix: &str, error: &io::Error) -> Self {
+        let code = match error.raw_os_error() {
+            Some(libc::ENOSPC) => "ENOSPC",
+            Some(libc::EACCES) | Some(libc::EPERM) => "EACCES",
+            Some(libc::ENOENT) => "ENOENT",
+            Some(libc::ENOTDIR) => "ENOTDIR",
+            Some(libc::EMFILE) => "EMFILE",
+            Some(libc::ENFILE) => "ENFILE",
+            _ => "EWATCH_INSTALL",
+        };
+        Self::new(code, format!("{prefix}: {error}"))
+    }
+}
 struct RootState { observed: WatchState, replacement_required: bool }
 #[derive(Default)]
 pub struct WatchTable { roots: BTreeMap<String, RootState>, counter: u64 }
@@ -56,6 +78,26 @@ impl WatchTable {
             });
         }
         self.roots = next; Ok(())
+    }
+    pub fn upsert(&mut self, root: &WatchRoot) -> Result<WatchState, String> {
+        let generation = self.next()?;
+        let dirty_epoch = self.next()?;
+        let acknowledged_epoch = self.roots.get(&root.root_id).map_or(0, |previous| previous.observed.acknowledged_epoch);
+        let observed = WatchState {
+            root_id: root.root_id.clone(),
+            generation,
+            dirty_epoch,
+            acknowledged_epoch,
+            coverage_lost: true,
+        };
+        self.roots.insert(root.root_id.clone(), RootState { observed: observed.clone(), replacement_required: false });
+        Ok(observed)
+    }
+    pub fn remove(&mut self, root_id: &str) -> bool {
+        self.roots.remove(root_id).is_some()
+    }
+    pub fn lose_root(&mut self, root_id: &str, reason: &str) -> Result<Option<WatchEvent>, String> {
+        self.event(root_id, None, "unknown", reason, true)
     }
     pub fn event(&mut self, root_id: &str, relative_path: Option<String>, kind: &str, reason: &str, loss: bool) -> Result<Option<WatchEvent>, String> {
         if !self.roots.contains_key(root_id) { return Ok(None); }
@@ -91,6 +133,7 @@ struct Binding { root_id: String, relative: String }
 pub struct Watcher {
     fd: OwnedFd,
     bindings: HashMap<i32, Vec<Binding>>,
+    root_wds: HashMap<String, Vec<i32>>,
     pub table: WatchTable,
 }
 fn inotify() -> Result<OwnedFd, String> {
@@ -98,38 +141,60 @@ fn inotify() -> Result<OwnedFd, String> {
     if fd < 0 { return Err(io::Error::last_os_error().to_string()); }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
-fn open_child(parent: RawFd, name: &str) -> Result<OwnedFd, String> {
-    let name = CString::new(name).map_err(|_| "NUL in watch directory")?;
+fn open_child_io(parent: RawFd, name: &str) -> Result<OwnedFd, WatchError> {
+    let name = CString::new(name).map_err(|_| WatchError::new("EWATCH_INVALID_PATH", "NUL in watch directory"))?;
     let fd = unsafe { libc::openat(parent, name.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC) };
-    if fd < 0 { return Err(io::Error::last_os_error().to_string()); }
+    if fd < 0 { return Err(WatchError::from_io("cannot open watch directory", &io::Error::last_os_error())); }
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
-fn root_directory(path: &str) -> Result<OwnedFd, String> {
-    if !absolute(path) { return Err("watch root is not absolute".into()); }
-    let mut current: OwnedFd = File::open("/").map_err(|e| e.to_string())?.into();
+fn root_directory_io(path: &str) -> Result<OwnedFd, WatchError> {
+    if !absolute(path) { return Err(WatchError::new("EWATCH_INVALID_PATH", "watch root is not absolute")); }
+    let mut current: OwnedFd = File::open("/").map_err(|e| WatchError::from_io("cannot open root", &e))?.into();
     for component in Path::new(path).components() {
         match component {
             Component::RootDir => {},
-            Component::Normal(name) => current = open_child(current.as_raw_fd(), name.to_str().ok_or("watch root is not UTF-8")?)?,
-            _ => return Err("watch root contains traversal".into()),
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| WatchError::new("EWATCH_INVALID_PATH", "watch root is not UTF-8"))?;
+                current = open_child_io(current.as_raw_fd(), name)?;
+            },
+            _ => return Err(WatchError::new("EWATCH_INVALID_PATH", "watch root contains traversal")),
         }
     }
     Ok(current)
 }
-fn relative_directory(root: RawFd, path: &str) -> Result<OwnedFd, String> {
-    if path == "." { return open_child(root, "."); }
-    if path.is_empty() || path.starts_with('/') || path.contains('\0') { return Err("invalid relative watch path".into()); }
-    let mut current = open_child(root, ".")?;
+fn relative_directory_io(root: RawFd, path: &str) -> Result<OwnedFd, WatchError> {
+    if path == "." { return open_child_io(root, "."); }
+    if path.is_empty() || path.starts_with('/') || path.contains('\0') {
+        return Err(WatchError::new("EWATCH_INVALID_PATH", "invalid relative watch path"));
+    }
+    let mut current = open_child_io(root, ".")?;
     for component in Path::new(path).components() {
         match component {
-            Component::Normal(name) => current = open_child(current.as_raw_fd(), name.to_str().ok_or("watch path is not UTF-8")?)?,
-            _ => return Err("watch path contains traversal".into()),
+            Component::Normal(name) => {
+                let name = name.to_str().ok_or_else(|| WatchError::new("EWATCH_INVALID_PATH", "watch path is not UTF-8"))?;
+                current = open_child_io(current.as_raw_fd(), name)?;
+            },
+            _ => return Err(WatchError::new("EWATCH_INVALID_PATH", "watch path contains traversal")),
         }
     }
     Ok(current)
 }
+#[cfg(test)]
+fn root_directory(path: &str) -> Result<OwnedFd, String> {
+    root_directory_io(path).map_err(|e| e.message)
+}
+#[cfg(test)]
+fn relative_directory(root: RawFd, path: &str) -> Result<OwnedFd, String> {
+    relative_directory_io(root, path).map_err(|e| e.message)
+}
+const WATCH_MASK: u32 = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_CREATE
+    | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_DELETE_SELF
+    | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
+
 impl Watcher {
-    pub fn new() -> Result<Self, String> { Ok(Self { fd: inotify()?, bindings: HashMap::new(), table: WatchTable::default() }) }
+    pub fn new() -> Result<Self, String> {
+        Ok(Self { fd: inotify()?, bindings: HashMap::new(), root_wds: HashMap::new(), table: WatchTable::default() })
+    }
     pub fn fd(&self) -> RawFd { self.fd.as_raw_fd() }
     /** Install completely in a new inotify instance; a failed manifest cannot replace clean coverage. */
     pub fn replace(&mut self, roots: &[WatchRoot]) -> Result<(), String> {
@@ -138,33 +203,124 @@ impl Watcher {
         result
     }
     fn install(&mut self, roots: &[WatchRoot]) -> Result<(), String> {
-        if serde_json::to_vec(roots).map_err(|e| e.to_string())?.len() > METADATA_MAX - 1024 {
+        if serde_json::to_vec(roots).map_err(|e| e.to_string())?.len() > WATCH_PAYLOAD_MAX - 1024 {
             return Err("native watch manifest exceeds metadata capacity".into());
         }
         let fd = inotify()?;
         let mut bindings: HashMap<i32, Vec<Binding>> = HashMap::new();
+        let mut root_wds: HashMap<String, Vec<i32>> = HashMap::new();
         let mut root_ids = HashSet::new();
         for root in roots {
             if root.root_id.is_empty() || root.root_id.len() > 256 || !root_ids.insert(&root.root_id) {
                 return Err("invalid or duplicate native watch root ID".into());
             }
-            let directory = root_directory(&root.canonical_root)?;
+            let directory = root_directory_io(&root.canonical_root).map_err(|e| e.message)?;
             let mut paths = HashSet::new();
+            let mut wds = Vec::new();
             for relative in &root.directories {
                 if !paths.insert(relative) { return Err("duplicate native watch directory".into()); }
-                let child = relative_directory(directory.as_raw_fd(), relative)?;
+                let child = relative_directory_io(directory.as_raw_fd(), relative).map_err(|e| e.message)?;
                 let path = CString::new(format!("/proc/self/fd/{}", child.as_raw_fd())).unwrap();
-                let mask = libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB | libc::IN_CREATE
-                    | libc::IN_DELETE | libc::IN_MOVED_FROM | libc::IN_MOVED_TO | libc::IN_DELETE_SELF
-                    | libc::IN_MOVE_SELF | libc::IN_ONLYDIR;
-                let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), mask) };
+                let wd = unsafe { libc::inotify_add_watch(fd.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
                 if wd < 0 { return Err(format!("cannot install native watch: {}", io::Error::last_os_error())); }
                 bindings.entry(wd).or_default().push(Binding { root_id: root.root_id.clone(), relative: relative.clone() });
+                wds.push(wd);
             }
             if !paths.contains(&".".to_owned()) { return Err("watch manifest must include its root directory".into()); }
+            root_wds.insert(root.root_id.clone(), wds);
         }
         self.table.replace(roots)?;
-        self.fd = fd; self.bindings = bindings; Ok(())
+        self.fd = fd; self.bindings = bindings; self.root_wds = root_wds; Ok(())
+    }
+    /** Install or update one root without disturbing unrelated roots' watches or parity. */
+    pub fn upsert(&mut self, root: &WatchRoot) -> Result<WatchState, WatchError> {
+        if root.root_id.is_empty() || root.root_id.len() > 256 {
+            return Err(WatchError::new("EWATCH_INVALID_ROOT", "invalid native watch root ID"));
+        }
+        let encoded_len = serde_json::to_vec(root).map_err(|e| WatchError::new("EWATCH_INSTALL", e.to_string()))?.len();
+        if encoded_len > WATCH_PAYLOAD_MAX - 1024 {
+            return Err(WatchError::new("EWATCH_MANIFEST_CAPACITY", "native watch manifest exceeds per-root byte capacity"));
+        }
+        let mut paths = HashSet::with_capacity(root.directories.len());
+        for relative in &root.directories {
+            if !paths.insert(relative) {
+                return Err(WatchError::new("EWATCH_INVALID_PATH", "duplicate native watch directory"));
+            }
+        }
+        if !paths.contains(&".".to_owned()) {
+            return Err(WatchError::new("EWATCH_INVALID_PATH", "watch manifest must include its root directory"));
+        }
+        let directory = root_directory_io(&root.canonical_root)?;
+        // Open all directory descriptors up front before mutating any kernel watch state.
+        let mut opened: Vec<(String, OwnedFd)> = Vec::with_capacity(root.directories.len());
+        for relative in &root.directories {
+            let child = relative_directory_io(directory.as_raw_fd(), relative)?;
+            opened.push((relative.clone(), child));
+        }
+        let mut new_entries: Vec<(i32, String)> = Vec::with_capacity(opened.len());
+        let mut newly_added_wds: Vec<i32> = Vec::new();
+        let mut newly_added_set: HashSet<i32> = HashSet::new();
+        for (relative, child) in opened {
+            let path = CString::new(format!("/proc/self/fd/{}", child.as_raw_fd())).unwrap();
+            let wd = unsafe { libc::inotify_add_watch(self.fd.as_raw_fd(), path.as_ptr(), WATCH_MASK) };
+            if wd < 0 {
+                let err = WatchError::from_io("cannot install native watch", &io::Error::last_os_error());
+                for rollback_wd in newly_added_wds {
+                    unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), rollback_wd); }
+                }
+                return Err(err);
+            }
+            if !self.bindings.contains_key(&wd) && newly_added_set.insert(wd) {
+                newly_added_wds.push(wd);
+            }
+            new_entries.push((wd, relative));
+        }
+        let new_wd_set: HashSet<i32> = new_entries.iter().map(|(wd, _)| *wd).collect();
+        if let Some(previous_wds) = self.root_wds.remove(&root.root_id) {
+            let mut visited_old: HashSet<i32> = HashSet::new();
+            for wd in previous_wds {
+                if !visited_old.insert(wd) { continue; }
+                let mut remove_wd = false;
+                if let Some(list) = self.bindings.get_mut(&wd) {
+                    list.retain(|binding| binding.root_id != root.root_id);
+                    if list.is_empty() && !new_wd_set.contains(&wd) {
+                        remove_wd = true;
+                    }
+                }
+                if remove_wd {
+                    self.bindings.remove(&wd);
+                    unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd); }
+                }
+            }
+        }
+        let mut committed_wds = Vec::with_capacity(new_entries.len());
+        for (wd, relative) in new_entries {
+            self.bindings.entry(wd).or_default().push(Binding { root_id: root.root_id.clone(), relative });
+            committed_wds.push(wd);
+        }
+        self.root_wds.insert(root.root_id.clone(), committed_wds);
+        self.table.upsert(root).map_err(|e| WatchError::new("EWATCH_INSTALL", e))
+    }
+    /** Remove one root's watches without disturbing any other watched root. */
+    pub fn remove(&mut self, root_id: &str) -> bool {
+        if let Some(previous_wds) = self.root_wds.remove(root_id) {
+            let mut visited: HashSet<i32> = HashSet::new();
+            for wd in previous_wds {
+                if !visited.insert(wd) { continue; }
+                let mut remove_wd = false;
+                if let Some(list) = self.bindings.get_mut(&wd) {
+                    list.retain(|binding| binding.root_id != root_id);
+                    if list.is_empty() {
+                        remove_wd = true;
+                    }
+                }
+                if remove_wd {
+                    self.bindings.remove(&wd);
+                    unsafe { libc::inotify_rm_watch(self.fd.as_raw_fd(), wd); }
+                }
+            }
+        }
+        self.table.remove(root_id)
     }
     /** A bounded drain reports false if another poll turn is required before any parity ACK. */
     pub fn drain(&mut self) -> Result<(Vec<WatchEvent>, bool), String> {
@@ -253,5 +409,75 @@ mod tests {
         assert!(relative_directory(root.as_raw_fd(), "../etc").is_err());
         assert!(relative_directory(root.as_raw_fd(), "/etc").is_err());
         assert!(root_directory("/proc/self").is_err());
+    }
+    #[test]
+    fn upsert_and_remove_isolate_roots_and_preserve_clean_peers() {
+        let base = std::env::temp_dir().join(format!("satori-watch-upsert-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_a = base.join("a");
+        let root_b = base.join("b");
+        std::fs::create_dir_all(root_a.join("sub")).unwrap();
+        std::fs::create_dir_all(root_b.join("sub")).unwrap();
+        let mut watcher = Watcher::new().unwrap();
+        let state_a = watcher.upsert(&WatchRoot {
+            root_id: "root-a".into(),
+            canonical_root: root_a.to_string_lossy().into_owned(),
+            directories: vec![".".into(), "sub".into()],
+        }).unwrap();
+        assert!(watcher.table.acknowledge(&[state_a.clone()]));
+        assert!(watcher.table.is_clean());
+
+        // A failing upsert for root-b (missing directory) must not disturb root-a's clean state.
+        let err = watcher.upsert(&WatchRoot {
+            root_id: "root-b".into(),
+            canonical_root: root_b.to_string_lossy().into_owned(),
+            directories: vec![".".into(), "does-not-exist".into()],
+        }).unwrap_err();
+        assert_eq!(err.code, "ENOENT");
+        assert!(watcher.table.is_clean(), "failed peer upsert must leave healthy root clean");
+        assert_eq!(watcher.table.states().len(), 1);
+        assert_eq!(watcher.table.states()[0].root_id, "root-a");
+
+        // Valid upsert for root-b succeeds alongside root-a without resetting root-a.
+        let state_b = watcher.upsert(&WatchRoot {
+            root_id: "root-b".into(),
+            canonical_root: root_b.to_string_lossy().into_owned(),
+            directories: vec![".".into(), "sub".into()],
+        }).unwrap();
+        assert_eq!(state_b.root_id, "root-b");
+        let after_a = watcher.table.states().into_iter().find(|s| s.root_id == "root-a").unwrap();
+        assert_eq!(after_a.generation, state_a.generation);
+        assert_eq!(after_a.dirty_epoch, state_a.dirty_epoch);
+        assert!(!after_a.coverage_lost);
+
+        // Removing root-b leaves root-a untouched and clean.
+        assert!(watcher.remove("root-b"));
+        assert!(!watcher.remove("root-b"));
+        assert_eq!(watcher.table.states().len(), 1);
+        assert!(watcher.table.is_clean());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn upsert_supports_large_manifest_beyond_legacy_64k_cap() {
+        let base = std::env::temp_dir().join(format!("satori-watch-large-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut dirs = vec![".".to_owned()];
+        for index in 0..800 {
+            let rel = format!("very-long-directory-segment-for-manifest-budget-check-{index:04}/nested-component-directory-{index:04}");
+            std::fs::create_dir_all(base.join(&rel)).unwrap();
+            dirs.push(rel);
+        }
+        let manifest = WatchRoot {
+            root_id: "large-root".into(),
+            canonical_root: base.to_string_lossy().into_owned(),
+            directories: dirs,
+        };
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        assert!(encoded.len() > 64 * 1024);
+        let mut watcher = Watcher::new().unwrap();
+        let state = watcher.upsert(&manifest).unwrap();
+        assert_eq!(state.root_id, "large-root");
+        assert!(watcher.remove("large-root"));
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

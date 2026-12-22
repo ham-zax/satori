@@ -12,7 +12,7 @@ export const SATORI_WORKSPACE_POLICY_VERSION = 1 as const;
 export const SATORI_WORKSPACE_POLICY_FILENAME = 'workspace-policy.json' as const;
 
 /** Private native relay/broker to engine wire; native builds inject this canonical value. */
-export const SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION = 3 as const;
+export const SATORI_NATIVE_RUNTIME_PROTOCOL_VERSION = 4 as const;
 
 /** Fixed glibc mmap policy for the native engine only; explicit user settings take precedence. */
 export const SATORI_NATIVE_ENGINE_MMAP_THRESHOLD_BYTES = 128 * 1024;

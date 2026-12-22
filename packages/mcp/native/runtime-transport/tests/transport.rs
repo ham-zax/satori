@@ -616,3 +616,98 @@ fn unexpected_engine_exit_drains_adopted_children_without_replaying_work(){
     let events=fs::read_to_string(harness.root.join("events.jsonl")).unwrap();
     assert_eq!(events.lines().filter_map(|line|serde_json::from_str::<Value>(line).ok()).filter(|event|event["method"]=="test/crash-with-child").count(),1);
 }
+
+#[test]
+fn engine_startup_timeout_is_configurable_and_enforced() {
+    // Delay exceeds configured timeout -> broker fails with startup timeout.
+    let mut failing = Harness::with_engine_environment("normal", None, &[
+        ("SATORI_NATIVE_ENGINE_STARTUP_TIMEOUT_MS", Some("1000")),
+        ("SATORI_TEST_READY_DELAY_MS", Some("1600")),
+    ]);
+    let mut front = failing.connect();
+    front.send(json!({"jsonrpc":"2.0","id":1,"method":"ping"}));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(exit) = failing.broker.try_wait().unwrap() {
+            assert!(!exit.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "broker did not enforce SATORI_NATIVE_ENGINE_STARTUP_TIMEOUT_MS");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let error: Value = serde_json::from_slice(&fs::read(failing.root.join("meta/error.json")).unwrap()).unwrap();
+    assert_eq!(error["message"], "native engine startup timed out");
+
+    // Delay stays below configured timeout -> ping succeeds.
+    let succeeding = Harness::with_engine_environment("normal", None, &[
+        ("SATORI_NATIVE_ENGINE_STARTUP_TIMEOUT_MS", Some("4000")),
+        ("SATORI_TEST_READY_DELAY_MS", Some("1200")),
+    ]);
+    let mut ok_front = succeeding.connect();
+    ok_front.socket.set_read_timeout(Some(Duration::from_secs(6))).unwrap();
+    ok_front.ping(1);
+}
+
+#[test]
+fn per_root_watch_upsert_and_remove_isolate_failures_and_exceed_legacy_manifest_cap() {
+    let harness = Harness::new("normal");
+    let mut front = harness.connect();
+    let root_a = harness.root.join("workspace/root-a");
+    let root_b = harness.root.join("workspace/root-b");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    let mut large_dirs = vec![".".to_owned()];
+    for i in 0..950 {
+        let rel = format!("dir-segment-exceeding-sixty-four-kib-legacy-manifest-limit-{i:04}/sub-{i:04}");
+        fs::create_dir_all(root_a.join(&rel)).unwrap();
+        large_dirs.push(rel);
+    }
+    assert!(serde_json::to_vec(&large_dirs).unwrap().len() > 64 * 1024);
+
+    front.send(json!({
+        "jsonrpc": "2.0", "id": 1, "method": "test/upsert-watch",
+        "params": { "rootId": "root-a", "canonicalRoot": root_a, "directories": large_dirs }
+    }));
+    assert_eq!(front.receive()["result"], json!({}));
+    let clean = harness.wait_status(|status| status["watches"].as_array().is_some_and(|w|
+        w.len() == 1 && w[0]["rootId"] == "root-a" && w[0]["coverageLost"] == false
+            && w[0]["dirtyEpoch"] == w[0]["acknowledgedEpoch"]
+    ));
+    let epoch_a = clean["watches"][0]["dirtyEpoch"].as_u64().unwrap();
+
+    // Failing upsert for root-b (missing dir) returns structured ENOENT without breaking root-a.
+    front.send(json!({
+        "jsonrpc": "2.0", "id": 2, "method": "test/upsert-watch",
+        "params": { "rootId": "root-b", "canonicalRoot": root_b, "directories": [".", "missing"] }
+    }));
+    assert_eq!(front.receive()["result"], json!({}));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let log = fs::read_to_string(harness.root.join("events.jsonl")).unwrap_or_default();
+        if log.contains("\"code\":\"ENOENT\"") { break; }
+        assert!(Instant::now() < deadline, "missing structured ENOENT watch error");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let after_err = harness.diagnostic("status").unwrap()["status"].clone();
+    assert_eq!(after_err["watches"].as_array().unwrap().len(), 1);
+    assert_eq!(after_err["watches"][0]["rootId"], "root-a");
+    assert_eq!(after_err["watches"][0]["dirtyEpoch"], epoch_a);
+    assert_eq!(after_err["watches"][0]["coverageLost"], false);
+
+    // Valid upsert for root-b succeeds alongside root-a, and remove drops only root-b.
+    front.send(json!({
+        "jsonrpc": "2.0", "id": 3, "method": "test/upsert-watch",
+        "params": { "rootId": "root-b", "canonicalRoot": root_b, "directories": ["."] }
+    }));
+    assert_eq!(front.receive()["result"], json!({}));
+    harness.wait_status(|status| status["watches"].as_array().is_some_and(|w| w.len() == 2));
+
+    front.send(json!({
+        "jsonrpc": "2.0", "id": 4, "method": "test/remove-watch",
+        "params": { "rootId": "root-b" }
+    }));
+    assert_eq!(front.receive()["result"], json!({}));
+    let after_remove = harness.wait_status(|status| status["watches"].as_array().is_some_and(|w| w.len() == 1));
+    assert_eq!(after_remove["watches"][0]["rootId"], "root-a");
+    assert_eq!(after_remove["watches"][0]["coverageLost"], false);
+}

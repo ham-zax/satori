@@ -558,6 +558,8 @@ export class SyncManager {
     private watcherLifecycleStates: Map<string, WatcherLifecycleState> = new Map();
     private watcherErrorCodes: Map<string, string> = new Map();
     private readonly watcherErrorDetails = new Map<string, WatcherErrorRecord>();
+    /** Outlives reinstallation: backoff resets only after a watcher stayed up for WATCHER_RETRY_MAX_DELAY_MS. */
+    private readonly watcherFailureStreaks = new Map<string, { attempts: number; installedAt?: number }>();
     private watcherIgnoreMatchers: Map<string, WatchIgnoreMatcher> = new Map();
     private watcherCandidatePolicies: Map<string, CandidateWatcherPolicy> = new Map();
     private watcherGenerations: Map<string, number> = new Map();
@@ -2390,6 +2392,12 @@ export class SyncManager {
         const indexedCodebases = this.context.listCurrentPublications()
             .filter((publication) => publication.publication.status === 'complete')
             .map((publication) => publication.publication.canonicalRoot);
+        // Another process can remove an index. Only this pass settles retry
+        // records, so one for an unlisted root would keep waking it forever.
+        const indexedRoots = new Set(indexedCodebases.map((root) => this.canonicalWatcherRoot(root)));
+        for (const root of this.backgroundSyncRetryState.keys()) {
+            if (!indexedRoots.has(root)) this.backgroundSyncRetryState.delete(root);
+        }
         if (indexedCodebases.length === 0) return;
 
         // Execute sequentially to avoid resource spikes, but through the ensureFreshness gate.
@@ -2708,13 +2716,22 @@ export class SyncManager {
         return matcher.ignores(withSlash);
     }
 
+    private markWatcherInstalled(root: string): void {
+        this.watcherErrorDetails.delete(root);
+        const streak = this.watcherFailureStreaks.get(root);
+        if (streak) streak.installedAt = this.now();
+    }
+
     private async handleWatcherError(codebasePath: string, error: unknown): Promise<void> {
         codebasePath = this.canonicalWatcherRoot(codebasePath);
         const message = errorMessage(error, "Unknown watcher error");
         const code = errorCode(error);
         const watcherError = code || 'WATCHER_ERROR';
         const now = this.now();
-        const attempts = (this.watcherErrorDetails.get(codebasePath)?.attempts ?? 0) + 1;
+        const streak = this.watcherFailureStreaks.get(codebasePath);
+        const recovered = streak?.installedAt !== undefined && now - streak.installedAt >= WATCHER_RETRY_MAX_DELAY_MS;
+        const attempts = streak && !recovered ? streak.attempts + 1 : 1;
+        this.watcherFailureStreaks.set(codebasePath, { attempts });
         const retryDelayMs = Math.min(
             WATCHER_RETRY_MAX_DELAY_MS,
             WATCHER_RETRY_BASE_DELAY_MS * (2 ** Math.min(attempts - 1, 4)),
@@ -2787,6 +2804,7 @@ export class SyncManager {
         this.watcherLifecycleStates.delete(root);
         this.watcherErrorCodes.delete(root);
         this.watcherErrorDetails.delete(root);
+        this.watcherFailureStreaks.delete(root);
         this.bumpFreshnessEpoch(root);
     }
 
@@ -2873,6 +2891,7 @@ export class SyncManager {
             this.watcherLifecycleStates.delete(codebasePath);
             this.watcherErrorCodes.delete(codebasePath);
             this.watcherErrorDetails.delete(codebasePath);
+            this.watcherFailureStreaks.delete(codebasePath);
         } finally {
             const remaining = this.unwatchingCodebases.get(codebasePath)! - 1;
             if (remaining === 0) this.unwatchingCodebases.delete(codebasePath);
@@ -2980,7 +2999,7 @@ export class SyncManager {
         }
         owner = { lease };
         this.watcherErrorCodes.delete(root);
-        this.watcherErrorDetails.delete(root);
+        this.markWatcherInstalled(root);
         this.watchers.set(root, lease);
         this.sourceObservationLeases.set(root, owner);
         this.setWatcherCoverage(root, 'starting');
@@ -3068,7 +3087,7 @@ export class SyncManager {
         };
 
         this.watcherErrorCodes.delete(codebasePath);
-        this.watcherErrorDetails.delete(codebasePath);
+        this.markWatcherInstalled(codebasePath);
         this.setWatcherCoverage(codebasePath, 'starting');
         this.watcherGenerations.set(codebasePath, ++this.nextWatcherGeneration);
         this.watchers.set(codebasePath, watcher);
@@ -3084,6 +3103,8 @@ export class SyncManager {
             .on('addDir', (watchPath) => onPathChange(watchPath, 'directory_changed'))
             .on('unlinkDir', (watchPath) => onPathChange(watchPath, 'directory_changed'))
             .on('error', (error) => {
+                // A burst from one watcher is one failure, not several backoff steps.
+                if (this.watchers.get(codebasePath) !== watcher) return;
                 void this.handleWatcherError(codebasePath, error);
             });
 
@@ -3291,6 +3312,7 @@ export class SyncManager {
         this.watchedCodebases.clear();
         this.watcherLastTouchedAt.clear();
         this.watcherErrorDetails.clear();
+        this.watcherFailureStreaks.clear();
 
         const watchers = Array.from(this.watchers.entries());
         this.watchers.clear();

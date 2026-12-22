@@ -3,7 +3,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveSatoriStateRoot } from '../config/runtime-state-root';
-import { GIT_COMMIT_PATTERN } from './git-checkout';
+import { GIT_COMMIT_PATTERN, type GitCheckout } from './git-checkout';
 import type {
     Publication,
     PublicationId,
@@ -988,6 +988,27 @@ export class PublicationStore {
 
         this.recordLastUsedBestEffort(canonicalRoot, true);
         return ref;
+    }
+
+    /**
+     * Records the clean checkout whose content the current Publication already matches.
+     * The caller must have verified that match under this same lease. Descriptors are
+     * read uncached, so readers see either the old or the new label, never a mixture.
+     */
+    relabelCurrentGit(root: string, id: PublicationId, git: GitCheckout, lease: RootMutationLease): void {
+        const canonicalRoot = canonicalizeRoot(root);
+        if (!this.mutationCoordinator.isLeaseForRoot(lease, canonicalRoot)) {
+            throw new Error(`Mutation lease does not own Publication root '${canonicalRoot}'.`);
+        }
+        this.mutationCoordinator.publishWhileCurrent(lease, () => {
+            const current = this.getCurrent(canonicalRoot);
+            if (current?.id !== id) {
+                throw new Error(`Publication '${id}' is no longer current for '${canonicalRoot}'.`);
+            }
+            const descriptorPath = path.join(this.generationRoot(canonicalRoot, id), 'publication.json');
+            const relabeled = parsePublication({ ...current.publication, git }, descriptorPath);
+            this.replaceDurableFile(descriptorPath, `${JSON.stringify(relabeled, null, 2)}\n`);
+        });
     }
 
     clearCurrent(root: string, lease: RootMutationLease): void {

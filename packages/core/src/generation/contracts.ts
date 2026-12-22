@@ -17,7 +17,11 @@ export interface Publication {
     readonly id: PublicationId;
     readonly canonicalRoot: string;
     readonly createdAt: string;
-    /** Absent on older publications, null when no stable checkout could be observed. */
+    /**
+     * Absent on older publications, null when no stable checkout could be observed.
+     * The only field that changes after activation: a sync that verified the content
+     * unchanged on a clean checkout re-labels it (PublicationStore.relabelCurrentGit).
+     */
     readonly git?: GitCheckout | null;
     readonly status: 'complete' | 'partial';
     readonly policy: Readonly<{

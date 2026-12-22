@@ -95,6 +95,72 @@ test('a fresh analyzer resumes a delta from persisted state, sharded or not', as
     }
 });
 
+// A sync that is cancelled, or whose files change again before it publishes, has
+// already saved its analysis. The published registry must keep its own state.
+test('abandoned syncs keep the published state as the delta base', async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-abandoned-')));
+    const write = writerFor(root);
+    const files = ['one/src/a.ts', 'one/src/b.ts', 'two/src/c.ts', 'two/src/d.ts'];
+    const edited = 'two/src/c.ts';
+    const source = (value: number) => `export function c(): number {\n    return ${value};\n}\n`;
+    try {
+        for (const project of ['one', 'two']) {
+            write(`${project}/tsconfig.json`, JSON.stringify({ compilerOptions: COMPILER_OPTIONS, include: ['src'] }));
+        }
+        write('one/src/a.ts', 'export function a(): number {\n    return 1;\n}\n');
+        write('one/src/b.ts', 'import { a } from "./a";\nexport const b = a();\n');
+        write('two/src/d.ts', 'export const d = 4;\n');
+
+        for (const mode of ['whole', 'sharded', 'unsharded'] as const) {
+            const stateDirectory = fs.mkdtempSync(path.join(root, 'state-'));
+            const count = mode === 'whole' ? 1 : 2;
+            // Each call is one sync process: a new analyzer with only the saved state.
+            const analyze = async (
+                input: Parameters<TypeScriptSemanticProjectAnalyzer['analyze']>[0],
+                directory: string | undefined = stateDirectory,
+            ) => {
+                const unsharded = mode === 'unsharded' && input.changedFiles !== undefined;
+                const shards = Array.from({ length: unsharded ? 1 : count }, (_, index) => (
+                    new TypeScriptSemanticProjectAnalyzer(4, undefined, 0, {
+                        stateDirectory: directory,
+                        ...(count > 1 ? { shard: { index, count } } : {}),
+                    })
+                ));
+                try {
+                    return mergeTypeScriptShardEvidence(await Promise.all(
+                        shards.map((shard) => shard.analyzeShard(input, { unsharded })),
+                    ));
+                } finally {
+                    await Promise.all(shards.map((shard) => shard.dispose()));
+                }
+            };
+            const project = { rootPath: root, language: 'typescript' };
+            write(edited, source(3));
+            let published = registryFor(root, files);
+            await analyze({ ...project, registry: published });
+
+            for (const publishedValue of [100, 200]) {
+                const changedFiles = new Set([edited]);
+                for (const abandoned of [1, 2]) {
+                    write(edited, source(publishedValue + abandoned));
+                    const candidate = registryFor(root, files);
+                    const delta = await analyze({ ...project, registry: candidate, previousRegistry: published, changedFiles });
+                    assert.deepEqual([...delta.affectedSourceFiles ?? []], [edited], `${mode}: abandoned sync ${abandoned}`);
+                }
+                write(edited, source(publishedValue));
+                const registry = registryFor(root, files);
+                const delta = await analyze({ ...project, registry, previousRegistry: published, changedFiles });
+                assert.deepEqual([...delta.affectedSourceFiles ?? []], [edited], `${mode}: sync after abandoned syncs`);
+                const full = await analyze({ ...project, registry }, fs.mkdtempSync(path.join(root, 'fresh-')));
+                assert.deepEqual(delta.claimsByFile.get(edited), full.claimsByFile.get(edited));
+                published = registry;
+            }
+        }
+    } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
 test('a require() edge in a TypeScript file keeps its importer in the delta', async () => {
     const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-require-')));
     const files = ['src/a.ts', 'src/b.ts'];
@@ -732,7 +798,10 @@ test('two project deltas agree across sharded, warm unsharded and cold sharded t
             : await sharded(actual);
         assert.deepEqual(result, expected);
         if (step === 1) {
-            const states = fs.readdirSync(actual).map(name => fs.statSync(path.join(actual, name)).ino);
+            // `.base.json` files hold the previous publication's state, not this one.
+            const states = fs.readdirSync(actual).filter(name => !name.endsWith('.base.json'))
+                .map(name => fs.statSync(path.join(actual, name)).ino);
+            assert.equal(states.length, 2, 'every shard can read the state');
             assert.equal(new Set(states).size, 1, 'a complete state needs only one physical copy');
         }
         previousRegistry = registry;

@@ -1,6 +1,6 @@
 {
   "name": "@satori-code/native-linux-x64",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Linux x64 native projection addon and local query engine for Satori.",
   "keywords": [
     "code-intelligence",

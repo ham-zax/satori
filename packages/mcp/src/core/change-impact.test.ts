@@ -10,7 +10,7 @@ import type {
     CallGraphResponseEnvelope,
     FileOutlineResponseEnvelope,
 } from "./search-types.js";
-import { DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES, detectChangeImpact } from "./change-impact.js";
+import { DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES, DETECT_CHANGES_REVISION_RESERVED_BYTES, detectChangeImpact } from "./change-impact.js";
 
 function node(symbolId: string, file: string): CallGraphNodeResult {
     return {
@@ -1606,4 +1606,45 @@ test("detect_changes leading-trivia inspection enforces byte ceiling instead of 
     } finally {
         fs.rmSync(repo, { recursive: true, force: true });
     }
+});
+
+test("callers cannot empty the changed-file list, and files beyond the analysis limit are reported", async t => {
+    const repo = fs.mkdtempSync(path.join(os.tmpdir(), "satori-impact-file-list-"));
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const files = Array.from({ length: 73 }, (_, index) => `packages/p/file-${String(index).padStart(2, "0")}.ts`);
+    const write = (value: number) => files.forEach(file => fs.writeFileSync(path.join(repo, file), `export const v = ${value};\n`));
+    execFileSync("git", ["init", "-q"], { cwd: repo });
+    fs.mkdirSync(path.join(repo, "packages/p"), { recursive: true });
+    write(1);
+    execFileSync("git", ["add", "."], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "base"], { cwd: repo });
+    write(2);
+    const outlined: string[] = [];
+    const result = await detectChangeImpact({ path: repo, codebaseRoot: repo, baseRef: "HEAD", depth: 1, limit: 25 }, {
+        outline: async (file) => {
+            outlined.push(file);
+            return { status: "ok", path: repo, file, outline: { symbols: [{ ...node("s".repeat(300) + file, file), kind: "variable" }] },
+                hasMore: false } as unknown as FileOutlineResponseEnvelope;
+        },
+        callers: async (_root, seed) => {
+            const caller = node("c".repeat(300) + seed.file, "other.ts");
+            return {
+                status: "ok", path: repo, symbolRef: seed, supported: true, nodes: [seed, caller],
+                edges: [{ srcSymbolId: caller.symbolId, dstSymbolId: seed.symbolId, kind: "call",
+                    site: { file: caller.file, startLine: 1 }, confidence: 1, resolutionAuthority: "direct_binding" }],
+                notes: [], exactReferences: [],
+            } as unknown as CallGraphResponseEnvelope;
+        },
+    });
+    assert.ok(Buffer.byteLength(JSON.stringify(result))
+        <= DETECT_CHANGES_RESPONSE_MAX_UTF8_BYTES - DETECT_CHANGES_REVISION_RESERVED_BYTES);
+    assert.ok(result.omitted.impacted > 0 && result.omitted.seeds > 0, "callers and seeds must overflow the response");
+    assert.ok(result.impacted.length > 0);
+    assert.deepEqual(result.changedFiles, files);
+    assert.deepEqual(outlined, files.slice(0, 50));
+    assert.equal(result.completeness.analyzedFileCount, 50);
+    assert.ok(result.warnings.includes("IMPACT_CHANGED_FILES_NOT_ANALYZED:23"));
+    const sha256 = { commit: "f".repeat(64), dirty: false };
+    const revision = { publicationId: "0".repeat(36), indexed: sha256, current: sha256 };
+    assert.ok(Buffer.byteLength(JSON.stringify({ revision })) <= DETECT_CHANGES_REVISION_RESERVED_BYTES);
 });

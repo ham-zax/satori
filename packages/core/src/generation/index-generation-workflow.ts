@@ -503,6 +503,7 @@ export class IndexGenerationWorkflow {
         resourcePlan?: IndexingResourcePlan,
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
         identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
+        publicationSignal?: AbortSignal,
     ): Promise<StagedPublicationNavigation | undefined> {
         if (indexPolicy) {
             this.ports.assertResolvedIndexPolicyRoot(codebasePath, indexPolicy);
@@ -782,6 +783,7 @@ export class IndexGenerationWorkflow {
 
         assertMutationCurrent?.();
         const result = await perfSpan('navigation.stage', () => stagePublicationNavigation({
+            signal: publicationSignal,
             semanticKeys,
             repositoryVocabularyEnabled: this.ports.isRepositoryVocabularyIndexingEnabled?.() ?? false,
             publicationId,
@@ -822,6 +824,7 @@ export class IndexGenerationWorkflow {
     private async finalizePreparedCollection(
         collectionName: string,
         assertMutationCurrent?: () => void,
+        signal?: AbortSignal,
     ): Promise<void> {
         if (!this.ports.getIsHybrid() || !this.ports.vectorDatabase.finalizeCollectionForSearch) {
             return;
@@ -829,7 +832,7 @@ export class IndexGenerationWorkflow {
         // Authority publication must remain after this boundary. Before finalization the
         // collection accepts writes but is intentionally neither indexed nor searchable.
         assertMutationCurrent?.();
-        await this.ports.vectorDatabase.finalizeCollectionForSearch(collectionName);
+        await this.ports.vectorDatabase.finalizeCollectionForSearch(collectionName, signal);
     }
 
     private buildTask2Publication(input: {
@@ -1011,7 +1014,7 @@ export class IndexGenerationWorkflow {
                 payloadPipelineMs = Date.now() - payloadStartedAt;
                 const finalizeStartedAt = Date.now();
                 const collectionFinalizeStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
-                await this.finalizePreparedCollection(writeCollectionName, options.assertMutationCurrent);
+                await this.finalizePreparedCollection(writeCollectionName, options.assertMutationCurrent, options.publicationSignal);
                 if (collectionFinalizeStartedAt !== undefined) perfTrace('index.finalize_collection', performance.now() - collectionFinalizeStartedAt);
                 finalizeCollectionMs = Date.now() - finalizeStartedAt;
             })();
@@ -1090,6 +1093,7 @@ export class IndexGenerationWorkflow {
                     resourcePlan,
                     result.identifierTokensByFile,
                     result.identifierValidUtf8ByFile,
+                    options.publicationSignal,
                 );
                 navigationMs = Date.now() - navigationStartedAt;
                 const payloadDrainStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -1734,6 +1738,7 @@ export class IndexGenerationWorkflow {
                     input.resourcePlan,
                     indexedDelta.identifierTokensByFile,
                     indexedDelta.identifierValidUtf8ByFile,
+                    input.options.publicationSignal,
                 ),
             ).then((result) => {
                 if (!result.candidate) {
@@ -1799,7 +1804,9 @@ export class IndexGenerationWorkflow {
             await measurePublicationPhase(
                 'publication_activation',
                 async () => {
-                    await this.ports.vectorDatabase.finalizeCollectionForSearch?.(candidateCollectionName);
+                    await this.ports.vectorDatabase.finalizeCollectionForSearch?.(
+                        candidateCollectionName, input.options.publicationSignal,
+                    );
                     await perfSpan('sync.verify_publication', () => this.verifyPreparedSyncPublication(
                         input.codebasePath,
                         candidateCollectionName,
@@ -2218,6 +2225,7 @@ export class IndexGenerationWorkflow {
         resourcePlan?: IndexingResourcePlan,
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
         identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
+        publicationSignal?: AbortSignal,
     ): Promise<NavigationDeltaBuildResult> {
         const measurePhase = async <T>(
             phase:
@@ -2538,6 +2546,7 @@ export class IndexGenerationWorkflow {
             const candidate = await measurePhase(
                 'publication_sidecar_stage',
                 () => stagePublicationNavigation({
+                    signal: publicationSignal,
                     semanticKeys,
                     repositoryVocabularyEnabled: this.ports.isRepositoryVocabularyIndexingEnabled?.() ?? false,
                     publicationId,

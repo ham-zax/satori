@@ -123,13 +123,13 @@ export class NativeVectorDatabase implements VectorDatabase {
         }
     }
 
-    async finalizeCollectionForSearch(name: string) {
+    async finalizeCollectionForSearch(name: string, signal?: AbortSignal) {
         const candidate = this.candidates.get(name);
         if (!candidate) return;
         if (this.writing.has(name)) throw new Error('Collection received overlapping writes');
         this.writing.add(name);
         try {
-            await candidate.seal(name);
+            await candidate.seal(name, signal);
             this.candidates.delete(name);
             candidate.close();
         } finally { this.writing.delete(name); }

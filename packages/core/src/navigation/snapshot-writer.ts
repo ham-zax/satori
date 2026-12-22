@@ -357,7 +357,7 @@ function directory(entries: Map<string, Buffer>): Buffer {
 }
 
 export async function packSnapshot(registry: SnapshotRegistryOk, verification: SnapshotVerificationOk,
-    adjacency: SnapshotAdjacencyInput, shards: EdgeShards) {
+    adjacency: SnapshotAdjacencyInput, shards: EdgeShards, signal?: AbortSignal) {
     const budget = new YieldBudget();
     const fork = indexForks.get(registry.registry);
     const reg = fork?.replacement ?? registry.registry;
@@ -482,7 +482,7 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
         packedEdges = edgeMap.rows;
         mapping = { parent, symbols: symbolMap, edges: edgeMap, files };
     }
-    const directories = await queryDirectories(directory(claimDirectory), directory(entries), lengths, mapping);
+    const directories = await queryDirectories(directory(claimDirectory), directory(entries), lengths, mapping, signal);
     return {
         registry: { ...registry, registry: { manifest: registry.registry.manifest, warnings: reg.warnings } },
         verification,

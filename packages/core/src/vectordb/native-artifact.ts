@@ -1,10 +1,10 @@
 import { spawn } from 'node:child_process';
-import { once } from 'node:events';
 import { createRequire } from 'node:module';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { verifiedExecutable } from '../utils/native-executable';
+import { nativeExit } from './native-child';
 import { POTION_DIMENSION } from '../runtime-contract';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import type { CandidatePathsForTermsResult, IndexedVectorDocument, VectorDocument, VectorFilterField } from './types';
@@ -439,7 +439,8 @@ export class NativeCandidate {
         for (const [id, row] of pending) this.entries.set(id, row);
     }
 
-    async seal(name: string): Promise<void> {
+    async seal(name: string, signal?: AbortSignal): Promise<void> {
+        signal?.throwIfAborted();
         const work = fs.mkdtempSync(path.join(this.directory, 'build-'));
         const files: number[] = [];
         try {
@@ -509,7 +510,7 @@ export class NativeCandidate {
             const child = spawn(queryExecutable(), [this.source ? 'fork' : 'build', work, output], {
                 stdio: ['ignore', 'ignore', 'inherit', this.source?.fd ?? 'ignore'],
             });
-            const [code] = await once(child, 'close');
+            const { code } = await nativeExit(child, signal);
             if (code !== 0) throw new Error('Native collection build failed with code ' + code);
             const fd = fs.openSync(output, 'a+');
             try {

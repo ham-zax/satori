@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -13,7 +14,7 @@ const EXT4 = 0xef53;
 const TMPFS = 0x01021994;
 const source = 'export function first() { return second(); }\nexport function second() { return 1; }\n';
 
-async function stage(root: string) {
+async function stage(root: string, signal?: AbortSignal) {
     const analyzer = createLanguageAnalysisService();
     const analysis = await analyzer.analyze({ content: source, relativePath: 'a.ts', language: 'typescript' });
     await analyzer.dispose?.();
@@ -27,7 +28,7 @@ async function stage(root: string) {
                 definitionStatus: 'definitions_present' },
         ],
     }, symbols });
-    return stagePublicationNavigation({ publicationId: 'first', navigationRoot: path.join(root, 'first', 'navigation'),
+    return stagePublicationNavigation({ signal, publicationId: 'first', navigationRoot: path.join(root, 'first', 'navigation'),
         registry, records: [], analysisByFile: new Map([['a.ts', { moduleBindings: analysis.moduleBindings,
             callSites: analysis.callSites, receiverTypeBindings: analysis.receiverTypeBindings }]]) });
 }
@@ -125,4 +126,26 @@ test('navigation staging keeps per-file fsync on a filesystem without durable sy
 
     assert.equal(probe.syncfsCalls.length, 0);
     assert.equal(treeFsyncs(probe).length > staged.physical.writtenFiles, true);
+});
+
+test('cancelling navigation staging stops its native work and leaves nothing behind', { timeout: 20_000 }, async (t) => {
+    const root = tempRoot(t);
+    const controller = new AbortController();
+    const reason = new Error('mutation cancelled');
+    const launch = childProcess.spawn;
+    const children: childProcess.ChildProcess[] = [];
+    // The first native step hangs. A skipped query index is normally tolerated,
+    // so cancellation must not be mistaken for one.
+    const stub = t.mock.method(childProcess, 'spawn', (() => {
+        const child = launch(process.execPath, ['-e', 'setInterval(() => {}, 1000)']);
+        children.push(child);
+        setImmediate(() => controller.abort(reason));
+        return child;
+    }) as unknown as typeof childProcess.spawn);
+    syncBuiltinESMExports();
+    t.after(() => { stub.mock.restore(); syncBuiltinESMExports(); });
+
+    await assert.rejects(stage(root, controller.signal), error => error === reason);
+    assert.deepEqual(children.map(child => child.signalCode), ['SIGKILL']);
+    assert.deepEqual(fs.readdirSync(root, { recursive: true }).filter(entry => String(entry) !== 'first'), []);
 });

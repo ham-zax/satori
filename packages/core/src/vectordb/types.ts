@@ -208,8 +208,10 @@ export interface VectorDatabase {
     /**
      * Build deferred indexes and make a newly populated collection searchable.
      * Full indexing calls this before activating the candidate Publication.
+     * Cancellation rejects after build work has stopped and leaves the
+     * candidate unsearchable.
      */
-    finalizeCollectionForSearch?(collectionName: string): Promise<void>;
+    finalizeCollectionForSearch?(collectionName: string, signal?: AbortSignal): Promise<void>;
 
     /**
      * Create an independently writable candidate collection from one proven

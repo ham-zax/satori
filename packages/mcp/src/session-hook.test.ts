@@ -230,7 +230,7 @@ test("PreToolUse uses the transcript to suppress repeated hints by kind", (t) =>
     const readEvent = { ...event, tool_input: { command: "sed -n '1,8p' 'src/entry file.ts'" } };
     assert.ok(buildPreToolUseHookOutput(readEvent, { stateRoot }));
     fs.writeFileSync(event.transcript_path, " ".repeat(256 * 1024 + 1));
-    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    assert.ok(buildPreToolUseHookOutput(event, { stateRoot }), "a long session must not silence the hook");
     fs.rmSync(event.transcript_path);
     assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
 });
@@ -316,7 +316,7 @@ test("Codex scans complete records in the bounded tail of a transcript larger th
     const oversized = JSON.stringify({ type: "response_item", payload: "π".repeat(150_000) }) + "\n";
     fs.writeFileSync(event.transcript_path, oversized + JSON.stringify({ type: "session_meta" }) + "\n");
     assert.ok(buildCodexHookOutput(event, { stateRoot }));
-    assert.equal(buildPreToolUseHookOutput(event, { stateRoot }), null);
+    assert.ok(buildPreToolUseHookOutput(event, { stateRoot }));
     fs.appendFileSync(event.transcript_path, codexExecRecord("prior", 'await tools.exec_command({command: "rg entry src"});'));
     assert.equal(buildCodexHookOutput(event, { stateRoot }), null);
 });
@@ -422,4 +422,45 @@ test("navigation text headers suppress shell fallback without matching plain fil
         const command = name === "file_outline" || name === "read_file" ? "rg entry src" : "head -n 4 'src/entry file.ts'";
         assert.equal(Boolean(buildPreToolUseHookOutput({...event,tool_input:{command}}, {stateRoot})), name === "read_file", name);
     }
+});
+
+test("Claude is nudged in a long session, then not again until the cooldown passes", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    const append = (row: unknown) => fs.appendFileSync(event.transcript_path, JSON.stringify(row)+"\n");
+    const use = (id:string) => append({type:"assistant",cwd:event.cwd,message:{content:[
+        {type:"tool_use",id,name:"Bash",input:event.tool_input}]}});
+    const hint = () => buildPreToolUseHookOutput(event,{stateRoot});
+    append({type:"user",message:{content:"x".repeat(300*1024)}});
+    append({type:"user",message:{content:"next"}});
+    assert.ok(hint());
+    use("first");
+    assert.equal(hint(),null);
+    for (let i=0; i<5; i++) use(String(i));
+    assert.ok(hint());
+});
+
+test("Claude scripts with several source lookups are nudged; other work, data and single lookups are not", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    for (const file of ["a.ts","b.ts"]) fs.writeFileSync(path.join(event.cwd,file),"ok\n");
+    fs.mkdirSync(path.join(event.cwd,"node_modules"));
+    fs.writeFileSync(path.join(event.cwd,"node_modules","c.ts"),"ok\n");
+    const payload = (command:string) => ({...event,tool_input:{command}});
+    const invoke = (command:string) => buildPreToolUseHookOutput(payload(command),{stateRoot})?.hookSpecificOutput.additionalContext;
+    for (const command of [
+        "git status --short; sed -n '1,3p' a.ts; echo '== b'; cat b.ts 2>/dev/null",
+        `cd ${event.cwd}; F=a.ts; cat $F; head -5 a.ts 2>&1 | cut -c1-80; rtk bypass sed -n 1,3p b.ts`,
+        "for f in x; do cat a.ts; cat b.ts; done",
+        "cat a.ts; cat b.ts; python3 - <<'E'\ncat a.ts\nE",
+    ]) assert.equal(invoke(command),navigationHint("read"),command);
+    for (const command of [
+        "git log -3; grep -rnE 'a|b\\(' --include=*.ts src | head; sed -n 1,4p a.ts",
+        "git grep -n \"entry$\" -- src; rg entry src/*.ts || true",
+    ]) assert.equal(invoke(command),navigationHint("combo"),command);
+    for (const command of [
+        "cat a.ts; git status", "cat a.ts | node; cat b.ts | python3 -", "cat a.ts > x; cat b.ts > y",
+        "cat $A; cat $B", "cat node_modules/c.ts; cat node_modules/c.ts", "cat /etc/hosts; cat /etc/passwd",
+        "cat absent.ts; cat missing.ts", "pnpm test; git diff", "echo 'cat a.ts; cat b.ts'",
+        "python3 - <<'E'\ncat a.ts\ncat b.ts\nE", "cd /; cat a.ts; cat b.ts", "cat 'a.ts; cat b.ts",
+    ]) assert.equal(invoke(command),undefined,command);
+    assert.equal(buildCodexHookOutput(payload("git status; cat a.ts; cat b.ts"),{stateRoot}),null);
 });

@@ -48,9 +48,9 @@ satori install --no-hooks --no-instructions --dry-run
 
 Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory by default. They never grant permission or change tool inputs.
 
-For indexed workspaces, Codex and Claude Code can suggest Satori before literal read-only searches and range commands, including `cd src && rg name | head`, `nl -ba file | sed -n '1,8p'` and pairs of `sed -n` reads. Unknown pipeline stages, redirections, command substitution and in-place edits stay quiet. Claude Code also recognizes its native Grep tool. A single native Read stays quiet.
+For indexed workspaces, Codex and Claude Code can suggest Satori before literal read-only searches and range commands, including `cd src && rg name | head`, `nl -ba file | sed -n '1,8p'` and pairs of `sed -n` reads. Unknown pipeline stages, redirections, command substitution and in-place edits stay quiet. Claude Code also recognizes its native Grep tool. A single native Read stays quiet. In Claude Code, a larger script that mixes in other commands gets a suggestion when it makes two or more lookups of source files in the workspace. One lookup among other commands stays quiet.
 
-Both hooks use the local transcript to suppress repeated suggestions. Codex checks complete records in the most recent 256 KiB. It recognizes direct Satori calls and literal shell commands in completed Code Mode cells. A suggestion can recur when the earlier call falls outside that window. Claude Code skips transcripts larger than 256 KiB. Neither hook stores a separate transcript.
+Both hooks use the local transcript to suppress repeated suggestions. They check complete records in the most recent 256 KiB, so long sessions still get suggestions. Codex recognizes direct Satori calls and literal shell commands in completed Code Mode cells. A suggestion can recur when the earlier call falls outside that window. Neither hook stores a separate transcript.
 
 After a Satori recovery error the next shell fallback stays quiet. Sustained shell navigation can trigger a reminder after a six-call cooldown. Hooks are advisory only and always allow shell fallback.
 

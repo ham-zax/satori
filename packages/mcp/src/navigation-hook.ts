@@ -3,6 +3,7 @@ import path from "node:path";
 import { probeCurrentPublicationForPath } from "@satori-code/core/integration";
 import { parseNavigationCommand, type NavigationOperation } from "./navigation-command.js";
 import { navigationHint } from "./navigation-guidance.js";
+import { navigationBatchKind, navigationSteps, type NavigationStep } from "./navigation-script.js";
 
 const TRANSCRIPT_LIMIT_BYTES = 256 * 1024;
 
@@ -135,13 +136,13 @@ function navigationDecision(
         const stat = fs.fstatSync(fd);
         if (!stat.isFile() || stat.size === 0) return false;
         const truncated = stat.size > TRANSCRIPT_LIMIT_BYTES;
-        if (truncated && !codex) return false;
         // Include the byte just before the window to find its first JSONL boundary.
         const start = truncated ? stat.size - TRANSCRIPT_LIMIT_BYTES - 1 : 0;
         const buffer = Buffer.alloc(stat.size - start);
         if (fs.readSync(fd, buffer, 0, buffer.length, start) !== buffer.length) return false;
         const firstLineEnd = truncated ? buffer.indexOf(0x0a) : -1;
-        if (truncated && (firstLineEnd === -1 || firstLineEnd === buffer.length - 1)) return false;
+        // One oversized Claude record hides recent history; a repeat beats staying silent.
+        if (truncated && (firstLineEnd === -1 || firstLineEnd === buffer.length - 1)) return !codex;
         const pendingExecs = new Map<string, Action>();
         const satoriCalls = new Map<string, string>();
         const seen = new Set<NavigationOperation["kind"]>();
@@ -210,12 +211,42 @@ function navigationDecision(
                 if (name !== "Bash" && name !== "Grep") { observe("other", use.id); continue; }
                 const input = codex && typeof use.input === "string" ? JSON.parse(use.input) : use.input;
                 const op = navigationOperation(name, codex ? codexToolInput(input) : input);
-                observe(op ? {via:"shell", kind:op.kind} : "other", use.id);
+                const shellKind = op?.kind ?? (codex ? undefined : scriptKind(name, input, item.cwd));
+                observe(shellKind ? {via:"shell", kind:shellKind} : "other", use.id);
             }
         }
         return decide();
     } finally {
         fs.closeSync(fd);
+    }
+}
+
+// A lookup counts only when it names existing source inside the published root.
+function publishedStep(step: NavigationStep, root: string): boolean {
+    return step.paths.some(target => {
+        if (path.relative(root, target).split(path.sep).some(part => /^(?:\.[^.].*|node_modules|dist)$/.test(part))) return false;
+        try { return targetInWorkspace(target, root, root, step.kind); } catch { return false; }
+    });
+}
+
+function scriptKind(tool: unknown, input: unknown, cwd: unknown): NavigationOperation["kind"] | undefined {
+    const command = record(input)?.command;
+    if (tool !== "Bash" || typeof command !== "string" || typeof cwd !== "string" || !path.isAbsolute(cwd)) return;
+    return navigationBatchKind(navigationSteps(command, cwd));
+}
+
+function buildScriptContext(rawCwd: unknown, tool: unknown, input: unknown, stateRoot?: string): NavigationContext | null {
+    if (!scriptKind(tool, input, rawCwd)) return null;
+    try {
+        const cwd = fs.realpathSync.native(rawCwd as string);
+        const probe = probeCurrentPublicationForPath(cwd, { stateRoot });
+        if (probe.kind !== "current") return null;
+        const steps = navigationSteps((input as { command: string }).command, cwd)
+            .filter(step => publishedStep(step, probe.canonicalRoot));
+        const kind = navigationBatchKind(steps);
+        return kind ? { kind, additionalContext: navigationHint(kind) } : null;
+    } catch {
+        return null;
     }
 }
 
@@ -264,7 +295,8 @@ export function buildPreToolUseHookOutput(
     const name = options.codex ? codexToolName(event.tool_name) : event.tool_name;
     const input = options.codex ? codexToolInput(event.tool_input) : event.tool_input;
     const workingDir = options.codex ? record(event.tool_input)?.workdir ?? event.cwd : event.cwd;
-    const context = buildNavigationContext(workingDir, name, input, options.stateRoot);
+    const context = buildNavigationContext(workingDir, name, input, options.stateRoot)
+        ?? (options.codex ? null : buildScriptContext(workingDir, name, input, options.stateRoot));
     if (!context) return null;
     try {
         if (!navigationDecision(event.transcript_path, event.tool_use_id, context.kind, options.codex === true)) return null;

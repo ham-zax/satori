@@ -1754,9 +1754,19 @@ export class IndexGenerationWorkflow {
                     totalChunks,
                 ),
             );
+            // Every payload write settled above, so the search index can be built
+            // beside navigation instead of after it. The count goes first because
+            // finalization closes the writable candidate.
+            const finalizePromise = payloadCountPromise.then(() => {
+                input.options.assertMutationCurrent?.();
+                return perfSpan('sync.finalize_collection', async () => this.ports.vectorDatabase.finalizeCollectionForSearch?.(
+                    candidateCollectionName, input.options.publicationSignal,
+                ));
+            });
             let candidateResults: Awaited<ReturnType<typeof Promise.all<[
                 typeof navigationPromise,
                 typeof payloadCountPromise,
+                typeof finalizePromise,
             ]>>>;
             try {
                 candidateResults = await measurePublicationPhase(
@@ -1764,10 +1774,11 @@ export class IndexGenerationWorkflow {
                     () => Promise.all([
                         navigationPromise,
                         payloadCountPromise,
+                        finalizePromise,
                     ]),
                 );
             } catch (error) {
-                await Promise.allSettled([navigationPromise, payloadCountPromise]);
+                await Promise.allSettled([navigationPromise, payloadCountPromise, finalizePromise]);
                 throw error;
             }
             const [preparedNavigationResult, observedTotalChunks] = candidateResults;
@@ -1804,9 +1815,6 @@ export class IndexGenerationWorkflow {
             await measurePublicationPhase(
                 'publication_activation',
                 async () => {
-                    await this.ports.vectorDatabase.finalizeCollectionForSearch?.(
-                        candidateCollectionName, input.options.publicationSignal,
-                    );
                     await perfSpan('sync.verify_publication', () => this.verifyPreparedSyncPublication(
                         input.codebasePath,
                         candidateCollectionName,

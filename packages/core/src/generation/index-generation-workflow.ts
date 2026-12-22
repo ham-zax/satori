@@ -241,6 +241,12 @@ export interface IndexGenerationWorkflowPorts {
         publicationId: string,
         lease: RootMutationLease,
     ): void;
+    relabelCurrentPublicationGit(
+        canonicalRoot: string,
+        publicationId: string,
+        git: GitCheckout,
+        lease: RootMutationLease,
+    ): void;
     collectPublicationGarbage(
         canonicalRoot: string,
         lease: RootMutationLease,
@@ -2077,6 +2083,22 @@ export class IndexGenerationWorkflow {
         if (totalChanges === 0) {
             options.assertMutationCurrent?.();
             await preparedChanges.commit(options.assertMutationCurrent);
+            // Committing already-indexed edits moves HEAD without changing content.
+            // Only a clean checkout that held still around the scan proves the match.
+            const publishedGit = currentPublicationSource.ref.publication.git;
+            if (
+                options.rootMutationLease
+                && initialGit?.commit
+                && !initialGit.dirty
+                && (publishedGit?.commit !== initialGit.commit || publishedGit.dirty)
+            ) {
+                const git = await stableGitCheckout(canonicalRoot, initialGit);
+                if (git) {
+                    this.ports.relabelCurrentPublicationGit(
+                        canonicalRoot, currentPublicationId, git, options.rootMutationLease,
+                    );
+                }
+            }
             progressCallback?.({ phase: 'No changes detected', current: 100, total: 100, percentage: 100 });
             console.log('[Context] ✅ No file changes detected.');
             this.ports.clearSynchronizerMutationTarget(synchronizerKey);

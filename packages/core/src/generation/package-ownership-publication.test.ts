@@ -86,6 +86,55 @@ test('publication remembers the observed Git checkout across full and incrementa
     }
 });
 
+test('a no-change sync relabels the publication only for a clean checkout', async () => {
+    const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-relabel-'));
+    const root = path.join(tempRoot, 'repo');
+    const fixture = createContext(path.join(tempRoot, 'vectors'));
+    const git = (...args: string[]) => execFileSync('git', ['-C', root, ...args], { encoding: 'utf8' }).trim();
+    const commitAll = () => {
+        git('add', '.');
+        git('-c', 'user.name=Test', '-c', 'user.email=test@example.org', 'commit', '-qm', 'change');
+        return git('rev-parse', 'HEAD');
+    };
+    const current = () => fixture.context.getCurrentPublication(root)!;
+    try {
+        writeFile(root, 'main.py', 'def main():\n    return 1\n');
+        git('init', '-q');
+        const first = commitAll();
+        writeFile(root, 'main.py', 'def main():\n    return 2\n');
+        await fixture.context.indexCodebase(root);
+        const published = current();
+        assert.deepEqual(published.publication.git, { commit: first, dirty: true });
+
+        await fixture.context.reindexByChange(root);
+        assert.deepEqual(current(), published, 'a dirty checkout proves nothing new');
+
+        const second = commitAll();
+        writeFile(root, 'image.png', 'not indexed');
+        assert.deepEqual((await fixture.context.reindexByChange(root)).changedFiles, []);
+        assert.deepEqual(current(), published, 'a new commit with other uncommitted files is not relabeled');
+        fs.rmSync(path.join(root, 'image.png'));
+
+        const result = await fixture.context.reindexByChange(root);
+        assert.deepEqual(result.changedFiles, []);
+        assert.deepEqual(current(), {
+            id: published.id,
+            publication: { ...published.publication, git: { commit: second, dirty: false } },
+        }, 'only the label changes');
+
+        // New content is published normally, never relabeled onto the old index.
+        writeFile(root, 'main.py', 'def main():\n    return 3\n');
+        const third = commitAll();
+        assert.deepEqual((await fixture.context.reindexByChange(root)).changedFiles, ['main.py']);
+        assert.notEqual(current().id, published.id);
+        assert.deepEqual(current().publication.git, { commit: third, dirty: false });
+    } finally {
+        await fixture.context.dispose();
+        await fixture.database.close();
+        fs.rmSync(tempRoot, { recursive: true, force: true });
+    }
+});
+
 test('warm publication admission reuses parsed navigation across validation reads', async () => {
     const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-navigation-admission-'));
     const root = path.join(tempRoot, 'repo');

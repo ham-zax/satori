@@ -515,6 +515,9 @@ export class Context {
             discardUnpublishedPublication: (canonicalRoot, publicationId, lease) => (
                 this.publicationStore.discardUnpublished(canonicalRoot, publicationId, lease)
             ),
+            relabelCurrentPublicationGit: (canonicalRoot, publicationId, git, lease) => (
+                this.publicationStore.relabelCurrentGit(canonicalRoot, publicationId, git, lease)
+            ),
             collectPublicationGarbage: (canonicalRoot, lease) => (
                 this.collectPublicationGarbageWithLease(canonicalRoot, lease)
             ),

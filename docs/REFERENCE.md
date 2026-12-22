@@ -208,7 +208,7 @@ ssh -T arm 'cd /home/hamza/repo/project && exec node "$HOME/.satori/bin/satori-m
 
 Use the remote absolute path in tool calls. Get the intended full commit ID from the release or checkout you are verifying. Pass it as `revision` to search and subsequent navigation calls. For example, in CodeMode with `path` and `commit` set to those values, call `await tools.search_codebase({path, query: "request routing", revision: commit})`. Search recommendations carry the pin, and `continue_search` inherits it from the cursor.
 
-A pin requires a clean publication and clean checkout at the same full commit ID. A mismatch returns `REVISION_MISMATCH`. Missing evidence returns `REVISION_UNVERIFIED`. Older indexes need a reindex to capture Git identity. A commit that changed only unindexed files may also require a reindex because sync can retain the previous publication. Pinning never fetches or switches branches. For a second revision, point the server at a separate clean Git worktree.
+A pin requires a clean publication and clean checkout at the same full commit ID. A mismatch returns `REVISION_MISMATCH`. Missing evidence returns `REVISION_UNVERIFIED`. Older indexes need a reindex to capture Git identity. After you commit content that is already indexed, run a sync on the clean checkout. It keeps the publication and updates its commit. Pinning never fetches or switches branches. For a second revision, point the server at a separate clean Git worktree.
 
 ### CodeMode
 

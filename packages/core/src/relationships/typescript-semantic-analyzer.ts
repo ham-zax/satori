@@ -197,6 +197,30 @@ function serializeRootState(rootPath: string, state: RootResolutionState): strin
     });
 }
 
+function rootStateBasePath(statePath: string): string {
+    return statePath.replace(/\.json$/, '.base.json');
+}
+
+/**
+ * The digest a state file starts with, without parsing megabytes of snapshots.
+ * `parseRootState` still validates the file when it is used as a base.
+ */
+function savedRegistryDigest(statePath: string): string | undefined {
+    let descriptor: number;
+    try {
+        descriptor = fs.openSync(statePath, 'r');
+    } catch {
+        return undefined;
+    }
+    try {
+        const head = Buffer.alloc(16 * 1024);
+        const length = fs.readSync(descriptor, head, 0, head.length, 0);
+        return /"registryDigest":"([^"]+)"/.exec(head.toString('utf8', 0, length))?.[1];
+    } finally {
+        fs.closeSync(descriptor);
+    }
+}
+
 /** Parses persisted state; anything unexpected yields undefined (a full analysis). */
 function parseRootState(text: string, rootPath: string): RootResolutionState | undefined {
     const strings = (value: unknown): string[] => {
@@ -1186,7 +1210,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
                 fileToProject: new Map(),
             };
             this.rootStates.set(this.rootStateMapKey(rootPath, language), emptyState);
-            this.persistRootState(rootPath, emptyState, language, options?.unsharded === true);
+            this.persistRootState(rootPath, emptyState, language, options?.unsharded === true, input.previousRegistry);
             return { evidence: {
                 language,
                 providerId,
@@ -1662,7 +1686,7 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             fileToProject: currentFileToProject,
         };
         this.rootStates.set(this.rootStateMapKey(rootPath, language), state);
-        this.persistRootState(rootPath, state, language, options?.unsharded === true);
+        this.persistRootState(rootPath, state, language, options?.unsharded === true, input.previousRegistry);
 
         // Unsharded, every TypeScript file belongs to one of the plans; for JavaScript,
         // only files inside explicitly JS-enabled configured projects are owned here.
@@ -1774,34 +1798,40 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             };
             loadCandidate(inMemory);
             for (let index = 0; index < this.options.shard.count; index += 1) {
-                try {
-                    const text = fs.readFileSync(
-                        this.rootStatePath(rootPath, language, { index, count: this.options.shard.count }),
-                        'utf8',
-                    );
-                    loadCandidate(parseRootState(text, rootPath));
-                } catch {
-                    // Missing shard state falls back to rebuilding only that shard's projects.
-                }
+                // Missing shard state falls back to rebuilding only that shard's projects.
+                loadCandidate(this.readRootState(
+                    this.rootStatePath(rootPath, language, { index, count: this.options.shard.count }), rootPath, digest,
+                ));
             }
             return merged ? { ...merged, snapshots } : undefined;
         }
-        let text: string;
-        try {
-            text = fs.readFileSync(this.rootStatePath(rootPath, language), 'utf8');
-        } catch {
-            return undefined;
-        }
-        const persisted = parseRootState(text, rootPath);
-        return persisted?.registryDigest === digest ? persisted : undefined;
+        return this.readRootState(this.rootStatePath(rootPath, language), rootPath, digest);
     }
 
-    /** Best effort: a missing or unreadable state only costs a full analysis. */
+    /** The saved state for `digest`: the newest analysis, or the base it started from. */
+    private readRootState(statePath: string, rootPath: string, digest: string): RootResolutionState | undefined {
+        for (const candidate of [statePath, rootStateBasePath(statePath)]) {
+            try {
+                const state = parseRootState(fs.readFileSync(candidate, 'utf8'), rootPath);
+                if (state?.registryDigest === digest) return state;
+            } catch {
+                // An absent file is the same as one for another registry.
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Best effort: a missing or unreadable state only costs a full analysis.
+     * This runs before publication, which can still be abandoned, so the state
+     * of `previousRegistry` stays readable until a later analysis builds on another.
+     */
     private persistRootState(
         rootPath: string,
         state: RootResolutionState,
         language: CompilerSemanticLanguage = 'typescript',
         unsharded = false,
+        previousRegistry?: ResolutionProjectInput['previousRegistry'],
     ): void {
         if (!this.options.stateDirectory) return;
         const targets = unsharded && this.options.shard
@@ -1810,8 +1840,14 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
             )
             : [this.rootStatePath(rootPath, language)];
         const serialized = serializeRootState(rootPath, state);
+        const baseDigest = previousRegistry && registryDigest(previousRegistry);
         try {
             fs.mkdirSync(this.options.stateDirectory, { recursive: true });
+            if (baseDigest !== undefined && baseDigest !== state.registryDigest) {
+                for (const target of targets) {
+                    if (savedRegistryDigest(target) === baseDigest) fs.renameSync(target, rootStateBasePath(target));
+                }
+            }
             // All shard paths point at one immutable state until individually
             // replaced by a sharded run. Link from our private file, never a rival writer.
             const source = `${targets[0]}.${process.pid}.${randomUUID()}.tmp`;

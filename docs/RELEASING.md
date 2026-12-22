@@ -78,6 +78,18 @@ if the executable bytes change.
 | native-linux-arm64/assets/semantic-engine/semantic | c5c633e5aacee379f652100de487a64b1b128b2982324c3d0a5ef04ce9391bbe |
 | Semantic WASM (uncompressed) | 3cfe6b442f7635b63894539ae111c2a6e7fb104ccd9659b292bf4cae5f659c90 |
 
+## Native source checks
+
+`pnpm run native-runtime:reproduce` rebuilds the local query and semantic engines
+for both architectures and compares them byte for byte with the committed files.
+It needs Rust 1.97.1 with both musl targets and Zig 0.14.1 (`ZIG=/path/to/zig`).
+The Release workflow runs it before publishing. It does not cover the projection
+addon or the MCP runtime transport. For those, `--verify` checks recorded digests.
+
+`pnpm run semantic:races` runs the semantic engine under ThreadSanitizer. CI runs
+it on every push. Extend its inputs when a CBM update adds shared state that is
+filled during resolution.
+
 ## Release Procedure
 
 ### GitHub Actions with npm trusted publishing
@@ -90,7 +102,7 @@ that workflow. Pushing `master` alone does not publish.
 The workflow fans qualification out across unprivileged jobs, each bound to the
 exact requested commit with one frozen install: workspace tests (Core, MCP,
 and CLI suites in parallel matrix jobs), script/lint/version/docs/manifest
-checks, and a pack-and-smoke job that packs each candidate package **once**,
+checks, a rebuild of the native engines from source, and a pack-and-smoke job that packs each candidate package **once**,
 runs both packed smokes against those same tarballs, and uploads them with a
 `satori-tarballs.json` manifest binding file SHA-256 digests to the commit.
 Those jobs may use the pnpm store cache; it never carries qualification

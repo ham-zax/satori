@@ -139,6 +139,26 @@ jobs:
           pnpm clean
           echo "Clean command executed successfully on Windows"
 
+  # The native semantic engine resolves files on several threads over tables built
+  # by vendored code. Ordinary tests can pass with a data race, so run it under
+  # ThreadSanitizer.
+  native_semantic_races:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Setup Node.js 24.x
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: "24.x"
+          package-manager-cache: false
+
+      - name: Check the native semantic engine for data races
+        run: node scripts/check-native-semantic-races.mjs
+
   # Native Linux ARM64 packed-runtime acceptance. The packed closure must execute
   # on the target architecture, so this job runs the ARM-specific Potion and
   # projection tests and both packed release smokes on a native ARM runner.

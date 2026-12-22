@@ -882,3 +882,45 @@ test("active watched roots enforce LRU capacity and demote cold idle roots clean
     assert.equal(manager.getPreparedReadDiagnostics("/repo-3").rootRegistered, false);
     assert.equal(manager.getPreparedReadDiagnostics("/repo-3").lastErrorCode, undefined);
 });
+
+test("watcher backoff grows across reinstalls and resets after a stable period", async (t) => {
+    const { watchers, advance, manager } = await createFixture(t);
+    const fail = async () => {
+        const watcher = watchers.get("/repo")!;
+        // A burst from one watcher counts as one failure.
+        watcher.emit("error", Object.assign(new Error("flapping"), { code: "EIO" }));
+        watcher.emit("error", Object.assign(new Error("flapping"), { code: "EIO" }));
+        await settle();
+        const diagnostics = manager.getPreparedReadDiagnostics("/repo");
+        return [diagnostics.retryAttempts, Date.parse(diagnostics.nextRetryAt!) - Date.now()];
+    };
+    const reinstall = async () => {
+        await manager.registerCodebaseWatcher("/repo", { forceRetry: true });
+        assert.equal(manager.getPreparedReadDiagnostics("/repo").lastErrorCode, undefined);
+    };
+    assert.deepEqual(await fail(), [1, 30_000]);
+    await reinstall();
+    assert.deepEqual(await fail(), [2, 60_000]);
+    await reinstall();
+    assert.deepEqual(await fail(), [3, 120_000]);
+    await reinstall();
+    await advance(5 * 60_000);
+    assert.deepEqual(await fail(), [1, 30_000]);
+});
+
+test("a retry record for an index removed elsewhere stops waking background sync", async (t) => {
+    const { manager, publications, advance } = await createFixture(t, {
+        roots: ["/gone", "/other"],
+        execute: async (root) => {
+            if (root === "/gone") throw new SourceObservationChangedError("final_observation", ["a.ts"]);
+            return { mode: "synced" };
+        },
+    });
+    await advance(5_000);
+    assert.equal(manager.getBackgroundSyncRetryDiagnostics("/gone")?.attempts, 1);
+    publications.splice(0, 1);
+    const pass = t.mock.method(manager, "handleSyncIndex");
+    for (let second = 0; second < 120; second += 1) await advance(1_000);
+    assert.equal(manager.getBackgroundSyncRetryDiagnostics("/gone"), undefined);
+    assert.equal(pass.mock.callCount(), 1, "only the already scheduled retry runs before the periodic interval");
+});

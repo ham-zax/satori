@@ -41,6 +41,10 @@ export interface SourceObservationDriver {
     }): Promise<SourceObservationLease>;
 }
 
+function codedWatchError(code: string, message: string): Error & { code: string } {
+    return Object.assign(new Error(message), { code });
+}
+
 /**
  * Enumerates only directories admitted by SyncManager's existing watch policy.
  * The caller supplies the transport's remaining count/JSON-byte limits; failure
@@ -55,21 +59,21 @@ export async function collectSourceObservationDirectories(input: {
 }): Promise<string[]> {
     for (const limit of [input.maxDirectories, input.maxBytes]) {
         if (!Number.isSafeInteger(limit) || limit <= 0) {
-            throw new Error("Source observation manifest limits must be positive safe integers.");
+            throw codedWatchError("EWATCH_INVALID_LIMIT", "Source observation manifest limits must be positive safe integers.");
         }
     }
     const root = path.resolve(input.canonicalRoot);
     const directories = ["."];
     const pending = [root];
     let jsonBytes = Buffer.byteLength(JSON.stringify(directories), "utf8");
-    if (jsonBytes > input.maxBytes) throw new Error("Source observation manifest exceeds byte capacity.");
+    if (jsonBytes > input.maxBytes) throw codedWatchError("EWATCH_MANIFEST_CAPACITY", "Source observation manifest exceeds byte capacity.");
     while (pending.length > 0) {
         input.signal?.throwIfAborted();
         const directoryPath = pending.pop()!;
         const opened = openDirectoryInsideRootSync(directoryPath, root);
         try {
             if (opened.realPath !== directoryPath) {
-                throw new Error("Source observation directory no longer resolves to its authorized path.");
+                throw codedWatchError("EWATCH_DIRECTORY_MOVED", "Source observation directory no longer resolves to its authorized path.");
             }
             const directory = await fs.promises.opendir(opened.descriptorPath, { bufferSize: 32 });
             for await (const entry of directory) {
@@ -83,14 +87,17 @@ export async function collectSourceObservationDirectories(input: {
                     directories.length >= input.maxDirectories
                     || jsonBytes + additionalBytes > input.maxBytes
                 ) {
-                    throw new Error("Source observation manifest exceeds capacity.");
+                    throw codedWatchError(
+                        "EWATCH_MANIFEST_CAPACITY",
+                        `Source observation manifest exceeds capacity (maxDirectories=${input.maxDirectories}, maxBytes=${input.maxBytes}).`,
+                    );
                 }
                 directories.push(relativePath);
                 pending.push(absolutePath);
                 jsonBytes += additionalBytes;
             }
             if (descriptorPathInsideRootSync(opened.fd, root) !== directoryPath) {
-                throw new Error("Source observation directory moved during enumeration.");
+                throw codedWatchError("EWATCH_DIRECTORY_MOVED", "Source observation directory moved during enumeration.");
             }
         } finally {
             fs.closeSync(opened.fd);

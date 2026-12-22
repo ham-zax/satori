@@ -6,6 +6,7 @@ use serde_json::{value::RawValue, Value};
 use std::path::Path;
 
 pub const METADATA_MAX: usize = 64 * 1024;
+pub const WATCH_PAYLOAD_MAX: usize = 2 * 1024 * 1024;
 pub const ATTACH_MAX: usize = 16 * 1024;
 pub const MESSAGE_MAX: usize = 8 * 1024 * 1024;
 pub const CONTROL_MAX: usize = MESSAGE_MAX + METADATA_MAX;
@@ -144,13 +145,21 @@ pub fn parse_header(bytes: &[u8], epoch: u64) -> Result<Envelope<'_>, String> {
     if !matches!(envelope.kind, "engine.ready" | "engine.plan" | "engine.shutdown" | "session.open" | "session.restore"
         | "session.ready" | "session.message" | "session.settled" | "session.close" | "error" | "prepare_hibernate"
         | "hibernate_prepared" | "commit_hibernate" | "hibernate_committed" | "abort_hibernate" | "restore_checkpoint"
-        | "restored" | "watch.replace" | "watch.event" | "watch.ack") {
+        | "restored" | "watch.replace" | "watch.upsert" | "watch.remove" | "watch.event" | "watch.ack") {
         return Err("unknown native control message type".into());
     }
     envelope.correlation()?;
     // A settlement carries the original RPC ID, which can exceed metadata size.
-    if !envelope.payload.get().starts_with('{')
-        || (!matches!(envelope.kind, "session.message" | "session.settled") && bytes.len() > METADATA_MAX) {
+    // Watch manifests and hibernation checkpoints carry directory lists across active roots.
+    let header_limit = if matches!(envelope.kind, "session.message" | "session.settled") {
+        CONTROL_MAX
+    } else if matches!(envelope.kind, "watch.replace" | "watch.upsert" | "watch.remove" | "watch.ack"
+        | "hibernate_prepared" | "restore_checkpoint") {
+        WATCH_PAYLOAD_MAX
+    } else {
+        METADATA_MAX
+    };
+    if !envelope.payload.get().starts_with('{') || bytes.len() > header_limit {
         return Err("invalid or oversized native control metadata".into());
     }
     Ok(envelope)

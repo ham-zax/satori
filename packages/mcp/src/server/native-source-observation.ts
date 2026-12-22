@@ -18,8 +18,14 @@ type Root = {
     restoredManifest?: RestoredManifest;
     subscribers: Set<WatchInput>; policy?: WatchInput; refreshQueued?: boolean;
 };
-const MANIFEST_MAX_BYTES = 48 * 1024;
-const MAX_DIRECTORIES = 8192;
+const MANIFEST_MAX_BYTES = 512 * 1024;
+const RESTORE_STATE_MAX_BYTES = 2 * 1024 * 1024;
+const MAX_DIRECTORIES = 16_384;
+const WATCH_CONTROL_TIMEOUT_MS = 30_000;
+
+function watchError(code: string, message: string): Error & { code: string } {
+    return Object.assign(new Error(message), { code });
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
     return !!value && typeof value === "object" && !Array.isArray(value);
@@ -95,7 +101,16 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
         await this.change(async () => {
             if (!await this.reuseRestoredManifest(owned)) await this.collectAndInstall(owned);
         })
-            .catch(error => { owned.subscribers.delete(subscriber); throw error; });
+            .catch(error => {
+                owned.subscribers.delete(subscriber);
+                owned.policy = owned.subscribers.values().next().value;
+                // Never leave an uninstalled, subscriberless root wedging quiescence or hibernation.
+                if (owned.subscribers.size === 0 && owned.directories.length === 0 && this.roots.get(owned.rootId) === owned) {
+                    this.roots.delete(owned.rootId);
+                    this.onActivity();
+                }
+                throw error;
+            });
         let released = false;
         return {
             getSnapshot: () => ({ ...owned.observation }),
@@ -111,7 +126,7 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
                     if (owned.subscribers.size > 0) await this.collectAndInstall(owned);
                     else {
                         this.roots.delete(owned.rootId);
-                        await this.installManifest();
+                        await this.removeRoot(owned.rootId);
                     }
                 });
             },
@@ -153,12 +168,14 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
         }
         if (this.closed || this.retainForPark) throw new Error("Native observation selection is closed.");
         const directories = [...selected].sort();
-        if (directories.length > MAX_DIRECTORIES) throw new Error("Native watch union exceeds its directory capacity.");
+        if (directories.length > MAX_DIRECTORIES) {
+            throw watchError("EWATCH_MANIFEST_CAPACITY", `Native watch union exceeds its directory capacity (${MAX_DIRECTORIES}).`);
+        }
         return directories;
     }
 
     private async collectAndInstall(root: Root): Promise<void> {
-        if (this.closed || this.retainForPark) throw new Error("Native observation selection is closed.");
+        if (this.closed || this.retainForPark) throw watchError("EWATCH_CLOSED", "Native observation selection is closed.");
         const wasReady = root.observation.ready;
         root.observation = { ...root.observation, ready: false };
         for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
@@ -169,30 +186,36 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
             return;
         }
-        await this.installManifest(root, directories);
+        await this.installRoot(root, directories);
     }
 
-    private async installManifest(replacing?: Root, directories?: string[]): Promise<void> {
-        const roots = [...this.roots.values()].filter(value => value === replacing || value.directories.length > 0).map(value => ({
-            rootId: value.rootId, canonicalRoot: value.canonicalRoot,
-            directories: value === replacing ? directories! : value.directories,
-        }));
-        if (Buffer.byteLength(JSON.stringify(roots)) > MANIFEST_MAX_BYTES) {
-            throw new Error("Native watch manifests exceed the aggregate byte capacity; coverage remains uncertain.");
+    private async installRoot(root: Root, directories: string[]): Promise<void> {
+        const entry = { rootId: root.rootId, canonicalRoot: root.canonicalRoot, directories };
+        if (Buffer.byteLength(JSON.stringify(entry)) > MANIFEST_MAX_BYTES) {
+            throw watchError(
+                "EWATCH_MANIFEST_CAPACITY",
+                `Native watch manifest for '${root.canonicalRoot}' exceeds the per-root byte capacity (${MANIFEST_MAX_BYTES} bytes).`,
+            );
         }
-        const affected = [...this.roots.values()].filter(value => roots.some(root => root.rootId === value.rootId));
-        for (const root of affected) {
-            root.observation = { ...root.observation, ready: false };
-            for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
-        }
-        await this.request("watch.replace", { roots }, response => {
+        root.observation = { ...root.observation, ready: false };
+        for (const subscriber of root.subscribers) subscriber.onObservation({ ...root.observation, kind: "unknown" });
+        await this.request("watch.upsert", { root: entry }, response => {
             const observations = response.roots;
-            if (!Array.isArray(observations) || observations.length !== roots.length
-                || roots.some(expected => !observations.some((value: unknown) => isRecord(value) && value.rootId === expected.rootId))) {
-                throw new Error("Native watcher did not acknowledge the complete manifest.");
+            if (!Array.isArray(observations)
+                || !observations.some((value: unknown) => isRecord(value) && value.rootId === root.rootId)) {
+                throw watchError("EWATCH_PROTOCOL", "Native watcher did not acknowledge the upserted root manifest.");
             }
-            if (replacing) replacing.directories = directories!;
+            root.directories = directories;
             this.applySnapshots(response.roots, "installed");
+        });
+    }
+
+    private async removeRoot(rootId: string): Promise<void> {
+        await this.request("watch.remove", { rootId }, response => {
+            if (!Array.isArray(response.roots)) {
+                throw watchError("EWATCH_PROTOCOL", "Native watcher ACK for watch.remove has no root observations.");
+            }
+            this.onActivity();
         });
     }
 
@@ -269,9 +292,9 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => {
                 this.pending.delete(requestId);
-                reject(new Error("Native watcher control request timed out."));
+                reject(watchError("EWATCH_TIMEOUT", "Native watcher control request timed out."));
                 this.onActivity();
-            }, 10_000);
+            }, WATCH_CONTROL_TIMEOUT_MS);
             // The channel can deliver an ACK and a newer event in one read. Apply
             // the ACK in wire order, before yielding to the promise continuation.
             this.pending.set(requestId, { reject, timer, resolve: reply => {
@@ -292,7 +315,10 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
             const pending = this.pending.get(requestId);
             if (!pending) return;
             this.pending.delete(requestId); clearTimeout(pending.timer);
-            if (type === "error") pending.reject(new Error(String(payload.message ?? "Native watch request failed.")));
+            if (type === "error") {
+                const code = typeof payload.code === "string" && payload.code.length > 0 ? payload.code : "EWATCH_INSTALL";
+                pending.reject(watchError(code, String(payload.message ?? "Native watch request failed.")));
+            }
             else pending.resolve(payload);
             this.onActivity(); return;
         }
@@ -360,7 +386,9 @@ export class NativeSourceObservationDriver implements SourceObservationDriver {
         if (this.roots.size || !isRecord(value) || !Array.isArray(value.roots) || !Array.isArray(currentWatches)) {
             throw new Error("Invalid native watch custody restore.");
         }
-        if (Buffer.byteLength(JSON.stringify(value)) > 60 * 1024) throw new Error("Native watch restore exceeded its byte bound.");
+        if (Buffer.byteLength(JSON.stringify(value)) > RESTORE_STATE_MAX_BYTES) {
+            throw watchError("EWATCH_RESTORE_CAPACITY", "Native watch restore exceeded its byte bound.");
+        }
         const current = new Map(currentWatches.map(watch => {
             if (!isRecord(watch) || typeof watch.rootId !== "string") throw new Error("Invalid current native watch identity.");
             return [watch.rootId, watch] as const;

@@ -93,7 +93,7 @@ type WorkerMessage =
         result?: Readonly<Record<string, unknown>>;
     }
     | { type: "mutation_worker_cancelled"; operationId: string; reason?: string }
-    | { type: "mutation_worker_failed"; operationId: string; error: string };
+    | { type: "mutation_worker_failed"; operationId: string; error: string; code?: string };
 
 type WorkerTerminalMessage = Extract<WorkerMessage, {
     type: "mutation_worker_completed" | "mutation_worker_cancelled" | "mutation_worker_failed";
@@ -150,12 +150,15 @@ export class MutationWorkerCancelledError extends Error {
 }
 
 export class MutationWorkerFailureError extends Error {
+    public readonly code?: string;
     constructor(
         readonly operationId: string,
         message: string,
+        code?: string,
     ) {
         super(message);
         this.name = "MutationWorkerFailureError";
+        if (code) this.code = code;
     }
 }
 
@@ -267,7 +270,8 @@ function isWorkerMessage(value: unknown): value is WorkerMessage {
         case "mutation_worker_cancelled":
             return record.reason === undefined || typeof record.reason === "string";
         case "mutation_worker_failed":
-            return typeof record.error === "string";
+            return typeof record.error === "string"
+                && (record.code === undefined || typeof record.code === "string");
         default:
             return false;
     }
@@ -599,7 +603,7 @@ export function spawnSupervisedMutationWorker(
                 return;
             }
             if (terminalMessage?.type === "mutation_worker_failed") {
-                rejectCompletion(new MutationWorkerFailureError(options.operationId, terminalMessage.error));
+                rejectCompletion(new MutationWorkerFailureError(options.operationId, terminalMessage.error, terminalMessage.code));
                 return;
             }
             const reason = terminalMessage?.type === "mutation_worker_cancelled"
@@ -818,10 +822,20 @@ export function createMutationWorkerRuntime(): MutationWorkerRuntime {
             operationId,
             ...(reason ? { reason } : {}),
         }),
-        fail: (error: unknown) => finish({
-            type: "mutation_worker_failed",
-            operationId,
-            error: error instanceof Error ? error.message : String(error),
-        }),
+        fail: (error: unknown) => {
+            const extractCode = (value: unknown, depth = 0): string | undefined => {
+                if (!value || typeof value !== "object" || depth > 4) return undefined;
+                const rec = value as { code?: unknown; cause?: unknown };
+                if (typeof rec.code === "string" && rec.code.length > 0) return rec.code;
+                return rec.cause !== undefined ? extractCode(rec.cause, depth + 1) : undefined;
+            };
+            const code = extractCode(error);
+            finish({
+                type: "mutation_worker_failed",
+                operationId,
+                error: error instanceof Error ? error.message : String(error),
+                ...(code ? { code } : {}),
+            });
+        },
     });
 }

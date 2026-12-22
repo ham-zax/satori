@@ -7,6 +7,7 @@ import * as path from "node:path";
 import test, { type TestContext } from "node:test";
 
 import chokidar from "chokidar";
+import { SourceObservationChangedError } from "@satori-code/core";
 import { RootMutationRuntime } from "@satori-code/core/integration";
 
 import { SyncManager } from "./sync.js";
@@ -746,4 +747,138 @@ test("lifecycle activity counts in-flight syncs and ignore reconciles and notifi
         "a finished ignore reconcile releases its lifecycle operation",
     );
     assert.ok(notifications > duringReconcile, "finishing an ignore reconcile notifies activity listeners");
+});
+
+test("watcher_failed root does not bypass periodic threshold when another watched root edits", async (t) => {
+    const { calls, watchers, change, advance, manager } = await createFixture(t, {
+        roots: ["/repo-healthy", "/repo-failed"],
+    });
+    // Initial background sync at 5s establishes lastSyncTimes for both roots.
+    await advance(5_000);
+    assert.deepEqual(calls, ["/repo-healthy", "/repo-failed"]);
+
+    // Simulate non-ENOSPC watcher failure on /repo-failed.
+    watchers.get("/repo-failed")?.emit("error", Object.assign(new Error("manifest capacity exceeded"), { code: "EWATCH_MANIFEST_CAPACITY" }));
+    await settle();
+    const diag = manager.getPreparedReadDiagnostics("/repo-failed");
+    assert.equal(diag.lastErrorCode, "EWATCH_MANIFEST_CAPACITY");
+    assert.equal(diag.lastErrorMessage, "manifest capacity exceeded");
+    assert.equal(diag.retryAttempts, 1);
+    assert.ok(diag.failedAt && diag.nextRetryAt);
+
+    // Three edits on /repo-healthy trigger 2s watcher sweeps — /repo-failed must NOT thrash.
+    for (let i = 0; i < 3; i += 1) {
+        change("/repo-healthy");
+        await advance(2_000);
+    }
+    assert.equal(calls.filter(r => r === "/repo-healthy").length, 4);
+    assert.equal(calls.filter(r => r === "/repo-failed").length, 1, "failed watcher must respect periodic threshold");
+});
+
+test("concurrent-edit SourceObservationChangedError retries promptly even with watcher_failed", async (t) => {
+    let attempts = 0;
+    const { calls, watchers, advance, manager } = await createFixture(t, {
+        roots: ["/repo"],
+        execute: async () => {
+            attempts += 1;
+            if (attempts === 1) {
+                throw new SourceObservationChangedError("final_observation", ["tests/a.test.mjs"]);
+            }
+            return { mode: "synced" };
+        },
+    });
+    watchers.get("/repo")?.emit("error", Object.assign(new Error("watch failed"), { code: "EWATCH_INSTALL" }));
+    await settle();
+
+    // First periodic tick at 5s hits SourceObservationChangedError.
+    await advance(5_000);
+    assert.equal(calls.length, 1);
+    const retryDiag = manager.getBackgroundSyncRetryDiagnostics("/repo");
+    assert.equal(retryDiag?.reason, "source_observation_changed");
+    assert.equal(retryDiag?.attempts, 1);
+
+    // Must wake at 5s retry delay (not 3 minutes!) and converge.
+    await advance(4_999);
+    assert.equal(calls.length, 1);
+    await advance(1);
+    assert.equal(calls.length, 2);
+    assert.equal(manager.getBackgroundSyncRetryDiagnostics("/repo"), undefined);
+});
+
+test("failed watcher respects registration backoff on repeated touches and self-heals after backoff expires", async (t) => {
+    let watchCalls = 0;
+    const { watchers, advance, manager } = await createFixture(t, { roots: ["/repo"] });
+    const origWatch = chokidar.watch;
+    t.mock.method(chokidar, "watch", (...args: Parameters<typeof origWatch>) => {
+        watchCalls += 1;
+        return origWatch(...args);
+    });
+    watchers.get("/repo")?.emit("error", Object.assign(new Error("transient error"), { code: "EIO" }));
+    await settle();
+
+    // Immediate repeated touches must not re-walk or re-register while in backoff.
+    await manager.touchWatchedCodebase("/repo", { search: true });
+    await manager.touchWatchedCodebase("/repo", { search: true });
+    assert.equal(watchCalls, 0, "touches during backoff must not re-attempt registration");
+
+    // Advance past 30s backoff and trigger periodic sweep — watcher self-heals.
+    await advance(180_000);
+    assert.equal(watchCalls, 1, "periodic pass retries failed watcher once backoff expires");
+    assert.equal(manager.getPreparedReadDiagnostics("/repo").lastErrorCode, undefined);
+});
+
+test("active watched roots enforce LRU capacity and demote cold idle roots cleanly to index_snapshot", async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+    const roots = ["/repo-1", "/repo-2", "/repo-3"];
+    const publications = roots.map((root, idx) => ({
+        publicationId: `pub-${idx}`,
+        publication: { status: "complete", canonicalRoot: root, createdAt: new Date(1_000 + idx * 100).toISOString(), policy: {} },
+    }));
+    const closed: string[] = [];
+    const watchers = new Map<string, FakeWatcher>();
+    const manager = new SyncManager({
+        listCurrentPublications: () => publications,
+        getCurrentPublication: (root: string) => publications.find(p => p.publication.canonicalRoot === root),
+        getActiveIgnorePatterns: () => [],
+        inspectSourceFreshnessCheckpoint: async (root: string) => ({ status: "valid", observationToken: "tok", publicationId: root }),
+        getCurrentPublicationSourceObservation: () => "tok",
+    } as never, {
+        watchEnabled: true,
+        maxWatchedCodebases: 2,
+        mutationRuntime: {
+            assertCurrent: () => {},
+            runOutsideMutationScope: <T>(work: () => T) => work(),
+            getCurrentOperation: () => undefined,
+            getActiveMutation: () => undefined,
+        } as never,
+    });
+    t.mock.method(fs.promises, "stat", async () => ({ isDirectory: () => true } as never));
+    t.mock.method(chokidar, "watch", (root: string) => {
+        const w = new FakeWatcher();
+        const origClose = w.close.bind(w);
+        w.close = async () => { closed.push(root); await origClose(); };
+        watchers.set(root, w);
+        return w as never;
+    });
+    t.after(() => manager.stopAndDrainLifecycle());
+
+    await manager.startWatcherMode();
+    for (const w of watchers.values()) w.emit("ready");
+    // Most recently created 2 roots (/repo-3, /repo-2) are watched; /repo-1 stays unregistered.
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-3").watcherActive, true);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-2").watcherActive, true);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-1").rootRegistered, false);
+
+    // Touch /repo-2 so /repo-3 becomes oldest, then touch /repo-1 -> evicts /repo-3 cleanly.
+    t.mock.timers.tick(1_000);
+    await manager.touchWatchedCodebase("/repo-2", { search: true });
+    t.mock.timers.tick(1_000);
+    await manager.touchWatchedCodebase("/repo-1", { search: true });
+    watchers.get("/repo-1")?.emit("ready");
+
+    assert.deepEqual(closed, ["/repo-3"]);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-1").watcherActive, true);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-2").watcherActive, true);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-3").rootRegistered, false);
+    assert.equal(manager.getPreparedReadDiagnostics("/repo-3").lastErrorCode, undefined);
 });

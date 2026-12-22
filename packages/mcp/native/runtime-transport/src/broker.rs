@@ -109,6 +109,8 @@ struct Broker {
     stopping: bool,
     engine_shutdown_requested: bool,
     stop_started: Option<Instant>,
+    engine_startup_timeout: Duration,
+    front_admission_timeout: Duration,
 }
 fn bind_socket(path: &str) -> Result<(UnixListener,OwnedPath),String> {
     let listener=UnixListener::bind(path).map_err(|e|format!("cannot bind native runtime socket: {e}"))?;
@@ -159,11 +161,24 @@ impl Broker {
         })) {Ok(value)=>value,Err(error)=>{let _=socket.remove_if_same();let _=diagnostic.remove_if_same();return Err(error)}};
         let budget=ByteBudget::new(protocol::BUFFER_MAX);
         let checkpoint_budget=ByteBudget::new(protocol::CHECKPOINT_MAX);
+        let engine_startup_timeout=runtime::timeout_ms_from_env(
+            "SATORI_NATIVE_ENGINE_STARTUP_TIMEOUT_MS",
+            runtime::ENGINE_STARTUP_TIMEOUT_DEFAULT_MS,
+            runtime::TIMEOUT_MIN_MS,
+            runtime::TIMEOUT_MAX_MS,
+        );
+        let front_admission_timeout=runtime::timeout_ms_from_env(
+            "SATORI_NATIVE_ATTACH_TIMEOUT_MS",
+            runtime::ATTACH_TIMEOUT_DEFAULT_MS,
+            runtime::TIMEOUT_MIN_MS,
+            runtime::TIMEOUT_MAX_MS,
+        );
         Ok(Some(Self{config,identity,listener,diagnostics,_lifecycle:Lifecycle{metadata,socket,diagnostic,_lock:lock},
             engine_output:OutputQueue::new(budget.clone()),budget,checkpoint_budget,fronts:BTreeMap::new(),diagnostic_clients:BTreeMap::new(),
             next_connection:0,engine:None,engine_decoder:None,engine_sessions:BTreeSet::new(),retired_preparations:VecDeque::new(),engine_ready:false,engine_eof:false,epoch:0,phase:Phase::Sleeping,
             checkpoint:None,preparing:None,checkpoint_restored:true,watcher:Watcher::new()?,pending_watch_events:Vec::new(),
-            inference_plans:None,last_hibernate:None,last_activity:Instant::now(),next_park_attempt:Instant::now(),stopping:false,engine_shutdown_requested:false,stop_started:None}))
+            inference_plans:None,last_hibernate:None,last_activity:Instant::now(),next_park_attempt:Instant::now(),stopping:false,engine_shutdown_requested:false,stop_started:None,
+            engine_startup_timeout,front_admission_timeout}))
     }
     fn send(&mut self,kind:&str,payload:Value,request:Option<&str>)->Result<(),String>{
         self.engine_output.push(control_parts(self.epoch,request,kind,payload,&self.budget)?,None)
@@ -559,6 +574,27 @@ impl Broker {
                     }
                 }
             },
+            "watch.upsert"=>{
+                if !self.engine_ready{return Err("watch manifest before engine attestation".into());}
+                self.abort_preparation("watch manifest")?;
+                let root:WatchRoot=serde_json::from_value(payload["root"].clone()).map_err(|e|e.to_string())?;
+                match self.watcher.upsert(&root){
+                    Ok(state)=>self.send("watch.ack",json!({"stage":"installed","roots":[state]}),request.as_deref())?,
+                    Err(error)=>{
+                        self.send("error",json!({"code":error.code,"message":error.message,"relatedType":"watch.upsert","rootId":root.root_id}),request.as_deref())?;
+                        if let Some(event)=self.watcher.table.lose_root(&root.root_id,"manifest_install_failed")?{
+                            self.watch_events(vec![event])?;
+                        }
+                    }
+                }
+            },
+            "watch.remove"=>{
+                if !self.engine_ready{return Err("watch manifest before engine attestation".into());}
+                self.abort_preparation("watch manifest")?;
+                let root_id=payload["rootId"].as_str().filter(|id|!id.is_empty()&&id.len()<=256).ok_or("invalid watch remove root ID")?;
+                let removed=self.watcher.remove(root_id);
+                self.send("watch.ack",json!({"stage":"removed","rootId":root_id,"removed":removed,"roots":self.watcher.table.states()}),request.as_deref())?;
+            },
             "watch.ack"=>{
                 if payload["stage"]!="parity"{return Err("unexpected native watch acknowledgement stage".into());}
                 let observations:Vec<WatchState>=serde_json::from_value(payload["roots"].clone()).map_err(|e|e.to_string())?;
@@ -632,7 +668,7 @@ impl Broker {
         // Its own Child remains the sole owner of the excluded engine's wait status.
         process::reap_adopted(engine.identity.pid);
         let Some(exit)=engine.poll_exit()?else{
-            if !self.engine_ready && engine.started.elapsed()>Duration::from_secs(10){return Err("native engine startup timed out".into());}
+            if !self.engine_ready && engine.started.elapsed()>self.engine_startup_timeout{return Err("native engine startup timed out".into());}
             return Ok(());
         };
         if self.engine_shutdown_requested {
@@ -700,7 +736,7 @@ impl Broker {
         let mut response=json!({"protocolVersion":crate::protocol_version(),"runtimeIdentityHash":self.config.runtime.hash,
             "challengeNonce":value["challengeNonce"],"accepted":accepted,"status":self.status()});
         if !accepted{response["reason"]=json!("runtime is not quiescent");}
-        let frame=json_frame(&response,protocol::ATTACH_MAX,&self.budget)?;
+        let frame=json_frame(&response,protocol::METADATA_MAX,&self.budget)?;
         let client=self.diagnostic_clients.get_mut(&key).ok_or("diagnostic client disappeared")?;
         client.replied=true;client.output.push(vec![frame],None)?;Ok(())
     }
@@ -773,7 +809,7 @@ impl Broker {
                         Err(_)=>{self.close_front(*key,"frontend output closed")?;continue;}
                     }
                 }
-                if self.fronts.get(key).is_some_and(|front|(front.closing&&front.output.is_empty())||(front.session_id.is_none()&&front.accepted_at.elapsed()>Duration::from_secs(10))){
+                if self.fronts.get(key).is_some_and(|front|(front.closing&&front.output.is_empty())||(front.session_id.is_none()&&front.accepted_at.elapsed()>self.front_admission_timeout)){
                     self.close_front(*key,"frontend admission ended")?;
                 }
             }

@@ -4,10 +4,12 @@ import { SHARED_RUNTIME_MESSAGE_MAX_BYTES } from "./shared-runtime-identity.js";
 
 export const NATIVE_CONTROL_MAX_HEADER_BYTES = SHARED_RUNTIME_MESSAGE_MAX_BYTES + 64 * 1024;
 export const NATIVE_CONTROL_MAX_METADATA_BYTES = 64 * 1024;
+export const NATIVE_CONTROL_MAX_WATCH_PAYLOAD_BYTES = 2 * 1024 * 1024;
 export const NATIVE_CONTROL_TYPES = new Set([
     "engine.ready", "engine.plan", "engine.shutdown", "session.open", "session.restore", "session.ready", "session.message",
     "session.close", "session.settled", "error", "prepare_hibernate", "hibernate_prepared", "commit_hibernate",
-    "abort_hibernate", "hibernate_committed", "restore_checkpoint", "restored", "watch.replace", "watch.event", "watch.ack",
+    "abort_hibernate", "hibernate_committed", "restore_checkpoint", "restored", "watch.replace", "watch.upsert", "watch.remove",
+    "watch.event", "watch.ack",
 ]);
 
 export type NativeEnvelope = {
@@ -48,16 +50,28 @@ function checkpointByteLength(envelope: NativeEnvelope): number | undefined {
     return checkpoint.byteLength as number;
 }
 
-function hasRpcSizeHeader(type: string): boolean {
-    return type === "session.message" || type === "session.settled";
+function headerLimitForType(type: string): number {
+    if (type === "session.message" || type === "session.settled") {
+        return NATIVE_CONTROL_MAX_HEADER_BYTES;
+    }
+    if (
+        type === "watch.replace"
+        || type === "watch.upsert"
+        || type === "watch.remove"
+        || type === "watch.ack"
+        || type === "hibernate_prepared"
+        || type === "restore_checkpoint"
+    ) {
+        return NATIVE_CONTROL_MAX_WATCH_PAYLOAD_BYTES;
+    }
+    return NATIVE_CONTROL_MAX_METADATA_BYTES;
 }
 
 export function encodeNativeHeader(value: unknown): Buffer {
     const envelope = validateNativeEnvelope(value);
     checkpointByteLength(envelope);
     const header = Buffer.from(JSON.stringify(envelope) + "\n", "utf8");
-    const limit = hasRpcSizeHeader(envelope.type)
-        ? NATIVE_CONTROL_MAX_HEADER_BYTES : NATIVE_CONTROL_MAX_METADATA_BYTES;
+    const limit = headerLimitForType(envelope.type);
     if (header.length - 1 > limit) throw new Error("Native control header exceeded its byte limit.");
     return header;
 }
@@ -126,7 +140,7 @@ export class NativeFrameDecoder {
             this.headerChunks = [];
             this.headerBytes = 0;
             const envelope = validateNativeEnvelope(JSON.parse(this.utf8.decode(serialized)), this.epoch);
-            if (!hasRpcSizeHeader(envelope.type) && headerBytes > NATIVE_CONTROL_MAX_METADATA_BYTES) {
+            if (headerBytes > headerLimitForType(envelope.type)) {
                 throw new Error("Native control metadata header exceeded its byte limit.");
             }
             const bodyLength = checkpointByteLength(envelope);

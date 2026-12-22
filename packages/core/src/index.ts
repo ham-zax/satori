@@ -294,6 +294,12 @@ export type {
     SymbolQualitySummary,
 } from './symbols/symbol-quality';
 export {
+    SOURCE_OBSERVATION_CHANGED_ERROR_CODE,
+    SourceObservationChangedError,
+    isSourceObservationChangedError,
+} from './sync/synchronizer';
+export type { SourceObservationChangedStage } from './sync/synchronizer';
+export {
     SOURCE_STAT_WITNESS_RACY_MARGIN_MS,
     buildCapturedSourceStatSignature,
     isSourceStatWitnessCurrent,

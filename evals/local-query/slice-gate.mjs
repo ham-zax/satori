@@ -17,7 +17,10 @@ import { checkOutcomes } from './slice-oracle.mjs';
 const entry = fileURLToPath(import.meta.url);
 const worker = path.join(import.meta.dirname, 'slice-journey.mjs');
 const oracle = path.join(import.meta.dirname, 'slice-oracle.mjs');
-const schema = 4;
+const schema = 5;
+const cliDist = 'packages/cli/dist';
+const runtimeRoots = ['packages/core/dist', 'packages/mcp/dist', cliDist];
+const runtimeWitnessHelper = path.resolve(import.meta.dirname, '../../scripts/satori-runtime-identity.mjs');
 const arms = ['baseline', 'candidate'];
 const sampleIntervalMs = 100;
 const timeoutMs = 20_000;
@@ -81,7 +84,7 @@ function checkObservationPath(observation, rows) {
 
 function harness() {
   return { fixtureSha256: hashJson({ fixture, edit }), evaluatorSha256: hashFile(entry), workerSha256: hashFile(worker),
-    oracleSha256: hashFile(oracle) };
+    oracleSha256: hashFile(oracle), runtimeWitnessSha256: hashFile(runtimeWitnessHelper) };
 }
 
 function host() {
@@ -137,12 +140,25 @@ function identity(root) {
   // The smoke uses the workspace's installed dependencies and pins their
   // lockfile plus the runtime files it directly invokes. This is not npm
   // packaging qualification or an attestation of a reproducible build.
+  const runtime = getSatoriRuntimeIdentity(root, runtimeRoots);
   return {
     root, head: git('rev-parse', 'HEAD'), workingSource: source.cli,
-    runtime: getSatoriRuntimeIdentity(root, ['packages/core/dist', 'packages/mcp/dist', 'packages/cli/dist']).sha256,
+    runtime: runtime.sha256,
+    runtimeRoots: Object.fromEntries(runtime.roots.map(row => [row.relativeRoot, row.sha256])),
     lockfile: hashFile(path.join(root, 'pnpm-lock.yaml')), query,
     artifacts: Object.fromEntries(files.map(file => [path.relative(root, file), hashFile(file)])),
   };
+}
+
+export function checkRecordedBuilds(builds, readBuild = identity) {
+  for (const arm of arms) {
+    const recorded = builds[arm];
+    assert(digest(recorded?.runtimeRoots?.[cliDist]), arm + ' is missing its recorded CLI build witness');
+    const actual = readBuild(recorded.root);
+    assert.equal(actual.runtimeRoots[cliDist], recorded.runtimeRoots[cliDist],
+      arm + ' CLI dist changed since registration');
+    assert.deepEqual(actual, recorded, arm + ' build or source changed since registration');
+  }
 }
 
 export function checkEvidence(contracts, verifications, trials = []) {
@@ -332,7 +348,7 @@ async function run({ baseline, candidate, pairs, out, observation = 'legacy' }) 
   const checkFrozen = () => {
     assert.deepEqual(harness(), registration.harness, 'fixture or evaluator changed');
     assert.deepEqual(host(), registration.host, 'host changed');
-    for (const arm of arms) assert.deepEqual(identity(builds[arm].root), builds[arm], `${arm} build or source changed`);
+    checkRecordedBuilds(builds);
   };
   try {
     for (const arm of arms) receipt.verification.push({ arm, ...await trial({ arm }, 'verify') });
@@ -373,6 +389,7 @@ function review(out) {
   assert.deepEqual(registration.environment, controlledEnv, 'registered environment changed');
   assert.deepEqual(registration.armEnvironment, observationEnvironment(registration.observation), 'registered treatment changed');
   assert.equal(receipt.status, 'complete', receipt.error ?? 'incomplete run');
+  checkRecordedBuilds(registration.builds);
   const verdict = assess(registration, receipt.verification, receipt.trials);
   assert.deepEqual(verdict, receipt.verdict, 'saved verdict does not match saved evidence');
   console.log(JSON.stringify({ out, ...verdict }));

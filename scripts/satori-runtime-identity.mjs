@@ -55,8 +55,16 @@ function collectRuntimeFiles(repoRoot, relativeRoot) {
     return files;
 }
 
-export function getSatoriRuntimeIdentity(repoRoot) {
-    const roots = ["packages/core/dist", "packages/mcp/dist"].map((relativeRoot) => {
+const defaultRuntimeRoots = ["packages/core/dist", "packages/mcp/dist"];
+const allowedRuntimeRoots = new Set([...defaultRuntimeRoots, "packages/cli/dist"]);
+
+export function getSatoriRuntimeIdentity(repoRoot, relativeRoots = defaultRuntimeRoots) {
+    if (!Array.isArray(relativeRoots) || relativeRoots.length === 0 ||
+        new Set(relativeRoots).size !== relativeRoots.length ||
+        relativeRoots.some(relativeRoot => !allowedRuntimeRoots.has(relativeRoot))) {
+        throw new Error("Invalid Satori runtime output roots.");
+    }
+    const roots = relativeRoots.map((relativeRoot) => {
         const files = collectRuntimeFiles(repoRoot, relativeRoot);
         if (!files.some((file) => file.relativeFile === "index.js")) {
             throw new Error(

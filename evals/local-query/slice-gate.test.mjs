@@ -1,6 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assess, nativeObservationCounter } from './slice-gate.mjs';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { assess, checkRecordedBuilds, nativeObservationCounter } from './slice-gate.mjs';
+import { getSatoriRuntimeIdentity } from '../../scripts/satori-runtime-identity.mjs';
 import { checkNames, fixture } from './slice-journey.mjs';
 
 const sha = 'a'.repeat(64);
@@ -129,4 +133,46 @@ test('an apparent speedup is not promoted when timings overlap or memory regress
   assert.equal(assess(r.registration, r.verification, r.trials).performance, 'no-clear-gain-without-regression');
   r.trials[0].load[0] = r.registration.maxLoad + 1;
   assert.throws(() => assess(r.registration, r.verification, r.trials), /host load exceeded/);
+});
+
+test('recorded review rejects one changed CLI byte and accepts an exact restoration', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-cli-review-witness-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const runtimeRoots = ['packages/core/dist', 'packages/mcp/dist', 'packages/cli/dist'];
+  const readBuild = root => {
+    const runtime = getSatoriRuntimeIdentity(root, runtimeRoots);
+    return { root, runtime: runtime.sha256,
+      runtimeRoots: Object.fromEntries(runtime.roots.map(row => [row.relativeRoot, row.sha256])) };
+  };
+  for (const arm of ['baseline', 'candidate']) {
+    for (const relativeRoot of runtimeRoots) {
+      const dist = path.join(dir, arm, relativeRoot);
+      fs.mkdirSync(dist, { recursive: true });
+      fs.writeFileSync(path.join(dist, 'index.js'), 'export const fingerprint = 1;\n');
+    }
+  }
+  const baseline = path.join(dir, 'baseline');
+  const candidate = path.join(dir, 'candidate');
+  const builds = { baseline: readBuild(baseline), candidate: readBuild(candidate) };
+  const previousDefault = getSatoriRuntimeIdentity(candidate);
+  assert.deepEqual(previousDefault.roots.map(row => row.relativeRoot), runtimeRoots.slice(0, 2));
+  const review = () => checkRecordedBuilds(builds, readBuild);
+  assert.doesNotThrow(review);
+
+  const cli = path.join(candidate, 'packages/cli/dist/index.js');
+  const original = fs.readFileSync(cli);
+  const changed = Buffer.from(original);
+  const at = original.indexOf('1');
+  assert(at >= 0);
+  changed[at] = '2'.charCodeAt(0);
+  try {
+    fs.writeFileSync(cli, changed);
+    assert.equal(changed.length, original.length);
+    assert.equal(changed.reduce((count, byte, i) => count + Number(byte !== original[i]), 0), 1);
+    assert.deepEqual(getSatoriRuntimeIdentity(candidate), previousDefault);
+    assert.throws(review, /candidate CLI dist changed since registration/);
+  } finally {
+    fs.writeFileSync(cli, original);
+  }
+  assert.doesNotThrow(review);
 });

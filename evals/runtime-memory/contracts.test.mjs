@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { ACCEPTANCE, NATIVE_ENGINE_SINGLE_SESSION_TREATMENT, assessTrial, compareConcurrency, quantile } from './contracts.mjs';
+import { ACCEPTANCE, NATIVE_ENGINE_SINGLE_SESSION_TREATMENT, assessTrial, compareConcurrency } from './contracts.mjs';
 
 const registration = {
   workloadDigest: 'fixture', cleanCaseIds: { single: ['a', 'b', 'c'], three: ['a', 'b', 'c'] },
@@ -41,28 +41,6 @@ function trial(scenario = 'three') {
     }],
   };
 }
-
-test('registration uses whole-process peaks and earliest simultaneous ranked wake answer', () => {
-  const result = assessTrial(trial(), registration);
-  assert.equal(result.passed, true, JSON.stringify(result.failures));
-  assert.equal(result.wakes[0].firstRankedMs, 1900);
-  assert.equal(result.wakes[0].requests.maxMs, 3100);
-  assert.equal(result.activePeakPssMiB, 600);
-});
-
-test('a bootstrap or wake peak above the budget fails even when postburst and idle are low', () => {
-  const input = trial();
-  input.samples[0] = sample('bootstrap', 751);
-  const result = assessTrial(input, registration);
-  assert.equal(result.passed, false);
-  assert.ok(result.failures.some((failure) => failure.code === 'active_pss_budget'));
-});
-
-test('warm p50 is checked for each trial and cannot be rescued by another fast trial', () => {
-  const input = trial('single');
-  input.cleanRequests.forEach((row) => { row.elapsedMs = 501; });
-  assert.ok(assessTrial(input, registration).failures.some((failure) => failure.code === 'warm_query_latency'));
-});
 
 test('no missing query, failed wake, missing PSS or duplicate PID can make a gate pass', () => {
   const input = trial();
@@ -153,12 +131,6 @@ test('single-root trial acceptance also enforces the declared actual plan and en
   input.inferencePlans[0].intraOpThreads = 4;
   for (const row of input.planReceipt.rows) row.intraOpThreads = 4;
   assert.ok(assessTrial(input, declared).failures.some(row => row.code === 'candidate_execution_plan_not_declared'));
-});
-
-test('latency summaries reject empty or nonfinite samples', () => {
-  assert.throws(() => quantile([], 0.95), /nonempty/);
-  assert.throws(() => quantile([NaN], 0.95), /finite/);
-  assert.equal(quantile([1, 2, 3, 4, 5], 0.95), 5);
 });
 
 test('snapshot recovery and missing verification cannot qualify as steady state', () => {

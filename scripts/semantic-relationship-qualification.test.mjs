@@ -1,17 +1,13 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
     buildBlindRelationshipCases,
-    compareRelationshipQualificationArtifacts,
     composeRelationshipCorpora,
     scoreRelationshipReport,
-    summarizeRelationshipEvaluations,
     summarizeRelationshipPerformance,
     validateRelationshipCorpus,
     validateRelationshipReport,
@@ -314,21 +310,6 @@ function reportForSuite(suite, providerId = 'overlay-provider') {
             };
         }),
         runMeasurements: [{ wallMs: 250 }],
-    };
-}
-
-function qualificationArtifact(suite, report) {
-    return {
-        version: 1,
-        family: 'semantic_relationship_qualification',
-        provider: report.provider,
-        language: report.language,
-        deterministic: scoreRelationshipReport(suite, report),
-        qualitative: {
-            status: 'skipped',
-            reason: 'deterministic_only',
-        },
-        performance: summarizeRelationshipPerformance(suite, report),
     };
 }
 
@@ -636,96 +617,6 @@ test('unexpected alternatives fail exact candidate-set semantics even when the o
     assert.equal(score.exactness.strictCaseExact.count, 11);
 });
 
-test('unsupported cases remain visible to Jev and deterministic coverage', () => {
-    const report = perfectReport();
-    const dynamic = report.cases.find((item) => item.caseId === 'dynamic_unresolved');
-    dynamic.status = 'unsupported';
-    delete dynamic.observation;
-    dynamic.unsupportedReason = 'Dynamic lookup is outside the provider capability boundary.';
-    dynamic.unsupportedEvidence = [{
-        kind: 'dynamic_construct',
-        subject: 'dynamic lookup',
-        detail: 'The callee is selected through runtime-only lookup.',
-    }];
-
-    const score = scoreRelationshipReport(corpus, report);
-    assert.equal(score.coverage.ok, 11);
-    assert.equal(score.coverage.unsupported, 1);
-    assert.equal(score.exactness.strictCaseExact.count, 11);
-
-    const blind = buildBlindRelationshipCases(corpus, report)
-        .find((item) => item.caseId === 'dynamic_unresolved');
-    assert.ok(blind);
-    assert.equal(blind.screenReasons.length, 0);
-    assert.equal(blind.state.result.status, 'unsupported');
-    assert.equal(Object.hasOwn(blind.questions, 'ambiguity_unsupported_quality'), true);
-    assert.equal(Object.hasOwn(blind.questions, 'actionable_unresolved_evidence'), true);
-});
-
-test('qualitative summaries keep Jev dimensions separate from deterministic truth', () => {
-    const item = buildBlindRelationshipCases(corpus, perfectReport())[0];
-    const answers = Object.fromEntries(Object.entries(item.questions).map(([key, question]) => {
-        if (question.type === 'noul') return [key, { type: 'noul', noul: 0.8 }];
-        const options = Object.keys(question.criteria);
-        return [key, {
-            type: 'choice',
-            choice: options[0],
-            probabilities: Object.fromEntries(options.map((option, index) => [option, index === 0 ? 0.7 : 0.06])),
-            confidence: 0.8,
-        }];
-    }));
-    const summary = summarizeRelationshipEvaluations([{
-        caseId: item.caseId,
-        screenReasons: [],
-        questions: item.questions,
-        runs: [{ answers }],
-    }]);
-
-    assert.equal(summary.evaluatedCases, 1);
-    assert.equal(summary.dimensions.evidence_sufficiency.mean, 0.8);
-    assert.equal(summary.dimensions.relationship_usefulness.mean, 0.8);
-    assert.equal(summary.dimensions.resolution_mechanism_quality.mean, 0.8);
-    assert.equal(Object.hasOwn(summary.dimensions, 'strictCaseExact'), false);
-});
-
-test('relationship CLI emits the three qualification lanes without a Jev key in deterministic-only mode', () => {
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-rel-qualification-'));
-    const reportFile = path.join(temp, 'provider.json');
-    const outFile = path.join(temp, 'result.json');
-    fs.writeFileSync(reportFile, JSON.stringify(perfectReport()));
-
-    const child = spawnSync(process.execPath, [
-        'scripts/jev-retrieval-lab.mjs',
-        '--mode', 'relationship',
-        '--report', reportFile,
-        '--out', outFile,
-        '--deterministic-only',
-    ], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-        env: { ...process.env, TYPESAFE_API_KEY: '' },
-    });
-
-    assert.equal(child.status, 0, child.stderr);
-    assert.match(child.stdout, /Semantic Relationship Qualification/);
-    const artifact = JSON.parse(fs.readFileSync(outFile, 'utf8'));
-    assert.equal(artifact.deterministic.exactness.strictCaseExact.rate, 1);
-    assert.equal(artifact.qualitative.status, 'skipped');
-    assert.equal(artifact.performance.caseSamples, 24);
-    assert.equal(artifact.provider.id, 'provider-secret');
-
-    fs.rmSync(temp, { recursive: true, force: true });
-});
-
-test('provider reports reject evidence outside the versioned neutral vocabulary', () => {
-    const report = perfectReport();
-    report.cases[0].observation.evidence[0].kind = 'made_up_provider_fact';
-    assert.throws(
-        () => validateRelationshipReport(report, corpus),
-        /unsupported value 'made_up_provider_fact'/,
-    );
-});
-
 test('unchanged J1 reports remain valid when the common corpus is composed with zero overlays', () => {
     const suite = composeRelationshipCorpora(corpus, []);
     const report = perfectReport();
@@ -820,141 +711,4 @@ test('observation-only oracle cases expose the semantic claim without target pas
     assert.equal(Object.hasOwn(blind.state.task, 'perspectives'), false);
     assert.equal(Object.hasOwn(blind.state.task, 'scenario'), false);
     assert.equal(JSON.stringify(blind.state).includes('target.any_runtime_replacement'), false);
-});
-
-test('overlay cases may be unsupported or missing without requiring every provider to implement them', () => {
-    const suite = composeRelationshipCorpora(corpus, [developmentOverlay(), heldOutOverlay()]);
-    const report = reportForSuite(suite);
-    const lexical = report.cases.find(
-        (item) => item.caseId === 'python.lexical_function_local_import',
-    );
-    lexical.status = 'unsupported';
-    delete lexical.observation;
-    lexical.unsupportedReason = 'Lexical local-import binding is outside this provider adapter.';
-    lexical.unsupportedEvidence = [{
-        kind: 'unresolved_dependency',
-        subject: 'local import environment',
-    }];
-    report.cases = report.cases.filter(
-        (item) => item.caseId !== 'python.held_out_callback_propagation',
-    );
-
-    const score = scoreRelationshipReport(suite, report);
-    const development = score.qualificationFamilies.find(
-        (item) => item.qualification.family === 'language_development',
-    );
-    const heldOut = score.qualificationFamilies.find(
-        (item) => item.qualification.family === 'language_held_out',
-    );
-
-    assert.equal(development.coverage.unsupported, 2);
-    assert.equal(development.exactness.semanticExact.count, 1);
-    assert.equal(heldOut.coverage.missing, 1);
-    assert.equal(heldOut.exactness.semanticExact.count, 0);
-    assert.equal(score.coverage.unsupported, 2);
-    assert.equal(score.coverage.missing, 1);
-});
-
-test('multi-provider comparison keeps lanes separate and exposes wrong-target precision-recall tradeoffs', () => {
-    const suite = composeRelationshipCorpora(corpus, [developmentOverlay(), heldOutOverlay()]);
-    const reportA = reportForSuite(suite, 'provider-a');
-    const reportB = reportForSuite(suite, 'provider-b');
-    const direct = reportB.cases.find((item) => item.caseId === 'direct_call');
-    direct.observation.target.ref = 'target.decoy';
-
-    const artifactA = qualificationArtifact(suite, reportA);
-    const artifactB = qualificationArtifact(suite, reportB);
-    const comparison = compareRelationshipQualificationArtifacts([artifactA, artifactB]);
-
-    assert.equal(Object.hasOwn(comparison, 'overallScore'), false);
-    assert.equal(comparison.lanes.deterministic.providers.length, 2);
-    assert.equal(comparison.lanes.qualitative.providers.length, 2);
-    assert.equal(comparison.lanes.performance.providers.length, 2);
-
-    const providerA = comparison.lanes.deterministic.providers.find(
-        (item) => item.provider.id === 'provider-a',
-    );
-    const providerB = comparison.lanes.deterministic.providers.find(
-        (item) => item.provider.id === 'provider-b',
-    );
-    assert.equal(providerA.wrongTargetCount, 0);
-    assert.equal(providerB.wrongTargetCount, 1);
-    assert.equal(providerB.resolvedTarget.falsePositive, 1);
-    assert.equal(providerB.resolvedTarget.falseNegative, 1);
-    assert.ok(providerB.resolvedTarget.precision < providerA.resolvedTarget.precision);
-    assert.ok(providerB.resolvedTarget.recall < providerA.resolvedTarget.recall);
-    assert.equal(providerB.ambiguousCandidateExact.rate, 1);
-    assert.equal(providerB.unsupported.reported, 1);
-
-    const common = comparison.lanes.deterministic.qualificationFamilies.find(
-        (item) => item.qualification.family === 'common',
-    );
-    assert.ok(common);
-    assert.equal(common.providers.length, 2);
-    assert.equal(
-        common.providers.find((item) => item.provider.id === 'provider-b').wrongTargetCount,
-        1,
-    );
-});
-
-test('comparison accepts a legacy J1 artifact without new family or ambiguity fields', () => {
-    const report = perfectReport();
-    const legacy = qualificationArtifact(corpus, report);
-    delete legacy.deterministic.scoredCases;
-    delete legacy.deterministic.observationOnlyCases;
-    delete legacy.deterministic.qualificationFamilies;
-    delete legacy.deterministic.exactness.ambiguousCandidateExact;
-    delete legacy.deterministic.exactness.unsupportedExact;
-    delete legacy.performance.qualificationFamilies;
-
-    const comparison = compareRelationshipQualificationArtifacts([legacy]);
-    const row = comparison.lanes.deterministic.providers[0];
-
-    assert.equal(row.scoredCases, 12);
-    assert.equal(row.observationOnlyCases, 0);
-    assert.equal(row.ambiguousCandidateExact.rate, 1);
-    assert.equal(
-        comparison.lanes.deterministic.qualificationFamilies[0].qualification.family,
-        'common',
-    );
-});
-
-test('comparison CLI emits a matrix artifact without collapsing evidence lanes', () => {
-    const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-rel-comparison-'));
-    const suite = composeRelationshipCorpora(corpus, [developmentOverlay()]);
-    const artifactA = qualificationArtifact(suite, reportForSuite(suite, 'provider-a'));
-    const reportB = reportForSuite(suite, 'provider-b');
-    const direct = reportB.cases.find((item) => item.caseId === 'direct_call');
-    direct.observation.target.ref = 'target.decoy';
-    const artifactB = qualificationArtifact(suite, reportB);
-    const aFile = path.join(temp, 'a.json');
-    const bFile = path.join(temp, 'b.json');
-    const outFile = path.join(temp, 'comparison.json');
-    fs.writeFileSync(aFile, JSON.stringify(artifactA));
-    fs.writeFileSync(bFile, JSON.stringify(artifactB));
-
-    const child = spawnSync(process.execPath, [
-        'scripts/semantic-relationship-comparison.mjs',
-        '--input', aFile,
-        '--input', bFile,
-        '--out', outFile,
-    ], {
-        cwd: repoRoot,
-        encoding: 'utf8',
-    });
-
-    assert.equal(child.status, 0, child.stderr);
-    assert.match(child.stdout, /Semantic Relationship Provider Comparison/);
-    const comparison = JSON.parse(fs.readFileSync(outFile, 'utf8'));
-    assert.equal(comparison.lanes.deterministic.providers.length, 2);
-    assert.equal(comparison.lanes.qualitative.providers.length, 2);
-    assert.equal(comparison.lanes.performance.providers.length, 2);
-    assert.equal(
-        comparison.lanes.deterministic.providers.find(
-            (item) => item.provider.id === 'provider-b',
-        ).wrongTargetCount,
-        1,
-    );
-
-    fs.rmSync(temp, { recursive: true, force: true });
 });

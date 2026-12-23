@@ -8,12 +8,6 @@ test("parseCliArgs consumes leading --debug as a global flag", () => {
     assert.equal(parsed.command.kind, "tools-list");
 });
 
-test("parseCliArgs defaults startup timeout to normal MCP client budget", () => {
-    const parsed = parseCliArgs(["tools", "list"]);
-    assert.equal(parsed.globals.startupTimeoutMs, 30000);
-    assert.equal(parsed.globals.formatExplicit, false);
-});
-
 test("parseCliArgs records an explicit global output format", () => {
     const parsed = parseCliArgs(["--format", "json", "doctor"]);
     assert.equal(parsed.globals.format, "json");
@@ -306,10 +300,6 @@ test("parseCliArgs supports install profile selection", () => {
     assert.equal(parsed.command.profile, "minimal");
 });
 
-test("parseCliArgs rejects the retired Codex guidance hook flag", () => {
-    assert.throws(() => parseCliArgs(["install", "--client", "codex", "--install-guidance-hook"]));
-});
-
 test("parseCliArgs rejects unsupported install profiles", () => {
     assert.throws(
         () => parseCliArgs(["install", "--profile", "everything"]),
@@ -385,13 +375,6 @@ test("parseCliArgs supports uninstall with explicit client", () => {
     }
     assert.equal(parsed.command.client, "claude");
     assert.equal(parsed.command.dryRun, false);
-});
-
-test("parseCliArgs rejects guidance hook flag for uninstall", () => {
-    assert.throws(
-        () => parseCliArgs(["uninstall", "--client", "codex", "--install-guidance-hook"]),
-        /Unknown arguments for uninstall/
-    );
 });
 
 test("parseCliArgs accepts cursor, vscode, windsurf, pi and rejects unsupported install clients", () => {

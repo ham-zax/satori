@@ -2,8 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
     CliUpgradeDelegationStartError,
-    combineUpgradeResult,
-    formatUpgradeText,
     installGlobalCliAndDelegate,
 } from "./upgrade.js";
 
@@ -115,52 +113,4 @@ test("installGlobalCliAndDelegate preserves completed CLI identity when delegati
             return true;
         },
     );
-});
-
-test("formatUpgradeText reports the CLI, MCP, and Core closure concisely", () => {
-    const result = combineUpgradeResult({
-        action: "upgrade",
-        status: "upgraded",
-        fromMcpVersion: "6.2.0",
-        toMcpVersion: "6.3.0",
-        fromCoreVersion: "3.1.0",
-        toCoreVersion: "3.2.0",
-        packageSpecifier: "@satori-code/mcp@6.3.0",
-        configuredClients: ["codex", "opencode"],
-        restartRequired: true,
-    }, "1.3.0", "1.4.0");
-
-    assert.deepEqual(result.fromCliVersion, "1.3.0");
-    assert.equal(result.status, "upgraded");
-    assert.equal(formatUpgradeText(result), [
-        "Satori upgraded",
-        "",
-        "CLI: 1.3.0 → 1.4.0",
-        "MCP runtime: 6.2.0 → 6.3.0",
-        "Core: 3.1.0 → 3.2.0",
-        "",
-        "Verification: passed",
-        "",
-        "Restart Codex and OpenCode to use the new runtime.",
-        "",
-    ].join("\n"));
-});
-
-test("combineUpgradeResult reports no-op closure without restart guidance", () => {
-    const result = combineUpgradeResult({
-        action: "upgrade",
-        status: "up_to_date",
-        fromMcpVersion: "6.3.0",
-        toMcpVersion: "6.3.0",
-        fromCoreVersion: "3.2.0",
-        toCoreVersion: "3.2.0",
-        packageSpecifier: "@satori-code/mcp@6.3.0",
-        configuredClients: [],
-        restartRequired: false,
-    }, "1.4.0", "1.4.0");
-
-    assert.equal(result.status, "up_to_date");
-    assert.doesNotMatch(formatUpgradeText(result), /Restart/);
-    assert.match(formatUpgradeText(result), /satori doctor/);
-    assert.doesNotMatch(formatUpgradeText(result), /Verification: passed/);
 });

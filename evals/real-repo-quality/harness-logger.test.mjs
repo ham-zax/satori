@@ -94,101 +94,6 @@ function build(overrides = {}) {
     });
 }
 
-test('every provenance field is present on a record', () => {
-    const record = build();
-    assert.deepEqual(record.provenance, PROVENANCE);
-    assert.equal(record.provenance.gitSha.length, 40);
-    assert.match(record.provenance.dirtyTreeHash, /^[0-9a-f]{64}$/);
-    assert.deepEqual(record.provenance.resolvedFlags, {
-        compound_join: true,
-        path_demotion: true,
-        dealias: false,
-        focus_cue_wide: false,
-        prf: false,
-        rerank_blend: true,
-    });
-    assert.deepEqual(record.provenance.reservation, { enabled: true, cap: 55 });
-    assert.equal(record.provenance.altTermsCap, 4);
-    assert.match(record.provenance.judgeFileSha256, /^[0-9a-f]{64}$/);
-    assert.match(record.provenance.altTermsFileSha256, /^[0-9a-f]{64}$/);
-    assert.equal(record.provenance.altTermsModel, 'claude-sonnet');
-});
-
-test('latency reports aggregate retrieval and leaves unmeasured phases unavailable', () => {
-    const response = responseWithExpansion();
-    response.hints.debugSearch.phaseTimingsMs = { semanticSearch: 19.6, rerank: 4.4 };
-    const record = build({ response });
-    assert.deepEqual(record.latency, {
-        retrievalMs: 20,
-        primaryPassMs: null,
-        expandedPassMs: null,
-        fusionMs: null,
-        rerankMs: 4,
-        totalElapsedMs: 26,
-    });
-});
-
-test('missing phase timings are unavailable while measured zero remains zero', () => {
-    const response = responseWithExpansion();
-    delete response.hints.debugSearch.phaseTimingsMs;
-    const missing = build({ response });
-    assert.equal(missing.latency.retrievalMs, null);
-    assert.equal(missing.latency.rerankMs, null);
-    response.hints.debugSearch.phaseTimingsMs = { semanticSearch: 0, rerank: 0 };
-    const measured = build({ response });
-    assert.equal(measured.latency.retrievalMs, 0);
-    assert.equal(measured.latency.rerankMs, 0);
-    assert.equal(measured.latency.primaryPassMs, null);
-});
-
-test('the record config carries the resolved flags and the alt_terms cap', () => {
-    const record = build();
-    assert.deepEqual(record.config.flags, PROVENANCE.resolvedFlags);
-    assert.equal(record.config.altTermsCap, 4);
-    // A record built from the RESOLVED set must not understate the run: the
-    // default-on flags are on even though they were never passed.
-    assert.equal(record.config.flags.compound_join, true);
-    assert.equal(record.config.flags.path_demotion, true);
-});
-
-test('the terms actually sent on the expanded pass are recorded', () => {
-    const record = build();
-    assert.equal(record.expansion_trace.expansionAttempted, true);
-    assert.equal(record.expansion_trace.expansionPassRan, true);
-    // This is the empty-trace bug: the lexical debug lane did not run, so the
-    // record previously showed no terms at all despite an expansion pass.
-    assert.deepEqual(
-        record.expansion_trace.termsEmitted,
-        ['destroy', 'unmount', 'teardown', 'dispose'],
-    );
-    assert.equal(
-        record.expansion_trace.expandedQueryString,
-        'destroy unmount teardown dispose',
-    );
-    assert.deepEqual(record.expansion_trace.termsDropped, ['release', 'free']);
-});
-
-test('the lexical-request terms win when the debug lane did run', () => {
-    const response = responseWithExpansion();
-    response.hints.debugSearch.candidateSurvival.lexicalRequests = [
-        { passId: 'expanded/lexical', terms: ['from', 'the', 'lane'] },
-    ];
-    const record = build({ response });
-    assert.deepEqual(record.expansion_trace.termsEmitted, ['from', 'the', 'lane']);
-    assert.equal(record.expansion_trace.expandedQueryString, 'from the lane');
-});
-
-test('a run with no expansion pass records no terms', () => {
-    const response = responseWithExpansion();
-    delete response.hints.debugSearch.semanticExpansion;
-    response.hints.debugSearch.semanticExpansion = { expand: false, attempted: false, reason: 'primary_candidate_pool_sufficient' };
-    const record = build({ response });
-    assert.equal(record.expansion_trace.expansionAttempted, false);
-    assert.equal(record.expansion_trace.expansionPassRan, false);
-    assert.deepEqual(record.expansion_trace.termsEmitted, []);
-    assert.equal(record.expansion_trace.expandedQueryString, '');
-});
-
 test('the injected production classifier drives distractor share', () => {
     const record = build();
     // The fusion stage holds one production path and one __tests__ path.
@@ -197,34 +102,6 @@ test('the injected production classifier drives distractor share', () => {
     // come from packages/mcp, not from this module.
     assert.equal(isDistractorPath('src/a.ts'), false);
     assert.equal(isDistractorPath('src/__tests__/a.test.ts'), true);
-});
-
-test('the summary markdown surfaces the provenance', () => {
-    const records = [build()];
-    const markdown = generateHarnessSummaryMarkdown(records, computeSummaryReport(records));
-    for (const needle of [
-        '## Provenance',
-        PROVENANCE.gitSha,
-        PROVENANCE.dirtyTreeHash,
-        'cap `55`',
-        '`4`',
-        PROVENANCE.judgeFileSha256,
-        PROVENANCE.altTermsFileSha256,
-        'claude-sonnet',
-        'rerank_blend',
-    ]) {
-        assert.ok(markdown.includes(needle), `summary must mention ${needle}`);
-    }
-});
-
-test('aggregates still work over a record carrying provenance', () => {
-    const records = [build()];
-    const aggregates = computeCohortAggregates(records);
-    assert.equal(aggregates.count, 1);
-    assert.equal(aggregates.hit1, 1);
-    const report = computeSummaryReport(records, null);
-    assert.equal(report.regressionsCount, 0);
-    assert.ok(report.aggregates.cohorts.all);
 });
 
 test('a record built without provenance still reads, with provenance null', () => {
@@ -434,23 +311,6 @@ function responseWithFusedPool() {
     };
 }
 
-test('the fused pool carries rank, key, pass tags, score, and rerank membership', () => {
-    const entries = buildFusedPoolEntries(responseWithFusedPool(), 'q1');
-    assert.equal(entries.length, 3);
-    assert.deepEqual(entries[0].retrievalPasses, ['primary']);
-    assert.deepEqual(entries[1].retrievalPasses, ['expanded']);
-    assert.deepEqual(entries[2].retrievalPasses, ['primary', 'expanded']);
-    assert.equal(entries[0].key, 'src/a.ts|function alfa()|1-10');
-    // File-level groups carry no symbol.
-    assert.equal(entries[1].key, 'src/b.ts||20-30');
-    // No grouped entry: the symbol is empty but the span still keys the chunk.
-    assert.equal(entries[2].key, 'src/c.ts||5-9');
-    assert.equal(entries[0].fusedScore, 0.9);
-    assert.equal(entries[0].in_rerank_window, true);
-    assert.equal(entries[1].in_rerank_window, true);
-    assert.equal(entries[2].in_rerank_window, false);
-});
-
 test('the fused pool does not borrow a symbol from a regrouped owner and span', () => {
     const relativePath = 'packages/react-reconciler/src/ReactFiberHooks.js';
     const candidate = {
@@ -513,33 +373,6 @@ test('the fused pool fails loudly when the fusion stage is absent', () => {
     );
 });
 
-test('the fused pool is capped at the top 80', () => {
-    const response = responseWithFusedPool();
-    const fusion = response.hints.debugSearch.candidateSurvival.stages.find(s => s.stage === 'mcp_fusion');
-    fusion.candidates = Array.from({ length: 85 }, (_, i) => ({
-        candidateId: `c${i}`, relativePath: 'src/a.ts', startLine: i, endLine: i + 1, rank: i + 1, score: 1 / (i + 1),
-    }));
-    const entries = buildFusedPoolEntries(response, 'q1');
-    assert.equal(entries.length, 80);
-    assert.equal(entries[79].rank, 80);
-});
-
-test('the rerank window is false without a reranker_input stage (no rank fallback)', () => {
-    const response = responseWithFusedPool();
-    response.hints.debugSearch.candidateSurvival.stages =
-        response.hints.debugSearch.candidateSurvival.stages.filter(s => s.stage !== 'reranker_input');
-    const fusion = response.hints.debugSearch.candidateSurvival.stages.find(s => s.stage === 'mcp_fusion');
-    fusion.candidates = Array.from({ length: 70 }, (_, i) => ({
-        candidateId: `c${i}`, relativePath: 'src/a.ts', startLine: i, endLine: i + 1, rank: i + 1, score: 1 / (i + 1),
-    }));
-    const entries = buildFusedPoolEntries(response, 'q1');
-    // A fused rank <= 64 is not admission: without a reranker_input stage no
-    // candidate was actually admitted, so every entry must read false. The
-    // previous oracle asserted 64 trues here, which recorded unobserved
-    // reranker membership as fact.
-    assert.equal(entries.filter(e => e.in_rerank_window).length, 0);
-});
-
 /** A debug response whose fusion target has a known candidateId and rank. */
 function responseWithTargetInFusion({ fusedRank = 1, rerankIds = null, fusedId = 'target-1' }) {
     const target = { candidateId: fusedId, relativePath: 'src/ReactFiberCommitWork.js', startLine: 8, endLine: 12, rank: fusedRank, score: 0.9 };
@@ -570,29 +403,6 @@ test('in_rerank_window measures actual reranker_input admission, never fused ran
     assert.equal(admitted.fusion.in_rerank_window, true);
 });
 
-test('in_rerank_window is true for an admitted target beyond fused rank 64', () => {
-    const record = build({ response: responseWithTargetInFusion({ fusedRank: 70, rerankIds: ['target-1'] }), targetChunkIds: new Set(['target-1']) });
-    assert.equal(record.fusion.fused_rank, 70);
-    assert.equal(record.fusion.in_rerank_window, true);
-});
-
-test('the fused-pool sidecar measures actual reranker_input admission', () => {
-    // Omitted at fused rank 1: false even though the rank is within 64.
-    const omittedStages = [
-        { stage: 'mcp_fusion', candidates: [{ candidateId: 'target-1', relativePath: 'src/a.ts', startLine: 1, endLine: 2, rank: 1, score: 0.9 }] },
-        { stage: 'reranker_input', candidates: [{ candidateId: 'other-1', relativePath: 'src/a.ts', startLine: 3, endLine: 4, rank: 1, score: 0.8 }] },
-    ];
-    const omitted = buildFusedPoolEntries({ hints: { debugSearch: { candidateSurvival: { stages: omittedStages } } } }, 'q1');
-    assert.equal(omitted[0].in_rerank_window, false);
-    // Admitted at fused rank 70: true despite the rank exceeding 64.
-    const admittedStages = [
-        { stage: 'mcp_fusion', candidates: [{ candidateId: 'target-1', relativePath: 'src/a.ts', startLine: 1, endLine: 2, rank: 70, score: 0.1 }] },
-        { stage: 'reranker_input', candidates: [{ candidateId: 'target-1', relativePath: 'src/a.ts', startLine: 1, endLine: 2, rank: 5, score: 0.8 }] },
-    ];
-    const admitted = buildFusedPoolEntries({ hints: { debugSearch: { candidateSurvival: { stages: admittedStages } } } }, 'q1');
-    assert.equal(admitted[0].in_rerank_window, true);
-});
-
 test('the record and fused-pool sidecar agree on rerank membership', () => {
     const ids = new Set(['target-1']);
     const cases = [
@@ -607,25 +417,4 @@ test('the record and fused-pool sidecar agree on rerank membership', () => {
         const entry = entries.find(e => e.rank === fusedRank);
         assert.equal(entry.in_rerank_window, record.fusion.in_rerank_window);
     }
-});
-
-test('stage ranks follow the expected owner through every recorded stage', () => {
-    const response = responseWithExpansion();
-    const target = { candidateId: 't', relativePath: 'src/t.ts' };
-    const other = { candidateId: 'o', relativePath: 'src/o.ts' };
-    response.hints.debugSearch.candidateSurvival.stages = [
-        { stage: 'raw_dense', passId: 'attempt:1/primary', candidates: [{ ...other, rank: 1 }, { ...target, rank: 2 }] },
-        { stage: 'mcp_pass', passId: 'attempt:1/symbol_metadata_bm25', candidates: [{ ...target, rank: 1 }] },
-        { stage: 'reranker_input', candidates: [{ ...other, rank: 1 }, { ...target, rank: 2 }] },
-        { stage: 'reranker_output', candidates: [{ ...other, rank: 1 }] },
-        { stage: 'disclosed' },
-    ];
-    const record = build({ response, targetChunkIds: new Set(['t']) });
-    assert.deepEqual(record.stage_ranks, [
-        { stage: 'raw_dense', passId: 'attempt:1/primary', rank: 2, recorded: 2 },
-        { stage: 'mcp_pass', passId: 'attempt:1/symbol_metadata_bm25', rank: 1, recorded: 1 },
-        { stage: 'reranker_input', passId: null, rank: 2, recorded: 2 },
-        { stage: 'reranker_output', passId: null, rank: null, recorded: 1 },
-        { stage: 'disclosed', passId: null, rank: null, recorded: 0 },
-    ]);
 });

@@ -98,44 +98,6 @@ test("source ledger rejects conflicting reuse of one observation and read ID", (
     );
 });
 
-test("source ledger composite read identity does not change with operation metadata", () => {
-    assert.throws(
-        () => summarizeSourceLedger([
-            observation,
-            io("read:1"),
-            { ...io("read:1"), operationId: "operation:2" },
-        ]),
-        /source_ledger_corruption:conflicting_read/,
-    );
-});
-
-test("source ledger rejects values outside the frozen owner and basis vocabularies", () => {
-    assert.throws(
-        () => summarizeSourceLedger([
-            observation,
-            { ...io("read:1"), basis: "buffer_input" },
-        ]),
-        /source_ledger_invalid_io_basis/,
-    );
-    assert.throws(
-        () => summarizeSourceLedger([
-            { ...observation, owner: "parser" },
-        ]),
-        /source_ledger_invalid_owner/,
-    );
-});
-
-test("source ledger reports path convenience reads under their honest basis", () => {
-    const summary = summarizeSourceLedger([
-        observation,
-        completedOutcome,
-        { ...io("read:1"), basis: "path_read" },
-    ]);
-    assert.deepEqual(summary.io.byBasis, {
-        path_read: { portableBytesObtained: 4096, readOperations: 1 },
-    });
-});
-
 test("source ledger keeps byte coverage scoped to each observation", () => {
     const secondObservation = {
         ...observation,

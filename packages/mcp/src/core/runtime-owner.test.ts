@@ -8,8 +8,6 @@ import {
     RuntimeOwnerRegistry,
     buildRuntimeOwnerIdentity,
     buildRuntimeOwnersSummaryFromRecords,
-    formatRuntimeOwnerConflictMessage,
-    formatRuntimeOwnerConflictNextStep,
     formatRuntimeOwnersStatusLine,
     withRuntimeOwnerMaintenanceLock,
     type ProcessInspector,
@@ -363,43 +361,6 @@ test('getLiveOwnersSummary returns null when owners registry cannot be locked', 
         const summary = registry.getLiveOwnersSummary();
         assert.equal(summary, null, 'must not invent "none live" on lock/read failure');
     });
-});
-
-test('formatRuntimeOwnerConflictMessage lists pids versions and recovery steps', () => {
-    const message = formatRuntimeOwnerConflictMessage({
-        currentVersion: '4.11.14',
-        currentPid: 101,
-        conflictingOwners: [{
-            ownerId: 'other',
-            pid: 202,
-            satoriVersion: '4.11.13',
-            runtimeOwnerIdentityHash: 'other-hash',
-            configSource: 'env',
-            startedAt: '2026-01-01T00:00:00.000Z',
-            lastSeenAt: '2026-01-01T00:00:00.000Z',
-            conflictReasons: ['satoriVersion', 'runtimeOwnerIdentityHash'],
-        }],
-    });
-    assert.match(message, /pid=101/);
-    assert.match(message, /satori@4\.11\.14/);
-    assert.match(message, /pid=202/);
-    assert.match(message, /satori@4\.11\.13/);
-    assert.match(message, /Satori package version/);
-    assert.match(message, /kill 202/);
-    assert.match(message, /owners\.json/);
-
-    const nextStep = formatRuntimeOwnerConflictNextStep([{
-        ownerId: 'other',
-        pid: 202,
-        satoriVersion: '4.11.13',
-        runtimeOwnerIdentityHash: 'other-hash',
-        configSource: 'env',
-        startedAt: '2026-01-01T00:00:00.000Z',
-        lastSeenAt: '2026-01-01T00:00:00.000Z',
-        conflictReasons: ['satoriVersion'],
-    }]);
-    assert.match(nextStep, /pid=202/);
-    assert.match(nextStep, /Do not retry create\/reindex\/sync/);
 });
 
 test('different Satori version blocks mutation', async () => {

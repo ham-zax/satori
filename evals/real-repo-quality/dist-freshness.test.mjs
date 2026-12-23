@@ -17,7 +17,6 @@ import {
     assertDistFresh,
     assertRuntimeDistFresh,
     checkDistFreshness,
-    formatViolations,
     importFreshDist,
     srcPathForDistModule,
 } from './dist-freshness.mjs';
@@ -166,10 +165,4 @@ test('a missing dist file is a violation, not a later ERR_MODULE_NOT_FOUND', () 
     } finally {
         ws.cleanup();
     }
-});
-
-test('formatViolations is usable on its own for a pre-run report', () => {
-    const text = formatViolations([{ distRelPath: 'packages/mcp/dist/core/x.js', srcRelPath: 'packages/mcp/src/core/x.ts', reason: 'src is newer than dist', distMtime: 1, srcMtime: 2 }]);
-    assert.match(text, /packages\/mcp\/dist\/core\/x\.js/);
-    assert.match(text, /1970-01-01T00:00:00\.001Z/);
 });

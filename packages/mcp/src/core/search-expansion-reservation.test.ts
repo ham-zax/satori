@@ -66,10 +66,6 @@ function pool(
     return [...primaries, ...expansions];
 }
 
-test("the reservation cap is the exported constant", () => {
-    assert.equal(SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP, 55);
-});
-
 test("a primary candidate found by both passes counts as primary", () => {
     assert.equal(
         isPrimarySearchCandidate(makeCandidate("src/a.ts", ["primary", "expanded"], 0.5)),

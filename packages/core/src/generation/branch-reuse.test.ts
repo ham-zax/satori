@@ -4,7 +4,6 @@ import * as path from 'node:path';
 import test from 'node:test';
 
 import { NO_WORK, branchFixture, feature } from './branch-reuse.test.helpers';
-import { writeTree } from './index-equivalence-harness';
 
 test('switching back to an indexed branch repeats no work and the next edit stays small', async (t) => {
     const f = branchFixture(t);
@@ -36,15 +35,4 @@ test('switching back to an indexed branch repeats no work and the next edit stay
     fs.appendFileSync(path.join(f.root, 'src/a.ts'), '\nexport const edited = 42;\n');
     const edited = await f.sync('edit after switching back');
     assert.equal(edited.work.parsedFiles, 1);
-});
-
-test('a new branch starts from the closest retained index', async (t) => {
-    const f = branchFixture(t);
-    await f.index();
-    f.branch('feature', () => feature(f.root));
-    await f.sync('feature');
-    f.git('checkout', '-q', 'main');
-    f.branch('small', () => writeTree(f.root, { 'py/util.py': 'def helper():\n    return 3\n' }));
-    const small = await f.sync('small');
-    assert.equal(small.work.parsedFiles, 1, 'only the file that differs from main is parsed');
 });

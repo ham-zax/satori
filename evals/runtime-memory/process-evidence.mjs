@@ -5,6 +5,8 @@ import { performance } from 'node:perf_hooks';
 
 const GONE = new Set(['ENOENT', 'ESRCH']);
 const GONE_RETRY_DELAYS_MS = Object.freeze([2, 5, 10, 20]);
+const PF_EXITING = 0x00000004;
+const retirementWitnesses = new WeakMap();
 const SLEEP_CELL = new Int32Array(new SharedArrayBuffer(4));
 const defaultSleepMs = (ms) => {
   if (ms > 0) Atomics.wait(SLEEP_CELL, 0, 0, ms);
@@ -20,7 +22,14 @@ export function parseProcessStat(text) {
       || !/^\d+$/.test(fields[19]) || !/^\d+$/.test(fields[1])) {
     throw new Error('Malformed Linux process stat');
   }
-  return { pid, state: fields[0], parentPid: Number(fields[1]), startTime: fields[19] };
+  const flags = /^\d+$/.test(fields[6]) ? Number(fields[6]) : NaN;
+  // Linux stat fields 9/20/23: PF_EXITING, one remaining thread, no address space.
+  const detachedExit = Number.isSafeInteger(flags) && flags <= 0xffffffff
+    && (flags & PF_EXITING) !== 0 && fields[17] === '1' && fields[20] === '0';
+  return {
+    pid, state: fields[0], parentPid: Number(fields[1]), startTime: fields[19],
+    ...(detachedExit ? { detachedExit } : {}),
+  };
 }
 
 export function parseKiB(text, label, { required = true } = {}) {
@@ -185,10 +194,15 @@ export class LinuxProcessLedger {
 
   readOwned(entry, errors, retired = null, retryIndex = 0, lastGoneCode = 'ESRCH') {
     const current = this.identity(entry.pid);
-    // A recycled PID is not ours. Never follow its children or signal it.
-    if (!current || current.state === 'Z' || keyOf(current) !== keyOf(entry)) {
+    // A recycled PID is not ours. Never use it to clear an in-flight read failure.
+    const reused = current && keyOf(current) !== keyOf(entry);
+    if (retryIndex > 0 && reused) {
+      errors.push({ pid: entry.pid, counter: 'memory', code: lastGoneCode });
+      return null;
+    }
+    if (!current || current.state === 'Z' || reused) {
       if (retryIndex > 0 && retired) {
-        const reason = !current ? 'gone' : keyOf(current) !== keyOf(entry) ? 'pid-reused' : 'zombie';
+        const reason = current ? 'zombie' : 'gone';
         retired.push({
           pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
           role: entry.role, reason, attempts: retryIndex + 1, code: lastGoneCode,
@@ -197,9 +211,12 @@ export class LinuxProcessLedger {
       return null;
     }
     const directory = path.join(this.procRoot, String(entry.pid));
+    let readingPss = false;
     try {
       const status = fs.readFileSync(path.join(directory, 'status'), 'utf8');
+      readingPss = true;
       const smaps = fs.readFileSync(path.join(directory, 'smaps_rollup'), 'utf8');
+      readingPss = false;
       const threads = /^Threads:\s+(\d+)$/m.exec(status);
       if (!threads) throw new Error('Missing thread count');
       const row = {
@@ -226,28 +243,35 @@ export class LinuxProcessLedger {
       }
       return row;
     } catch (error) {
+      const failure = { pid: entry.pid, counter: 'memory', code: error.code ?? 'INVALID' };
       if (GONE.has(error.code)) {
         const after = this.identity(entry.pid);
-        if (!after || after.state === 'Z' || keyOf(after) !== keyOf(entry)) {
+        if (after && keyOf(after) !== keyOf(entry)) {
+          errors.push(failure);
+          return null;
+        }
+        if (!after || after.state === 'Z') {
           if (retired) {
-            const reason = !after ? 'gone' : keyOf(after) !== keyOf(entry) ? 'pid-reused' : 'zombie';
             retired.push({
               pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId,
-              role: entry.role, reason, attempts: retryIndex + 1, code: error.code,
+              role: entry.role, reason: after ? 'zombie' : 'gone',
+              attempts: retryIndex + 1, code: error.code,
             });
           }
           return null;
         }
-        // Linux can detach mm (exit_mm -> ESRCH on smaps_rollup or ENOENT on exe)
-        // before do_exit() updates stat to EXIT_ZOMBIE. Bounded backoff retries
-        // confirm retirement while still failing closed if a live process stays unreadable.
+        // exit_mm can make smaps_rollup return ESRCH before the kernel reports exit.
         if (retryIndex < this.esrchRetryDelaysMs.length) {
           this.sleepMs(this.esrchRetryDelaysMs[retryIndex]);
           return this.readOwned(entry, errors, retired, retryIndex + 1, error.code);
         }
+        if (readingPss && error.code === 'ESRCH' && after.detachedExit
+            && entry.ownership === 'descendant' && this.children(entry.pid, errors).length === 0) {
+          retirementWitnesses.set(failure, { ledger: this, entry, attempts: retryIndex + 1 });
+        }
       }
-      // Missing PSS on a live process must not silently become zero and make a memory gate pass.
-      errors.push({ pid: entry.pid, counter: 'memory', code: error.code ?? 'INVALID' });
+      // The capture stays incomplete unless buffered sampling later proves this exact retirement.
+      errors.push(failure);
       return null;
     }
   }
@@ -337,6 +361,36 @@ export class LinuxProcessLedger {
   }
 }
 
+function confirmBufferedRetirements(samples) {
+  const measured = new Set();
+  for (const sample of samples) {
+    const confirmed = [];
+    const errors = sample.errors.filter((error) => {
+      const witness = retirementWitnesses.get(error);
+      if (!witness || !measured.has(keyOf(witness.entry))) return true;
+      const { ledger, entry, attempts } = witness;
+      let current;
+      try { current = ledger.identity(entry.pid); }
+      catch { return true; }
+      if (current && (keyOf(current) !== keyOf(entry)
+          || (current.state !== 'Z' && current.state !== 'X'))) return true;
+      // Keep the earlier real PSS; do not fabricate a zero row at exit.
+      confirmed.push({
+        pid: entry.pid, startTime: entry.startTime, bootId: entry.bootId, role: entry.role,
+        reason: !current ? 'gone' : current.state === 'Z' ? 'zombie' : 'dead',
+        attempts, code: error.code, confirmedAfterSample: true,
+      });
+      return false;
+    });
+    if (confirmed.length) {
+      sample.errors = errors;
+      sample.complete = errors.length === 0;
+      sample.retiredDuringSample = [...(sample.retiredDuringSample ?? []), ...confirmed];
+    }
+    if (sample.complete) for (const row of sample.processes) measured.add(keyOf(row));
+  }
+}
+
 export function startBufferedSampling(ledger, phase, { intervalMs = 200, maxSamples = 30_000 } = {}) {
   if (!Number.isSafeInteger(intervalMs) || intervalMs < 1
       || !Number.isSafeInteger(maxSamples) || maxSamples < 1) {
@@ -360,7 +414,11 @@ export function startBufferedSampling(ledger, phase, { intervalMs = 200, maxSamp
   return {
     sample,
     stop() {
-      if (!stopped) { clearInterval(timer); stopped = true; }
+      if (!stopped) {
+        clearInterval(timer);
+        stopped = true;
+        confirmBufferedRetirements(samples);
+      }
       return { intervalMs, maxSamples, samples, errors, lostSamples };
     },
   };

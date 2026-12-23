@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  LinuxProcessLedger, classifyProcessCommand, parseKiB, parseProcessStat,
+  LinuxProcessLedger, classifyProcessCommand, parseKiB, parseProcessStat, startBufferedSampling,
 } from './process-evidence.mjs';
 
 function fixture(t) {
@@ -15,12 +15,15 @@ function fixture(t) {
   fs.writeFileSync(path.join(root, 'meminfo'), 'MemAvailable: 8192 kB\nSwapFree: 4096 kB\n');
   function process(pid, {
     start = '1234', parent = 1, children = [], threadChildren = [], pss = 1024, state = 'S',
+    flags = 0, threads = 3, vsize = 8192,
   } = {}) {
     const dir = path.join(root, String(pid));
     fs.mkdirSync(path.join(dir, 'task', String(pid)), { recursive: true });
-    const fields = [state, String(parent), ...Array(17).fill('0'), start];
+    const fields = [state, String(parent), ...Array(17).fill('0'), start, String(vsize)];
+    fields[6] = String(flags);
+    fields[17] = String(threads);
     fs.writeFileSync(path.join(dir, 'stat'), pid + ' (node ) worker) ' + fields.join(' ') + '\n');
-    fs.writeFileSync(path.join(dir, 'status'), 'VmRSS: 2048 kB\nVmSwap: 0 kB\nThreads: 3\nCpus_allowed_list: 0-3,8-9\n');
+    fs.writeFileSync(path.join(dir, 'status'), 'VmRSS: 2048 kB\nVmSwap: 0 kB\nThreads: ' + threads + '\nCpus_allowed_list: 0-3,8-9\n');
     fs.writeFileSync(path.join(dir, 'smaps_rollup'), 'Pss: ' + pss + ' kB\nSwapPss: 0 kB\n');
     if (!fs.readdirSync(dir).includes('exe')) fs.symlinkSync('/fixture/node', path.join(dir, 'exe'));
     fs.writeFileSync(path.join(dir, 'cmdline'), 'node\0/private/lateon-reranker-worker.js\0token=DO_NOT_RECORD\0');
@@ -201,6 +204,108 @@ test('ESRCH bounded retries never hide a still-live process with unreadable memo
   assert.equal(sample.complete, false);
   assert.deepEqual(sample.errors, [{ pid: 100, counter: 'memory', code: 'ESRCH' }]);
   assert.equal(sample.retiredDuringSample, undefined);
+});
+
+function delayedChildTeardown(t, {
+  sampled = true, childStat = {}, code = 'ESRCH',
+} = {}) {
+  const f = fixture(t);
+  f.process(100, { children: sampled ? [200] : [] });
+  const dir = f.process(200, { parent: 100, pss: 8192 });
+  let elapsed = 0;
+  const ledger = new LinuxProcessLedger({
+    procRoot: f.root, load: () => [0, 0, 0], now: () => elapsed,
+    sleepMs: ms => { elapsed += ms; },
+  });
+  ledger.addRoot(100, 'installed-mcp');
+  const sampler = startBufferedSampling(ledger, () => 'create', { intervalMs: 60_000 });
+  t.after(() => sampler.stop());
+  f.process(100, { children: [200] });
+  f.process(200, { parent: 100, state: 'D', flags: 4, threads: 1, vsize: 0, ...childStat });
+  const read = fs.readFileSync;
+  let attempts = 0;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === path.join(dir, 'smaps_rollup')) {
+      attempts += 1;
+      throw Object.assign(new Error('fixture PSS unavailable'), { code });
+    }
+    return read(file, ...args);
+  });
+  const duringExit = sampler.sample();
+  assert.equal(duringExit.complete, false, 'the sample has no retirement proof yet');
+  assert.equal(attempts, code === 'ESRCH' ? 5 : 1);
+  assert.equal(elapsed, code === 'ESRCH' ? 37 : 0);
+  // Fake time: the child is not yet a zombie even after the old retry window.
+  elapsed = 90;
+  return { f, ledger, sampler };
+}
+
+for (const reason of ['zombie', 'gone']) {
+  test('buffered sampling confirms owned child retirement after 37 ms: ' + reason, (t) => {
+    const { f, sampler } = delayedChildTeardown(t);
+    if (reason === 'zombie') {
+      f.process(200, { parent: 100, state: 'Z', flags: 4, threads: 1, vsize: 0 });
+    } else {
+      fs.rmSync(path.join(f.root, '200'), { recursive: true });
+    }
+    const { samples, errors, lostSamples } = sampler.stop();
+    assert.deepEqual(errors, []);
+    assert.equal(lostSamples, 0);
+    assert.equal(samples[0].pssMiB, 9, 'the last good child PSS remains in the peak evidence');
+    const row = samples[1];
+    assert.equal(row.complete, true);
+    assert.deepEqual(row.errors, []);
+    assert.deepEqual(row.processes.map(p => p.pid), [100], 'no synthetic zero measurement');
+    assert.deepEqual(row.retiredDuringSample, [{
+      pid: 200, startTime: '1234', bootId: 'test-boot', role: 'lateon',
+      reason, attempts: 5, code: 'ESRCH', confirmedAfterSample: true,
+    }]);
+  });
+}
+
+for (const { label, options, finalState } of [
+  { label: 'teardown not confirmed', options: {}, finalState: 'D' },
+  { label: 'child was live at the missing sample', options: { childStat: { flags: 0, vsize: 8192 } }, finalState: 'Z' },
+  { label: 'thread group still had another thread', options: { childStat: { threads: 2 } }, finalState: 'Z' },
+  { label: 'child address space still attached', options: { childStat: { vsize: 8192 } }, finalState: 'Z' },
+  { label: 'no prior child PSS', options: { sampled: false }, finalState: 'Z' },
+  { label: 'PSS denied even though child later exited', options: { code: 'EACCES' }, finalState: 'Z' },
+  { label: 'PID reused', options: {}, finalState: 'reused' },
+]) {
+  test('buffered sampling keeps incomplete evidence: ' + label, (t) => {
+    const { f, ledger, sampler } = delayedChildTeardown(t, options);
+    if (finalState === 'Z') f.process(200, { parent: 100, state: 'Z', flags: 4, threads: 1, vsize: 0 });
+    if (finalState === 'reused') f.process(200, { start: '9999', parent: 100, pss: 65536 });
+    const { samples } = sampler.stop();
+    const row = samples[1];
+    assert.equal(row.complete, false);
+    assert.deepEqual(row.errors, [{ pid: 200, counter: 'memory', code: options.code ?? 'ESRCH' }]);
+    assert.equal(row.retiredDuringSample, undefined);
+    assert(!ledger.inventory().some(p => p.startTime === '9999'));
+  });
+}
+
+test('PID reuse during the ESRCH retry never proves retirement of missing child PSS', (t) => {
+  const f = fixture(t);
+  f.process(100, { children: [200] });
+  const dir = f.process(200, { parent: 100, state: 'D', flags: 4, threads: 1, vsize: 0 });
+  const ledger = new LinuxProcessLedger({
+    procRoot: f.root, load: () => [0, 0, 0],
+    sleepMs: () => f.process(200, { parent: 100, start: '9999' }),
+  });
+  ledger.addRoot(100, 'installed-mcp');
+  const read = fs.readFileSync;
+  t.mock.method(fs, 'readFileSync', (file, ...args) => {
+    if (file === path.join(dir, 'smaps_rollup')) {
+      throw Object.assign(new Error('fixture PSS unavailable'), { code: 'ESRCH' });
+    }
+    return read(file, ...args);
+  });
+  const sample = ledger.capture('create');
+  assert.equal(sample.complete, false);
+  assert.deepEqual(sample.errors, [{ pid: 200, counter: 'memory', code: 'ESRCH' }]);
+  assert.equal(sample.retiredDuringSample, undefined);
+  assert(!ledger.inventory().some(p => p.startTime === '9999'));
 });
 
 test('ENOENT on exe during Linux exit_mm precedes zombie state; bounded backoff confirms retirement', (t) => {

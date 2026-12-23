@@ -7,7 +7,7 @@
 
 export const TYPESCRIPT_COMPILER_PROVIDER_ID = 'satori-typescript-compiler';
 export const JAVASCRIPT_COMPILER_PROVIDER_ID = 'satori-javascript-compiler';
-export const TYPESCRIPT_COMPILER_PROVIDER_VERSION = 'ts-compiler-v14';
+export const TYPESCRIPT_COMPILER_PROVIDER_VERSION = 'ts-compiler-v15';
 
 export function compilerProviderIdForLanguage(
     language: string,

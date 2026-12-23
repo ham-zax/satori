@@ -86,7 +86,7 @@
       "name": "Does my code leave my machine?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Not on the default offline runtime. Embedding, storage, search, and telemetry make no network requests after installation. Optional Voyage reranking, Voyage embeddings, and Milvus/Zilliz are opt-in. Voyage AI, by MongoDB, gives each account 200 million free tokens per model."
+        "text": "Not on the default offline runtime. Embedding, storage, search, and telemetry make no network requests after installation. Voyage reranking is optional and opt-in. Voyage AI, by MongoDB, gives each account 200 million free tokens per model."
       }
     },
     {
@@ -519,6 +519,14 @@
             </div>
             <code>one local runtime, every harness</code>
           </article>
+          <article class="stratum" role="listitem" data-reveal>
+            <span class="stratum-key">Branches</span>
+            <div>
+              <h3>Switch branches without starting over</h3>
+              <p>New worktrees start from your closest indexed checkout, and returning to a recent branch reuses its index. In our test, a new worktree was ready in 28 s instead of 87 s (<a href="docs/index.html#worktrees">test conditions</a>).</p>
+            </div>
+            <code>reuse the index you already built</code>
+          </article>
         </div>
       </section>
 
@@ -568,7 +576,7 @@ satori reranker use voyage --model rerank-3</code></pre>
           </article>
         </div>
         <p class="rank-note">
-          LateOn vs Voyage comparison covers 45 behavioral queries across Go (<code>trufflehog</code>), TypeScript/TSX (<code>tessera</code>), and Python/Rust (<code>claive</code>) on the same offline Potion + LanceDB index with live watcher enabled. Multi-repo offline LateOn also covers 58 live queries across React, Polars, FlatBuffers, Gin, and Flask (30/58 #1, 51/58 top 10).
+          LateOn vs Voyage comparison covers 45 behavioral queries across Go (<code>trufflehog</code>), TypeScript/TSX (<code>tessera</code>), and Python/Rust (<code>claive</code>) on the same offline Potion index with live watcher enabled (LanceDB was the storage at the time). Multi-repo offline LateOn also covers 58 live queries across React, Polars, FlatBuffers, Gin, and Flask (30/58 #1, 51/58 top 10).
         </p>
         <div class="link-row">
           <a class="text-link" href="docs/index.html#benchmarks">Read the benchmark details <span aria-hidden="true">&rarr;</span></a>
@@ -623,7 +631,7 @@ satori reranker use voyage --model rerank-3</code></pre>
           </div>
           <div class="faq-item" data-reveal style="--i:1">
             <dt>Does my code leave my machine?</dt>
-            <dd>Not by default. Embedding, storage, search, and telemetry make no network requests after install. Voyage and Milvus/Zilliz are opt-in.</dd>
+            <dd>Not by default. Embedding, storage, search, and telemetry make no network requests after install. Voyage reranking is opt-in.</dd>
           </div>
           <div class="faq-item" data-reveal style="--i:2">
             <dt>Will it change my repository?</dt>
@@ -696,7 +704,7 @@ npx -y @satori-code/cli@latest doctor</code></pre>
               <p class="team-price"><strong>$0</strong><span>forever, no account</span></p>
             </div>
             <ul class="team-list">
-              <li>Full 100% offline stack: Potion, BM25, LateOn, LanceDB</li>
+              <li>Full 100% offline stack: Potion, BM25, LateOn, native local storage</li>
               <li>Repository tools and CodeMode, unlimited local repositories</li>
               <li>Read-only source access, zero telemetry upload</li>
               <li>Works with Claude Code, Codex, Cursor, OpenCode, Windsurf</li>

@@ -650,12 +650,13 @@
         </p>
         <div class="docs-hero-note">
           <span>Default managed path</span>
-          <strong>Potion + BM25 + LateOn + LanceDB · Beta · Linux x64/WSL2 and Linux ARM64 with glibc · no model API key after install</strong>
+          <strong>Potion + BM25 + LateOn + native local storage · Beta · Linux x64/WSL2 and Linux ARM64 with glibc · no model API key after install</strong>
         </div>
         <nav class="quick-links docs-path-links" aria-label="Docs learning path">
           <a href="#start">Start here</a>
           <a href="#concepts">Concepts</a>
           <a href="#benchmarks">Benchmarks</a>
+          <a href="#worktrees">Worktrees</a>
           <a href="#workflow">Workflows</a>
           <a href="#tools">Tools</a>
           <a href="#lifecycle">Operations</a>
@@ -846,14 +847,14 @@ npx -y @satori-code/cli@latest doctor</code></pre>
           </p>
           <pre><code>pnpm dev:install-local-mcp -- --client opencode --runtime offline --reranker lateon</code></pre>
           <p>
-            This selects OpenCode, Potion embeddings, LanceDB, and LateOn.
+            This selects OpenCode, Potion embeddings, native local storage, and LateOn.
             Supported development options are:
           </p>
           <ul>
             <li><code>--client auto|all|opencode|codex|claude|cursor|vscode|windsurf|pi|agy</code> (default: <code>opencode</code>).</li>
-            <li><code>--runtime offline|voyage</code>; omission preserves the managed selection, or starts offline when no launcher exists.</li>
-            <li><code>--reranker lateon|voyage|none</code>, available only with the offline runtime.</li>
-            <li><code>--vector-store lancedb|milvus</code>; offline requires LanceDB and Milvus requires Voyage.</li>
+            <li><code>--runtime offline</code> (the only runtime).</li>
+            <li><code>--reranker lateon|voyage|none</code>.</li>
+            <li><code>--vector-store native</code> (the only store, and the default).</li>
             <li><code>--no-build</code>, <code>--home &lt;path&gt;</code>, and <code>--node &lt;path&gt;</code> for existing-build or isolated testing.</li>
           </ul>
           <p>Restore OpenCode to the published runtime with:</p>
@@ -891,8 +892,7 @@ npx -y @satori-code/cli@latest doctor</code></pre>
             Use <code>--profile default|minimal|all-text</code> when the current
             repository should write or update repo-local
             <code>satori.toml</code>. This file controls index policy only; it
-            is not a place for API keys, model names, Milvus endpoints, or
-            tokens.
+            is not a place for API keys, model names, or tokens.
           </p>
         </div>
         <div class="grid">
@@ -1053,7 +1053,7 @@ profile = "minimal"</code></pre>
             <h3>Offline Potion</h3>
             <pre><code>npx -y @satori-code/cli@latest install --runtime offline</code></pre>
             <p>
-              Uses local Potion embeddings with BM25 and LanceDB. Qualified Linux
+              Uses local Potion embeddings with BM25 and native local storage. Qualified Linux
               x64/WSL2 and Linux ARM64 with glibc installs default to LateOn reranking; add
               <code>--reranker none</code> to disable neural reranking, or see
               <a href="#reranker">Choose a Reranker</a> for Voyage. Once installed,
@@ -1062,36 +1062,16 @@ profile = "minimal"</code></pre>
             </p>
           </div>
           <div class="panel">
-            <h3>Connected Voyage + LanceDB</h3>
-            <pre><code>VOYAGEAI_API_KEY=your-api-key \
-npx -y @satori-code/cli@latest install --runtime voyage --vector-store lancedb</code></pre>
-            <p>Uses Voyage Code 3 embeddings and local LanceDB storage.</p>
-          </div>
-          <div class="panel">
-            <h3>Connected Voyage + Milvus</h3>
-            <pre><code>VOYAGEAI_API_KEY=your-api-key \
-MILVUS_ADDRESS=your-milvus-endpoint \
-MILVUS_TOKEN=your-optional-token \
-npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</code></pre>
+            <h3>Moving from LanceDB or Milvus</h3>
             <p>
-              Uses Voyage Code 3 embeddings with Milvus or Zilliz Cloud
-              (<code>MILVUS_TOKEN</code> is the Zilliz API key). The installer sets
-              <code>VECTOR_STORE_PROVIDER=Milvus</code>; a hand-configured MCP
-              server must set it too, because <code>MILVUS_ADDRESS</code> alone
-              does not select Milvus. Milvus is not accepted with the offline runtime.
+              Satori now uses native local storage and local Potion embeddings.
+              Voyage is available for <a href="#reranker">reranking</a> only.
+              Run the install command again, restart your MCP clients, and
+              rebuild each index, through automatic indexing or
+              <code>manage_index action="reindex"</code>. Old collections
+              cannot be reused or converted by <code>upgrade</code>.
             </p>
           </div>
-        </div>
-        <div class="callout">
-          <p>
-            <strong>Measured:</strong> on <code>satori</code> with live watcher enabled
-            (Nov 30, 2026), exact symbol lookup with verified Call-1 inline source
-            hydration measured <strong>11.4 ms p50</strong> (13.2 ms p95, 30/30 hydrated),
-            and fast non-reranked search measured <strong>62.5 ms p50</strong>
-            (102 ms warm p50 across Go, TypeScript, and Python/Rust).
-            Owner-oriented retrieval and bounded source reads keep broad files
-            out of the model's context.
-          </p>
         </div>
       </section>
 
@@ -1147,7 +1127,7 @@ npx -y @satori-code/cli@latest install --runtime voyage --vector-store milvus</c
         <p>
           Satori ran 45 behavioral queries across Go (<code>trufflehog</code>),
           TypeScript/TSX (<code>tessera</code>), and Python/Rust (<code>claive</code>)
-          on the same offline Potion + LanceDB index with live watcher enabled
+          on the same offline Potion index (LanceDB was the storage at the time) with live watcher enabled
           (<code>production_watcher</code>, 0 failed queries, 0 stale reads, Nov 30, 2026).
         </p>
         <div class="table-wrap">
@@ -1317,6 +1297,73 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
               source window. Use <code>call_graph</code> when relationship evidence
               is qualified for that symbol.
             </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="worktrees">
+        <h2>Branches and worktrees</h2>
+        <p class="lede">
+          Satori reuses indexes it has already built, so a branch switch or a
+          new Git worktree does not have to start over. This is automatic.
+        </p>
+        <h3>Measured first index of a new worktree</h3>
+        <p>
+          Measured on the Satori repository (about 1,700 files) on a busy WSL2
+          machine (load 9&ndash;14). Times are medians, except the last row, which
+          shows both runs.
+        </p>
+        <div class="table-wrap">
+          <table style="width:100%">
+            <thead>
+              <tr><th>First index of a new worktree</th><th>Time</th><th>Runs</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>No indexed checkout to start from</td><td>87 s</td><td>6</td></tr>
+              <tr><td>Same commit, packages installed</td><td>28 s</td><td>5</td></tr>
+              <tr><td>Same commit, no <code>node_modules</code></td><td>49 s</td><td>3</td></tr>
+              <tr><td>108 files different, packages installed</td><td>41 s and 68 s</td><td>2</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p>
+          <a href="https://github.com/ham-zax/satori/blob/master/docs/improvements/branch-aware-delta-index-2026-12-22.md" target="_blank" rel="noopener noreferrer">Design record and measurements on GitHub</a>.
+        </p>
+        <div class="grid">
+          <div class="panel">
+            <h3>Switching branches</h3>
+            <p>
+              Satori keeps up to 2 earlier complete indexes for each checkout,
+              within 1 GiB. It keeps only indexes of a clean commit, branch tips
+              first. At sync it starts from the index with the fewest differing
+              files. If no files differ, it reuses that index without parsing,
+              embedding, or analysis.
+            </p>
+          </div>
+          <div class="panel">
+            <h3>New worktrees</h3>
+            <p>
+              The first index of a new worktree starts from the closest indexed
+              checkout of the same repository. Only files that differ are parsed
+              and embedded. That checkout must already be indexed, and your
+              session must be allowed to read it. Satori only reads it.
+            </p>
+          </div>
+          <div class="panel">
+            <h3>When you get a full index</h3>
+            <ul>
+              <li>The two checkouts have different ignore rules.</li>
+              <li>More than half of the files differ.</li>
+              <li>You force a reindex.</li>
+            </ul>
+          </div>
+          <div class="panel">
+            <h3>Limits</h3>
+            <ul>
+              <li>If packages are not installed in the new worktree, TypeScript is analyzed again (49 s in our test). Peak memory reached 4.4 GB, against about 3.2 GB for a fresh index.</li>
+              <li>A worktree index uses as much disk as a fresh one: about 344 MB for this repository.</li>
+              <li>With earlier indexes kept, this repository used at most about 1,021 MB.</li>
+            </ul>
           </div>
         </div>
       </section>
@@ -1797,8 +1844,8 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
           <div class="panel">
             <h3>Runtime configuration mismatch</h3>
             <p>
-              The default offline Potion + LanceDB install needs no model API key.
-              If a connected or manually overridden runtime returns
+              The default offline install needs no model API key.
+              If a manually overridden runtime returns
               <code>MISSING_PROVIDER_CONFIG</code>, run
               <code>npx -y @satori-code/cli@latest doctor</code>, fix the
               reported provider/backend values, restart the MCP clients, then retry
@@ -1831,23 +1878,6 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
               relying on related-code navigation.
             </p>
           </div>
-          <div class="panel">
-            <h3>Connected backend timeout</h3>
-            <p>
-              This applies only to the optional Milvus/Zilliz path. If the remote
-              backend times out during validation or lifecycle work, follow the
-              returned retryable backend guidance; do not treat it as a failure of
-              the default local LanceDB runtime.
-            </p>
-          </div>
-          <div class="panel">
-            <h3>Connected collection limit</h3>
-            <p>
-              This applies only to optional Zilliz/Milvus deployments. If the
-              backend reports a collection-capacity limit, follow the returned
-              <code>manage_index</code> guidance for that backend before retrying.
-            </p>
-          </div>
         </div>
       </section>
 
@@ -1860,12 +1890,16 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
             <div class="details-body"><p>No. Ordinary source changes use incremental synchronization. Full reindex is reserved for states that actually require rebuilding the Publication.</p></div>
           </details>
           <details>
+            <summary>Does a new worktree or a branch switch index everything again?</summary>
+            <div class="details-body"><p>Usually not. A new worktree starts from your closest indexed checkout, and returning to a recent branch reuses its index. Some cases still build a full index. See <a href="#worktrees">Branches and worktrees</a>.</p></div>
+          </details>
+          <details>
             <summary>Will Satori ask me before routine reindexing?</summary>
             <div class="details-body"><p>On the managed offline path, rebuild-safe automatic maintenance starts or joins the background reindex without making the user babysit it. Transient external or worker failures retry with bounded backoff; deterministic, resource-limited, cancelled, connected/remote, or otherwise unsafe recovery remains explicit.</p></div>
           </details>
           <details>
             <summary>Does Satori send my code to a model API?</summary>
-            <div class="details-body"><p>The qualified default offline runtime uses local Potion embeddings, BM25, LateOn reranking, and LanceDB and requires no model API key after installation. Connected Voyage/Milvus configurations are optional.</p></div>
+            <div class="details-body"><p>The qualified default offline runtime uses local Potion embeddings, BM25, LateOn reranking, and native local storage and requires no model API key after installation. Voyage reranking is optional; it sends the query and candidate code excerpts to Voyage AI.</p></div>
           </details>
           <details>
             <summary>Is call_graph a complete dependency graph?</summary>

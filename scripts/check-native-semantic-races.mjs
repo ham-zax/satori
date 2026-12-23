@@ -15,6 +15,7 @@ import { CBM_SRC_DIR, COMPILE_UNITS, INCLUDE_DIRS } from './semantic-engine-buil
 const run = promisify(execFile);
 const RACE_EXIT = 66;
 const RUNS = 3;
+const CONTROL_RUNS = 10;
 const DEFINITIONS = 24;
 const CALLERS = 40;
 const SANITIZE = ['-std=c11', '-D_GNU_SOURCE', '-O1', '-g1', '-w', '-fsanitize=thread', '-pthread'];
@@ -203,7 +204,11 @@ static int shared; static void *add(void *arg) { for (int i = 0; i < 1000; i++) 
 int main(void) { pthread_t t; if (pthread_create(&t, 0, add, 0)) return 1; add(0); pthread_join(t, 0); return 0; }
 `);
     execFileSync(compiler, [...SANITIZE, source, '-o', executable]);
-    if (sanitized(executable, '').status !== RACE_EXIT) throw new Error('ThreadSanitizer did not report the control race');
+    // Two simultaneous accesses can hide a race from one run, so a miss is retried.
+    for (let attempt = 0; attempt < CONTROL_RUNS; attempt++) {
+        if (sanitized(executable, '').status === RACE_EXIT) return;
+    }
+    throw new Error('ThreadSanitizer did not report the control race');
 }
 
 export async function main() {

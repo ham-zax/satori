@@ -727,3 +727,20 @@ esac
     if (status) assert.match(result.stdout, /core package-relevant changes/);
   }
 });
+
+test('dependency order in a packed manifest is not a change, but a dependency version is', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-manifest-order-'));
+  try {
+    const snapshot = (name, dependencies) => {
+      const directory = path.join(root, name);
+      fs.mkdirSync(directory);
+      fs.writeFileSync(path.join(directory, 'package.json'), JSON.stringify({ name: 'core', dependencies }, null, 2));
+      return createFileTreeSnapshot(directory);
+    };
+    const published = snapshot('published', { b: '1.0.0', a: '1.0.0' });
+    assert.equal(compareFileTreeSnapshots(published, snapshot('reordered', { a: '1.0.0', b: '1.0.0' })).identical, true);
+    assert.equal(compareFileTreeSnapshots(published, snapshot('changed', { a: '1.0.1', b: '1.0.0' })).identical, false);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

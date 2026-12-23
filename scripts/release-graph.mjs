@@ -240,6 +240,23 @@ export function validatePackedDependencyGraph(input, graph = RELEASE_GRAPH) {
   return Object.freeze({ edges: Object.freeze(edges) });
 }
 
+const DEPENDENCY_MAPS = ['dependencies', 'devDependencies', 'optionalDependencies', 'peerDependencies'];
+
+/** pnpm writes resolved workspace dependencies in no fixed order, which installs the same package. */
+function manifestWithOrderedDependencies(content) {
+  let manifest;
+  try {
+    manifest = JSON.parse(content.toString('utf8'));
+  } catch {
+    return content;
+  }
+  for (const key of DEPENDENCY_MAPS) {
+    const map = manifest?.[key];
+    if (map && typeof map === 'object') manifest[key] = Object.fromEntries(Object.entries(map).sort());
+  }
+  return JSON.stringify(manifest);
+}
+
 export function createFileTreeSnapshot(rootDirectory) {
   const entries = [];
   const pending = [''];
@@ -266,7 +283,9 @@ export function createFileTreeSnapshot(rootDirectory) {
         throw new Error(`Special file not allowed in extracted package: ${childRelative}`);
       }
       const stat = fs.statSync(childAbsolute);
-      const content = fs.readFileSync(childAbsolute);
+      const bytes = fs.readFileSync(childAbsolute);
+      const isPackageManifest = childRelative === 'package.json' || childRelative === 'package/package.json';
+      const content = isPackageManifest ? manifestWithOrderedDependencies(bytes) : bytes;
       entries.push(
         Object.freeze({
           path: childRelative,

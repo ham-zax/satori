@@ -222,6 +222,7 @@ export interface VectorDatabase {
     forkCollection?(
         sourceCollectionName: string,
         targetCollectionName: string,
+        options?: { readonly rewriteCodebasePath?: string },
     ): Promise<CollectionForkReceipt>;
 
     /**

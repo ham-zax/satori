@@ -14,7 +14,7 @@ import type {
     TypeScriptResolutionWorkerRequest,
     TypeScriptResolutionWorkerResponse,
 } from './typescript-resolution-worker-runner';
-import { restoreResolutionState, retainResolutionState } from './typescript-resolution-retention';
+import { clearResolutionState, restoreResolutionState, retainResolutionState } from './typescript-resolution-retention';
 import { mergeTypeScriptShardEvidence, type TypeScriptShardEvidence } from './typescript-resolution-shards';
 
 /** TypeScript projects are analyzed on this many worker threads at most. */
@@ -377,8 +377,12 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
         if (this.stateDirectory) retainResolutionState(this.stateDirectory, rootPath, publicationDirectory);
     }
 
-    restoreState(rootPath: string, publicationDirectory: string): void {
-        if (this.stateDirectory) restoreResolutionState(this.stateDirectory, rootPath, publicationDirectory);
+    restoreState(rootPath: string, publicationDirectory: string, sourceRootPath?: string): void {
+        if (this.stateDirectory) restoreResolutionState(this.stateDirectory, rootPath, publicationDirectory, sourceRootPath);
+    }
+
+    clearState(rootPath: string): void {
+        if (this.stateDirectory) clearResolutionState(this.stateDirectory, rootPath);
     }
 
     analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {

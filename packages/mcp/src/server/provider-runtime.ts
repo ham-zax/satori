@@ -298,6 +298,7 @@ export class ProviderRuntime {
     private readonly runtimeOwnerGate: RuntimeOwnerMutationGate | null;
     private readonly mutationRuntime: RootMutationRuntime;
     private readonly indexingResourcePlanner?: ContextConfig['indexingResourcePlanner'];
+    private readonly canReadSiblingRoot?: ContextConfig['canReadSiblingRoot'];
     private readonly publicationRuntime?: SharedPublicationRuntime;
     private readonly now: () => number;
     private searchContinuationCoordinator?: SearchContinuationCoordinator;
@@ -340,6 +341,7 @@ export class ProviderRuntime {
         runtimeOwnerGate?: RuntimeOwnerMutationGate | null;
         mutationRuntime?: RootMutationRuntime;
         indexingResourcePlanner?: ContextConfig['indexingResourcePlanner'];
+        canReadSiblingRoot?: ContextConfig['canReadSiblingRoot'];
         publicationRuntime?: SharedPublicationRuntime;
         searchContinuationCoordinator?: SearchContinuationCoordinator;
         onLifecycleActivityChanged?: () => void;
@@ -358,6 +360,7 @@ export class ProviderRuntime {
         this.runtimeOwnerGate = args.runtimeOwnerGate || null;
         this.mutationRuntime = args.mutationRuntime || new RootMutationRuntime();
         this.indexingResourcePlanner = args.indexingResourcePlanner;
+        this.canReadSiblingRoot = args.canReadSiblingRoot;
         this.publicationRuntime = args.publicationRuntime;
         this.searchContinuationCoordinator = args.searchContinuationCoordinator;
         this.onLifecycleActivityChanged = args.onLifecycleActivityChanged;
@@ -372,10 +375,10 @@ export class ProviderRuntime {
             runtimeEpoch: summarizeIndexFingerprint(this.runtimeFingerprint),
             getActiveMutation: (codebasePath) => this.mutationRuntime.getActiveMutation(codebasePath),
             getOperation: (codebasePath) => this.mutationRuntime.getOperation(codebasePath),
-            startCreate: async (codebasePath) => {
+            startCreate: async (codebasePath, workspacePolicy) => {
                 const toolContext = await this.requireToolContext("embedding_vector");
                 if (!("toolHandlers" in toolContext)) throw new Error(toolContext.message);
-                return toolContext.toolHandlers.startAutomaticCreate(codebasePath);
+                return toolContext.toolHandlers.startAutomaticCreate(codebasePath, workspacePolicy);
             },
             startReindex: async (codebasePath) => {
                 const toolContext = await this.requireToolContext("embedding_vector");
@@ -408,22 +411,23 @@ export class ProviderRuntime {
     public requestWorkspaceIndexing(
         codebasePath: string,
         trigger: AutoIndexTrigger = "session_open",
+        workspacePolicy?: SessionWorkspacePolicy,
     ): Promise<void> {
         if (this.validate("embedding_vector") !== null) return Promise.resolve();
         const decision = this.evaluateAutoIndex(codebasePath, trigger, true);
         if (!decision.allow) return Promise.resolve();
-        const completion = this.indexMaintenanceCoordinator.requestWorkspaceIndexing(codebasePath);
+        const completion = this.indexMaintenanceCoordinator.requestWorkspaceIndexing(codebasePath, workspacePolicy);
         this.ownDetachedMutationCompletion(completion);
         return completion;
     }
 
-    public requestAutomaticCreate(codebasePath: string): boolean {
+    public requestAutomaticCreate(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy): boolean {
         if (this.validate("embedding_vector") !== null) return false;
         const decision = this.evaluateAutoIndex(codebasePath, "tool_demand", true);
         if (!decision.allow) return false;
         // The coordinator owns classification, backoff, and the attempt budget.
         // A suppressed request must not be reported as indexing to readiness.
-        const completion = this.indexMaintenanceCoordinator.admitWorkspaceIndexing(codebasePath);
+        const completion = this.indexMaintenanceCoordinator.admitWorkspaceIndexing(codebasePath, workspacePolicy);
         if (!completion) return false;
         this.ownDetachedMutationCompletion(completion);
         void completion.catch((error: unknown) => {
@@ -618,6 +622,7 @@ export class ProviderRuntime {
                 rootMutationRuntime: this.mutationRuntime,
                 indexingResourcePlanner: this.indexingResourcePlanner,
                 navigationStore: this.navigationStore,
+                ...(this.canReadSiblingRoot ? { canReadSiblingRoot: this.canReadSiblingRoot } : {}),
                 ...(this.publicationRuntime ? { publicationRuntime: this.publicationRuntime } : {}),
             } satisfies ContextConfig);
             const shareToolLifecycle = withTools && this.startSyncLifecycle && this.watchSyncEnabled;

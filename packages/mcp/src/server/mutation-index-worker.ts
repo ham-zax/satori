@@ -1,6 +1,12 @@
 import { restoreIndexingResourcePlan, type IndexingResourcePlan, type ObservedResolvedIndexPolicy } from "@satori-code/core";
 import { RootMutationRuntime, type MutationOperationPhase } from "@satori-code/core/integration";
 import { CapabilityResolver } from "../core/capabilities.js";
+import {
+    createSessionWorkspacePolicy,
+    createSiblingRootAuthorizer,
+    parseSessionWorkspacePolicyDescriptor,
+    type SessionWorkspacePolicyDescriptor,
+} from "../core/session-workspace-policy.js";
 import { createMcpConfig, resolveMcpRuntimeBootstrap } from "../config.js";
 import { ProviderRuntime } from "./provider-runtime.js";
 import { createMutationWorkerRuntime } from "./mutation-worker-supervisor.js";
@@ -14,6 +20,7 @@ type FullIndexWorkerInput = Readonly<{
     indexPolicy: ObservedResolvedIndexPolicy;
     deferPartialPublication: boolean;
     resourcePlan: IndexingResourcePlan;
+    workspacePolicy?: SessionWorkspacePolicyDescriptor;
 }>;
 
 type FullIndexWorkerResult = Readonly<{
@@ -86,6 +93,9 @@ function parseInput(raw: string | undefined): FullIndexWorkerInput {
     if (indexPolicy.canonicalRoot !== path) {
         throw new Error("Mutation index worker policy root does not match the requested canonical root.");
     }
+    const workspacePolicy = parsed.workspacePolicy === undefined
+        ? undefined
+        : parseSessionWorkspacePolicyDescriptor(parsed.workspacePolicy);
     return {
         path,
         action,
@@ -93,6 +103,7 @@ function parseInput(raw: string | undefined): FullIndexWorkerInput {
         indexPolicy,
         deferPartialPublication: parsed.deferPartialPublication,
         resourcePlan: restoreIndexingResourcePlan(parsed.resourcePlan),
+        ...(workspacePolicy ? { workspacePolicy } : {}),
     };
 }
 
@@ -126,6 +137,9 @@ async function main(): Promise<void> {
             const { config, runtimeFingerprint } = await resolveMcpRuntimeBootstrap(parsedConfig);
             assertNotCancelled();
 
+            const canReadSiblingRoot = input.workspacePolicy
+                ? createSiblingRootAuthorizer(createSessionWorkspacePolicy(input.workspacePolicy))
+                : undefined;
             const providerRuntime = new ProviderRuntime({
                 config,
                 runtimeFingerprint,
@@ -136,6 +150,7 @@ async function main(): Promise<void> {
                 startSyncLifecycle: false,
                 mutationRuntime,
                 indexingResourcePlanner: { createPlan: () => input.resourcePlan },
+                ...(canReadSiblingRoot ? { canReadSiblingRoot } : {}),
             });
 
             try {

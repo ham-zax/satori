@@ -40,11 +40,75 @@ export type AuthorizedWorkspacePath = Readonly<{
     relativePath: string;
 }>;
 
+/** Serializable configuration for reproducing an exact SessionWorkspacePolicy in a child worker. */
+export type SessionWorkspacePolicyDescriptor = Readonly<{
+    roots: readonly string[];
+    homeDirectory: string;
+    stateRoot: string;
+    allowBroadRoots: boolean;
+    allowImplicitBroadContainerRoot: boolean;
+}>;
+
+export function parseSessionWorkspacePolicyDescriptor(value: unknown): SessionWorkspacePolicyDescriptor {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+        throw new Error("Workspace policy descriptor must be an object.");
+    }
+    const record = value as Record<string, unknown>;
+    if (
+        !Array.isArray(record.roots)
+        || record.roots.length === 0
+        || record.roots.length > 16
+        || !record.roots.every((entry) => typeof entry === "string" && path.isAbsolute(entry))
+    ) {
+        throw new Error("Workspace policy descriptor roots must be 1-16 absolute path strings.");
+    }
+    if (typeof record.homeDirectory !== "string" || !path.isAbsolute(record.homeDirectory)) {
+        throw new Error("Workspace policy descriptor homeDirectory must be an absolute path string.");
+    }
+    if (typeof record.stateRoot !== "string" || !path.isAbsolute(record.stateRoot)) {
+        throw new Error("Workspace policy descriptor stateRoot must be an absolute path string.");
+    }
+    if (
+        typeof record.allowBroadRoots !== "boolean"
+        || typeof record.allowImplicitBroadContainerRoot !== "boolean"
+    ) {
+        throw new Error("Workspace policy descriptor flags must be booleans.");
+    }
+    return Object.freeze({
+        roots: Object.freeze([...record.roots]),
+        homeDirectory: record.homeDirectory,
+        stateRoot: record.stateRoot,
+        allowBroadRoots: record.allowBroadRoots,
+        allowImplicitBroadContainerRoot: record.allowImplicitBroadContainerRoot,
+    });
+}
+
+/**
+ * Narrow Core port adapter: returns whether `policy` authorizes reading a
+ * sibling checkout root, silently returning false on denial. Without a policy,
+ * returns undefined so library callers never read sibling checkouts.
+ */
+export function createSiblingRootAuthorizer(
+    policy: SessionWorkspacePolicy | undefined,
+): ((siblingRoot: string) => boolean) | undefined {
+    if (!policy) return undefined;
+    return (siblingRoot: string): boolean => {
+        try {
+            policy.authorizeRoot(siblingRoot);
+            return true;
+        } catch {
+            return false;
+        }
+    };
+}
+
 export interface SessionWorkspacePolicy {
     readonly roots: readonly string[];
     authorizeRoot(candidateRoot: string): AuthorizedWorkspacePath;
     authorizePath(candidatePath: string): AuthorizedWorkspacePath;
     authorizeDestructiveRoot(candidateRoot: string): AuthorizedWorkspacePath;
+    /** Returns the immutable descriptor needed to enforce this exact policy in a child worker. */
+    describePolicy?(): SessionWorkspacePolicyDescriptor;
     /**
      * Epoch of the user workspace policy right now. Explicit sessions return
      * one frozen constant (currency by identity, zero syscalls). Implicit
@@ -447,6 +511,13 @@ export function createSessionWorkspacePolicy(input: {
         return true;
     };
 
+    const policyDescriptor: SessionWorkspacePolicyDescriptor = Object.freeze({
+        roots,
+        homeDirectory: canonicalHome,
+        stateRoot: canonicalStateRoot,
+        allowBroadRoots,
+        allowImplicitBroadContainerRoot,
+    });
     const sessionPolicy: SessionWorkspacePolicy = {
         roots,
         authorizeRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
@@ -455,16 +526,15 @@ export function createSessionWorkspacePolicy(input: {
             authorize(candidatePath, { allowAutomaticDiscovery: true }),
         authorizeDestructiveRoot: (candidateRoot: string): AuthorizedWorkspacePath =>
             authorize(candidateRoot, { allowAutomaticDiscovery: false }),
+        describePolicy: () => policyDescriptor,
         policyEpoch,
         policyEpochIsCurrent,
         authorizeCanonicalChild,
     };
-    // Epoch methods are deliberately non-enumerable: an object-spread test
-    // double that overrides authorizePath/authorizeRoot must not silently
-    // inherit an epoch inconsistent with its override. Such doubles expose
-    // no policyEpoch and epoch-aware consumers take their per-file fallback
-    // authorization path instead (fail-safe, never stale).
-    for (const method of ["policyEpoch", "policyEpochIsCurrent", "authorizeCanonicalChild"] as const) {
+    // Epoch and descriptor methods are deliberately non-enumerable: an
+    // object-spread test double that overrides authorizePath/authorizeRoot must
+    // not silently inherit an epoch or descriptor inconsistent with its override.
+    for (const method of ["describePolicy", "policyEpoch", "policyEpochIsCurrent", "authorizeCanonicalChild"] as const) {
         Object.defineProperty(sessionPolicy, method, { enumerable: false });
     }
     return Object.freeze(sessionPolicy);

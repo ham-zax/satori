@@ -5,6 +5,9 @@ import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { spawnSupervisedMutationWorker } from './mutation-worker-supervisor.js';
+import { startSupervisedSyncWorker } from './supervised-sync-worker.js';
+import { createSessionWorkspacePolicy } from '../core/session-workspace-policy.js';
+import type { RootMutationExecution, RootMutationRuntime } from '@satori-code/core/integration';
 
 test('standby defers provider bootstrap and navigation preload until start', async () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-sync-bootstrap-'));
@@ -107,3 +110,80 @@ process.send = (message, ...args) => {
         }
     });
 }
+
+test('sync worker enforces the forwarded SessionWorkspacePolicy for sibling root authorization', async (t) => {
+    const temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-sync-policy-')));
+    t.after(() => fs.rmSync(temp, { recursive: true, force: true }));
+    const allowedRoot = path.join(temp, 'allowed-wt');
+    const allowedSibling = path.join(temp, 'allowed-main');
+    const deniedSibling = path.join(temp, 'denied-other');
+    for (const dir of [allowedRoot, allowedSibling, deniedSibling]) fs.mkdirSync(dir, { recursive: true });
+
+    const policy = createSessionWorkspacePolicy({
+        roots: [allowedRoot, allowedSibling],
+        homeDirectory: path.join(temp, 'home'),
+        stateRoot: path.join(temp, 'state'),
+    });
+
+    const wrapper = path.join(temp, 'worker.cjs');
+    const observedPath = path.join(temp, 'observed.json');
+    const providerPath = fileURLToPath(new URL('./provider-runtime.ts', import.meta.url));
+    const workerPath = fileURLToPath(new URL('./mutation-sync-worker.ts', import.meta.url));
+    fs.writeFileSync(wrapper, `
+const fs = require('node:fs');
+const { pathToFileURL } = require('node:url');
+(async () => {
+    const { ProviderRuntime } = await import(pathToFileURL(${JSON.stringify(providerPath)}).href);
+    ProviderRuntime.prototype.requireSyncContext = async function () {
+        const check = this.canReadSiblingRoot;
+        fs.writeFileSync(${JSON.stringify(observedPath)}, JSON.stringify({
+            hasAuthorizer: typeof check === 'function',
+            allowedSibling: typeof check === 'function' ? check(${JSON.stringify(allowedSibling)}) : null,
+            deniedSibling: typeof check === 'function' ? check(${JSON.stringify(deniedSibling)}) : null,
+        }));
+        return { context: {}, syncManager: { ensureFreshness: async () => ({ mode: 'read_only' }) } };
+    };
+    ProviderRuntime.prototype.shutdown = async function () {};
+    await import(pathToFileURL(${JSON.stringify(workerPath)}).href);
+})().catch(error => { console.error(error); process.exit(1); });
+`);
+
+    const runCase = async (withPolicy: boolean) => {
+        fs.rmSync(observedPath, { force: true });
+        const controller = new AbortController();
+        const execution = {
+            id: `policy-test-${withPolicy ? 'with' : 'without'}`,
+            signal: controller.signal,
+            heartbeat: () => {},
+            update: () => {},
+            bindExecutor: () => ({ operationId: 'policy-test' }),
+        } as unknown as RootMutationExecution;
+        const mutationRuntime = {
+            getCurrentOperation: () => ({ id: execution.id, phase: 'scanning' }),
+            requestCancellation: () => false,
+        } as unknown as RootMutationRuntime;
+        const started = await startSupervisedSyncWorker({
+            codebasePath: allowedRoot,
+            execution,
+            mutationRuntime,
+            ...(withPolicy ? { workspacePolicy: policy } : {}),
+            workerPath: wrapper,
+        });
+        await started.completion.catch(() => undefined);
+        return JSON.parse(fs.readFileSync(observedPath, 'utf8'));
+    };
+
+    const withPolicyResult = await runCase(true);
+    assert.deepEqual(withPolicyResult, {
+        hasAuthorizer: true,
+        allowedSibling: true,
+        deniedSibling: false,
+    });
+
+    const withoutPolicyResult = await runCase(false);
+    assert.deepEqual(withoutPolicyResult, {
+        hasAuthorizer: false,
+        allowedSibling: null,
+        deniedSibling: null,
+    });
+});

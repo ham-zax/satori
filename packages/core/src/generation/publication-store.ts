@@ -747,10 +747,14 @@ export class PublicationStore {
         return state.kind === 'current' ? this.acquireRef(canonicalRoot, state.ref) : null;
     }
 
-    acquireRead(root: string, id: PublicationId): PublicationLease | null {
+    acquireRead(
+        root: string,
+        id: PublicationId,
+        options?: { readonly touchLastUsed?: boolean },
+    ): PublicationLease | null {
         const canonicalRoot = canonicalizeRoot(root);
         const publication = this.getByIdCanonical(canonicalRoot, id);
-        return publication ? this.acquireRef(canonicalRoot, publication) : null;
+        return publication ? this.acquireRef(canonicalRoot, publication, options?.touchLastUsed ?? true) : null;
     }
 
     getSourceCheckpoint(root: string, id: PublicationId): PublicationSourceCheckpoint | null {
@@ -1480,7 +1484,7 @@ export class PublicationStore {
         return canonicalRoot ?? null;
     }
 
-    private acquireRef(canonicalRoot: string, ref: PublicationRef): PublicationLease | null {
+    private acquireRef(canonicalRoot: string, ref: PublicationRef, touchLastUsed = true): PublicationLease | null {
         if (this.retiringRoots.has(canonicalRoot) || this.isRetiring(canonicalRoot, ref.id)) return null;
         let leasesById = this.readLeasesByRoot.get(canonicalRoot);
         if (!leasesById) {
@@ -1488,7 +1492,7 @@ export class PublicationStore {
             this.readLeasesByRoot.set(canonicalRoot, leasesById);
         }
         leasesById.set(ref.id, (leasesById.get(ref.id) ?? 0) + 1);
-        this.recordLastUsedBestEffort(canonicalRoot, false);
+        if (touchLastUsed) this.recordLastUsedBestEffort(canonicalRoot, false);
         let released = false;
         return {
             ...ref,

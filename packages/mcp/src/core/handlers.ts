@@ -374,6 +374,7 @@ export class ToolHandlers {
                 reason: AutomaticReindexReason,
             ) => Promise<AutomaticReindexScheduleResult>;
             reclaimIdleMemoryForMutation?: () => Promise<void>;
+            workspacePolicy?: SessionWorkspacePolicy;
         },
     ) {
         this.context = context;
@@ -588,6 +589,7 @@ export class ToolHandlers {
                 }
                 return this.runtimeOwnerGate.getLiveOwnersSummary();
             },
+            ...(options?.workspacePolicy ? { workspacePolicy: options.workspacePolicy } : {}),
         };
         this.manageMaintenanceHandlers = new ManageMaintenanceHandlers(manageMaintenanceHandlersHost);
 
@@ -621,6 +623,7 @@ export class ToolHandlers {
             ...(options?.reclaimIdleMemoryForMutation
                 ? { reclaimIdleMemoryForMutation: options.reclaimIdleMemoryForMutation }
                 : {}),
+            ...(options?.workspacePolicy ? { workspacePolicy: options.workspacePolicy } : {}),
         };
         this.manageIndexingHandlers = new ManageIndexingHandlers(manageIndexingHandlersHost);
         const searchContext = this.context;
@@ -2097,8 +2100,8 @@ export class ToolHandlers {
         return this.manageIndexingHandlers.handleReindexCodebase(args);
     }
 
-    public async startAutomaticCreate(codebasePath: string) {
-        return this.manageIndexingHandlers.startAutomaticCreate(codebasePath);
+    public async startAutomaticCreate(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy) {
+        return this.manageIndexingHandlers.startAutomaticCreate(codebasePath, workspacePolicy);
     }
 
     public async startAutomaticReindex(codebasePath: string) {

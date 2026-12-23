@@ -59,25 +59,63 @@ export function retainResolutionState(stateDirectory: string, rootPath: string, 
  * Puts a Publication's retained state back as `rootPath`'s current state.
  * Accepts retained state produced for another root by re-keying its filename
  * prefix to `rootPath`'s key; validity is decided by content when read.
+ * When `sourceRootPath` is given and the Publication has no retained copy yet
+ * (e.g. a sibling's current Publication), reads directly from `stateDirectory`
+ * under `sourceRootPath`'s key without writing into the sibling.
  */
-export function restoreResolutionState(stateDirectory: string, rootPath: string, publicationDirectory: string): void {
+export function restoreResolutionState(
+    stateDirectory: string,
+    rootPath: string,
+    publicationDirectory: string,
+    sourceRootPath?: string,
+): void {
     const retained = path.join(publicationDirectory, RETAINED_STATE_DIRECTORY);
     try {
-        if (!fs.existsSync(retained)) return;
-        fs.mkdirSync(stateDirectory, { recursive: true });
         const targetRootKey = rootStateKey(rootPath);
-        for (const name of fs.readdirSync(retained)) {
-            const match = ROOT_KEYED_STATE_FILE_RE.exec(name);
-            if (match) {
-                const [, sourceRootKey, suffix] = match;
-                // Reference declaration caches hold root-bound absolute realpath witnesses.
-                if (sourceRootKey !== targetRootKey && suffix === REFERENCE_DECLARATIONS_SUFFIX) continue;
-                linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}${suffix}`));
-            } else if (name.endsWith('.json')) {
-                linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}.${name}`));
+        if (fs.existsSync(retained)) {
+            const entries = fs.readdirSync(retained);
+            if (entries.length > 0) {
+                fs.mkdirSync(stateDirectory, { recursive: true });
+                for (const name of entries) {
+                    const match = ROOT_KEYED_STATE_FILE_RE.exec(name);
+                    if (match) {
+                        const [, sourceRootKey, suffix] = match;
+                        // Reference declaration caches hold root-bound absolute realpath witnesses.
+                        if (sourceRootKey !== targetRootKey && suffix === REFERENCE_DECLARATIONS_SUFFIX) continue;
+                        linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}${suffix}`));
+                    } else if (name.endsWith('.json')) {
+                        linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}.${name}`));
+                    }
+                }
+                return;
             }
+        }
+        if (!sourceRootPath || !fs.existsSync(stateDirectory)) return;
+        const sourceRootKey = rootStateKey(sourceRootPath);
+        if (sourceRootKey === targetRootKey) return;
+        for (const name of fs.readdirSync(stateDirectory)) {
+            const match = ROOT_KEYED_STATE_FILE_RE.exec(name);
+            if (!match) continue;
+            const [, fileRootKey, suffix] = match;
+            if (fileRootKey !== sourceRootKey || suffix === REFERENCE_DECLARATIONS_SUFFIX) continue;
+            linkOver(path.join(stateDirectory, name), path.join(stateDirectory, `${targetRootKey}${suffix}`));
         }
     } catch (error) {
         warn('restore', rootPath, error);
+    }
+}
+
+/** Removes any persisted resolution state files owned by `rootPath` (cleanup after aborted seeding). */
+export function clearResolutionState(stateDirectory: string, rootPath: string): void {
+    try {
+        if (!fs.existsSync(stateDirectory)) return;
+        const targetRootKey = rootStateKey(rootPath);
+        for (const name of fs.readdirSync(stateDirectory)) {
+            const match = ROOT_KEYED_STATE_FILE_RE.exec(name);
+            if (!match || match[1] !== targetRootKey) continue;
+            fs.rmSync(path.join(stateDirectory, name), { force: true });
+        }
+    } catch (error) {
+        warn('clear', rootPath, error);
     }
 }

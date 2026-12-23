@@ -33,6 +33,8 @@ function writePublicationFixture(options: {
     lastUsedAtIso?: string;
     payloadBytes?: number;
     vectorDbPath?: string;
+    /** Generations labelled with their own clean commit. */
+    cleanIds?: string[];
 }) {
     const key = rootKey(options.canonicalRoot);
     const pubRoot = path.join(options.stateRoot, 'publications', key);
@@ -54,6 +56,12 @@ function writePublicationFixture(options: {
                 canonicalRoot: options.canonicalRoot,
                 createdAt: options.lastUsedAtIso ?? '2026-01-01T00:00:00.000Z',
                 vector: { collectionName },
+                ...(options.cleanIds?.includes(id) ? {
+                    status: 'complete', packageOwnership: true, navigation: { relativeRoot: 'navigation' },
+                    git: { commit: `commit-${id}`, dirty: false },
+                    policy: { policyHash: 'policy', controlSignature: 'controls' },
+                    format: { indexFormatVersion: 'f', embeddingIdentity: 'e', relationshipVersion: 'r' },
+                } : {}),
             }, null, 2),
         );
         if (options.payloadBytes && options.payloadBytes > 0) {
@@ -560,4 +568,42 @@ test('storage maintenance refuses symlinked publication and TypeScript cache dir
     assert.equal(runPublicationStorageMaintenance(options).removedTypescriptResolutionFiles, 0);
     assert.equal(fs.lstatSync(linkedCache).isSymbolicLink(), true);
     assert.equal(fs.readFileSync(outsideCache, 'utf8'), originalCache);
+});
+
+test('storage maintenance keeps indexes held for a branch switch and gives them up before any current index', (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-storage-retained-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const stateRoot = path.join(tmp, 'state');
+    const write = (name: string, lastUsedAtIso: string) => {
+        const canonicalRoot = fs.realpathSync(fs.mkdtempSync(path.join(tmp, `${name}-`)));
+        const written = writePublicationFixture({
+            stateRoot, canonicalRoot, currentId: 'now', retiredIds: ['kept', 'dirty'],
+            cleanIds: ['now', 'kept'], payloadBytes: 100_000, lastUsedAtIso,
+        });
+        return {
+            ...written,
+            has: (id: string) => fs.existsSync(path.join(written.pubRoot, 'generations', id)),
+            hasCollection: (name: string) => fs.existsSync(path.join(stateRoot, 'vector', 'native', `${name}.sqi`)),
+        };
+    };
+    const older = write('older', '2026-11-18T00:00:00.000Z');
+    const newer = write('newer', '2026-11-19T00:00:00.000Z');
+    const run = (maxStorageBytes: number) => runPublicationStorageMaintenance({
+        stateRoot, soleOwner: true, dryRun: false, nowMs: Date.parse('2026-11-20T00:00:00.000Z'),
+        maxStorageBytes, ...leasePortForStateRoot(stateRoot),
+    });
+
+    run(10_000_000);
+    for (const root of [older, newer]) {
+        assert.deepEqual(['now', 'kept', 'dirty'].map(root.has), [true, true, false]);
+        assert.ok(root.hasCollection(root.retiredCollections[0]!));
+        assert.equal(root.hasCollection(root.retiredCollections[1]!), false);
+    }
+
+    // Room for three of the four: the least recently used root's extra index goes.
+    const oneOver = run(inspectSatoriStorage(stateRoot).publicationsBytes + inspectSatoriStorage(stateRoot).vectorBytes - 50_000);
+    assert.deepEqual(oneOver.removedRoots, []);
+    assert.deepEqual([older.has('kept'), newer.has('kept')], [false, true]);
+    assert.equal(older.hasCollection(older.retiredCollections[0]!), false);
+    assert.ok(older.has('now') && newer.has('now'));
 });

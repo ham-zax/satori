@@ -20,7 +20,8 @@ export interface Publication {
     /**
      * Absent on older publications, null when no stable checkout could be observed.
      * The only field that changes after activation: a sync that verified the content
-     * unchanged on a clean checkout re-labels it (PublicationStore.relabelCurrentGit).
+     * unchanged on a clean checkout re-labels it (PublicationStore.relabelCurrentGit),
+     * as does making a retained Publication current again (PublicationStore.reactivate).
      */
     readonly git?: GitCheckout | null;
     readonly status: 'complete' | 'partial';

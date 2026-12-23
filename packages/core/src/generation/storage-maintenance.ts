@@ -545,6 +545,8 @@ interface InspectedGeneration {
     collectionName: string | null;
     canonicalRoot: string | null;
     createdAtMs: number;
+    /** Raw publication.json; retention validates what it reads from it. */
+    descriptor: unknown;
 }
 
 interface InspectedPublicationRoot {
@@ -640,6 +642,7 @@ function inspectPublicationRoot(
         let collectionName: string | null = null;
         let genCanonicalRoot: string | null = null;
         let createdAtMs = 0;
+        let descriptor: unknown = null;
         const descriptorPath = path.join(genDir, 'publication.json');
         const descRead = readJsonStrict(descriptorPath);
         if (descRead.status === 'uncertain') {
@@ -649,6 +652,7 @@ function inspectPublicationRoot(
                 markUncertain(`invalid publication.json at '${descriptorPath}'`, true);
             } else {
                 const parsedDesc = descRead.value;
+                descriptor = parsedDesc;
                 genCanonicalRoot = extractRootCandidate(rootKey, parsedDesc.canonicalRoot);
                 if (typeof parsedDesc.id === 'string' && parsedDesc.id !== entry.name) {
                     markUncertain(`publication.json id mismatch at '${descriptorPath}'`, true);
@@ -683,6 +687,7 @@ function inspectPublicationRoot(
             collectionName,
             canonicalRoot: genCanonicalRoot,
             createdAtMs,
+            descriptor,
         });
     }
 
@@ -780,6 +785,121 @@ function inspectPublicationRoot(
         protectedRoot,
         removed: false,
     };
+}
+
+// ---- Which earlier Publications of a root stay on disk ----
+// Runtime GC and storage maintenance must agree on this rule, or one would delete
+// what the other keeps for a branch switch. It lives here because this file is
+// copied alone into the CLI.
+
+export const MAX_RETAINED_PUBLICATIONS = 2;
+export const MAX_RETAINED_PUBLICATION_BYTES = 1024 ** 3;
+
+/** The descriptor facts retention depends on, read from trusted or raw JSON. */
+export interface ReusableDescriptor {
+    readonly commit: string;
+    readonly identity: string;
+}
+
+export interface RetentionCandidate extends ReusableDescriptor {
+    readonly id: string;
+    /** When this Publication last became current. */
+    readonly lastCurrentMs: number;
+    /** Null when the storage cannot be measured; it is then never retained. */
+    readonly measureBytes: () => number | null;
+}
+
+function record(value: unknown): Record<string, unknown> | null {
+    return isRecord(value) ? value : null;
+}
+
+/** Every identity two Publications must share before one can stand in for the other. */
+export function publicationIdentity(value: unknown): string | null {
+    const publication = record(value);
+    const policy = record(publication?.policy);
+    const format = record(publication?.format);
+    if (!publication || !policy || !format) return null;
+    const parts = [
+        policy.policyHash, policy.controlSignature,
+        format.indexFormatVersion, format.embeddingIdentity, format.relationshipVersion,
+    ];
+    return parts.every((part) => typeof part === 'string') ? JSON.stringify(parts) : null;
+}
+
+/** Null unless the Publication is complete and labelled with a clean commit. */
+export function describeReusablePublication(value: unknown): ReusableDescriptor | null {
+    const publication = record(value);
+    const git = record(publication?.git);
+    const identity = publicationIdentity(value);
+    if (
+        !publication || !git || identity === null
+        || publication.status !== 'complete'
+        || publication.packageOwnership !== true
+        || !record(publication.navigation)
+        || typeof git.commit !== 'string'
+        || git.dirty !== false
+    ) return null;
+    return { commit: git.commit, identity };
+}
+
+/**
+ * Keeps the most useful candidates within the count and byte limits. Commits on
+ * one branch would otherwise push out the branch the user will switch back to,
+ * so a commit that is still a branch tip ranks before a more recent one that is not.
+ */
+export function selectRetainedPublications(input: {
+    /** The current descriptor; nothing is retained without one. */
+    current: unknown;
+    candidates: readonly RetentionCandidate[];
+    branchTips?: ReadonlySet<string>;
+}): ReadonlySet<string> {
+    const retained = new Set<string>();
+    const identity = publicationIdentity(input.current);
+    if (identity === null) return retained;
+    const tips = input.branchTips;
+    const ranked = input.candidates
+        .filter((candidate) => candidate.identity === identity)
+        .sort((left, right) => (
+            Number(tips?.has(right.commit) ?? false) - Number(tips?.has(left.commit) ?? false)
+            || right.lastCurrentMs - left.lastCurrentMs
+            || (left.id < right.id ? -1 : 1)
+        ));
+    // One clean commit has one content under one policy: a second copy adds nothing,
+    // and dropping the older one also retires a copy that could not be reused.
+    const commits = new Set<string>();
+    const currentCommit = describeReusablePublication(input.current)?.commit;
+    if (currentCommit) commits.add(currentCommit);
+    let remaining = MAX_RETAINED_PUBLICATION_BYTES;
+    for (const candidate of ranked) {
+        if (retained.size >= MAX_RETAINED_PUBLICATIONS) break;
+        if (commits.has(candidate.commit)) continue;
+        const bytes = candidate.measureBytes();
+        if (bytes === null || bytes > remaining) continue;
+        remaining -= bytes;
+        commits.add(candidate.commit);
+        retained.add(candidate.id);
+    }
+    return retained;
+}
+
+/** Size of a directory tree without following links; null when it cannot be read. */
+export function measureDirectoryBytes(directory: string): number | null {
+    try {
+        let bytes = 0;
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+            const child = path.join(directory, entry.name);
+            if (entry.isDirectory()) {
+                const nested = measureDirectoryBytes(child);
+                if (nested === null) return null;
+                bytes += nested;
+            } else {
+                bytes += fs.lstatSync(child).size;
+            }
+        }
+        return bytes;
+    } catch {
+        return null;
+    }
 }
 
 export function runPublicationStorageMaintenance(
@@ -1051,6 +1171,36 @@ export function runPublicationStorageMaintenance(
         }
     };
 
+    /** The earlier Publications runtime GC keeps for a branch switch; the rule is shared. */
+    const selectRetainedGenerations = (root: InspectedPublicationRoot): ReadonlySet<string> => {
+        const candidates: RetentionCandidate[] = [];
+        for (const gen of root.generations) {
+            const reusable = gen.id === root.currentId ? null : describeReusablePublication(gen.descriptor);
+            if (!reusable || gen.collectionName === null || vectorDb.kind !== 'owned') continue;
+            const collectionDir = path.join(vectorDb.dbPath, `${gen.collectionName}.sqi`);
+            let lastCurrentMs: number;
+            try {
+                lastCurrentMs = fs.statSync(gen.dirPath).mtimeMs;
+            } catch {
+                continue;
+            }
+            candidates.push({
+                ...reusable,
+                id: gen.id,
+                lastCurrentMs,
+                measureBytes: () => {
+                    const generation = measureDirectoryBytes(gen.dirPath);
+                    const collection = measureDirectoryBytes(collectionDir);
+                    return generation === null || collection === null ? null : generation + collection;
+                },
+            });
+        }
+        return selectRetainedPublications({
+            current: root.generations.find((gen) => gen.id === root.currentId)?.descriptor,
+            candidates,
+        });
+    };
+
     // Phase A: Reclaim crash-survived retired & incompatible generations when soleOwner is proven.
     if (isSoleOwnerNow()) {
         for (const root of inspectedRoots) {
@@ -1060,10 +1210,11 @@ export function runPublicationStorageMaintenance(
                 continue;
             }
             const survivingGenerations: InspectedGeneration[] = [];
+            const retained = selectRetainedGenerations(root);
             for (const gen of root.generations) {
                 const isCurrent = root.currentId !== null && gen.id === root.currentId;
                 const isActiveCandidate = gen.collectionName !== null && root.candidateCollections.has(gen.collectionName);
-                if (isCurrent || isActiveCandidate) {
+                if (isCurrent || isActiveCandidate || retained.has(gen.id)) {
                     survivingGenerations.push(gen);
                     continue;
                 }
@@ -1170,6 +1321,32 @@ export function runPublicationStorageMaintenance(
                 if (left.isWorktree !== right.isWorktree) return left.isWorktree ? -1 : 1;
                 return left.lastUsedMs - right.lastUsedMs || left.rootKey.localeCompare(right.rootKey);
             });
+        // An earlier Publication kept only for a branch switch is worth less than any
+        // root's current index, so those go first, from every root.
+        const retainers = inspectedRoots
+            .filter((r) => !r.removed && !r.uncertain && !r.mutationActive)
+            .sort((left, right) => left.lastUsedMs - right.lastUsedMs || left.rootKey.localeCompare(right.rootKey));
+        for (const root of retainers) {
+            for (const gen of [...root.generations].sort((a, b) => a.createdAtMs - b.createdAtMs || a.id.localeCompare(b.id))) {
+                if (tracker.managedBytes() <= maxStorageBytes || !isSoleOwnerNow()) break;
+                if (gen.id === root.currentId || !describeReusablePublication(gen.descriptor)) continue;
+                if (gen.collectionName !== null && root.candidateCollections.has(gen.collectionName)) continue;
+                runWithGenerationFence(root, gen.id, () => {
+                    let bytesFreed = removeTarget(gen.dirPath, true);
+                    root.generations = root.generations.filter((other) => other.id !== gen.id);
+                    if (gen.collectionName !== null) {
+                        bytesFreed += removeCollectionDirIfUnreferenced(gen.collectionName, collectReferencedCollections());
+                    }
+                    removedRetiredGenerations.push({
+                        rootKey: root.rootKey,
+                        canonicalRoot: root.canonicalRoot,
+                        generationId: gen.id,
+                        bytesFreed,
+                    });
+                    return true;
+                });
+            }
+        }
         for (const candidate of evictable) {
             if (tracker.managedBytes() <= maxStorageBytes || !isSoleOwnerNow()) break;
             evictRoot(candidate, 'storage_budget');

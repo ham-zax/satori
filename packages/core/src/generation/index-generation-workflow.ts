@@ -16,7 +16,9 @@ import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingMemory
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
-import { observeGitCheckout, stableGitCheckout, type GitCheckout } from './git-checkout';
+import { observeGitCheckout, stableGitCheckout, waitForGitIndexLock, type GitCheckout } from './git-checkout';
+import { describeReusablePublication } from './storage-maintenance';
+import { selectCloserPublication, type PublicationSource } from './publication-reuse';
 import type {
     IndexCodebaseResult,
     ObservedResolvedIndexPolicy,
@@ -193,6 +195,13 @@ const NAVIGATION_DELTA_STATE_IDLE_MS = 2 * 60_000;
 // than the delete itself.
 const DELTA_DELETED_PATH_BATCH_SIZE = 200;
 
+type PreparedSourceChanges = {
+    readonly synchronizer: FileSynchronizer;
+    readonly preparedChanges: Awaited<ReturnType<FileSynchronizer['prepareChanges']>>;
+    readonly resolutionSourceControls: ReadonlySet<string>;
+    readonly packageOwnershipSourceControls: ReadonlySet<string>;
+};
+
 // ---- Narrow dependency ports ----
 export interface IndexGenerationWorkflowPorts {
     indexingResourcePlanner?: Pick<IndexingResourcePlanner, 'createPlan'>;
@@ -247,6 +256,14 @@ export interface IndexGenerationWorkflowPorts {
         git: GitCheckout,
         lease: RootMutationLease,
     ): void;
+    listReusablePublications(canonicalRoot: string): PublicationSource[];
+    isPublicationIntact(publication: PublicationRef): Promise<boolean>;
+    reactivatePublication(
+        canonicalRoot: string,
+        publicationId: string,
+        git: GitCheckout | null,
+        lease: RootMutationLease,
+    ): PublicationRef;
     collectPublicationGarbage(
         canonicalRoot: string,
         lease: RootMutationLease,
@@ -1462,6 +1479,8 @@ export class IndexGenerationWorkflow {
         codebasePath: string;
         canonicalRoot: string;
         sourcePublication: PublicationRef;
+        /** Differs from the source when a retained Publication is closer to the checkout. */
+        currentPublicationId: string;
         sourceCollectionName: string;
         sealedPolicy: ResolvedIndexPolicy;
         synchronizerKey: string;
@@ -1513,7 +1532,7 @@ export class IndexGenerationWorkflow {
             throw new Error('Atomic delta publication requires the Core-owned root mutation lease.');
         }
         const currentSource = this.ports.getCurrentPublicationSourceCheckpoint(input.canonicalRoot);
-        if (!currentSource || currentSource.ref.id !== sourcePublicationId) {
+        if (!currentSource || currentSource.ref.id !== input.currentPublicationId) {
             throw new Error(`Cannot incrementally synchronize '${input.codebasePath}': current Publication changed before candidate construction.`);
         }
         const sourceNavigationResource = this.ports.getPublicationNavigation(
@@ -1968,6 +1987,7 @@ export class IndexGenerationWorkflow {
         perfTrace('index.resource_plan', 0, resourceValues);
         console.log(`[IndexResources] ${resourceStatus.hint}`);
         const canonicalRoot = this.ports.canonicalizeCodebasePath(codebasePath);
+        await perfSpan('sync.git_lock_wait', () => waitForGitIndexLock(canonicalRoot, options.publicationSignal));
         // Drain the previous sync's deferred delta pack for this root before
         // doing new work: packing is idempotent, and a strict-mode pack
         // failure surfaces here instead of being lost in the background.
@@ -2039,17 +2059,6 @@ export class IndexGenerationWorkflow {
             this.ports.getIndexedExtensionsForCodebase(codebasePath),
             { sourceCheckpoint: currentPublicationSource.checkpoint },
         );
-        let {
-            resolutionSourceControls,
-            packageOwnershipSourceControls,
-            publicationSourceControls,
-        } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
-            canonicalRoot,
-            currentSynchronizer.getTrackedRelativePaths(),
-            this.ports.resolutionAnalyzer,
-        ), { initial: true });
-        currentSynchronizer.setAdditionalObservablePaths(publicationSourceControls);
-
         this.ports.registerSynchronizerForPublication(
             synchronizerKey,
             currentPublicationId,
@@ -2063,37 +2072,12 @@ export class IndexGenerationWorkflow {
 
         progressCallback?.({ phase: 'Checking for file changes...', current: 0, total: 100, percentage: 0 });
         const initialGit = await observeGitCheckout(canonicalRoot);
-        const prepareSource = () => currentSynchronizer.prepareChanges({ publicationSignal: options.publicationSignal });
-        let preparedChanges = await perfSpan('sync.prepare_changes', prepareSource);
-        const initialControlSet = new Set(publicationSourceControls);
-        const controlsMayHaveChanged = preparedChanges.changes.added.length > 0
-            || preparedChanges.changes.removed.length > 0
-            || preparedChanges.changes.modified.some((filePath) => initialControlSet.has(filePath));
-        if (controlsMayHaveChanged) {
-            const nextResolutionSourcePaths = new Set(currentSynchronizer.getTrackedRelativePaths());
-            for (const filePath of preparedChanges.changes.removed) nextResolutionSourcePaths.delete(filePath);
-            for (const filePath of preparedChanges.changes.added) nextResolutionSourcePaths.add(filePath);
-            const {
-                resolutionSourceControls: nextResolutionSourceControls,
-                packageOwnershipSourceControls: nextPackageOwnershipSourceControls,
-                publicationSourceControls: nextPublicationSourceControls,
-            } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
-                canonicalRoot,
-                [...nextResolutionSourcePaths],
-                this.ports.resolutionAnalyzer,
-            ));
-            if (JSON.stringify(nextPublicationSourceControls) !== JSON.stringify(publicationSourceControls)) {
-                resolutionSourceControls = nextResolutionSourceControls;
-                packageOwnershipSourceControls = nextPackageOwnershipSourceControls;
-                publicationSourceControls = nextPublicationSourceControls;
-                currentSynchronizer.setAdditionalObservablePaths(publicationSourceControls);
-                preparedChanges = await perfSpan('sync.prepare_changes', prepareSource, { retry: true });
-            }
-        }
+        const preparedSource = await this.prepareSourceChanges(
+            canonicalRoot, currentSynchronizer, options.publicationSignal,
+        );
+        const { preparedChanges } = preparedSource;
         const { added, removed, modified } = preparedChanges.changes;
         const totalChanges = added.length + removed.length + modified.length;
-        const resolutionControlSet = new Set(resolutionSourceControls);
-        const packageOwnershipControlSet = new Set(packageOwnershipSourceControls);
 
         if (totalChanges === 0) {
             options.assertMutationCurrent?.();
@@ -2137,22 +2121,213 @@ export class IndexGenerationWorkflow {
             throw new AtomicIncrementalPublicationUnsupportedError();
         }
 
+        const reused = await this.syncFromRetainedPublication({
+            initialGit, codebasePath, canonicalRoot, sealedPolicy, synchronizerKey,
+            current: currentPublicationSource, currentChanges: preparedChanges,
+            options, progressCallback, resourcePlan,
+        });
+        if (reused) return reused;
+
+        this.retainResolutionState(canonicalRoot, currentPublicationSource.ref, false);
         return this.performAtomicDeltaPublication({
             initialGit,
             codebasePath,
             canonicalRoot,
             sourcePublication: currentPublicationSource.ref,
+            currentPublicationId,
             sourceCollectionName: collectionName,
             sealedPolicy,
             synchronizerKey,
-            synchronizer: currentSynchronizer,
-            preparedChanges,
-            resolutionSourceControls: resolutionControlSet,
-            packageOwnershipSourceControls: packageOwnershipControlSet,
+            ...preparedSource,
             options,
             progressCallback,
             resourcePlan,
         });
+    }
+
+    /** Compares the checkout with one Publication's source checkpoint. */
+    private async prepareSourceChanges(
+        canonicalRoot: string,
+        synchronizer: FileSynchronizer,
+        publicationSignal: AbortSignal | undefined,
+    ): Promise<PreparedSourceChanges> {
+        let {
+            resolutionSourceControls,
+            packageOwnershipSourceControls,
+            publicationSourceControls,
+        } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
+            canonicalRoot,
+            synchronizer.getTrackedRelativePaths(),
+            this.ports.resolutionAnalyzer,
+        ), { initial: true });
+        synchronizer.setAdditionalObservablePaths(publicationSourceControls);
+        const prepareSource = () => synchronizer.prepareChanges({ publicationSignal });
+        let preparedChanges = await perfSpan('sync.prepare_changes', prepareSource);
+        const initialControlSet = new Set(publicationSourceControls);
+        const controlsMayHaveChanged = preparedChanges.changes.added.length > 0
+            || preparedChanges.changes.removed.length > 0
+            || preparedChanges.changes.modified.some((filePath) => initialControlSet.has(filePath));
+        if (controlsMayHaveChanged) {
+            const nextResolutionSourcePaths = new Set(synchronizer.getTrackedRelativePaths());
+            for (const filePath of preparedChanges.changes.removed) nextResolutionSourcePaths.delete(filePath);
+            for (const filePath of preparedChanges.changes.added) nextResolutionSourcePaths.add(filePath);
+            const {
+                resolutionSourceControls: nextResolutionSourceControls,
+                packageOwnershipSourceControls: nextPackageOwnershipSourceControls,
+                publicationSourceControls: nextPublicationSourceControls,
+            } = await perfSpan('sync.source_controls', () => collectPublicationSourceControls(
+                canonicalRoot,
+                [...nextResolutionSourcePaths],
+                this.ports.resolutionAnalyzer,
+            ));
+            if (JSON.stringify(nextPublicationSourceControls) !== JSON.stringify(publicationSourceControls)) {
+                resolutionSourceControls = nextResolutionSourceControls;
+                packageOwnershipSourceControls = nextPackageOwnershipSourceControls;
+                publicationSourceControls = nextPublicationSourceControls;
+                synchronizer.setAdditionalObservablePaths(publicationSourceControls);
+                preparedChanges = await perfSpan('sync.prepare_changes', prepareSource, { retry: true });
+            }
+        }
+        return {
+            synchronizer,
+            preparedChanges,
+            resolutionSourceControls: new Set(resolutionSourceControls),
+            packageOwnershipSourceControls: new Set(packageOwnershipSourceControls),
+        };
+    }
+
+    /** The Publication directory that owns an address's navigation root. */
+    private publicationDirectory(canonicalRoot: string, publicationId: string): string | undefined {
+        const navigation = this.ports.getPublicationNavigation(canonicalRoot, publicationId);
+        return navigation ? path.dirname(navigation.navigationRoot) : undefined;
+    }
+
+    private retainResolutionState(canonicalRoot: string, publication: PublicationRef, replacing: boolean): void {
+        // An ordinary edit on a dirty checkout never comes back, so it needs no copy.
+        if (!replacing && !describeReusablePublication(publication.publication)) return;
+        const directory = this.publicationDirectory(canonicalRoot, publication.id);
+        if (directory) this.ports.resolutionAnalyzer?.retainState?.(canonicalRoot, directory);
+    }
+
+    private restoreResolutionState(canonicalRoot: string, publicationId: string): void {
+        const directory = this.publicationDirectory(canonicalRoot, publicationId);
+        if (directory) this.ports.resolutionAnalyzer?.restoreState?.(canonicalRoot, directory);
+    }
+
+    /**
+     * Syncs from a retained Publication when one is closer to the checkout than the
+     * current one. Returns null whenever that is not provably right, and the caller
+     * then syncs from the current Publication as if nothing had been retained.
+     */
+    private async syncFromRetainedPublication(input: {
+        initialGit: GitCheckout | null;
+        codebasePath: string;
+        canonicalRoot: string;
+        sealedPolicy: ResolvedIndexPolicy;
+        synchronizerKey: string;
+        current: PublicationSource;
+        currentChanges: PreparedSourceChanges['preparedChanges'];
+        options: ReindexByChangeOptions;
+        progressCallback?: (progress: IndexingProgress) => void;
+        resourcePlan: IndexingResourcePlan;
+    }): Promise<ReindexByChangeResult | null> {
+        const { canonicalRoot, codebasePath, options } = input;
+        const lease = options.rootMutationLease;
+        if (!lease) return null;
+        const { added, removed, modified } = input.currentChanges.changes;
+        // Callers track changes against what was current, not against the reused source.
+        const changedFiles = Array.from(new Set([...added, ...removed, ...modified]));
+        const reported = { added: added.length, removed: removed.length, modified: modified.length, changedFiles };
+        let restored = false;
+        try {
+            const source = await perfSpan('sync.select_retained', async () => selectCloserPublication(
+                this.ports.listReusablePublications(canonicalRoot), input.currentChanges.fileHashes, changedFiles.length,
+            ));
+            if (!source || !await perfSpan('sync.verify_retained', () => this.ports.isPublicationIntact(source.ref))) return null;
+            const { publication } = source.ref;
+            const prepared = await this.prepareSourceChanges(canonicalRoot, new FileSynchronizer(
+                canonicalRoot,
+                this.ports.getActiveIgnorePatterns(codebasePath),
+                this.ports.getIndexedExtensionsForCodebase(codebasePath),
+                { sourceCheckpoint: source.checkpoint },
+            ), options.publicationSignal);
+            const { changes } = prepared.preparedChanges;
+            const remaining = changes.added.length + changes.removed.length + changes.modified.length;
+            // Files can change between the two scans.
+            if (remaining >= changedFiles.length) return null;
+            // Each scan trusts its own checkpoint's hash for a file whose stat still
+            // matches, so a wrong retained hash shows only as a disagreement.
+            const observed = input.currentChanges.fileHashes;
+            const { fileHashes } = prepared.preparedChanges;
+            if (fileHashes.size !== observed.size
+                || [...fileHashes].some(([filePath, hash]) => observed.get(filePath) !== hash)) return null;
+
+            // The retained state replaces the current one, so keep that first: an
+            // abandoned sync leaves the current Publication as the next base.
+            this.retainResolutionState(canonicalRoot, input.current.ref, true);
+            this.restoreResolutionState(canonicalRoot, source.ref.id);
+            restored = true;
+            if (remaining > 0) {
+                const result = await this.performAtomicDeltaPublication({
+                    initialGit: input.initialGit,
+                    codebasePath,
+                    canonicalRoot,
+                    sourcePublication: source.ref,
+                    currentPublicationId: input.current.ref.id,
+                    sourceCollectionName: publication.vector.collectionName,
+                    sealedPolicy: input.sealedPolicy,
+                    synchronizerKey: input.synchronizerKey,
+                    ...prepared,
+                    options,
+                    progressCallback: input.progressCallback,
+                    resourcePlan: input.resourcePlan,
+                });
+                return { ...result, ...reported };
+            }
+
+            const git = await stableGitCheckout(canonicalRoot, input.initialGit);
+            await prepared.preparedChanges.assertSourceObservationCurrent();
+            if (!await this.ports.isObservedIndexPolicyControlSignatureCurrent(
+                input.sealedPolicy as ObservedResolvedIndexPolicy,
+            )) throw new Error('index_policy_changed: Repository index-policy controls changed during the sync.');
+            options.assertMutationCurrent?.();
+            if (this.ports.getCurrentPublicationSourceCheckpoint(canonicalRoot)?.ref.id !== input.current.ref.id) {
+                throw new Error(`Cannot reuse Publication '${source.ref.id}': the current Publication changed during the sync.`);
+            }
+            try {
+                this.ports.reactivatePublication(canonicalRoot, source.ref.id, git, lease);
+            } catch (error) {
+                if (!(error instanceof PublicationActivationError) || error.durability !== 'durable') throw error;
+                console.warn(`[Context] Publication '${source.ref.id}' became crash-durable before reactivation acknowledgement failed: ${String(error.activationCause)}`);
+            }
+            await prepared.preparedChanges.commit(options.assertMutationCurrent);
+            for (const key of [input.synchronizerKey, publication.vector.collectionName]) {
+                this.ports.registerSynchronizerForPublication(key, source.ref.id, prepared.synchronizer);
+            }
+            this.retainNavigationDeltaState(undefined);
+            try {
+                await this.ports.collectPublicationGarbage(canonicalRoot, lease);
+            } catch (error) {
+                console.warn(`[Context] Publication GC after reuse retained retryable historical state for '${canonicalRoot}': ${String(error)}`);
+            }
+            input.progressCallback?.({ phase: 'Reused an earlier index', current: 100, total: 100, percentage: 100 });
+            console.log(`[Context] ✅ Reused Publication '${source.ref.id}' for ${changedFiles.length} changed file(s).`);
+            return {
+                ...reported,
+                collectionName: publication.vector.collectionName,
+                indexedFiles: publication.vector.indexedFiles,
+                totalChunks: publication.vector.totalChunks,
+                indexStatus: 'completed',
+            };
+        } catch (error) {
+            options.assertMutationCurrent?.();
+            options.publicationSignal?.throwIfAborted();
+            // The pointer may already have moved, so another attempt has no safe base.
+            if (this.ports.getCurrentPublicationSourceCheckpoint(canonicalRoot)?.ref.id !== input.current.ref.id) throw error;
+            if (restored) this.restoreResolutionState(canonicalRoot, input.current.ref.id);
+            console.warn(`[Context] Could not reuse a retained Publication for '${canonicalRoot}'; syncing from the current one: ${error instanceof Error ? error.message : String(error)}`);
+            return null;
+        }
     }
 
     private async collectSemanticAuxiliariesForLanguage(

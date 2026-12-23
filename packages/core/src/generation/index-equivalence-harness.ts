@@ -23,7 +23,7 @@ import { RootMutationRuntime } from './root-mutation-runtime';
  */
 
 /** Vectors are a pure function of the embedded text, which is recorded. */
-class RecordingEmbedding extends Embedding {
+export class RecordingEmbedding extends Embedding {
     protected maxTokens = 8192;
     readonly embeddedTexts: string[] = [];
     getDimension() { return 4; }
@@ -102,7 +102,7 @@ async function withSetting<T>(setting: ToggleSetting, run: () => Promise<T>): Pr
     }
 }
 
-function writeTree(root: string, files: Files): void {
+export function writeTree(root: string, files: Files): void {
     for (const [relativePath, source] of Object.entries(files)) {
         const absolutePath = path.join(root, relativePath);
         fs.mkdirSync(path.dirname(absolutePath), { recursive: true });
@@ -110,7 +110,7 @@ function writeTree(root: string, files: Files): void {
     }
 }
 
-async function withEnv<T>(values: Readonly<Record<string, string>>, run: () => Promise<T>): Promise<T> {
+export async function withEnv<T>(values: Readonly<Record<string, string>>, run: () => Promise<T>): Promise<T> {
     const previous = Object.fromEntries(Object.keys(values).map((name) => [name, process.env[name]]));
     Object.assign(process.env, values);
     try {
@@ -141,7 +141,7 @@ function stableJson(value: unknown): unknown {
 }
 
 /** Everything a publication exposes, with run-specific identities replaced. */
-async function snapshotPublication(context: Context, database: NativeVectorDatabase, root: string) {
+export async function snapshotPublication(context: Context, database: NativeVectorDatabase, root: string) {
     const current = context.getCurrentPublication(root);
     assert.ok(current, 'expected a publication');
     const navigation = context.getPublicationNavigationAddress(current);

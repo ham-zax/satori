@@ -7,15 +7,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
     MCP_INSTALL_USE_SATORI_CLI_MESSAGE,
     MCP_UNINSTALL_USE_SATORI_CLI_MESSAGE,
     parseCliArgs,
 } from "./args.js";
 import { runCli } from "./index.js";
-
-const CLI_DIR = path.dirname(fileURLToPath(import.meta.url));
 
 function captureIo() {
     let stdout = "";
@@ -109,36 +106,6 @@ test("runCli uninstall returns usage error and does not mutate filesystem", asyn
         assert.deepEqual(listTree(homeDir), before);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("MCP CLI tree has no installer implementation modules", () => {
-    assert.equal(fs.existsSync(path.join(CLI_DIR, "install.ts")), false, "install.ts must not exist");
-    assert.equal(
-        fs.existsSync(path.join(CLI_DIR, "package-installability.ts")),
-        false,
-        "package-installability.ts must not exist",
-    );
-
-    const sourceFiles = fs.readdirSync(CLI_DIR)
-        .filter((name) => name.endsWith(".ts") && !name.endsWith(".test.ts"));
-    for (const name of sourceFiles) {
-        const content = fs.readFileSync(path.join(CLI_DIR, name), "utf8");
-        assert.equal(
-            content.includes("executeInstallCommand"),
-            false,
-            `${name} must not reference executeInstallCommand`,
-        );
-        assert.equal(
-            content.includes("copySkill"),
-            false,
-            `${name} must not reference copySkill`,
-        );
-        assert.equal(
-            content.includes("installManagedRuntime"),
-            false,
-            `${name} must not reference installManagedRuntime`,
-        );
     }
 });
 

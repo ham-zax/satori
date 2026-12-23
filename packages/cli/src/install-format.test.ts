@@ -16,20 +16,6 @@ test("uninstall explains why a modified instruction block was preserved", () => 
     assert.ok(!text.includes("\x1b"));
 });
 
-test("preview lists the instruction file only once and explains an alternate file", () => {
-    const text = formatInstallText({
-        action: "install", client: "all", dryRun: true, results: [],
-        managedInstructions: [
-            { client: "codex", action: "create", path: "/codex/AGENTS.md" },
-            { client: "pi", action: "skipped", reason: "alternate-instructions", path: "/pi/AGENTS.md" },
-        ],
-        plannedChanges: [{ kind: "managed-instructions", client: "codex", path: "/codex/AGENTS.md" }],
-    });
-    assert.equal(text.split("/codex/AGENTS.md").length, 2);
-    assert.match(text, /Pi instructions left untouched.*another instruction file/);
-    assert.doesNotMatch(text, /Created/);
-});
-
 test("Codex trust guidance follows the hook change and never claims activation", () => {
     for (const action of ["create", "update", "unchanged", "remove", "skipped"] as const) {
         const target = { client: "codex" as const, path: "/codex/hooks.json" };

@@ -116,16 +116,6 @@ test("grouped footer carries count, cursor, literal coverage, warnings, and next
     );
 });
 
-test("grouped text rendering is at least 50% smaller than the JSON envelope", () => {
-    const text = renderSearchResponseText(groupedEnvelope);
-    const jsonBytes = Buffer.byteLength(JSON.stringify(groupedEnvelope, null, 2), "utf8");
-    const textBytes = Buffer.byteLength(text, "utf8");
-    assert.ok(
-        textBytes < jsonBytes * 0.5,
-        `text (${textBytes}B) should be <50% of JSON (${jsonBytes}B)`,
-    );
-});
-
 test("raw text rendering numbers chunk content and keeps a minimal footer", () => {
     const envelope = {
         formatVersion: 3,

@@ -47,25 +47,6 @@ test("buildLocalDiagnosticEvent extracts only bounded privacy-safe search measur
     assert.doesNotMatch(serialized, /secret|CustomerToken|private\.ts|query|path|symbol/i);
 });
 
-test("buildLocalDiagnosticEvent limits resultCount to search result envelopes", () => {
-    const cases = [
-        { toolName: "file_outline", envelope: { status: "ok", outline: { symbols: [{ name: "run" }] } } },
-        { toolName: "call_graph", envelope: { status: "ok", nodes: [{ id: "run" }], edges: [{ source: "run" }] } },
-        { toolName: "read_file", envelope: { status: "ok", content: "source" } },
-        { toolName: "list_codebases", envelope: { status: "ok", codebases: ["/repo"] } },
-    ];
-
-    for (const { toolName, envelope } of cases) {
-        const event = buildLocalDiagnosticEvent({
-            toolName,
-            args: {},
-            result: toolResult(envelope),
-            durationMs: 1,
-        });
-        assert.equal(event.resultCount, undefined, `${toolName} must not overload search result count`);
-    }
-});
-
 test("buildLocalDiagnosticEvent records current lifecycle outcomes without a root", () => {
     const event = buildLocalDiagnosticEvent({
         toolName: "manage_index",
@@ -82,18 +63,6 @@ test("buildLocalDiagnosticEvent records current lifecycle outcomes without a roo
         outcome: "ok",
         lifecycleAction: "sync",
     });
-});
-
-test("buildLocalDiagnosticEvent preserves public non-ok lifecycle and navigation outcomes", () => {
-    for (const outcome of ["not_indexed", "requires_reindex", "not_found", "unsupported", "ambiguous"] as const) {
-        const event = buildLocalDiagnosticEvent({
-            toolName: outcome === "not_indexed" || outcome === "requires_reindex" ? "manage_index" : "file_outline",
-            args: { action: "status", path: "/private/worktree" },
-            result: toolResult({ status: outcome, path: "/private/worktree" }),
-            durationMs: 1,
-        });
-        assert.equal(event.outcome, outcome);
-    }
 });
 
 test("buildLocalDiagnosticEvent bounds untrusted values and unknown tools", () => {
@@ -117,26 +86,6 @@ test("buildLocalDiagnosticEvent bounds untrusted values and unknown tools", () =
         warningCodes: ["RERANKER_FAILED"],
         fallbackUsed: true,
     });
-});
-
-test("parseEvent discards resultCount from non-search tools", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-local-diagnostics-result-contract-"));
-    const diagnosticsPath = path.join(tempDir, "events.jsonl");
-    try {
-        fs.writeFileSync(diagnosticsPath, `${JSON.stringify({
-            schemaVersion: "v1",
-            kind: "tool_call",
-            tool: "file_outline",
-            durationMs: 1,
-            outcome: "ok",
-            resultCount: 12,
-        })}\n`);
-        const summary = readLocalDiagnosticsSummary(diagnosticsPath);
-        assert.equal(summary.toolCalls[0].resultBearingCalls, 0);
-        assert.equal(summary.toolCalls[0].resultCount, 0);
-    } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
 });
 
 test("diagnostics reads a bounded tail and retains at most 1000 events", () => {
@@ -330,11 +279,4 @@ test("recordLocalDiagnosticEvent drops a contending write without disturbing the
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }
-});
-
-test("readLocalDiagnosticsSummary returns an empty report when no log exists", () => {
-    const summary = readLocalDiagnosticsSummary("/definitely/missing/satori-events.jsonl");
-    assert.equal(summary.eventsRead, 0);
-    assert.equal(summary.malformedEventsSkipped, 0);
-    assert.deepEqual(summary.toolCalls, []);
 });

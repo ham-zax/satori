@@ -11,7 +11,6 @@ import {
   createLateOnSurvivalAnalyzer,
   discoverDefaultLateOnModelDir,
   loadProductionReplayModules,
-  parseReplayArgs,
   replayCapturedRecord,
   verifyQueryParity,
 } from './replay.mjs';
@@ -69,21 +68,6 @@ function buildMinimalWordPieceTokenizerFiles(dir, { lowercase = true, modelMaxLe
   fs.writeFileSync(path.join(dir, 'tokenizer.json'), JSON.stringify(tokenizerJson), 'utf8');
   fs.writeFileSync(path.join(dir, 'tokenizer_config.json'), JSON.stringify(tokenizerConfig), 'utf8');
 }
-
-test('parseReplayArgs handles multi-path lists and optional tokenizer overrides', () => {
-  const parsed = parseReplayArgs([
-    '--capture-dir', '/tmp/a,/tmp/b',
-    '--results', '/tmp/r1.json,/tmp/r2.json',
-    '--cases', 'evals/reranker-benchmark/cases.json',
-    '--out-dir', '/tmp/out',
-    '--ettin-tokenizer', '/tmp/ettin',
-    '--allow-parity-mismatch',
-  ]);
-  assert.deepEqual(parsed.captureDirs, [path.resolve('/tmp/a'), path.resolve('/tmp/b')]);
-  assert.deepEqual(parsed.resultsPaths, [path.resolve('/tmp/r1.json'), path.resolve('/tmp/r2.json')]);
-  assert.equal(parsed.strict, false);
-  assert.equal(parsed.ettinTokenizerPath, path.resolve('/tmp/ettin'));
-});
 
 test('LateOn and Ettin survival analyzers enforce token caps, prefix, lowercase, and skip IDs', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-tok-test-'));

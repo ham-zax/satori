@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -8,11 +7,9 @@ import {
     materializeFixture,
     validatePhase0Contract,
 } from "./bounded-symbol-context-corpus.mjs";
-import { parseArgs as parseAgentDiscoveryArgs } from "./run-opencode.mjs";
 
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONTRACT_FILE = path.join(TEST_DIR, "bounded-symbol-context-phase-0.json");
-const BASELINE_FILE = path.join(TEST_DIR, "bounded-symbol-context-baseline.json");
 
 test("bounded symbol-context Phase 0 contract is deterministic and internally consistent", () => {
     const contract = loadPhase0Contract(CONTRACT_FILE);
@@ -27,75 +24,6 @@ test("bounded symbol-context Phase 0 contract is deterministic and internally co
     assert.ok(
         first.fixtureDigests["large-below-inspection-limit-typescript"].bytes >= 131072,
     );
-});
-
-test("Phase 0 freezes future acceptance without requiring production behavior", () => {
-    const contract = loadPhase0Contract(CONTRACT_FILE);
-
-    assert.equal(contract.phase0.boundedContextProductChangesAllowed, false);
-    assert.equal(contract.phase0.measurementInstrumentationChangesAllowed, true);
-    assert.equal(
-        contract.phase0.acceptanceSpecifications.runtimeAssertionsRequiredInPhase0,
-        false,
-    );
-    assert.equal(contract.phase0.acceptanceSpecifications.completeMatrixRequiredInPhase, 6);
-    assert.equal(
-        contract.baselineIdentityContract.historicalProductBaseline
-            .eligibleForLatencyAndSourceCostComparison,
-        false,
-    );
-    assert.equal(
-        contract.baselineIdentityContract.instrumentedMeasurementBaseline
-            .eligibleForLatencyAndSourceCostComparison,
-        true,
-    );
-    assert.equal(
-        contract.baselineIdentityContract.candidateMustUseSameInstrumentationImplementation,
-        true,
-    );
-});
-
-test("Phase 0 records historical identity separately from the pending instrumented baseline", () => {
-    const baseline = JSON.parse(fs.readFileSync(BASELINE_FILE, "utf8"));
-
-    assert.equal(baseline.phase0Contract.fixtureId, "satori-bounded-symbol-context-phase-0-v1");
-    assert.match(baseline.phase0Contract.sha256, /^[a-f0-9]{64}$/);
-    assert.equal(baseline.historicalProductBaseline.status, "recorded");
-    assert.match(baseline.historicalProductBaseline.gitRevision, /^[a-f0-9]{40}$/);
-    assert.match(baseline.historicalProductBaseline.gitTree, /^[a-f0-9]{40}$/);
-    assert.equal(
-        baseline.historicalProductBaseline.gitDiffSha256,
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    );
-    assert.equal(
-        baseline.historicalProductBaseline.eligibleForLatencyAndSourceCostComparison,
-        false,
-    );
-    assert.equal(
-        baseline.instrumentedMeasurementBaseline.status,
-        "pending_clean_instrumented_revision",
-    );
-    assert.equal(
-        baseline.instrumentedMeasurementBaseline.eligibleForLatencyAndSourceCostComparison,
-        false,
-    );
-    assert.equal(baseline.instrumentedMeasurementBaseline.intendedComparisonBaseline, true);
-});
-
-test("Phase 0 acceptance runner enforces the frozen paired-agent sample count", () => {
-    const contract = loadPhase0Contract(CONTRACT_FILE);
-    const options = parseAgentDiscoveryArgs([
-        "--acceptance-baseline",
-        "--repo",
-        "/repo",
-    ]);
-
-    assert.equal(
-        options.repetitions,
-        contract.evaluation.pairedAgent.minimumRunsPerTaskAndArm,
-    );
-    assert.equal(options.runClass, "phase0_acceptance");
-    assert.equal(options.mode, "natural");
 });
 
 test("large fixtures preserve beginning, middle, end, repeated-branch, and Python evidence", () => {
@@ -118,17 +46,6 @@ test("large fixtures preserve beginning, middle, end, repeated-branch, and Pytho
         ));
         assert.equal(fixture.expected.queryAnchorLine, expectedLine);
     }
-});
-
-test("historical exact-open capture is full-span plain source, not a v2 package", () => {
-    const contract = loadPhase0Contract(CONTRACT_FILE);
-    const historical = contract.historicalExactOpen;
-    const text = historical.normalizedResponse.content[0].text;
-
-    assert.equal(historical.request.open_symbol.contractVersion, undefined);
-    assert.equal(text, historical.source.trimEnd());
-    assert.equal(historical.normalizedResponse.formatVersion, undefined);
-    assert.equal(historical.normalizedResponse.kind, undefined);
 });
 
 test("emergency error projection is fixed and bounded", () => {

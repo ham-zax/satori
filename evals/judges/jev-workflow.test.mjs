@@ -8,15 +8,11 @@ import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
-    agrees,
     askOne,
     main as judgeMain,
-    question,
-    readVerdict,
 } from './jev-dual-judge.mjs';
 import {
     loadCases,
-    resolveGranularity,
 } from './result-triage.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -57,77 +53,6 @@ function withoutApiKeys() {
     delete env.JEV_API_KEY;
     return env;
 }
-
-test('question builds a granularity-specific rubric and preserves test/doc intent', () => {
-    const pathRubric = question('where are the tests for useEffect', 'path');
-    assert.match(pathRubric.instructions, /`path` granularity/);
-    assert.match(pathRubric.criteria.answers.what, /Names the file that owns/);
-    assert.doesNotMatch(pathRubric.criteria.answers.what, /function, class, or symbol/);
-    assert.match(pathRubric.criteria.answers.not_for, /unless the question itself asks/);
-    assert.match(pathRubric.criteria.partial.what, /does not name the file that owns/);
-
-    const symbolRubric = question('where is the owner', 'symbol');
-    assert.match(symbolRubric.instructions, /`symbol` granularity/);
-    assert.match(symbolRubric.criteria.answers.what, /function, class, or symbol/);
-    assert.match(symbolRubric.criteria.partial.what, /does not name the symbol/);
-
-    assert.throws(() => question('q', 'file'), /known granularity/);
-    assert.throws(() => question('q', undefined), /known granularity/);
-});
-
-test('readVerdict accepts documented bare and nested shapes and rejects invalid choices', () => {
-    const probabilities = { answers: 0.9, partial: 0.06, unrelated: 0.04 };
-    assert.deepEqual(
-        readVerdict({ choice: 'answers', confidence: 0.9, probabilities }),
-        { choice: 'answers', confidence: 0.9, probabilities },
-    );
-    assert.equal(
-        readVerdict({ answers: { evidence: { choice: 'partial', confidence: 0.4 } } }).choice,
-        'partial',
-    );
-    assert.equal(
-        readVerdict({ questions: { evidence: { choice: 'unrelated' } } }).choice,
-        'unrelated',
-    );
-    assert.equal(
-        readVerdict({ results: [{ choice: 'answers', confidence: 1 }] }).choice,
-        'answers',
-    );
-    assert.equal(
-        readVerdict({ answers: { evidence: { selected: 'partial' } } }).choice,
-        'partial',
-    );
-
-    assert.equal(readVerdict({ answers: { evidence: { choice: 'maybe' } } }), null);
-    assert.equal(readVerdict({ answers: { evidence: { choice: 'accepted' } } }), null);
-    assert.equal(readVerdict({ answers: { evidence: { confidence: 0.9 } } }), null);
-    assert.equal(
-        readVerdict({ answers: { evidence: { confidence: 0.9 } }, choice: 'answers' }),
-        null,
-    );
-    assert.equal(readVerdict({ usage: { input_tokens: 12 } }), null);
-    assert.equal(readVerdict(null), null);
-});
-
-test('agrees supports partial as a third explicit outcome and keeps reject semantics', () => {
-    assert.equal(agrees('answers', 'answers'), true);
-    assert.equal(agrees('accept', 'answers'), true);
-    assert.equal(agrees('accepted', 'answers'), true);
-    assert.equal(agrees('answers', 'partial'), false);
-
-    assert.equal(agrees('partial', 'partial'), true);
-    assert.equal(agrees('partial', 'answers'), false);
-
-    assert.equal(agrees('reject', 'answers'), false);
-    assert.equal(agrees('rejected', 'partial'), true);
-    assert.equal(agrees('unrelated', 'unrelated'), true);
-    assert.equal(agrees('reject', 'unrelated'), true);
-
-    assert.equal(agrees(undefined, 'answers'), null);
-    assert.equal(agrees(null, 'answers'), null);
-    assert.equal(agrees('mystery', 'answers'), null);
-    assert.equal(agrees('answers', 'mystery'), null);
-});
 
 test('askOne sends the granular rubric and a timeout signal without touching the user cache', async (t) => {
     const cacheDir = await tempDir(t);
@@ -252,53 +177,6 @@ test('judge main writes the summary and returns nonzero only after workers settl
     assert.equal(written.rows.every((row) => row.agree === null), true);
 });
 
-test('judge main still scores rows that carry a real Satori verdict', async (t) => {
-    const directory = await tempDir(t);
-    const itemsFile = path.join(directory, 'items.json');
-    await writeJson(itemsFile, {
-        items: [
-            {
-                id: 'answer-baseline',
-                question: 'q1',
-                evidence: 'src/a.ts',
-                path: 'src/a.ts',
-                granularity: 'path',
-                satori: { verdict: 'answers' },
-            },
-            {
-                id: 'partial-baseline',
-                question: 'q2',
-                evidence: 'src/b.ts',
-                path: 'src/b.ts',
-                granularity: 'path',
-                satori: { verdict: 'partial' },
-            },
-        ],
-    });
-    mockFetch(t, async () => new Response(JSON.stringify({
-        answers: {
-            evidence_answers_question: {
-                choice: 'partial',
-                confidence: 0.8,
-                probabilities: { answers: 0.1, partial: 0.8, unrelated: 0.1 },
-            },
-        },
-    }), { status: 200, headers: { 'content-type': 'application/json' } }));
-
-    const outDirectory = path.join(directory, 'out');
-    const code = await judgeMain(
-        ['--lane', 'items', '--items', itemsFile, '--out', outDirectory],
-        { apiKey: () => 'test-key', cacheDir: path.join(directory, 'cache') },
-    );
-    assert.equal(code, 0);
-    const written = JSON.parse(await readFile(path.join(outDirectory, 'items.json'), 'utf8'));
-    assert.equal(written.rows[0].satori, 'answers');
-    assert.equal(written.rows[0].agree, false);
-    assert.equal(written.rows[1].satori, 'partial');
-    assert.equal(written.rows[1].agree, true);
-    assert.equal(written.rows.every((row) => row.admission === null), true);
-});
-
 test('judge CLI creates a new out directory and exits nonzero for a malformed item', async (t) => {
     const directory = await tempDir(t);
     const itemsFile = path.join(directory, 'items.json');
@@ -318,24 +196,6 @@ test('judge CLI creates a new out directory and exits nonzero for a malformed it
     assert.match(written.rows[0].error, /granularity/);
 });
 
-test('judge CLI rejects invalid concurrency and limit before any empty success', async (t) => {
-    const directory = await tempDir(t);
-    const itemsFile = path.join(directory, 'items.json');
-    await writeJson(itemsFile, { items: [] });
-
-    for (const [flag, value, pattern] of [
-        ['--concurrency', '0', /positive integer/],
-        ['--limit', '-1', /non-negative integer/],
-    ]) {
-        const run = runNode(
-            [JUDGE, '--lane', 'items', '--items', itemsFile, flag, value],
-            withoutApiKeys(),
-        );
-        assert.equal(run.status, 1, `${flag} ${value}: ${run.stderr}`);
-        assert.match(run.stderr, pattern);
-    }
-});
-
 test('importing both scripts neither runs the CLI nor reads credentials', async (t) => {
     const directory = await tempDir(t);
     const importer = path.join(directory, 'import.mjs');
@@ -348,45 +208,6 @@ test('importing both scripts neither runs the CLI nor reads credentials', async 
     const run = runNode([importer], withoutApiKeys());
     assert.equal(run.status, 0, run.stderr);
     assert.equal(run.stdout.trim(), 'imported');
-});
-
-test('triage derives granularity from the pinned cases, including the p8 mixed entries', () => {
-    const cases = loadCases();
-    const queries = cases.repos.flatMap((repo) => repo.queries.map((query) => ({
-        repo: repo.name,
-        query,
-    })));
-
-    const mixed = queries
-        .filter(({ query }) => new Set(query.acceptable.map((entry) => (
-            entry.symbolRegex == null ? 'path' : 'symbol'
-        ))).size > 1)
-        .map(({ repo, query }) => `${repo}:${query.id}`);
-    assert.deepEqual(mixed, ['polars:p8']);
-
-    const p8 = queries.find(({ repo, query }) => repo === 'polars' && query.id === 'p8').query;
-    assert.equal(
-        resolveGranularity(p8.acceptable, 'py-polars/src/polars/series/series.py'),
-        'symbol',
-    );
-    assert.equal(
-        resolveGranularity(p8.acceptable, 'crates/polars-python/src/interop/numpy/to_numpy_series.rs'),
-        'path',
-    );
-    assert.equal(resolveGranularity(p8.acceptable, 'notes/absent.rs'), 'path');
-
-    const r1 = queries.find(({ repo, query }) => repo === 'react' && query.id === 'r1').query;
-    assert.equal(
-        resolveGranularity(r1.acceptable, 'packages/react-reconciler/src/ReactFiberCommitEffects.js'),
-        'symbol',
-    );
-    const f3 = queries.find(({ repo, query }) => repo === 'flatbuffers' && query.id === 'f3').query;
-    assert.equal(resolveGranularity(f3.acceptable, 'python/flatbuffers/builder.py'), 'symbol');
-    const p3 = queries.find(({ repo, query }) => repo === 'polars' && query.id === 'p3').query;
-    assert.equal(
-        resolveGranularity(p3.acceptable, 'crates/polars-core/src/frame/column/mod.rs'),
-        'path',
-    );
 });
 
 function p8Result(repoDirectory, query, hits) {

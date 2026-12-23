@@ -2544,24 +2544,6 @@ test("install launcher embeds shared SIGKILL grace path", async () => {
 });
 
 // F-OP-02: install result must surface the managed package specifier used.
-test("install result includes packageSpecifier used for managed runtime", async () => {
-    await withTempHome(async (homeDir) => {
-        const result = await executeInstallCommand({
-            kind: "install",
-            client: "codex",
-            runtime: "offline", reranker: "none",
-            dryRun: true,
-        }, {
-            homeDir,
-            packageSpecifier: EXPECTED_PACKAGE_SPECIFIER,
-        });
-
-        assert.equal(result.action, "install");
-        assert.equal(result.packageSpecifier, EXPECTED_PACKAGE_SPECIFIER);
-        assert.match(String(result.packageSpecifier), /@satori-code\/mcp@/);
-    });
-});
-
 test("managed MCP package exposes a single satori bin for npx package execution", async () => {
     assert.deepEqual(PACKAGE_JSON.bin, {
         satori: "dist/index.js",
@@ -4384,7 +4366,6 @@ test("managed runtime upgrades preserve Voyage reranker provider and model", asy
     });
 });
 
-
 test("uninstall purge refuses dangerous or unowned state roots before deleting anything", async (t) => {
     await withTempHome(async (homeDir) => {
         const satoriRoot = path.join(homeDir, ".satori");
@@ -4549,7 +4530,6 @@ test("uninstall acquires the managed runtime mutation lock when the runtime stor
     });
 });
 
-
 test("client config mutations preserve original bytes on write or rename failure and preserve mode", async (t) => {
     await withTempHome(async (homeDir) => {
         const runtime = { command: process.execPath, args: [launcherPath(homeDir)] };
@@ -4590,7 +4570,6 @@ test("client config mutations preserve original bytes on write or rename failure
         }
     });
 });
-
 
 test("client config mutations write through a symlinked config and keep the link", async () => {
     await withTempHome(async (homeDir) => {

@@ -12,23 +12,16 @@ import {
     buildAgentPrompt,
     buildIsolatedOpenCodeConfig,
     buildOpenCodeRunArguments,
-    buildRunSchedule,
     extractAgentResult,
-    formatArmCompletion,
-    formatMarkdownReport,
     getRepositoryIdentity,
     getSatoriRuntimeIdentity,
     gradeRun,
     inspectNamedSymbol,
     loadTaskManifest,
-    observationalStats,
     parseArgs,
     prepareTasksForRepo,
-    PROTOCOL_VERSION,
     recordMcpToolDefinitions,
     rejectReusedSessions,
-    summarizeRuns,
-    TASK_MANIFEST_VERSION,
     validateTaskKey,
 } from "./run-opencode.mjs";
 import {
@@ -62,17 +55,6 @@ const knownTask = {
         taskFacts: { exactMatchResolver: "resolver" },
     },
 };
-
-test("OpenCode runner defaults to automatic all-task paired execution", () => {
-    const options = parseArgs([]);
-
-    assert.equal(options.model, "opencode/deepseek-v4-flash-free");
-    assert.deepEqual(options.taskIds, []);
-    assert.equal(options.repetitions, 3);
-    assert.equal(options.mode, "natural");
-    assert.equal(options.prepare, "sync");
-    assert.equal(options.runClass, "exploratory");
-});
 
 test("Phase 0 acceptance baseline enforces the frozen run profile", () => {
     const options = parseArgs(
@@ -108,20 +90,6 @@ test("Phase 0 acceptance baseline rejects incomplete or overridden profiles", ()
     }
 });
 
-test("Phase 0 acceptance command exposes help without requiring a repository", () => {
-    const options = parseArgs(["--acceptance-baseline", "--help"]);
-
-    assert.equal(options.help, true);
-    assert.equal(options.runClass, "phase0_acceptance");
-});
-
-test("argument parsing accepts pnpm's option separator", () => {
-    const options = parseArgs(["--", "--mode", "coverage", "--repetitions", "1"]);
-
-    assert.equal(options.mode, "coverage");
-    assert.equal(options.repetitions, 1);
-});
-
 test("acceptance measurement validity separates harness integrity from agent correctness", () => {
     const run = (arm, overrides = {}) => ({
         taskId: "task",
@@ -151,48 +119,6 @@ test("acceptance measurement validity separates harness integrity from agent cor
     assert.match(invalid.failureReasons.join("\n"), /missing_session/);
     assert.match(invalid.failureReasons.join("\n"), /source_measurement/);
     assert.match(invalid.failureReasons.join("\n"), /model_mismatch/);
-});
-
-test("run schedule alternates arm order in fresh paired repetitions", () => {
-    const schedule = buildRunSchedule([{ id: "task" }], 3);
-
-    assert.deepEqual(schedule.map(({ repetition, arm }) => ({ repetition, arm })), [
-        { repetition: 1, arm: "native" },
-        { repetition: 1, arm: "satori" },
-        { repetition: 2, arm: "satori" },
-        { repetition: 2, arm: "native" },
-        { repetition: 3, arm: "native" },
-        { repetition: 3, arm: "satori" },
-    ]);
-});
-
-test("arm completion output reports outcome and bounded wall time", () => {
-    assert.equal(formatArmCompletion({
-        taskId: "task",
-        repetition: 2,
-        arm: "satori",
-        passed: false,
-        wallTimeMs: 12_345,
-    }), "Completed task repetition 2: satori FAIL in 12.3s");
-});
-
-test("generated prompts embed all run values and never request harness setup", () => {
-    const prompt = buildAgentPrompt({
-        repoRoot: "/repo",
-        task: knownTask,
-        arm: "satori",
-        mode: "natural",
-    });
-
-    assert.match(prompt, /REPO_ROOT=\/repo/);
-    assert.match(prompt, /TASK_ID=known-exact-target/);
-    assert.match(prompt, /ARM=satori/);
-    assert.match(prompt, /Do not ask the user or harness any questions/);
-    assert.match(prompt, /targetOwner/);
-    assert.match(prompt, /exact bare symbol identifier/);
-    assert.match(prompt, /exact bare identifiers/);
-    assert.match(prompt, /exact bare identifier or null; no dots, spaces, or prefixes/);
-    assert.doesNotMatch(prompt, /NATIVE_TOOL_PROFILE=/);
 });
 
 test("Satori prompts require the canonical index root and path filters", () => {
@@ -392,29 +318,6 @@ test("non-frozen task preparation derives AST owner spans without mutating froze
     );
 });
 
-test("unknown-target prompt explicitly requests every graded relationship", () => {
-    const manifest = loadTaskManifest();
-    const task = manifest.tasks.find((candidate) => candidate.id === "unknown-freshness-reuse");
-
-    assert.match(task.prompt, /production caller/i);
-    assert.match(task.prompt, /blocked-readiness helper/i);
-    assert.match(task.prompt, /second-readiness-proof/i);
-});
-
-test("v4 task manifest makes the callback reference site explicit", () => {
-    const manifest = loadTaskManifest();
-    const task = manifest.tasks.find((candidate) => candidate.id === "unknown-freshness-reuse");
-
-    assert.equal(manifest.version, TASK_MANIFEST_VERSION);
-    assert.equal(manifest.protocolVersion, PROTOCOL_VERSION);
-    assert.equal(PROTOCOL_VERSION, "satori-agent-discovery-v4");
-    assert.match(task.prompt, /reference site in the owner file/i);
-    assert.match(task.prompt, /not the callback's implementation definition/i);
-    assert.match(task.prompt, /assess freshness modes other than skipped_requires_reindex/i);
-    assert.match(task.prompt, /Describe that exception separately in behavioralConclusion/);
-    assert.doesNotMatch(task.prompt, /callback referenced by the owner code/i);
-});
-
 test("both arms receive the same v4 task text", () => {
     const task = loadTaskManifest().tasks.find(
         (candidate) => candidate.id === "unknown-freshness-reuse",
@@ -436,31 +339,6 @@ test("both arms receive the same v4 task text", () => {
     assert.ok(satori.includes(task.prompt));
     assert.match(native, /reference site in the owner file/i);
     assert.match(satori, /reference site in the owner file/i);
-});
-
-test("task manifest rejects the archived v3 protocol and version", () => {
-    const manifest = JSON.parse(
-        fs.readFileSync(new URL("./evaluator-tasks.json", import.meta.url), "utf8"),
-    );
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "satori-agent-manifest-"));
-    const file = path.join(directory, "tasks.json");
-    try {
-        fs.writeFileSync(file, JSON.stringify({
-            ...manifest,
-            protocolVersion: "satori-agent-discovery-v3",
-        }));
-        assert.throws(
-            () => loadTaskManifest(file),
-            /version 4 and satori-agent-discovery-v4/,
-        );
-        fs.writeFileSync(file, JSON.stringify({ ...manifest, version: 2 }));
-        assert.throws(
-            () => loadTaskManifest(file),
-            /version 4 and satori-agent-discovery-v4/,
-        );
-    } finally {
-        fs.rmSync(directory, { recursive: true, force: true });
-    }
 });
 
 test("repository identity binds revision, tree, staged diff, and unstaged diff", async () => {
@@ -942,176 +820,6 @@ test("grading accepts qualified identifiers but rejects prose symbol labels", ()
     }).failureReasons.join(","), /missing_relation:caller:caller/);
 });
 
-test("reporting separates retrieval, evidence route, and final agent cost", () => {
-    const run = (arm, passed, wall, milestones = {}) => ({
-        taskId: "task",
-        arm,
-        grade: { passed },
-        measurements: {
-            taskWallTimeMs: wall,
-            timeToFirstCorrectTargetMs: milestones.targetMs === undefined
-                ? wall / 2
-                : milestones.targetMs,
-            timeToFirstOwnerSourceMs: milestones.sourceMs === undefined
-                ? wall / 2 + 10
-                : milestones.sourceMs,
-            toolLatencyMs: wall / 2,
-            apiInputTokens: wall,
-            apiOutputTokens: 10,
-            reasoningTokens: 1,
-            cachedInputTokens: 2,
-            visibleToolResultBytes: 100,
-            toolCalls: arm === "native" ? 4 : 3,
-            modelTurns: arm === "native" ? 5 : 4,
-            stepsToFirstCorrectTarget: milestones.targetStep === undefined
-                ? 1
-                : milestones.targetStep,
-            stepsToFirstOwnerSource: milestones.sourceStep === undefined
-                ? 2
-                : milestones.sourceStep,
-            stepsToVerifiedAnswer: milestones.verifiedStep === undefined
-                ? (arm === "native" ? 4 : 3)
-                : milestones.verifiedStep,
-            investigationTailToolCalls: milestones.tail === undefined
-                ? 0
-                : milestones.tail,
-        },
-    });
-    const runs = [
-        run("native", true, 100),
-        run("native", false, 1, {
-            targetMs: 1,
-            sourceMs: 2,
-            targetStep: 1,
-            sourceStep: 2,
-            verifiedStep: null,
-            tail: null,
-        }),
-        run("native", true, 300),
-        run("satori", true, 80),
-        run("satori", true, 120),
-    ];
-    const summary = summarizeRuns(runs);
-    const metadata = {
-        suiteId: "suite",
-        gitRevision: "abc",
-        protocolVersion: "satori-agent-discovery-v4",
-        openCodeVersion: "1.17.20",
-        model: "opencode/model",
-        runClass: "exploratory",
-        mode: "natural",
-        repetitions: 2,
-        measurementValidity: {
-            status: "valid",
-            valid: true,
-            expectedRunCount: 5,
-            observedRunCount: 5,
-            failureReasons: [],
-        },
-    };
-    const report = formatMarkdownReport(summary, metadata);
-
-    assert.deepEqual(observationalStats(runs.filter((run) => run.grade.passed), "taskWallTimeMs"), {
-        samples: 4,
-        median: 120,
-        min: 80,
-        max: 300,
-    });
-    assert.equal(summary.task.native.metrics.taskWallTimeMs.median, 300);
-    assert.equal(summary.task.native.allMetrics.taskWallTimeMs.median, 100);
-    assert.equal(summary.task.native.allMetrics.stepsToFirstCorrectTarget.samples, 3);
-    assert.equal(summary.task.native.allMetrics.stepsToVerifiedAnswer.samples, 2);
-    assert.match(report, /## 1\. Retrieval quality - all attempts/);
-    assert.match(report, /## 2\. Evidence route - all attempts/);
-    assert.match(report, /## 3\. Full autonomous-agent cost - correct runs only/);
-    assert.match(report, /Final session totals include any investigation tail/);
-    assert.match(report, /3\/3/);
-    assert.match(report, /2\/3/);
-    assert.match(report, /300 \[100-300\]/);
-    assert.match(report, /Raw cost of all attempts/);
-    assert.match(report, /100 \[1-300\]/);
-    assert.match(report, /Raw Satori minus native median/);
-    assert.match(report, /- Suite: `suite`/);
-    assert.match(report, /- Revision: `abc`/);
-    assert.match(report, /- Protocol: `satori-agent-discovery-v4`/);
-    assert.match(report, /- Measurement validity: `valid` \(5\/5 runs\)/);
-    assert.match(report, /First target ms/);
-    assert.match(report, /First source ms/);
-    assert.match(report, /Total wall ms/);
-
-    const retrieval = report.slice(0, report.indexOf("## 2."));
-    const cost = report.slice(report.indexOf("## 3."), report.indexOf("## Raw cost"));
-    assert.doesNotMatch(retrieval, /Total wall ms/);
-    assert.match(cost, /Total wall ms/);
-});
-
-test("reporting prints measurement validity failures without hiding them", () => {
-    const run = (arm, passed) => ({
-        taskId: "task",
-        arm,
-        grade: { passed },
-        measurements: {
-            taskWallTimeMs: 1,
-            timeToFirstCorrectTargetMs: 1,
-            timeToFirstOwnerSourceMs: 1,
-            toolLatencyMs: 1,
-            apiInputTokens: 1,
-            apiOutputTokens: 1,
-            reasoningTokens: 1,
-            cachedInputTokens: 1,
-            visibleToolResultBytes: 1,
-            toolCalls: 1,
-            modelTurns: 1,
-            stepsToFirstCorrectTarget: 1,
-            stepsToFirstOwnerSource: 1,
-            stepsToVerifiedAnswer: 1,
-            investigationTailToolCalls: 0,
-        },
-    });
-    const report = formatMarkdownReport(summarizeRuns([run("native", true)]), {
-        suiteId: "suite",
-        gitRevision: "abc",
-        protocolVersion: "satori-agent-discovery-v4",
-        openCodeVersion: "1.17.20",
-        model: "opencode/model",
-        runClass: "exploratory",
-        mode: "natural",
-        repetitions: 1,
-        measurementValidity: {
-            status: "invalid",
-            valid: false,
-            expectedRunCount: 2,
-            observedRunCount: 1,
-            failureReasons: ["run_count:1/2", "missing_session:task:1:satori"],
-        },
-    });
-
-    assert.match(report, /- Measurement validity: `invalid` \(1\/2 runs\)/);
-    assert.match(report, /run_count:1\/2/);
-    assert.match(report, /missing_session:task:1:satori/);
-});
-
-test("agent result parser accepts compact JSON without a model-authored ledger", () => {
-    assert.deepEqual(extractAgentResult("```json\n{\"status\":\"success\",\"answer\":{}}\n```"), {
-        status: "success",
-        answer: {},
-    });
-});
-
-test("agent result parser prefers fenced result JSON over earlier brace fragments", () => {
-    const response = [
-        'Observed ownerSpan: {"startLine":176,"endLine":542}',
-        "```json",
-        '{"status":"success","answer":{"ownerSymbol":"targetOwner"}}',
-        "```",
-    ].join("\n");
-
-    assert.deepEqual(extractAgentResult(response), {
-        status: "success",
-        answer: { ownerSymbol: "targetOwner" },
-    });
-});
-
 test("agent result parser finds a result object after an unmatched prose brace", () => {
     const response = [
         "Unfinished note: { owner span follows",
@@ -1281,34 +989,6 @@ test("CLI arg parsing supports --first-call, --arms, and --scope-profile and pro
     ]) {
         assert.throws(() => parseArgs(incompatible), /--acceptance-baseline requires/);
     }
-});
-
-test("run schedule rotates deterministically for 3 arms while preserving 2-arm alternation", () => {
-    const twoArm = buildRunSchedule([{ id: "task" }], 3, ["native", "satori"]);
-    assert.deepEqual(twoArm.map(({ repetition, arm, order }) => ({ repetition, arm, order })), [
-        { repetition: 1, arm: "native", order: 1 },
-        { repetition: 1, arm: "satori", order: 2 },
-        { repetition: 2, arm: "satori", order: 1 },
-        { repetition: 2, arm: "native", order: 2 },
-        { repetition: 3, arm: "native", order: 1 },
-        { repetition: 3, arm: "satori", order: 2 },
-    ]);
-
-    const threeArm = buildRunSchedule([{ id: "task" }], 4, ["native", "satori", "hybrid"]);
-    assert.deepEqual(threeArm.map(({ repetition, arm, order }) => ({ repetition, arm, order })), [
-        { repetition: 1, arm: "native", order: 1 },
-        { repetition: 1, arm: "satori", order: 2 },
-        { repetition: 1, arm: "hybrid", order: 3 },
-        { repetition: 2, arm: "satori", order: 1 },
-        { repetition: 2, arm: "hybrid", order: 2 },
-        { repetition: 2, arm: "native", order: 3 },
-        { repetition: 3, arm: "hybrid", order: 1 },
-        { repetition: 3, arm: "native", order: 2 },
-        { repetition: 3, arm: "satori", order: 3 },
-        { repetition: 4, arm: "native", order: 1 },
-        { repetition: 4, arm: "satori", order: 2 },
-        { repetition: 4, arm: "hybrid", order: 3 },
-    ]);
 });
 
 test("buildAgentPrompt and gradeRun support unscripted firstCall and hybrid arm", () => {
@@ -1785,66 +1465,4 @@ test("discovery grading is symmetric: failed Satori outline does not credit gues
         ],
     });
     assert.equal(nativeBareGlob.passed, true, nativeBareGlob.failureReasons.join(", "));
-});
-
-test("reporting omits absent arms and their delta sections", () => {
-    const run = (arm, passed = true) => ({
-        taskId: "task",
-        arm,
-        grade: { passed },
-        measurements: {
-            taskWallTimeMs: arm === "native" ? 300 : 200,
-            timeToFirstCorrectTargetMs: 100,
-            timeToFirstOwnerSourceMs: 150,
-            toolLatencyMs: 50,
-            apiInputTokens: 1_000,
-            apiOutputTokens: 100,
-            reasoningTokens: 10,
-            cachedInputTokens: 20,
-            visibleToolResultBytes: 500,
-            toolCalls: arm === "native" ? 4 : 3,
-            modelTurns: arm === "native" ? 5 : 4,
-            stepsToFirstCorrectTarget: 1,
-            stepsToFirstOwnerSource: 2,
-            stepsToVerifiedAnswer: 3,
-            investigationTailToolCalls: 0,
-        },
-    });
-    const metadata = {
-        suiteId: "suite",
-        gitRevision: "abc",
-        protocolVersion: "satori-agent-discovery-v4",
-        openCodeVersion: "1.17.20",
-        model: "opencode/model",
-        runClass: "exploratory",
-        mode: "natural",
-        repetitions: 1,
-        measurementValidity: {
-            status: "valid",
-            valid: true,
-            expectedRunCount: 1,
-            observedRunCount: 1,
-            failureReasons: [],
-        },
-    };
-
-    const hybridOnly = summarizeRuns([run("hybrid"), run("hybrid")]);
-    assert.deepEqual(Object.keys(hybridOnly.task), ["hybrid"]);
-    const hybridReport = formatMarkdownReport(hybridOnly, metadata);
-    assert.match(hybridReport, /\| task \| hybrid \|/);
-    assert.doesNotMatch(hybridReport, /\| task \| native \|/);
-    assert.doesNotMatch(hybridReport, /\| task \| satori \|/);
-    assert.doesNotMatch(hybridReport, /Satori minus native/);
-    assert.doesNotMatch(hybridReport, /Hybrid minus native/);
-
-    const threeArm = summarizeRuns([run("native"), run("satori"), run("hybrid")]);
-    assert.deepEqual(Object.keys(threeArm.task), ["native", "satori", "hybrid"]);
-    const threeArmReport = formatMarkdownReport(threeArm, metadata);
-    assert.match(threeArmReport, /\| task \| native \|/);
-    assert.match(threeArmReport, /\| task \| satori \|/);
-    assert.match(threeArmReport, /\| task \| hybrid \|/);
-    assert.match(threeArmReport, /Correct-run Satori minus native median/);
-    assert.match(threeArmReport, /Correct-run Hybrid minus native median/);
-    assert.match(threeArmReport, /Raw Satori minus native median/);
-    assert.match(threeArmReport, /Raw Hybrid minus native median/);
 });

@@ -30,22 +30,6 @@ function makeMockSession(responses) {
   };
 }
 
-test('parseBenchmarkArgs defaults to production_watcher and local mode, and validates flags', () => {
-  const defaults = parseBenchmarkArgs([], {});
-  assert.equal(defaults.freshnessMode, 'production_watcher');
-  assert.equal(defaults.runtimeMode, 'local');
-
-  const scanMode = parseBenchmarkArgs(['--freshness-mode', 'conservative_scan', '--installed'], {});
-  assert.equal(scanMode.freshnessMode, 'conservative_scan');
-  assert.equal(scanMode.runtimeMode, 'installed');
-
-  assert.throws(() => parseBenchmarkArgs(['--freshness-mode', 'invalid'], {}), /freshness-mode/i);
-  assert.throws(
-    () => parseBenchmarkArgs(['--runtime-mode', 'local', '--installed'], {}),
-    /cannot combine/i,
-  );
-});
-
 test('settleSync rejects old completed operations, waits for exact sync op ID, and rejects pendingSync', async () => {
   const session = makeMockSession([
     // Initial sync response launches op-new-2

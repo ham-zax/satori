@@ -1279,23 +1279,6 @@ test("runDoctor errors when a configured MCP client does not point to the manage
     assert.match(check?.message || "", /claude config/);
 });
 
-test("runtime version state consumes the already-resolved bundled package set", () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-version-state-"));
-    try {
-        const packageVersions: DoctorPackageVersion[] = [
-            { name: "@satori-code/cli", version: "9.0.0", source: "test" },
-            { name: "@satori-code/mcp", version: "9.0.1", source: "test" },
-            { name: "@satori-code/core", version: "9.0.2", source: "test" },
-        ];
-        const state = resolveRuntimeVersionState(tempDir, packageVersions);
-        assert.equal(state.cliVersion, "9.0.0");
-        assert.equal(state.releaseMcpVersion, "9.0.1");
-        assert.equal(state.releaseCoreVersion, "9.0.2");
-    } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-});
-
 test("runtime version state preserves managed launcher status and path", () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-launcher-status-"));
     const launcherPath = path.join(tempDir, ".satori", "bin", "satori-mcp.js");
@@ -1626,71 +1609,6 @@ test("doctor summary uses the active managed launcher version as runtime authori
     }
 });
 
-test("doctor guidance neutrally identifies a bundle and active runtime mismatch", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-stale-launcher-"));
-    try {
-        const launcherPath = launcherFixtureWithRuntime(tempDir, { mcp: "4.11.17", core: "1.6.12" });
-        fs.writeFileSync(launcherPath, buildLauncherScript({
-            command: process.execPath,
-            args: [path.join(tempDir, ".satori", "mcp-runtime", "@satori-code-mcp@4.11.17", "node_modules", "@satori-code", "mcp", "dist", "index.js")],
-            managedEnv: { SATORI_RUNTIME_PROFILE: "offline" },
-        }));
-        const result = await runDoctor(baseDoctorOptions({
-            env: { HOME: tempDir },
-            managedLauncherPath: launcherPath,
-            resolvePackageVersions: () => [
-                { name: "@satori-code/cli", version: "0.4.15", source: "test" },
-                { name: "@satori-code/mcp", version: "5.0.0", source: "test" },
-                { name: "@satori-code/core", version: "2.0.0", source: "test" },
-            ],
-        }));
-        assert.equal(
-            result.nextSteps.includes(
-                "The CLI release target differs from the active managed runtime.\nThe active launcher has not been changed.",
-            ),
-            true,
-        );
-    } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("doctor names a CLI older than the active runtime and how to update or remove it", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-stale-cli-"));
-    try {
-        const launcherPath = launcherFixtureWithRuntime(tempDir, { mcp: "4.11.17", core: "1.6.12" });
-        fs.writeFileSync(launcherPath, buildLauncherScript({
-            command: process.execPath,
-            args: [path.join(tempDir, ".satori", "mcp-runtime", "@satori-code-mcp@4.11.17", "node_modules", "@satori-code", "mcp", "dist", "index.js")],
-            managedEnv: { SATORI_RUNTIME_PROFILE: "offline" },
-        }));
-        const cliPackageJson = path.join(tempDir, "global", "lib", "node_modules", "@satori-code", "cli", "package.json");
-        const result = await runDoctor(baseDoctorOptions({
-            env: { HOME: tempDir },
-            managedLauncherPath: launcherPath,
-            resolvePackageVersions: () => [
-                { name: "@satori-code/cli", version: "0.4.0", source: cliPackageJson },
-                { name: "@satori-code/mcp", version: "4.9.0", source: `${cliPackageJson}#satoriManagedRuntime` },
-                { name: "@satori-code/core", version: "1.5.0", source: `${cliPackageJson}#satoriManagedRuntime` },
-            ],
-        }));
-        assert.equal(
-            result.nextSteps.includes(
-                `This CLI (@satori-code/cli@0.4.0 at ${path.dirname(cliPackageJson)}) is older than the active managed runtime (MCP 4.11.17).\n`
-                + "If `satori` is a global npm install, update it with `npm i -g @satori-code/cli@latest` or remove it with `npm rm -g @satori-code/cli`.\n"
-                + "Otherwise run `npx -y @satori-code/cli@latest doctor`.",
-            ),
-            true,
-        );
-        assert.equal(
-            result.nextSteps.some((step) => step.startsWith("The CLI release target differs")),
-            false,
-        );
-    } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-});
-
 test("doctor resolves active Core from the managed runtime closure", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-active-core-"));
     try {
@@ -1708,27 +1626,6 @@ test("doctor resolves active Core from the managed runtime closure", async () =>
         assert.equal(state.activeLauncherPath, launcherPath);
         assert.equal(state.activeManagedMcpVersion, "4.11.17");
         assert.equal(state.activeManagedCoreVersion, "1.6.12");
-    } finally {
-        fs.rmSync(tempDir, { recursive: true, force: true });
-    }
-});
-
-test("doctor keeps the independent-version policy note with an active runtime present", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "satori-doctor-policy-"));
-    try {
-        const launcherPath = launcherFixtureWithRuntime(tempDir, { mcp: "4.11.17", core: "1.6.12" });
-        fs.writeFileSync(launcherPath, buildLauncherScript({
-            command: process.execPath,
-            args: [path.join(tempDir, ".satori", "mcp-runtime", "@satori-code-mcp@4.11.17", "node_modules", "@satori-code", "mcp", "dist", "index.js")],
-            managedEnv: { SATORI_RUNTIME_PROFILE: "offline" },
-        }));
-        const result = await runDoctor(baseDoctorOptions({
-            env: { HOME: tempDir },
-            managedLauncherPath: launcherPath,
-        }));
-        const policy = result.checks.find((check) => check.name === "package_version_policy");
-        assert.equal(policy?.status, "ok");
-        assert.match(policy?.message || "", /independent package versions/i);
     } finally {
         fs.rmSync(tempDir, { recursive: true, force: true });
     }

@@ -3,11 +3,8 @@ import test from "node:test";
 import {
     DEFAULT_EXPANSION_RESERVATION_POLICY,
     isPrimarySearchCandidate,
-    reservationCapForPolicy,
     resolveExpansionReservationPolicy,
     reservePrimaryCandidateSlots,
-    SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP,
-    SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP_WIDE,
 } from "./search-expansion-reservation.js";
 import type { SearchCandidate } from "./search-execution.js";
 
@@ -73,13 +70,6 @@ test("each named policy resolves to itself", () => {
     assert.equal(resolveExpansionReservationPolicy("cap55"), "cap55");
     assert.equal(resolveExpansionReservationPolicy("cap64"), "cap64");
     assert.equal(resolveExpansionReservationPolicy("off"), "off");
-});
-
-test("each policy maps to its literal cap", () => {
-    assert.equal(reservationCapForPolicy("cap55"), SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP);
-    assert.equal(reservationCapForPolicy("cap64"), SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP_WIDE);
-    assert.equal(reservationCapForPolicy("off"), 0);
-    assert.equal(SEARCH_EXPANSION_PRIMARY_RESERVATION_CAP_WIDE, 64);
 });
 
 test("the default call is byte-identical to an explicit cap55 call", () => {

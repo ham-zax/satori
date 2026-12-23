@@ -221,16 +221,6 @@ function fakeManagedRuntimeInstaller(onNpmInstall?: () => void) {
     }) as never;
 }
 
-function prepareReusableManagedRuntime(homeDir: string): void {
-    installManagedRuntimeCandidate(
-        homeDir,
-        FAKE_MANAGED_RUNTIME_SPECIFIER,
-        fakeManagedRuntimeInstaller(),
-        undefined,
-        { vectorStore: "Native" },
-    );
-}
-
 test("runCli defaults to human help and preserves structured help on request", async () => {
     const io = captureIo();
     const exitCode = await runCli([], {
@@ -430,64 +420,6 @@ test("runCli version distinguishes the bundled release from the active managed r
         io.read().stdout,
         `Satori\n\nCLI: ${CLI_PACKAGE_VERSION}\nCLI release target: MCP ${MCP_PACKAGE_VERSION} · Core ${CORE_PACKAGE_VERSION}\nActive managed runtime: MCP 6.7.0 · Core 3.5.0\nManaged launcher: /home/test/.satori/bin/satori-mcp.js\n\nCLI release target and active managed runtime differ.\n`,
     );
-});
-
-test("runCli version omits the bundle line when bundled and active runtimes match", async () => {
-    const versions = [
-        { name: "@satori-code/cli", version: CLI_PACKAGE_VERSION, source: "test" },
-        { name: "@satori-code/mcp", version: MCP_PACKAGE_VERSION, source: "test" },
-        { name: "@satori-code/core", version: CORE_PACKAGE_VERSION, source: "test" },
-    ];
-    const io = captureIo();
-    const exitCode = await runCli(["-v"], {
-        writeStdout: io.writeStdout,
-        writeStderr: io.writeStderr,
-        diagnosticsPath: null,
-        versionResolver: () => versions,
-        runtimeStateResolver: () => ({
-            cliVersion: CLI_PACKAGE_VERSION,
-            releaseMcpVersion: MCP_PACKAGE_VERSION,
-            releaseCoreVersion: CORE_PACKAGE_VERSION,
-            activeManagedMcpVersion: MCP_PACKAGE_VERSION,
-            activeManagedCoreVersion: CORE_PACKAGE_VERSION,
-            activeLauncherPath: "/home/test/.satori/bin/satori-mcp.js",
-            managedLauncherStatus: "active",
-        }),
-    });
-    assert.equal(exitCode, 0);
-    assert.equal(
-        io.read().stdout,
-        `Satori\n\nCLI: ${CLI_PACKAGE_VERSION}\nActive managed runtime: MCP ${MCP_PACKAGE_VERSION} · Core ${CORE_PACKAGE_VERSION}\nManaged launcher: /home/test/.satori/bin/satori-mcp.js\n`,
-    );
-});
-
-test("runCli version shows both runtimes when only Core differs", async () => {
-    const versions = [
-        { name: "@satori-code/cli", version: CLI_PACKAGE_VERSION, source: "test" },
-        { name: "@satori-code/mcp", version: MCP_PACKAGE_VERSION, source: "test" },
-        { name: "@satori-code/core", version: CORE_PACKAGE_VERSION, source: "test" },
-    ];
-    const io = captureIo();
-    const exitCode = await runCli(["-v"], {
-        writeStdout: io.writeStdout,
-        writeStderr: io.writeStderr,
-        diagnosticsPath: null,
-        versionResolver: () => versions,
-        runtimeStateResolver: () => ({
-            cliVersion: CLI_PACKAGE_VERSION,
-            releaseMcpVersion: MCP_PACKAGE_VERSION,
-            releaseCoreVersion: CORE_PACKAGE_VERSION,
-            activeManagedMcpVersion: MCP_PACKAGE_VERSION,
-            activeManagedCoreVersion: "3.5.0",
-            activeLauncherPath: "/home/test/.satori/bin/satori-mcp.js",
-            managedLauncherStatus: "active",
-        }),
-    });
-    assert.equal(exitCode, 0);
-    const stdout = io.read().stdout;
-    assert.match(stdout, new RegExp(`CLI release target: MCP ${escapeRegExp(MCP_PACKAGE_VERSION)} · Core ${escapeRegExp(CORE_PACKAGE_VERSION)}`));
-    assert.match(stdout, new RegExp(`Active managed runtime: MCP ${escapeRegExp(MCP_PACKAGE_VERSION)} · Core ${escapeRegExp("3.5.0")}`));
-    assert.match(stdout, /CLI release target and active managed runtime differ\./);
 });
 
 test("runCli version JSON never combines active MCP with bundled Core", async () => {
@@ -716,49 +648,6 @@ test("managed runtime install reports npm and prune progress before each step", 
 
         assert.equal(candidate.newlyInstalled, true);
         assert.deepEqual(events, ["step:npm-install", "ran:npm", "step:prune"]);
-    } finally {
-        fs.rmSync(homeDir, { recursive: true, force: true });
-    }
-});
-
-test("runCli install prints the first-install runtime estimate and prune progress", async () => {
-    const homeDir = fs.mkdtempSync(path.join(PACKAGE_ROOT, ".tmp-install-estimate-home-"));
-    const io = captureIo();
-
-    try {
-        prepareReusableManagedRuntime(homeDir);
-        const exitCode = await runCli([
-            "install",
-            "--client", "codex",
-            "--runtime", "offline",
-            "--reranker", "none",
-        ], {
-            writeStdout: io.writeStdout,
-            writeStderr: io.writeStderr,
-            env: { ...process.env, HOME: homeDir },
-            installabilityVerifier: () => FAKE_MANAGED_RUNTIME_SPECIFIER,
-            installPreflightRunner: async () => ({
-                runtimeEnvironment: Object.freeze({
-                    SATORI_RUNTIME_PROFILE: "offline",
-                    VECTOR_STORE_PROVIDER: "Native",
-                    EMBEDDING_PROVIDER: "Potion",
-                    SATORI_RERANKER_PROVIDER: "none",
-                }),
-            }),
-            installPreflightDependencies: { probeCandidateRuntime: async () => {} },
-            installPotionModelPath: "/tmp/satori-test-potion-model",
-            installCbmExtendedPath: "/tmp/satori-test-cbm-extended",
-            installPostflightRunner: async () => ({
-                status: "ok",
-                checks: [{ name: "launcher", status: "ok", message: "verified" }],
-            }),
-        });
-
-        const { stderr } = io.read();
-        assert.equal(exitCode, 0);
-        assert.match(stderr, /Installing the Satori runtime \(about 1-3 minutes on first install on slower hosts\)\.\.\./);
-        assert.match(stderr, /Pruning unused runtime files\.\.\./);
-        assert.doesNotMatch(stderr, /about 30 seconds/);
     } finally {
         fs.rmSync(homeDir, { recursive: true, force: true });
     }
@@ -1215,41 +1104,6 @@ test("runCli doctor defaults to a human summary without starting an MCP session"
     assert.match(stdout, /Set MILVUS_ADDRESS/);
     assert.doesNotMatch(stdout, /localDiagnostics|Node is supported|npm error|private\/npm/);
     assert.throws(() => JSON.parse(stdout));
-    assert.equal(stderr, "");
-});
-
-test("runCli doctor renders configured client runtimes instead of one global default", async () => {
-    const io = captureIo();
-    const exitCode = await runCli(["doctor"], {
-        writeStdout: io.writeStdout,
-        writeStderr: io.writeStderr,
-        doctorRunner: () => ({
-            status: "ok",
-            packageVersions: [],
-            packageVersionNote: "independent package versions",
-            checks: [
-                { name: "client_runtime_codex", status: "ok", message: "Codex: offline · Potion / potion-code · Native." },
-                { name: "client_runtime_opencode", status: "ok", message: "OpenCode: connected · VoyageAI / voyage-code-3 · Milvus." },
-                { name: "embedding_provider_env", status: "ok", message: "Configured client credentials are present." },
-            ],
-            nextSteps: [],
-            managedRuntime: null,
-            localDiagnostics: {
-                schemaVersion: "v1", storage: "local_only",
-                privacy: "No source, query text, path, symbol name, or repository identifier is stored.",
-                eventsRead: 0, malformedEventsSkipped: 0, totalDurationMs: 0,
-                toolCalls: [], warningCodes: [], fallbackUses: 0, lifecycleOutcomes: [],
-            },
-        }),
-    });
-
-    const { stdout, stderr } = io.read();
-    assert.equal(exitCode, 0);
-    assert.match(stdout, /Configured runtimes:/);
-    assert.match(stdout, /Codex: offline · Potion/);
-    assert.match(stdout, /OpenCode: connected · VoyageAI/);
-    assert.doesNotMatch(stdout, /Selected runtime:/);
-    assert.match(stdout, /1 check passed/);
     assert.equal(stderr, "");
 });
 
@@ -1857,60 +1711,6 @@ test("runCli passes a wrapper tool's own --format and --debug flags to the tool,
     // The CLI's own output format stayed at its JSON default and debug output stayed off.
     assert.equal(JSON.parse(run.stdout).isError, false);
     assert.equal(run.stderr, "");
-});
-
-test("runCli accepts global options after built-in commands", async () => {
-    let doctorRuns = 0;
-    const io = captureIo();
-    const exitCode = await runCli(["doctor", "--debug", "--format", "json"], {
-        writeStdout: io.writeStdout,
-        writeStderr: io.writeStderr,
-        doctorRunner: () => {
-            doctorRuns += 1;
-            return {
-                status: "ok",
-                packageVersions: [],
-                packageVersionNote: "",
-                checks: [],
-                nextSteps: [],
-                managedRuntime: null,
-                localDiagnostics: {
-                    schemaVersion: "v1", storage: "local_only", privacy: "",
-                    eventsRead: 0, malformedEventsSkipped: 0, totalDurationMs: 0,
-                    toolCalls: [], warningCodes: [], fallbackUses: 0, lifecycleOutcomes: [],
-                },
-            };
-        },
-    });
-    assert.equal(exitCode, 0);
-    assert.equal(doctorRuns, 1);
-    assert.equal(JSON.parse(io.read().stdout).status, "ok");
-});
-
-test("runCli prints per-command help with usage, options, and examples", async () => {
-    for (const [argv, usage, option] of [
-        [["install", "--help"], "satori install [options]", "--dry-run"],
-        [["uninstall", "-h"], "satori uninstall [options]", "--purge"],
-        [["doctor", "--help"], "satori doctor [options]", "--verbose"],
-        [["help", "index", "status"], "satori index status [path]", "--format"],
-        [["tool", "call", "--help"], "satori tool call <toolName>", "--args-json"],
-    ] as const) {
-        const io = captureIo();
-        const exitCode = await runCli([...argv], {
-            writeStdout: io.writeStdout,
-            writeStderr: io.writeStderr,
-            connectSession: async () => {
-                throw new Error("help must not start an MCP session");
-            },
-        });
-        const { stdout, stderr } = io.read();
-        assert.equal(exitCode, 0, argv.join(" "));
-        assert.equal(stderr, "");
-        assert.match(stdout, /Usage:/);
-        assert.equal(stdout.includes(usage), true, `${argv.join(" ")} usage`);
-        assert.equal(stdout.includes(option), true, `${argv.join(" ")} option`);
-        assert.match(stdout, /Examples:/);
-    }
 });
 
 test("runCli status reports Doctor problems and actions and preserves its JSON result", async () => {

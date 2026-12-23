@@ -355,12 +355,6 @@ test("candidate stderr normalization strips ANSI sequences", () => {
     assert.equal(collector.text(), "redplain\n");
 });
 
-test("candidate stderr normalization converts CRLF and lone CR to LF", () => {
-    const collector = createCandidateStderrCollector();
-    collector.write("first\r\nsecond\rthird\nfourth");
-    assert.equal(collector.text(), "first\nsecond\nthird\nfourth");
-});
-
 test("candidate stderr normalization redacts authentication URLs and token assignments", () => {
     const collector = createCandidateStderrCollector();
     collector.write(

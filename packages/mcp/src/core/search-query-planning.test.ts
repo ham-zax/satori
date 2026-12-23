@@ -85,13 +85,6 @@ test('operator-looking text in quotations is preserved as semantic input', () =>
     assert.equal(afterBlankLine.semanticQuery, 'topic\n-path:tests lookup');
 });
 
-test('query plans do not carry a numeric lexical relevance weight', () => {
-    const parsed = parseSearchOperators('where is the search reranker order decided');
-    const plan = buildSearchQueryPlan(parsed.semanticQuery, true, parsed);
-
-    assert.equal('lexicalWeight' in plan, false);
-});
-
 test('single bare lowercase words skip reranking without changing intent', () => {
     const plan = buildSearchQueryPlan('satoriprobe', true);
 

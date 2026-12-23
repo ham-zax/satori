@@ -12,6 +12,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 const RETAINED_STATE_DIRECTORY = 'typescript-resolution';
+const ROOT_KEYED_STATE_FILE_RE = /^([0-9a-f]{64})((?:\..+)?\.json)$/;
+const REFERENCE_DECLARATIONS_SUFFIX = '.reference-declarations.json';
+
+function rootStateKey(rootPath: string): string {
+    return createHash('sha256').update(path.resolve(rootPath).replace(/\\/g, '/')).digest('hex');
+}
 
 function linkOver(source: string, target: string): void {
     const temporary = `${target}.${process.pid}.${randomUUID()}.tmp`;
@@ -32,7 +38,7 @@ export function retainResolutionState(stateDirectory: string, rootPath: string, 
     const retained = path.join(publicationDirectory, RETAINED_STATE_DIRECTORY);
     try {
         if (fs.existsSync(retained) || !fs.existsSync(stateDirectory)) return;
-        const rootKey = createHash('sha256').update(rootPath).digest('hex');
+        const rootKey = rootStateKey(rootPath);
         const files = fs.readdirSync(stateDirectory)
             .filter((name) => name.startsWith(`${rootKey}.`) && name.endsWith('.json'));
         if (files.length === 0) return;
@@ -49,14 +55,27 @@ export function retainResolutionState(stateDirectory: string, rootPath: string, 
     }
 }
 
-/** Puts a Publication's retained state back as the root's current state. */
+/**
+ * Puts a Publication's retained state back as `rootPath`'s current state.
+ * Accepts retained state produced for another root by re-keying its filename
+ * prefix to `rootPath`'s key; validity is decided by content when read.
+ */
 export function restoreResolutionState(stateDirectory: string, rootPath: string, publicationDirectory: string): void {
     const retained = path.join(publicationDirectory, RETAINED_STATE_DIRECTORY);
     try {
         if (!fs.existsSync(retained)) return;
         fs.mkdirSync(stateDirectory, { recursive: true });
+        const targetRootKey = rootStateKey(rootPath);
         for (const name of fs.readdirSync(retained)) {
-            linkOver(path.join(retained, name), path.join(stateDirectory, name));
+            const match = ROOT_KEYED_STATE_FILE_RE.exec(name);
+            if (match) {
+                const [, sourceRootKey, suffix] = match;
+                // Reference declaration caches hold root-bound absolute realpath witnesses.
+                if (sourceRootKey !== targetRootKey && suffix === REFERENCE_DECLARATIONS_SUFFIX) continue;
+                linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}${suffix}`));
+            } else if (name.endsWith('.json')) {
+                linkOver(path.join(retained, name), path.join(stateDirectory, `${targetRootKey}.${name}`));
+            }
         }
     } catch (error) {
         warn('restore', rootPath, error);

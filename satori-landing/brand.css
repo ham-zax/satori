@@ -703,3 +703,193 @@ nav[aria-label="Primary"] {
     border: 1px solid ButtonText;
   }
 }
+
+/* ---------- Docs & architecture: reading flow ---------- */
+:is(.page-docs, .page-architecture) :is(.section, .panel, .callout, .details-body, article)
+  > :is(p, ul, ol, pre, .docs-code, .table-wrap, .callout, .grid, .workflow, .panel) + :is(p, ul, ol, pre, .docs-code, .table-wrap, .callout, .panel) {
+  margin-top: 1.1rem;
+}
+
+:is(.page-docs, .page-architecture) .section > * + h3 {
+  margin-top: 2.75rem;
+}
+
+:is(.page-docs, .page-architecture) :is(.lede, .intro, .section > p, .panel p, .panel li, .step p, .card p, .card li, .tool-card p) {
+  font-weight: 400;
+}
+
+:is(.page-docs, .page-architecture) :is(p, li, td) a:not(.btn) {
+  color: var(--paper);
+  text-decoration: underline;
+  text-decoration-color: rgba(var(--shu-rgb), 0.75);
+  text-underline-offset: 0.2em;
+}
+
+:is(.page-docs, .page-architecture) :is(p, li, td) a:not(.btn):hover {
+  color: var(--shu-hi);
+}
+
+:is(.page-docs, .page-architecture) .table-wrap table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+:is(.page-docs, .page-architecture) .table-wrap :is(th, td) {
+  padding: 0.7rem 0.9rem;
+  border-bottom: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+  line-height: 1.45;
+}
+
+:is(.page-docs, .page-architecture) .table-wrap th {
+  color: var(--paper-2);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+:is(.page-docs, .page-architecture) .table-wrap tr:last-child td {
+  border-bottom: 0;
+}
+
+.architecture-pipeline-steps span,
+.page-architecture .hero [role="listitem"] > span {
+  color: var(--shu-hi);
+  opacity: 1;
+  font-size: 0.72rem;
+}
+
+/* ---------- Docs contents ---------- */
+.docs-toc details,
+.docs-toc details:hover,
+.docs-toc details[open] {
+  border: 0;
+  border-radius: 0;
+  background: none;
+  backdrop-filter: none;
+}
+
+.docs-toc summary {
+  padding: 0 0 0.75rem;
+  color: var(--paper);
+  font-family: var(--sans);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.docs-toc-group + .docs-toc-group { margin-top: 1rem; }
+
+.docs-toc-group > span {
+  display: block;
+  margin-bottom: 0.2rem;
+  padding-left: 0.8rem;
+  color: var(--paper-3);
+  font-size: 0.78rem;
+}
+
+.docs-toc a {
+  display: block;
+  padding: 0.28rem 0.5rem 0.28rem 0.8rem;
+  border-left: 2px solid var(--line);
+  color: var(--paper-2);
+  font-size: 0.88rem;
+  line-height: 1.4;
+}
+
+.docs-toc a:hover { color: var(--paper); border-left-color: var(--line-strong); }
+
+.docs-toc a[aria-current="true"] {
+  border-left-color: var(--shu);
+  color: var(--paper);
+  font-weight: 500;
+}
+
+.docs-toc .docs-toc-more { margin-top: 1rem; border-left-color: transparent; }
+
+.docs-code { position: relative; margin-top: 0.6rem; }
+.docs-code > pre { margin: 0; padding-right: 5.5rem; white-space: pre-wrap; overflow-wrap: anywhere; }
+.docs-code > .copy-btn {
+  position: absolute;
+  top: 0.45rem;
+  right: 0.45rem;
+  background: var(--ink-1);
+}
+
+@media (min-width: 1101px) {
+  .page-docs .container { max-width: 1400px; width: min(100%, 1400px); }
+
+  .page-docs main {
+    display: grid;
+    grid-template-columns: 200px minmax(0, 1fr);
+    column-gap: 2rem;
+  }
+
+  .page-docs main > * { grid-column: 2; min-width: 0; }
+  .page-docs main > .docs-hero { grid-column: 1 / -1; }
+
+  .docs-toc {
+    grid-column: 1 !important;
+    grid-row: 2 / span 18;
+    margin-top: 1.25rem;
+  }
+
+  .docs-toc details {
+    position: sticky;
+    top: 6.5rem;
+    max-height: calc(100vh - 8rem);
+    padding-top: 0.5rem;
+    overflow-y: auto;
+    scrollbar-width: thin;
+  }
+
+  .docs-toc summary { pointer-events: none; list-style: none; }
+  .docs-toc summary::-webkit-details-marker,
+  .docs-toc summary::marker { display: none; content: ""; }
+  .docs-toc summary::before,
+  .docs-toc summary::after { display: none; }
+}
+
+@media (max-width: 1100px) {
+  .docs-toc {
+    position: sticky;
+    top: 5.25rem;
+    z-index: var(--z-float);
+    margin-top: 1rem;
+  }
+
+  .docs-toc details,
+  .docs-toc details:hover,
+  .docs-toc details[open] {
+    border: 1px solid var(--line-strong);
+    border-radius: var(--radius-lg);
+    background: var(--ink-1);
+    box-shadow: var(--shadow-soft);
+  }
+
+  .docs-toc summary { min-height: 44px; padding: 0.7rem 1rem; line-height: 1.45; }
+
+  .docs-toc-body {
+    max-height: 60vh;
+    padding: 0.25rem 0.75rem 1rem;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .docs-toc a { padding-block: 0.7rem; }
+
+  .page-docs { scroll-padding-top: 9rem; }
+  .page-docs section[id] { scroll-margin-top: 2.25rem; }
+}
+
+@media (max-width: 860px) {
+  .docs-concept-map > div { min-height: 0; }
+}
+
+@media (max-width: 720px) {
+  .nav-links a[href$="#teams"] { display: none; }
+
+  .table-wrap table { min-width: max-content; }
+  .page-docs .table-wrap td { max-width: 15rem; }
+}

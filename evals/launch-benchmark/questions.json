@@ -1,0 +1,232 @@
+{
+  "schemaVersion": 1,
+  "selection": "Taken in file order from older question sets: the first two symbol-keyed, non-test questions per famous project and the first six TruffleHog questions, plus the two Satori behaviors from the November homepage benchmark. Fixed before the first scored run.",
+  "repos": [
+    {
+      "name": "react",
+      "group": "famous",
+      "url": "https://github.com/facebook/react",
+      "commit": "7c6ac13e19fef500b7f669a16bbd01ecc95965ca",
+      "questions": [
+        {
+          "id": "react-r1",
+          "question": "where does React run the cleanup function of useEffect",
+          "acceptable": [
+            {
+              "pathRegex": "^packages/react-reconciler/src/ReactFiberCommitEffects\\.js$",
+              "symbolRegex": "^(commitHookEffectListUnmount|safelyCallDestroy)$"
+            }
+          ]
+        },
+        {
+          "id": "react-r2",
+          "question": "where does useState schedule a re-render when you call the setter",
+          "acceptable": [
+            {
+              "pathRegex": "^packages/react-reconciler/src/ReactFiberHooks\\.js$",
+              "symbolRegex": "^(dispatchSetState|dispatchSetStateInternal)$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "polars",
+      "group": "famous",
+      "url": "https://github.com/pola-rs/polars",
+      "commit": "74dd736d655cc3c7a70857d859030d957deba7ac",
+      "questions": [
+        {
+          "id": "polars-p9",
+          "question": "where does polars render a DataFrame as HTML in a Jupyter notebook",
+          "acceptable": [
+            {
+              "pathRegex": "^py-polars/src/polars/dataframe/(_html|frame)\\.py$",
+              "symbolRegex": "^(_repr_html_|DataFrame\\._repr_html_|HTMLFormatter|NotebookFormatter|render|NotebookFormatter\\.render)$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flatbuffers",
+      "group": "famous",
+      "url": "https://github.com/google/flatbuffers",
+      "commit": "b8431fbcd7a5c71817f314e18b332c0648554efa",
+      "questions": [
+        {
+          "id": "flatbuffers-f1",
+          "question": "where does the FlatBufferBuilder finish a buffer",
+          "acceptable": [
+            {
+              "pathRegex": "^(include/flatbuffers|python/flatbuffers|go|java/src/main|net/FlatBuffers|kotlin/flatbuffers-kotlin/src|php|dart/lib|lua/flatbuffers|rust/flatbuffers/src|ts|swift/Sources/FlatBuffers|lobster|nim)/(?!.*(flex|generated))",
+              "symbolRegex": "^(Finish|finish|__Finish)$"
+            }
+          ]
+        },
+        {
+          "id": "flatbuffers-f3",
+          "question": "in the Python builder where is a vector started",
+          "acceptable": [
+            {
+              "pathRegex": "^python/flatbuffers/builder\\.py$",
+              "symbolRegex": "^(Builder\\.)?StartVector$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "gin",
+      "group": "famous",
+      "url": "https://github.com/gin-gonic/gin",
+      "commit": "73726dc606796a025971fe451f0aa6f1b9b847f6",
+      "questions": [
+        {
+          "id": "gin-g1",
+          "question": "where does gin walk the radix tree and extract path parameters while matching a route",
+          "acceptable": [
+            {
+              "pathRegex": "^tree\\.go$",
+              "symbolRegex": "^getValue$"
+            }
+          ]
+        },
+        {
+          "id": "gin-g2",
+          "question": "where does gin recover from a panic raised inside a handler chain",
+          "acceptable": [
+            {
+              "pathRegex": "^recovery\\.go$",
+              "symbolRegex": "^(Recovery|RecoveryWithWriter|CustomRecovery|CustomRecoveryWithWriter)$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "flask",
+      "group": "famous",
+      "url": "https://github.com/pallets/flask",
+      "commit": "22d924701a6ae2e4cd01e9a15bbaf3946094af65",
+      "questions": [
+        {
+          "id": "flask-f1",
+          "question": "where does Flask call the view function registered for the matched URL rule",
+          "acceptable": [
+            {
+              "pathRegex": "^src/flask/app\\.py$",
+              "symbolRegex": "^dispatch_request$"
+            }
+          ]
+        },
+        {
+          "id": "flask-f2",
+          "question": "where does Flask run the before_request functions before handling a request",
+          "acceptable": [
+            {
+              "pathRegex": "^src/flask/app\\.py$",
+              "symbolRegex": "^preprocess_request$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "trufflehog",
+      "group": "unfamiliar",
+      "url": "https://github.com/trufflesecurity/trufflehog",
+      "commit": "bcfcf73aaf4759d4dadc2783177c245a02792318",
+      "questions": [
+        {
+          "id": "trufflehog-th1",
+          "question": "where does trufflehog cache credential verification results to avoid repeating remote API checks for the same secret",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/verificationcache/verification_cache\\.go$",
+              "symbolRegex": "^(FromData|VerificationCache|New|getResultCacheKey)$"
+            }
+          ]
+        },
+        {
+          "id": "trufflehog-th2",
+          "question": "where does trufflehog apply multiple decoders recursively up to a maximum depth on each chunk",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/engine/engine\\.go$",
+              "symbolRegex": "^iterativeDecode$"
+            }
+          ]
+        },
+        {
+          "id": "trufflehog-th3",
+          "question": "where does trufflehog use Aho-Corasick keyword matching to find candidate detectors for a chunk",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/engine/ahocorasick/ahocorasickcore\\.go$",
+              "symbolRegex": "^(FindDetectorMatches|Core|NewAhoCorasickCore)$"
+            }
+          ]
+        },
+        {
+          "id": "trufflehog-th4",
+          "question": "where does trufflehog drop unverified findings or filter results by entropy thresholds",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/engine/engine\\.go$",
+              "symbolRegex": "^filterResults$"
+            }
+          ]
+        },
+        {
+          "id": "trufflehog-th5",
+          "question": "where does trufflehog map a detected secret back to its line number in a file fragment",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/engine/engine\\.go$",
+              "symbolRegex": "^(SetResultLineNumber|FragmentLineOffset|AssignDuplicateLineOffsets|FragmentFirstLineAndLink)$"
+            }
+          ]
+        },
+        {
+          "id": "trufflehog-th6",
+          "question": "where does trufflehog retry HTTP requests on 429 rate limits and honor Retry-After headers",
+          "acceptable": [
+            {
+              "pathRegex": "^pkg/roundtripper/roundtripper\\.go$",
+              "symbolRegex": "^(shouldRetryRequest|RoundTrip|getRetryAfter)$"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "satori",
+      "group": "unfamiliar",
+      "url": "https://github.com/ham-zax/satori",
+      "commit": "a8a50b67941e4a9f6065b0754f38208f6691673f",
+      "questions": [
+        {
+          "id": "satori-freshness",
+          "question": "where is index readiness checked again after checking file freshness",
+          "acceptable": [
+            {
+              "pathRegex": "^packages/mcp/src/core/search-frontdoor\\.ts$",
+              "symbolRegex": "^runSearchFrontDoor$"
+            }
+          ]
+        },
+        {
+          "id": "satori-exact",
+          "question": "where is a search for an exact symbol name answered without running semantic retrieval",
+          "acceptable": [
+            {
+              "pathRegex": "^packages/mcp/src/core/search-exact-fast-path\\.ts$",
+              "symbolRegex": "^runExactRegistryFastPath$"
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

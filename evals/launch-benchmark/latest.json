@@ -1,0 +1,461 @@
+{
+  "schemaVersion": 1,
+  "date": "2026-12-23",
+  "satoriVersion": "0.20.6",
+  "agent": "pi 1.11.0",
+  "model": "opencode2api/deepseek-v4.1-flash-free",
+  "host": "AMD Ryzen 7 3800X 8-Core Processor, 16 threads, load 0.3-10.4",
+  "questions": 17,
+  "errors": 0,
+  "all": {
+    "native": {
+      "passed": 50,
+      "runs": 51,
+      "toolCalls": 7,
+      "inputTokens": 47687,
+      "seconds": 46.863,
+      "totalToolCalls": 687,
+      "totalInputTokens": 9127638
+    },
+    "satori": {
+      "passed": 49,
+      "runs": 51,
+      "toolCalls": 4,
+      "inputTokens": 22723,
+      "seconds": 26.766,
+      "totalToolCalls": 309,
+      "totalInputTokens": 2616635
+    }
+  },
+  "groups": {
+    "famous": {
+      "native": {
+        "passed": 27,
+        "runs": 27,
+        "toolCalls": 5,
+        "inputTokens": 33056,
+        "seconds": 29.961,
+        "totalToolCalls": 166,
+        "totalInputTokens": 1317616
+      },
+      "satori": {
+        "passed": 27,
+        "runs": 27,
+        "toolCalls": 3,
+        "inputTokens": 20039,
+        "seconds": 24.75,
+        "totalToolCalls": 134,
+        "totalInputTokens": 998505
+      }
+    },
+    "unfamiliar": {
+      "native": {
+        "passed": 23,
+        "runs": 24,
+        "toolCalls": 18.5,
+        "inputTokens": 202462,
+        "seconds": 115.27000000000001,
+        "totalToolCalls": 521,
+        "totalInputTokens": 7810022
+      },
+      "satori": {
+        "passed": 22,
+        "runs": 24,
+        "toolCalls": 4,
+        "inputTokens": 26254.5,
+        "seconds": 27.6525,
+        "totalToolCalls": 175,
+        "totalInputTokens": 1618130
+      }
+    }
+  },
+  "typical": {
+    "id": "satori-freshness",
+    "native": {
+      "tools": [
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read",
+        "read"
+      ],
+      "inputTokens": 386648,
+      "seconds": 164,
+      "pass": true
+    },
+    "satori": {
+      "tools": [
+        "mcp__satori__search_codebase",
+        "mcp__satori__search_codebase",
+        "mcp__satori__read_file",
+        "mcp__satori__read_file",
+        "mcp__satori__read_file"
+      ],
+      "inputTokens": 37074,
+      "seconds": 40,
+      "pass": true
+    },
+    "repo": "satori",
+    "question": "where is index readiness checked again after checking file freshness"
+  },
+  "byQuestion": {
+    "react-r1": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 7,
+        "inputTokens": 75447,
+        "seconds": 47.836,
+        "totalToolCalls": 22,
+        "totalInputTokens": 304610
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 7,
+        "inputTokens": 38324,
+        "seconds": 46.047,
+        "totalToolCalls": 20,
+        "totalInputTokens": 128031
+      }
+    },
+    "react-r2": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 12,
+        "inputTokens": 149334,
+        "seconds": 69.319,
+        "totalToolCalls": 31,
+        "totalInputTokens": 379166
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 7,
+        "inputTokens": 51200,
+        "seconds": 84.468,
+        "totalToolCalls": 32,
+        "totalInputTokens": 236029
+      }
+    },
+    "polars-p9": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 17,
+        "inputTokens": 84261,
+        "seconds": 59.392,
+        "totalToolCalls": 50,
+        "totalInputTokens": 240335
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 19106,
+        "seconds": 27.558,
+        "totalToolCalls": 12,
+        "totalInputTokens": 64957
+      }
+    },
+    "flatbuffers-f1": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 33624,
+        "seconds": 26.04,
+        "totalToolCalls": 10,
+        "totalInputTokens": 106381
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 12,
+        "inputTokens": 78444,
+        "seconds": 53.838,
+        "totalToolCalls": 27,
+        "totalInputTokens": 219391
+      }
+    },
+    "flatbuffers-f3": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 7491,
+        "seconds": 14.373,
+        "totalToolCalls": 7,
+        "totalInputTokens": 22071
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 16946,
+        "seconds": 23.407,
+        "totalToolCalls": 7,
+        "totalInputTokens": 51898
+      }
+    },
+    "gin-g1": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 12622,
+        "seconds": 14.067,
+        "totalToolCalls": 6,
+        "totalInputTokens": 37242
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 20039,
+        "seconds": 20.594,
+        "totalToolCalls": 7,
+        "totalInputTokens": 60529
+      }
+    },
+    "gin-g2": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 1,
+        "inputTokens": 3758,
+        "seconds": 8.48,
+        "totalToolCalls": 5,
+        "totalInputTokens": 30530
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 19602,
+        "seconds": 17.702,
+        "totalToolCalls": 10,
+        "totalInputTokens": 65891
+      }
+    },
+    "flask-f1": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 13760,
+        "seconds": 12.62,
+        "totalToolCalls": 9,
+        "totalInputTokens": 37039
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 17507,
+        "seconds": 19.969,
+        "totalToolCalls": 8,
+        "totalInputTokens": 92999
+      }
+    },
+    "flask-f2": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 10,
+        "inputTokens": 58928,
+        "seconds": 49.437,
+        "totalToolCalls": 26,
+        "totalInputTokens": 160242
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 19144,
+        "seconds": 21.295,
+        "totalToolCalls": 11,
+        "totalInputTokens": 78780
+      }
+    },
+    "trufflehog-th1": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 12,
+        "inputTokens": 33023,
+        "seconds": 82.059,
+        "totalToolCalls": 36,
+        "totalInputTokens": 137964
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 20529,
+        "seconds": 35.846,
+        "totalToolCalls": 8,
+        "totalInputTokens": 60991
+      }
+    },
+    "trufflehog-th2": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 3,
+        "inputTokens": 17734,
+        "seconds": 16.598,
+        "totalToolCalls": 9,
+        "totalInputTokens": 53916
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 2,
+        "inputTokens": 17382,
+        "seconds": 18.158,
+        "totalToolCalls": 7,
+        "totalInputTokens": 54023
+      }
+    },
+    "trufflehog-th3": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 24,
+        "inputTokens": 337354,
+        "seconds": 168.222,
+        "totalToolCalls": 84,
+        "totalInputTokens": 1062785
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 8,
+        "inputTokens": 56111,
+        "seconds": 42.219,
+        "totalToolCalls": 23,
+        "totalInputTokens": 170036
+      }
+    },
+    "trufflehog-th4": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 8,
+        "inputTokens": 43982,
+        "seconds": 24.878,
+        "totalToolCalls": 41,
+        "totalInputTokens": 376323
+      },
+      "satori": {
+        "passed": 2,
+        "runs": 3,
+        "toolCalls": 7,
+        "inputTokens": 39646,
+        "seconds": 34.758,
+        "totalToolCalls": 22,
+        "totalInputTokens": 147113
+      }
+    },
+    "trufflehog-th5": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 5,
+        "inputTokens": 55615,
+        "seconds": 23.719,
+        "totalToolCalls": 16,
+        "totalInputTokens": 139930
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 4,
+        "inputTokens": 22723,
+        "seconds": 20.8,
+        "totalToolCalls": 11,
+        "totalInputTokens": 67287
+      }
+    },
+    "trufflehog-th6": {
+      "native": {
+        "passed": 2,
+        "runs": 3,
+        "toolCalls": 46,
+        "inputTokens": 964352,
+        "seconds": 399.9,
+        "totalToolCalls": 151,
+        "totalInputTokens": 2457071
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 4,
+        "inputTokens": 20432,
+        "seconds": 22.353,
+        "totalToolCalls": 11,
+        "totalInputTokens": 69021
+      }
+    },
+    "satori-freshness": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 23,
+        "inputTokens": 386648,
+        "seconds": 164.425,
+        "totalToolCalls": 65,
+        "totalInputTokens": 1127781
+      },
+      "satori": {
+        "passed": 2,
+        "runs": 3,
+        "toolCalls": 5,
+        "inputTokens": 37074,
+        "seconds": 39.77,
+        "totalToolCalls": 38,
+        "totalInputTokens": 409709
+      }
+    },
+    "satori-exact": {
+      "native": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 42,
+        "inputTokens": 885796,
+        "seconds": 340.102,
+        "totalToolCalls": 119,
+        "totalInputTokens": 2454252
+      },
+      "satori": {
+        "passed": 3,
+        "runs": 3,
+        "toolCalls": 21,
+        "inputTokens": 195336,
+        "seconds": 91.082,
+        "totalToolCalls": 55,
+        "totalInputTokens": 639950
+      }
+    }
+  }
+}

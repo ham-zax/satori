@@ -243,6 +243,9 @@ export interface ResolutionProjectAnalyzer {
         readonly language: string;
         readonly sourceFiles: readonly string[];
     }): Promise<readonly string[]>;
+    /** Keep, or put back, this root's incremental state with one Publication's directory. */
+    retainState?(rootPath: string, publicationDirectory: string): void;
+    restoreState?(rootPath: string, publicationDirectory: string): void;
     /**
      * Batched `getSourceControlFiles` over several languages in one discovery
      * pass, so configs shared across languages are parsed once. The result is

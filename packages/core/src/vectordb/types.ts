@@ -236,6 +236,9 @@ export interface VectorDatabase {
      */
     hasCollection(collectionName: string): Promise<boolean>;
 
+    /** Disk bytes one collection owns; null when unknown. Without it no earlier Publication is retained. */
+    measureCollectionBytes?(collectionName: string): number | null;
+
     /**
      * List all collections
      */

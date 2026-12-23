@@ -14,6 +14,7 @@ import type {
     TypeScriptResolutionWorkerRequest,
     TypeScriptResolutionWorkerResponse,
 } from './typescript-resolution-worker-runner';
+import { restoreResolutionState, retainResolutionState } from './typescript-resolution-retention';
 import { mergeTypeScriptShardEvidence, type TypeScriptShardEvidence } from './typescript-resolution-shards';
 
 /** TypeScript projects are analyzed on this many worker threads at most. */
@@ -370,6 +371,14 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
     supportsLanguage(language: string): boolean {
         const canonical = language.trim().toLowerCase();
         return canonical === 'typescript' || canonical === 'javascript';
+    }
+
+    retainState(rootPath: string, publicationDirectory: string): void {
+        if (this.stateDirectory) retainResolutionState(this.stateDirectory, rootPath, publicationDirectory);
+    }
+
+    restoreState(rootPath: string, publicationDirectory: string): void {
+        if (this.stateDirectory) restoreResolutionState(this.stateDirectory, rootPath, publicationDirectory);
     }
 
     analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {

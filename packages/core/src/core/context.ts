@@ -518,6 +518,11 @@ export class Context {
             relabelCurrentPublicationGit: (canonicalRoot, publicationId, git, lease) => (
                 this.publicationStore.relabelCurrentGit(canonicalRoot, publicationId, git, lease)
             ),
+            listReusablePublications: (canonicalRoot) => this.publicationStore.listReusableSources(canonicalRoot),
+            isPublicationIntact: (publication) => this.isPublicationIntact(publication),
+            reactivatePublication: (canonicalRoot, publicationId, git, lease) => this.publicationStore.reactivate(
+                canonicalRoot, publicationId, git, lease, this.rootMutationRuntime.getCurrentSignal(canonicalRoot),
+            ),
             collectPublicationGarbage: (canonicalRoot, lease) => (
                 this.collectPublicationGarbageWithLease(canonicalRoot, lease)
             ),
@@ -1487,7 +1492,18 @@ export class Context {
                     beforeDropAttempt: assertMutationCurrent,
                 }).then(() => undefined)
             ),
+            this.vectorDatabase.measureCollectionBytes?.bind(this.vectorDatabase),
         );
+    }
+
+    /** Full content checks, for a Publication that has not been current since an earlier sync. */
+    private async isPublicationIntact(publication: PublicationRef): Promise<boolean> {
+        const { collectionName, totalChunks } = publication.publication.vector;
+        return this.isPublicationFormatCurrent(publication.publication)
+            && await this.hasValidPublicationPackageOwnership(publication)
+            && await this.vectorDatabase.hasCollection(collectionName)
+            && await this.countIndexedPayloadExactly(collectionName, undefined, totalChunks) === totalChunks
+            && await this.getPublicationNavigationStatus(publication) === 'valid';
     }
 
     /**

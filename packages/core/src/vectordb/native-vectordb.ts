@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { measureDirectoryBytes } from '../generation/storage-maintenance';
 import { POTION_DIMENSION } from '../runtime-contract';
 import { compareContractStrings } from '../utils/compare-contract-strings';
 import { compileVectorFilterPredicate, validateVectorFilter } from './filters';
@@ -138,6 +139,8 @@ export class NativeVectorDatabase implements VectorDatabase {
     async hasCollection(name: string) {
         return this.candidates.has(name) || fs.existsSync(this.file(name));
     }
+
+    measureCollectionBytes(name: string) { return measureDirectoryBytes(this.directory(name)); }
 
     async listCollections() {
         this.assertOpen();

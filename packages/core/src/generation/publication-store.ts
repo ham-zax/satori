@@ -3,7 +3,16 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 import { resolveSatoriStateRoot } from '../config/runtime-state-root';
-import { GIT_COMMIT_PATTERN, type GitCheckout } from './git-checkout';
+import { GIT_COMMIT_PATTERN, observeBranchTips, type GitCheckout } from './git-checkout';
+import {
+    MAX_RETAINED_PUBLICATIONS,
+    describeReusablePublication,
+    measureDirectoryBytes,
+    publicationIdentity,
+    selectRetainedPublications,
+    type RetentionCandidate,
+} from './storage-maintenance';
+import type { PublicationSource } from './publication-reuse';
 import type {
     Publication,
     PublicationId,
@@ -1011,6 +1020,88 @@ export class PublicationStore {
         });
     }
 
+    /** Earlier Publications a sync may start from instead of the current one. */
+    listReusableSources(root: string): PublicationSource[] {
+        const canonicalRoot = canonicalizeRoot(root);
+        const current = this.getCurrent(canonicalRoot);
+        const identity = current && publicationIdentity(current.publication);
+        if (!current || !identity) return [];
+        const sources: PublicationSource[] = [];
+        for (const ref of this.listGenerationPublications(canonicalRoot)) {
+            if (ref.id === current.id || this.isRetiring(canonicalRoot, ref.id)) continue;
+            if (describeReusablePublication(ref.publication)?.identity !== identity) continue;
+            try {
+                const checkpoint = this.getSourceCheckpoint(canonicalRoot, ref.id);
+                if (checkpoint) sources.push({ ref, checkpoint });
+            } catch (error) {
+                console.warn(`[Publication] Ignoring retained Publication '${ref.id}' with an unreadable source checkpoint: ${String(error)}`);
+            }
+        }
+        return sources;
+    }
+
+    /**
+     * Makes a retained Publication current again. The caller must have verified
+     * under this same lease that its content matches the checkout `git` describes.
+     * Its old ID stays valid because everything but the label is immutable.
+     */
+    reactivate(
+        root: string,
+        id: PublicationId,
+        git: GitCheckout | null,
+        lease: RootMutationLease,
+        signal?: AbortSignal,
+    ): PublicationRef {
+        const canonicalRoot = canonicalizeRoot(root);
+        if (!this.mutationCoordinator.isLeaseForRoot(lease, canonicalRoot)) {
+            throw new Error(`Mutation lease does not own Publication root '${canonicalRoot}'.`);
+        }
+        let relabeled: Publication | undefined;
+        this.mutationCoordinator.publishWhileCurrent(lease, () => {
+            signal?.throwIfAborted();
+            const retained = this.getByIdCanonical(canonicalRoot, id);
+            if (!retained || this.isRetiring(canonicalRoot, id)) {
+                throw new Error(`Publication '${id}' is not retained for '${canonicalRoot}'.`);
+            }
+            const descriptorPath = path.join(this.generationRoot(canonicalRoot, id), 'publication.json');
+            relabeled = parsePublication({ ...retained.publication, git }, descriptorPath);
+            // Replacing the descriptor also stamps the generation directory, which
+            // is what retention orders by.
+            this.replaceDurableFile(descriptorPath, `${JSON.stringify(relabeled, null, 2)}\n`);
+        });
+        return this.activate(relabeled!, lease, signal);
+    }
+
+    private async selectRetained(
+        canonicalRoot: string,
+        currentId: PublicationId | undefined,
+        publications: readonly PublicationRef[],
+        measureCollection: (collectionName: string) => number | null,
+    ): Promise<ReadonlySet<PublicationId>> {
+        const current = publications.find((ref) => ref.id === currentId)?.publication;
+        const candidates: RetentionCandidate[] = [];
+        for (const ref of publications) {
+            const descriptor = ref.id === currentId ? null : describeReusablePublication(ref.publication);
+            if (!descriptor) continue;
+            const generationRoot = this.generationRoot(canonicalRoot, ref.id);
+            candidates.push({
+                ...descriptor,
+                id: ref.id,
+                lastCurrentMs: fs.statSync(generationRoot).mtimeMs,
+                measureBytes: () => {
+                    const generation = measureDirectoryBytes(generationRoot);
+                    const collection = measureCollection(ref.publication.vector.collectionName);
+                    return generation === null || collection === null ? null : generation + collection;
+                },
+            });
+        }
+        return selectRetainedPublications({
+            current,
+            candidates,
+            branchTips: candidates.length > MAX_RETAINED_PUBLICATIONS ? await observeBranchTips(canonicalRoot) : undefined,
+        });
+    }
+
     clearCurrent(root: string, lease: RootMutationLease): void {
         const canonicalRoot = canonicalizeRoot(root);
         if (!this.mutationCoordinator.isLeaseForRoot(lease, canonicalRoot)) {
@@ -1071,6 +1162,8 @@ export class PublicationStore {
             collectionName: string,
             assertMutationCurrent: () => void,
         ) => Promise<void>,
+        /** Omit to keep only the current and leased Publications. */
+        measureCollection?: (collectionName: string) => number | null,
     ): Promise<string[]> {
         const canonicalRoot = canonicalizeRoot(root);
         if (!this.mutationCoordinator.isLeaseForRoot(lease, canonicalRoot)) {
@@ -1081,10 +1174,14 @@ export class PublicationStore {
 
         const publications = this.listGenerationPublications(canonicalRoot);
         const currentId = this.readCurrentPointer(canonicalRoot)?.publicationId;
+        const retainedIds = measureCollection
+            ? await this.selectRetained(canonicalRoot, currentId, publications, measureCollection)
+            : new Set<PublicationId>();
         const protectedCollections = new Set(
             publications
                 .filter((ref) => (
                     ref.id === currentId
+                    || retainedIds.has(ref.id)
                     || (this.readLeasesByRoot.get(canonicalRoot)?.get(ref.id) ?? 0) > 0
                 ))
                 .map((ref) => ref.publication.vector.collectionName),

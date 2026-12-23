@@ -64,7 +64,7 @@ Managed launchers default search, continuation, outline, graph, references, chan
 - Call-graph evidence is bounded by language and source coverage. Confirm important inbound relationships with exact occurrences, source reads, or tests.
 - A failed index mutation leaves the previous completed Publication in place. Cancel supervised create, reindex, and sync operations by their exact operation ID.
 - Provider, model, dimensions, and vector storage participate in index compatibility. Incompatible live runtimes cannot mutate the same index.
-- Offline managed sessions can share a private local host. Connected runtimes use per-client servers.
+- Managed sessions can share a private local host.
 - Voyage reranking is explicit and sends queries and projected code excerpts to Voyage AI. Offline LateOn runs on the local CPU. When a reranker fails, search returns retrieval order with a diagnostic.
 
 See the [runtime reference](https://github.com/ham-zax/satori/blob/master/docs/REFERENCE.md#runtime-choices) for provider settings and the [local development guide](https://github.com/ham-zax/satori/blob/master/docs/LOCAL_DEV_MCP.md) for testing an unreleased MCP server.

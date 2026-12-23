@@ -427,6 +427,20 @@ exists on the production registry, every package's `latest` tag equals that
 version, published MCP pins the exact local Core, and published CLI pins the
 exact local Core and MCP.
 
+## After Publishing: Launch Benchmark
+
+Rerun the [launch benchmark](../evals/launch-benchmark/README.md) against the published release, so
+the homepage and docs show numbers for the version people install:
+
+```bash
+npx -y @satori-code/cli@latest install --client pi
+pnpm bench:launch
+pnpm bench:launch:site
+```
+
+Review the diff, then commit `latest.json` with the two updated pages. Publish the result even when
+it is less flattering than the last one.
+
 ## Rules for Manual Publication
 
 - never manually publish MCP before its exact Core version exists on npm;

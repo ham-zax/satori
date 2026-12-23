@@ -104,13 +104,10 @@ those files directly before relying on missing symbols or callers.
 ## Index lifecycle
 
 - **Byte-budgeted background auto-indexing (`<= 50,000`-file OOM fuse):**
-  - **Offline ($0 local cost):** Git workspaces `<= 20 MiB` of eligible source
-    auto-index silently on session start; repositories up to `<= 150 MiB` defer
-    on idle open and auto-index on first Satori tool call; incompatible
-    Publications rebuild automatically in the background.
-  - **Connected / Voyage API:** Defers on idle open; repositories `<= 8 MiB`
-    (`~2M` tokens, `< 1%` of the 200M free tier) auto-index on first Satori tool
-    call.
+  - Git workspaces `<= 20 MiB` of eligible source auto-index silently on session
+    start; repositories up to `<= 150 MiB` defer on idle open and auto-index on
+    first Satori tool call; incompatible Publications rebuild automatically in
+    the background. Indexing is local and costs nothing.
   - Never ask the user whether to index or migrate within these automatic
     budgets.
 - **`not_ready` / `auto_indexing`:** Check `indexing.mode` (`"auto_indexing"` or
@@ -119,11 +116,10 @@ those files directly before relying on missing symbols or callers.
   question (for example with `read_file`) or search with `rg`/grep, then retry
   after `retryAfterMs`. Do not start a duplicate mutation.
 - **When to ask the user (`not_indexed` / `requires_reindex`):** Satori only
-  skips automatic indexing when a repository exceeds the **paid API budget
-  (`> 8 MiB` on Voyage)** or **massive monorepo limits (`> 150 MiB` or
-  `> 50,000` files)**. In those cases, use native grep/read tools for quick
-  tasks and ask the user once before running `manage_index` `action="create"` or
-  `action="reindex"` (or suggest `.satoriignore` / `--runtime offline`).
+  skips automatic indexing when a repository exceeds the **automatic limits
+  (`> 150 MiB` or `> 50,000` files)**. In those cases, use native grep/read
+  tools for quick tasks and ask the user once before running `manage_index`
+  `action="create"` or `action="reindex"` (or suggest `.satoriignore`).
 - Stale or noisy results: update `.satoriignore` if needed, then
   `manage_index action="sync"`.
 - Never run `action="clear"` unless the user explicitly asks for a reset.

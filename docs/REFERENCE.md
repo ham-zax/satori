@@ -66,12 +66,11 @@ Satori stores search, symbols, relationships, and source checkpoints in an immut
 
 Automatic indexing applies to eligible Git workspace source under the following budgets. A 50,000-file cap also applies.
 
-| Runtime | At MCP session startup | On first eligible Satori tool call |
-| --- | --- | --- |
-| Offline | Up to 20 MiB | Up to 150 MiB |
-| Connected | Deferred | Up to 8 MiB |
+| At MCP session startup | On first eligible Satori tool call |
+| --- | --- |
+| Up to 20 MiB | Up to 150 MiB |
 
-Use `install --index` from a Git repository to index it during setup or `--no-index` to skip that installer step. Wait for background work when a tool reports `not_ready` with `indexing.mode="auto_indexing"`. Use native reads in the meantime, then retry the original tool. For a repository above the automatic limits, decide whether to explicitly create an index based on its size and provider cost.
+Use `install --index` from a Git repository to index it during setup or `--no-index` to skip that installer step. Wait for background work when a tool reports `not_ready` with `indexing.mode="auto_indexing"`. Use native reads in the meantime, then retry the original tool. For a repository above the automatic limits, decide whether to explicitly create an index based on its size.
 
 | `manage_index` action | When to use it |
 | --- | --- |

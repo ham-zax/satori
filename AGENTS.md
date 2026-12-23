@@ -54,6 +54,8 @@ Your global instructions (`~/.claude/CLAUDE.md` for Claude Code, `~/.codex/AGENT
 
 ## Verification
 
+* When WSL is busy, follow the global Daytona instructions and automatically run suitable isolated checks with `daytona-run python` or `daytona-run typescript`. The checkout is not mounted. Use only authorized inputs, keep credentials on the host, and confirm sandbox deletion after success or failure.
+* Keep hardware-specific checks on the target machine. Run baseline and candidate on the same host and report Daytona timings separately from WSL results.
 * The default is focused checks, not the full suites: the smallest deterministic checks that together can disprove the requested outcome. To run one test file, use that package's `test:raw` flags with the file path in place of the glob. `pnpm run check` runs lint, typecheck, and the version and scope checks.
 * Run broader checks only when I ask, repository policy requires them, the changed boundary invalidates them, or the change touches a hot path (search, indexing, admission, sync, publication). Caution, difficulty, or wanting extra confidence is not a reason.
 * Add a test only when all three exist: `changed behavior or mechanism | realistic regression caused by this change | missing existing coverage`.

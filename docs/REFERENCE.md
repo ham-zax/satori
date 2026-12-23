@@ -101,7 +101,7 @@ profile = "minimal"
 
 Git exclusions apply first. Satori applies `.satoriignore` last, so it can override Git rules. A hard denylist protects files such as recognized secrets, dependencies, binaries, and generated output. A negation rule cannot re-include those paths. Overridable defaults cover additional paths such as vendored code and tool caches. Search defaults to `scope="runtime"` regardless of index profile. Use `scope="docs"` for documentation and `scope="mixed"` for both.
 
-Individual searchable files are capped at 8 MiB. Structural analysis has separate limits and can be partial even when text search covers the file.
+Individual searchable files are capped at 8 MiB. Source files of at least 256 KiB with a generated marker in a leading comment are not indexed; smaller generated files remain searchable. Structural analysis has separate limits and can be partial even when text search covers the file.
 
 ## Runtime choices
 

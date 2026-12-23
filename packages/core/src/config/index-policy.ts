@@ -3,6 +3,7 @@ import * as path from 'path';
 import { TextDecoder } from 'util';
 import {
     ALL_TEXT_INDEX_MARKER,
+    SOURCE_SUPPORTED_EXTENSIONS,
     getIndexableExactFilenames,
 } from './defaults';
 import {
@@ -14,13 +15,17 @@ import {
 } from '../language/registry';
 
 
-export const INDEX_FILE_ADMISSION_VERSION = 'index-file-admission-v5-content-disambiguated-cls';
+export const INDEX_FILE_ADMISSION_VERSION = 'index-file-admission-v6-large-generated-sources';
 
 export const MAX_INDEXED_SOURCE_FILE_BYTES = 8 * 1024 * 1024;
 const DEFAULT_ALL_TEXT_MAX_BYTES = 1_048_576;
 const TEXT_PROBE_BYTES = 8192;
 const GENERATED_SINGLE_LINE_WEB_ASSET_MIN_BYTES = 128 * 1024;
 const GENERATED_SINGLE_LINE_WEB_EXTENSIONS = new Set(['.js', '.mjs', '.cjs', '.css']);
+const GENERATED_SOURCE_FILE_MIN_BYTES = 256 * 1024;
+const GENERATED_SOURCE_MARKER_PROBE_BYTES = 1024;
+const GENERATED_SOURCE_EXTENSIONS = new Set<string>(SOURCE_SUPPORTED_EXTENSIONS);
+const GENERATED_SOURCE_COMMENT_OPENER = /^(?:\/\/|\/\*|\*|#|--|;)/;
 
 export function normalizeSupportedExtension(extension: string): string {
     const value = extension.trim();
@@ -136,6 +141,35 @@ async function isLikelyGeneratedSingleLineWebAsset(
     return isLikelyGeneratedSingleLineWebAssetBuffer(await readProbe());
 }
 
+function shouldProbeGeneratedSourceFile(relativePath: string, size: number): boolean {
+    if (size < GENERATED_SOURCE_FILE_MIN_BYTES) return false;
+    return GENERATED_SOURCE_EXTENSIONS.has(path.extname(relativePath).toLowerCase());
+}
+
+// Only leading comment lines count, so a marker inside a string or ordinary
+// code does not classify a hand-written source file as generated.
+function isGeneratedSourceCommentLine(line: string): boolean {
+    const trimmed = line.trimStart();
+    if (!GENERATED_SOURCE_COMMENT_OPENER.test(trimmed)) return false;
+    const lower = trimmed.toLowerCase();
+    return lower.includes('@generated')
+        || (lower.includes('do not edit') && /\bgenerated\b/.test(lower));
+}
+
+function isLikelyGeneratedSourceFileBuffer(view: Buffer): boolean {
+    const head = view.subarray(0, GENERATED_SOURCE_MARKER_PROBE_BYTES).toString('latin1');
+    return head.split(/\r\n|\n|\r/).some(isGeneratedSourceCommentLine);
+}
+
+async function isLikelyGeneratedSourceFile(
+    relativePath: string,
+    size: number,
+    readProbe: () => Promise<Buffer>,
+): Promise<boolean> {
+    if (!shouldProbeGeneratedSourceFile(relativePath, size)) return false;
+    return isLikelyGeneratedSourceFileBuffer(await readProbe());
+}
+
 /**
  * A Set is taken as already normalized (callers that scan many files build it
  * once); an array is normalized per call.
@@ -159,6 +193,12 @@ export function isIndexableFileObservationByPolicySync(
     if (
         shouldProbeGeneratedSingleLineWebAsset(relativePath, size)
         && isLikelyGeneratedSingleLineWebAssetBuffer(readProbe())
+    ) {
+        return false;
+    }
+    if (
+        shouldProbeGeneratedSourceFile(relativePath, size)
+        && isLikelyGeneratedSourceFileBuffer(readProbe())
     ) {
         return false;
     }
@@ -241,6 +281,7 @@ export async function isIndexableFileObservationByPolicy(
     // their suffix is known.
     if (size > MAX_INDEXED_SOURCE_FILE_BYTES) return false;
     if (await isLikelyGeneratedSingleLineWebAsset(relativePath, size, readProbe)) return false;
+    if (await isLikelyGeneratedSourceFile(relativePath, size, readProbe)) return false;
 
     const extensionSet = toExtensionSet(supportedExtensions);
     const extension = path.extname(relativePath).toLowerCase();

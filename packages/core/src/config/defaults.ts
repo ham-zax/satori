@@ -259,8 +259,9 @@ export const OVERRIDABLE_DEFAULT_IGNORE_PATTERNS = [
     'junit*.xml', 'reports',
     // Generated documentation sites
     'site', '_site', '**/.vitepress/cache', 'api-docs', 'typedoc',
-    // Protobuf and Dart codegen output. Other generated paths stay indexed:
-    // search classifies them as `generated` and ranks them down.
+    // Protobuf and Dart codegen output. Other generated paths stay indexed
+    // unless large source files carry a generated-header marker; search
+    // classifies the rest as `generated` and ranks them down.
     '*.pb.go', '*_pb2.py', '*_pb2_grpc.py', '*.g.dart', '*.freezed.dart',
     // Bundled third-party source trees
     'third_party', 'third-party', '3rdparty', 'external',

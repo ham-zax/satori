@@ -104,26 +104,107 @@ function normalizedPath(filePath: string): string {
     return path.resolve(filePath).replace(/\\/g, '/');
 }
 
-function normalizedCompilerOptions(options: ts.CompilerOptions): Record<string, unknown> {
+const SINGLE_PATH_COMPILER_OPTIONS = new Set([
+    'baseUrl',
+    'declarationDir',
+    'outDir',
+    'outFile',
+    'pathsBasePath',
+    'project',
+    'rootDir',
+    'tsBuildInfoFile',
+]);
+
+const OPTIONAL_ABSOLUTE_PATH_COMPILER_OPTIONS = new Set([
+    'mapRoot',
+    'sourceRoot',
+]);
+
+const PATH_ARRAY_COMPILER_OPTIONS = new Set([
+    'rootDirs',
+    'typeRoots',
+]);
+
+/**
+ * Returns a root-relative POSIX path when `filePath` is inside `rootPath`
+ * (or `.` for `rootPath` itself), and otherwise keeps the normalized absolute
+ * path so files outside the root never collide across different folders.
+ */
+export function rootRelativeOrAbsolutePath(rootPath: string | undefined, filePath: string): string {
+    const normalized = normalizedPath(filePath);
+    if (!rootPath) return normalized;
+    const normalizedRoot = normalizedPath(rootPath);
+    if (normalized === normalizedRoot) return '.';
+    const relative = path.relative(normalizedRoot, normalized).replace(/\\/g, '/');
+    if (relative !== '' && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+        return relative;
+    }
+    return normalized;
+}
+
+export function normalizeCompilerOptionsIdentity(
+    options: ts.CompilerOptions,
+    rootPath?: string,
+): Record<string, unknown> {
+    const rawOptions = options as Record<string, unknown>;
+    const pathsBase = typeof rawOptions.pathsBasePath === 'string' && rawOptions.pathsBasePath.length > 0
+        ? normalizedPath(rawOptions.pathsBasePath)
+        : typeof rawOptions.baseUrl === 'string' && rawOptions.baseUrl.length > 0
+            ? normalizedPath(rawOptions.baseUrl)
+            : typeof rawOptions.configFilePath === 'string' && rawOptions.configFilePath.length > 0
+                ? path.dirname(normalizedPath(rawOptions.configFilePath))
+                : undefined;
     const entries = Object.entries(options)
         .filter(([key]) => key !== 'configFilePath')
         .sort(([left], [right]) => left.localeCompare(right));
-    return Object.fromEntries(entries.map(([key, value]) => [
-        key,
-        Array.isArray(value)
-            ? [...value]
-            : value && typeof value === 'object'
-                ? Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right)))
-                : value,
-    ]));
+    return Object.fromEntries(entries.map(([key, value]) => {
+        if (typeof value === 'string' && value.length > 0) {
+            if (SINGLE_PATH_COMPILER_OPTIONS.has(key) || (OPTIONAL_ABSOLUTE_PATH_COMPILER_OPTIONS.has(key) && path.isAbsolute(value))) {
+                return [key, rootRelativeOrAbsolutePath(rootPath, value)];
+            }
+            return [key, value];
+        }
+        if (Array.isArray(value)) {
+            if (PATH_ARRAY_COMPILER_OPTIONS.has(key)) {
+                return [key, value.map((entry) => (
+                    typeof entry === 'string' && entry.length > 0 && path.isAbsolute(entry)
+                        ? rootRelativeOrAbsolutePath(rootPath, entry)
+                        : entry
+                ))];
+            }
+            return [key, [...value]];
+        }
+        if (value && typeof value === 'object') {
+            const record = Object.entries(value).sort(([left], [right]) => left.localeCompare(right));
+            if (key === 'paths') {
+                return [key, Object.fromEntries(record.map(([pattern, targets]) => [
+                    pattern,
+                    Array.isArray(targets)
+                        ? targets.map((entry) => {
+                            if (typeof entry !== 'string' || entry.length === 0) return entry;
+                            if (path.isAbsolute(entry)) return rootRelativeOrAbsolutePath(rootPath, entry);
+                            if (rootPath && pathsBase) {
+                                const resolved = normalizedPath(path.resolve(pathsBase, entry));
+                                if (rootRelativeOrAbsolutePath(rootPath, resolved) === resolved) return resolved;
+                            }
+                            return entry;
+                        })
+                        : targets,
+                ]))];
+            }
+            return [key, Object.fromEntries(record)];
+        }
+        return [key, value];
+    }));
 }
 
 function normalizedReferences(
     references: readonly ts.ProjectReference[] | undefined,
+    rootPath?: string,
 ): readonly Record<string, unknown>[] {
     return (references ?? [])
         .map((reference) => ({
-            path: normalizedPath(reference.path),
+            path: rootRelativeOrAbsolutePath(rootPath, reference.path),
             circular: reference.circular ?? false,
         }))
         .sort((left, right) => String(left.path).localeCompare(String(right.path)));
@@ -210,7 +291,11 @@ export class TypeScriptConfigBatch {
 
 export function loadTypeScriptConfiguredProject(
     configPath: string,
-    options?: { readonly boundary?: TypeScriptFsBoundary; readonly batch?: TypeScriptConfigBatch },
+    options?: {
+        readonly boundary?: TypeScriptFsBoundary;
+        readonly batch?: TypeScriptConfigBatch;
+        readonly rootPath?: string;
+    },
 ): TypeScriptConfiguredProject {
     const boundary = options?.boundary;
     const absoluteConfigPath = normalizedPath(configPath);
@@ -290,19 +375,28 @@ export function loadTypeScriptConfiguredProject(
             ...parsed.options,
             noEmit: true,
         };
-        const optionsIdentity = normalizedCompilerOptions(compilerOptions);
-        const referenceIdentity = normalizedReferences(projectReferences);
+        const identityRoot = options?.rootPath ? normalizedPath(options.rootPath) : undefined;
+        const configFiles = [...configReads.keys()].map(normalizedPath).sort();
+        const configFilesIdentity = configFiles
+            .map((file) => rootRelativeOrAbsolutePath(identityRoot, file))
+            .sort();
+        const optionsIdentity = normalizeCompilerOptionsIdentity(compilerOptions, identityRoot);
+        const rootFilesIdentity = fileNames
+            .map((file) => rootRelativeOrAbsolutePath(identityRoot, file))
+            .sort();
+        const referenceIdentity = normalizedReferences(projectReferences, identityRoot);
         const identityInput = {
             compilerVersion: ts.version,
-            configPath: absoluteConfigPath,
+            configPath: rootRelativeOrAbsolutePath(identityRoot, absoluteConfigPath),
+            configFiles: configFilesIdentity,
             compilerOptions: optionsIdentity,
-            rootFiles: fileNames,
+            rootFiles: rootFilesIdentity,
             projectReferences: referenceIdentity,
         };
 
         const project: TypeScriptConfiguredProject = {
             configPath: absoluteConfigPath,
-            configFiles: [...configReads.keys()].map(normalizedPath).sort(),
+            configFiles,
             fileNames,
             options: compilerOptions,
             ...(projectReferences ? { projectReferences } : {}),
@@ -311,7 +405,7 @@ export function loadTypeScriptConfiguredProject(
                 compilerVersion: ts.version,
                 configPath: absoluteConfigPath,
                 compilerOptionsHash: hash(optionsIdentity),
-                rootFilesHash: hash(fileNames),
+                rootFilesHash: hash(rootFilesIdentity),
                 projectReferencesHash: hash(referenceIdentity),
                 projectHash: hash(identityInput),
             },

@@ -1026,15 +1026,64 @@ export class PublicationStore {
         const current = this.getCurrent(canonicalRoot);
         const identity = current && publicationIdentity(current.publication);
         if (!current || !identity) return [];
+        return this.listReadableSources(canonicalRoot, (ref) => (
+            ref.id !== current.id
+            && describeReusablePublication(ref.publication)?.identity === identity
+        ), (ref, error) => {
+            console.warn(`[Publication] Ignoring retained Publication '${ref.id}' with an unreadable source checkpoint: ${String(error)}`);
+        });
+    }
+
+    /**
+     * Current and retained Publications of sibling checkouts whose identity
+     * matches `identity`. Read-only for siblings: creates no state and does
+     * not touch last-used times.
+     */
+    listSiblingSources(
+        root: string,
+        siblingRoots: readonly string[],
+        identity: string,
+    ): PublicationSource[] {
+        const canonicalRoot = canonicalizeRoot(root);
+        const sources: PublicationSource[] = [];
+        const seen = new Set<string>();
+        for (const siblingRoot of siblingRoots) {
+            let canonicalSibling: string;
+            try {
+                canonicalSibling = canonicalizeRoot(siblingRoot);
+            } catch (error) {
+                console.warn(`[Publication] Ignoring unreadable sibling root '${siblingRoot}': ${String(error)}`);
+                continue;
+            }
+            if (canonicalSibling === canonicalRoot || seen.has(canonicalSibling)) continue;
+            seen.add(canonicalSibling);
+            try {
+                if (!this.getCurrent(canonicalSibling)) continue;
+                sources.push(...this.listReadableSources(canonicalSibling, (ref) => (
+                    publicationIdentity(ref.publication) === identity
+                ), (ref, error) => {
+                    console.warn(`[Publication] Ignoring sibling Publication '${ref.id}' with an unreadable source checkpoint: ${String(error)}`);
+                }));
+            } catch (error) {
+                console.warn(`[Publication] Ignoring sibling root '${canonicalSibling}' with unreadable Publication state: ${String(error)}`);
+            }
+        }
+        return sources;
+    }
+
+    private listReadableSources(
+        canonicalRoot: string,
+        accept: (ref: PublicationRef) => boolean,
+        warnUnreadable: (ref: PublicationRef, error: unknown) => void,
+    ): PublicationSource[] {
         const sources: PublicationSource[] = [];
         for (const ref of this.listGenerationPublications(canonicalRoot)) {
-            if (ref.id === current.id || this.isRetiring(canonicalRoot, ref.id)) continue;
-            if (describeReusablePublication(ref.publication)?.identity !== identity) continue;
+            if (this.isRetiring(canonicalRoot, ref.id) || !accept(ref)) continue;
             try {
                 const checkpoint = this.getSourceCheckpoint(canonicalRoot, ref.id);
                 if (checkpoint) sources.push({ ref, checkpoint });
             } catch (error) {
-                console.warn(`[Publication] Ignoring retained Publication '${ref.id}' with an unreadable source checkpoint: ${String(error)}`);
+                warnUnreadable(ref, error);
             }
         }
         return sources;

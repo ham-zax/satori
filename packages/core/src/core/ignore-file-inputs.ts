@@ -135,6 +135,15 @@ function parsePointerLine(content: Buffer): string | null {
     return line.endsWith('\r') ? line.slice(0, -1) : line;
 }
 
+type GitDirectoryLocation = Readonly<{
+    /** This checkout's own Git directory. */
+    gitDir: string;
+    /** Directory holding the shared repository state, including `info/exclude`. */
+    commonDir: string;
+    /** True when `.git` itself is the common directory rather than a pointer file. */
+    primary: boolean;
+}>;
+
 type GitExcludeLocation = Readonly<{
     /** Directory that owns `info/exclude` and anchors the root-bound read. */
     commonDir: string;
@@ -144,30 +153,23 @@ type GitExcludeLocation = Readonly<{
 }>;
 
 /**
- * Locate the repository's `info/exclude` for a root.
+ * Resolve a checkout's Git directories from its `.git` entry.
  *
  * A primary repository keeps git state in the `.git` directory. A linked
  * worktree or submodule has a `.git` file holding `gitdir: <path>`; the shared
- * state (including `info/exclude`) lives in that git directory, or in the
- * directory its `commondir` file names.
- *
- * Every component must be a real directory or regular file. A symlinked `.git`,
- * `commondir`, or `info/exclude` is treated as absent rather than followed.
+ * state lives in that git directory, or in the directory its `commondir` file
+ * names. Every component must be a real directory or regular file: a symlinked
+ * `.git` or `commondir` is rejected rather than followed.
  */
-async function resolveGitExcludeLocation(canonicalRoot: string): Promise<GitExcludeLocation | null> {
+async function resolveGitDirectoryLocation(canonicalRoot: string): Promise<GitDirectoryLocation | null> {
     const dotGitPath = path.join(canonicalRoot, '.git');
     const dotGitKind = await observePathKind(dotGitPath);
     if (dotGitKind === 'directory') {
-        const infoPath = path.join(dotGitPath, 'info');
-        if (await observePathKind(infoPath) !== 'directory') return null;
-        // The primary layout is already covered by root-relative witnesses.
-        return { commonDir: dotGitPath, excludePath: path.join(infoPath, 'exclude'), witnessPaths: [] };
+        return { gitDir: dotGitPath, commonDir: dotGitPath, primary: true };
     }
     if (dotGitKind !== 'file') return null;
 
-    const pointer = parsePointerLine(
-        await readPolicyControlFile(dotGitPath, canonicalRoot, '.git', MAXIMUM_GIT_POINTER_BYTES),
-    );
+    const pointer = await readGitPointerLine(dotGitPath, canonicalRoot, '.git');
     const gitDirTarget = pointer === null ? null : /^gitdir:\s*(.+)$/.exec(pointer)?.[1]?.trim();
     if (!gitDirTarget) return null;
     const gitDir = await resolveRealDirectory(path.resolve(canonicalRoot, gitDirTarget));
@@ -177,12 +179,7 @@ async function resolveGitExcludeLocation(canonicalRoot: string): Promise<GitExcl
     const commondirKind = await observePathKind(commondirPath);
     let commonDir = gitDir;
     if (commondirKind === 'file') {
-        const commondirPointer = parsePointerLine(await readPolicyControlFile(
-            commondirPath,
-            gitDir,
-            '.git/commondir',
-            MAXIMUM_GIT_POINTER_BYTES,
-        ));
+        const commondirPointer = await readGitPointerLine(commondirPath, gitDir, '.git/commondir');
         const commondirTarget = commondirPointer?.trim();
         if (!commondirTarget) return null;
         const resolved = await resolveRealDirectory(path.resolve(gitDir, commondirTarget));
@@ -191,14 +188,35 @@ async function resolveGitExcludeLocation(canonicalRoot: string): Promise<GitExcl
     } else if (commondirKind !== 'absent') {
         return null;
     }
+    return { gitDir, commonDir, primary: false };
+}
 
+/** Read the first line of a Git pointer file: root-bound, no symlinks, size-capped. */
+export async function readGitPointerLine(filePath: string, rootDir: string, label: string): Promise<string | null> {
+    return parsePointerLine(await readPolicyControlFile(filePath, rootDir, label, MAXIMUM_GIT_POINTER_BYTES));
+}
+
+/** The Git common directory shared by every worktree of the checkout at `canonicalRoot`. */
+export async function resolveGitCommonDirectory(canonicalRoot: string): Promise<string | null> {
+    return (await resolveGitDirectoryLocation(canonicalRoot))?.commonDir ?? null;
+}
+
+/** Locate the repository's `info/exclude` for a root. */
+async function resolveGitExcludeLocation(canonicalRoot: string): Promise<GitExcludeLocation | null> {
+    const location = await resolveGitDirectoryLocation(canonicalRoot);
+    if (location === null) return null;
+    const { gitDir, commonDir, primary } = location;
     const infoPath = path.join(commonDir, 'info');
+    if (primary && await observePathKind(infoPath) !== 'directory') return null;
     return {
         commonDir,
         excludePath: path.join(infoPath, 'exclude'),
+        // The primary layout is already covered by root-relative witnesses.
         // Witnessed even while `info/exclude` is absent, so creating it later
         // invalidates the cached observation.
-        witnessPaths: [gitDir, commondirPath, infoPath, path.join(infoPath, 'exclude')],
+        witnessPaths: primary
+            ? []
+            : [gitDir, path.join(gitDir, 'commondir'), infoPath, path.join(infoPath, 'exclude')],
     };
 }
 

@@ -1073,6 +1073,17 @@ profile = "minimal"</code></pre>
             </p>
           </div>
         </div>
+        <div class="callout">
+          <p>
+            <strong>Measured:</strong> on <code>satori</code> with live watcher enabled
+            (Nov 30, 2026), exact symbol lookup with verified Call-1 inline source
+            hydration measured <strong>11.4 ms p50</strong> (13.2 ms p95, 30/30 hydrated),
+            and fast non-reranked search measured <strong>62.5 ms p50</strong>
+            (102 ms warm p50 across Go, TypeScript, and Python/Rust).
+            Owner-oriented retrieval and bounded source reads keep broad files
+            out of the model's context.
+          </p>
+        </div>
       </section>
 
       <section class="section" id="benchmarks">
@@ -1361,8 +1372,9 @@ VOYAGEAI_RERANKER_MODEL=rerank-3-lite</code></pre>
             <h3>Limits</h3>
             <ul>
               <li>If packages are not installed in the new worktree, TypeScript is analyzed again (49 s in our test). Peak memory reached 4.4 GB, against about 3.2 GB for a fresh index.</li>
-              <li>A worktree index uses as much disk as a fresh one: about 344 MB for this repository.</li>
+              <li>A worktree index uses as much disk as a fresh one: about 300 MB for this repository.</li>
               <li>With earlier indexes kept, this repository used at most about 1,021 MB.</li>
+              <li>The first edit after returning to a branch is slower: 22.9 s against 15.7 s in our test.</li>
             </ul>
           </div>
         </div>

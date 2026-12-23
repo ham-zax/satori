@@ -53,6 +53,7 @@ test('the Core suite patterns partition all test files and discover new heavy sy
     const files = [
       'src/generation/index-equivalence-sync-new.test.ts',
       'src/generation/index-equivalence-toggles.test.ts',
+      'src/generation/index-equivalence-toggles-partial-builds.test.ts',
       'src/generation/typescript-semantic-publication.test.ts',
       'src/generation/typescript-semantic-publication-interop.test.ts',
       'src/generation/core-other.test.ts',
@@ -64,8 +65,8 @@ test('the Core suite patterns partition all test files and discover new heavy sy
       fs.writeFileSync(absolute, '');
     }
     const suites = discoverCoreTestFiles(cwd);
-    assert.deepEqual(suites.heavy, files.slice(0, 4).sort());
-    assert.deepEqual(suites.normal, files.slice(4).sort());
+    assert.deepEqual(suites.heavy, files.slice(0, 5).sort());
+    assert.deepEqual(suites.normal, files.slice(5).sort());
   } finally {
     fs.rmSync(cwd, { recursive: true, force: true });
   }

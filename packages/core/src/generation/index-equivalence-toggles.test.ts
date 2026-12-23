@@ -11,8 +11,6 @@ test('execution toggles publish identical results for Go, Rust, and Python', { t
 for (const [state, built] of [
     ['built', ['core', 'lib']],
     ['unbuilt', []],
-    ['partly built', ['core']],
-    ['indirect chain unbuilt', ['lib']],
 ] as const) {
     test(`execution toggles publish identical results for a TypeScript monorepo (${state})`, { timeout: 300_000 }, async () => {
         await assertToggleEquivalence(`ts-${state.replace(/\s+/g, '-')}`, tsMonorepo(built));

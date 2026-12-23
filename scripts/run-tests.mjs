@@ -21,7 +21,7 @@ const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 const CACHE_VERSION = 2;
 const CORE_ROOT = path.join(REPO_ROOT, 'packages', 'core');
-const CORE_HEAVY_GLOB = 'src/generation/{index-equivalence-sync-*,index-equivalence-toggles,typescript-semantic-publication*}.test.ts';
+const CORE_HEAVY_GLOB = 'src/generation/{index-equivalence-sync-*,index-equivalence-toggles*,typescript-semantic-publication*}.test.ts';
 const GIB = 1024 ** 3;
 
 export function discoverCoreTestFiles(cwd = CORE_ROOT) {

@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import type { TestContext } from 'node:test';
+import test, { type TestContext } from 'node:test';
 
 import { Context } from '../core/context';
 import { IndexingPipeline } from '../core/indexing-pipeline';
@@ -115,4 +115,23 @@ export function feature(root: string) {
     });
     fs.rmSync(path.join(root, 'src/c.ts'));
     fs.renameSync(path.join(root, 'py/main.py'), path.join(root, 'py/start.py'));
+}
+
+/** Damages the retained index of `main`; switching back must rebuild instead of reusing it. */
+export function testRefusals(cases: Record<string, (f: BranchFixture, id: string, collection: string) => void>) {
+    for (const [name, damage] of Object.entries(cases)) {
+        test(`a retained index with ${name} is refused`, async (t) => {
+            const f = branchFixture(t);
+            const main = await f.index();
+            const collection = await f.open(async (context) => context.getCurrentPublication(f.root)!.publication.vector.collectionName);
+            f.branch('feature', () => feature(f.root));
+            await f.open((context) => context.reindexByChange(f.root));
+            assert.ok(fs.existsSync(f.generation(main)));
+            damage(f, main, collection);
+            f.git('checkout', '-q', 'main');
+            const rebuilt = await f.sync('main');
+            assert.notEqual(rebuilt.id, main);
+            assert.ok(rebuilt.work.parsedFiles > 0);
+        });
+    }
 }

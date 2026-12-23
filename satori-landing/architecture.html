@@ -11,7 +11,7 @@
       name="description"
       content="How Satori turns natural-language repository questions into grounded code evidence: hybrid retrieval, symbol ownership, structural and relationship evidence, source freshness, atomic Publications, and a shared local runtime."
     />
-    <meta name="keywords" content="Satori architecture, MCP server architecture, repository intelligence, semantic code search, symbol registry, call graph, atomic publication, repo indexing, LanceDB" />
+    <meta name="keywords" content="Satori architecture, MCP server architecture, repository intelligence, semantic code search, symbol registry, call graph, atomic publication, repo indexing, local vector storage" />
     <meta name="robots" content="index,follow" />
     <link rel="canonical" href="https://satori.hamza.my.id/architecture" />
     <meta property="og:title" content="Satori Architecture | A Repository Intelligence Database" />
@@ -1126,7 +1126,7 @@
               <g transform="translate(100, 420)">
                 <rect width="180" height="70" rx="8" fill="url(#grad-store)" stroke="rgba(201, 193, 178, 0.5)" stroke-width="2" />
                 <text x="90" y="30" fill="#edeae3" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="16" font-weight="bold" text-anchor="middle">Local Retrieval</text>
-                <text x="90" y="50" fill="rgba(237, 234, 227,0.6)" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12" text-anchor="middle">Potion / LanceDB</text>
+                <text x="90" y="50" fill="rgba(237, 234, 227,0.6)" font-family="'IBM Plex Sans', system-ui, sans-serif" font-size="12" text-anchor="middle">Potion / Native storage</text>
               </g>
 
               <!-- Publication -->
@@ -1165,7 +1165,7 @@
               <div class="arch-mobile-branch-label">Runtime dependencies</div>
               <div class="arch-mobile-node" data-tone="store">
                 <strong>Local Retrieval</strong>
-                <small>Potion / LanceDB</small>
+                <small>Potion / Native storage</small>
               </div>
               <div class="arch-mobile-node" data-tone="store">
                 <strong>Publication</strong>
@@ -1682,7 +1682,7 @@
           <article class="card">
             <h3>Offline After Install</h3>
             <p>
-              Potion + BM25 + LateOn + LanceDB is the managed Linux x64 / WSL2 and Linux ARM64 with glibc
+              Potion + BM25 + LateOn + native local storage is the managed Linux x64 / WSL2 and Linux ARM64 with glibc
               path. Provisioning happens during install; the qualified offline
               runtime is designed for zero Satori runtime network requests afterward.
             </p>
@@ -1714,7 +1714,7 @@
           <article class="card">
             <h3>Shared Offline Runtime</h3>
             <p>
-              The managed offline Potion + LanceDB path can share one resident runtime
+              The managed offline Potion path can share one resident runtime
               across compatible clients for the same state root. Mutation is blocked
               when live ownership would make Publication authority ambiguous.
             </p>

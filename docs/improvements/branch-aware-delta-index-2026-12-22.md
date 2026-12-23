@@ -1,6 +1,7 @@
 # Branch-aware reuse and delta storage
 
-Status: step 1 implemented on 2026-12-23; steps 2-4 proposed. Recorded 2026-12-22 at `2844d07c`.
+Status: branch reuse and worktree seeding implemented on 2026-12-23; base + delta
+storage not pursued. Recorded 2026-12-22 at `2844d07c`.
 
 ## Problem
 
@@ -8,7 +9,8 @@ Status: step 1 implemented on 2026-12-23; steps 2-4 proposed. Recorded 2026-12-2
   edit writes about 356 MB: 237 MB search index and 119 MB `contributions.bin`.
 - Before step 1, only the current Publication was kept. Switching from branch A to B and back
   to A analyzes the changed files twice, although A was already indexed.
-- A new worktree starts from nothing, although its sibling is indexed.
+- Before step 4, a new worktree started from nothing, although its sibling was
+  indexed.
 
 ## Where an edit's time goes now
 
@@ -33,9 +35,10 @@ navigation files are on the critical path.
 1. **Branch reuse.** Largest saving, no storage format change.
 2. **Navigation base + delta.** At most about 1.1 s per edit here.
 3. **Search index base + delta.** Makes retained branches cheap on disk.
-4. **Worktree seeding.** Needs 3, and root-independent navigation data.
+4. **Worktree seeding.** Turned out not to need 2 or 3.
 
-Stop after any step that misses its gate.
+Steps 2 and 3 are not pursued. Step 2 saves at most about 1.1 s of an edit, and
+step 3 saves disk space but no waiting time.
 
 ## 1. Branch reuse
 
@@ -99,10 +102,47 @@ the first edit after any full index does. Disk use for this repository grew from
 
 ## 4. Worktree seeding
 
-Chunk IDs and search rows do not contain the root path, so a new worktree can
-link a sibling's base. Navigation files record the root and must be rebuilt
-until they do not. Allow this only for worktrees of the same Git common
-directory that the session may already read.
+`generation/sibling-seed.ts` owns this. The first index of a checkout starts from
+the closest indexed checkout of the same repository, and only files that differ
+are parsed and embedded.
+
+- Only when the root has no current Publication, and never for a forced reindex.
+- The sibling's policy, format, embedding and analyzer identity must equal what
+  the new root resolves for itself, and its Publication must pass the full
+  content check.
+- Every file of the new root is hashed. The sibling's file times are not trusted.
+- The session must be allowed to read the sibling. The library reads none unless
+  its caller supplies that check; MCP workers receive the session's policy.
+- The sibling is only read. If its files disappear or are damaged, the new root
+  gets an ordinary full index. Cancellation stops and leaves nothing behind.
+- A sibling that differs in more than half of the files is not used.
+- The search index is copied with each document's root path rewritten, so a seeded
+  index uses as much disk as a fresh one.
+
+TypeScript state no longer depends on the folder, so it is reused too. It records
+which installed packages it saw: a worktree without `node_modules` has its
+projects analyzed again, because their types really can differ.
+
+Measured on this repository on a busy WSL machine (load 9-14), medians:
+
+| First index of a new worktree | Time | Runs |
+|---|---:|---:|
+| Without a sibling | 87 s | 6 |
+| Same commit, packages installed | 28 s | 5 |
+| Same commit, no `node_modules` | 49 s | 3 |
+| 108 files different, packages installed | 41 s and 68 s | 2 |
+
+An ordinary edit is not slower: 17 s after and 19 s before. A fresh index uses the
+same processor time as before. Without `node_modules` peak memory reached 4.4 GB,
+against about 3.2 GB for a fresh index.
+
+## Skipping large generated code
+
+Source files of 256 KiB or more whose leading comment marks them as generated are
+not indexed. In this repository that rule and three `.satoriignore` entries remove
+about 15% of the chunks: one generated parser and two evaluation result files. No
+file in the pinned react, polars and flatbuffers evaluation repositories matches the
+rule, so those search results are unchanged.
 
 ## Not chosen
 

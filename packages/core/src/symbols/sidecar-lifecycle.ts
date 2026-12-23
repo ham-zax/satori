@@ -88,6 +88,8 @@ export interface StagePublicationNavigationInput {
         retainedKeys?: ReadonlyMap<string, string[]>;
         basePublicationId: string;
         baseNavigationRoot: string;
+        /** Defaults to `registry.manifest.normalizedRootPath`; set when seeding from a sibling root. */
+        baseNormalizedRootPath?: string;
         symbolFilesToRewrite: readonly string[];
         relationshipFilesToRewrite: readonly string[];
     };
@@ -381,7 +383,8 @@ async function loadPublicationNavigationReuse(
         throw new Error('Atomic navigation delta source lacks reusable symbol contributions; reindex is required.');
     }
     const rawManifest = await readJson(path.join(sourceRoot, 'manifest.json')) as { normalizedRootPath?: unknown };
-    if (rawManifest?.normalizedRootPath !== normalizedRootPath) {
+    const expectedBaseRoot = input.baseNormalizedRootPath ?? normalizedRootPath;
+    if (rawManifest?.normalizedRootPath !== expectedBaseRoot) {
         throw new Error('Atomic navigation delta source belongs to a different codebase root; reindex is required.');
     }
 

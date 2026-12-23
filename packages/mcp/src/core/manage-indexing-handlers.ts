@@ -31,6 +31,7 @@ import {
     type FullIndexCandidateResult,
     type FullIndexCandidateRunner,
 } from "./full-index-operation.js";
+import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { spawnSupervisedMutationWorker } from "../server/mutation-worker-supervisor.js";
 
 type ToolTextResponse = {
@@ -110,6 +111,7 @@ type ManageIndexingHandlersHost = {
     assertIndexMutationCapabilities(): void;
     ownDetachedMutationCompletion(completion: Promise<void>): void;
     reclaimIdleMemoryForMutation?(): Promise<void>;
+    workspacePolicy?: SessionWorkspacePolicy;
 };
 
 function collectErrorFragments(
@@ -288,6 +290,9 @@ export class ManageIndexingHandlers {
                     indexPolicy: input.indexPolicy,
                     deferPartialPublication: input.deferPartialPublication,
                     resourcePlan,
+                    ...(input.workspacePolicy?.describePolicy
+                        ? { workspacePolicy: input.workspacePolicy.describePolicy() }
+                        : {}),
                 })],
                 env: resourcePlan.mutationMallocArenaMax > 0
                     ? { ...process.env, MALLOC_ARENA_MAX: String(resourcePlan.mutationMallocArenaMax) }
@@ -365,7 +370,9 @@ export class ManageIndexingHandlers {
         preparedCanonicalRoot: string | undefined,
         onMutationStarted: ((mutation: RootMutationStart<ToolTextResponse>) => void) | undefined,
         trigger: MutationTrigger,
+        workspacePolicyOverride?: SessionWorkspacePolicy,
     ): Promise<ToolTextResponse> {
+        const workspacePolicy = workspacePolicyOverride ?? this.host.workspacePolicy;
         const { path: codebasePath, force, customExtensions, ignorePatterns } = args;
         const forceReindex = force || false;
         const mutationAction: "create" | "reindex" = forceReindex ? "reindex" : "create";
@@ -518,6 +525,7 @@ export class ManageIndexingHandlers {
                             codebasePath: absolutePath,
                             forceReindex,
                             policyUpdate,
+                            ...(workspacePolicy ? { workspacePolicy } : {}),
                         }),
                     };
                 } catch (error: unknown) {
@@ -604,20 +612,24 @@ export class ManageIndexingHandlers {
         }
     }
 
-    public async startAutomaticCreate(codebasePath: string) {
+    public async startAutomaticCreate(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy) {
         // Opening an already indexed workspace must not replace its operation
         // receipt or trigger a rebuild. Compatibility repair has its own owner.
         if (this.host.context.getCurrentPublication(codebasePath)) {
             return Object.freeze({ accepted: false, operationId: "", completion: null });
         }
-        return this.startAutomaticIndex(codebasePath, false);
+        return this.startAutomaticIndex(codebasePath, false, workspacePolicy);
     }
 
     public startAutomaticReindex(codebasePath: string) {
         return this.startAutomaticIndex(codebasePath, true);
     }
 
-    private async startAutomaticIndex(codebasePath: string, force: boolean): Promise<Readonly<{
+    private async startAutomaticIndex(
+        codebasePath: string,
+        force: boolean,
+        workspacePolicy?: SessionWorkspacePolicy,
+    ): Promise<Readonly<{
         accepted: boolean;
         operationId: string;
         completion: Promise<void> | null;
@@ -640,6 +652,7 @@ export class ManageIndexingHandlers {
                 mutationStart = mutation;
             },
             "automatic",
+            workspacePolicy,
         );
         let accepted: boolean;
         try {

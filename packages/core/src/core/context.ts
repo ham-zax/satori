@@ -284,6 +284,11 @@ export interface ContextConfig {
     rootMutationRuntime?: RootMutationRuntime;
     publicationRuntime?: SharedPublicationRuntime;
     navigationStore?: JsonNavigationStore;
+    /**
+     * Narrow read-authorization gate for seeding a new worktree's first index
+     * from a sibling checkout. Absent in library use (siblings are not read).
+     */
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
 }
 
 export type PublicationValidationEvidence =
@@ -300,6 +305,7 @@ export type PublicationValidationEvidence =
 type ReindexByChangeOptions = {
     targetCollectionName?: string;
     sourcePublication?: PublicationRef;
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
     onPhaseTiming?: (
         phase:
             | 'publication_source_navigation_load'
@@ -320,6 +326,7 @@ type ReindexByChangeOptions = {
 type MutationGuardOptions = {
     deferPartialPublication?: boolean;
     indexPolicy?: ObservedResolvedIndexPolicy;
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
     /** Called once when the full-index source scan has finished. */
     onSourceScanCompleted?: () => void;
 };
@@ -519,6 +526,14 @@ export class Context {
                 this.publicationStore.relabelCurrentGit(canonicalRoot, publicationId, git, lease)
             ),
             listReusablePublications: (canonicalRoot) => this.publicationStore.listReusableSources(canonicalRoot),
+            hasCurrentPublication: (canonicalRoot) => this.publicationStore.getCurrentState(canonicalRoot).kind !== 'missing',
+            canReadSiblingRoot: config.canReadSiblingRoot,
+            listSiblingPublications: (canonicalRoot, siblingRoots, identity) => (
+                this.publicationStore.listSiblingSources(canonicalRoot, siblingRoots, identity)
+            ),
+            acquireSiblingPublicationRead: (siblingRoot, publicationId) => (
+                this.publicationStore.acquireRead(siblingRoot, publicationId, { touchLastUsed: false })
+            ),
             isPublicationIntact: (publication) => this.isPublicationIntact(publication),
             reactivatePublication: (canonicalRoot, publicationId, git, lease) => this.publicationStore.reactivate(
                 canonicalRoot, publicationId, git, lease, this.rootMutationRuntime.getCurrentSignal(canonicalRoot),
@@ -1498,12 +1513,16 @@ export class Context {
 
     /** Full content checks, for a Publication that has not been current since an earlier sync. */
     private async isPublicationIntact(publication: PublicationRef): Promise<boolean> {
-        const { collectionName, totalChunks } = publication.publication.vector;
-        return this.isPublicationFormatCurrent(publication.publication)
-            && await this.hasValidPublicationPackageOwnership(publication)
-            && await this.vectorDatabase.hasCollection(collectionName)
-            && await this.countIndexedPayloadExactly(collectionName, undefined, totalChunks) === totalChunks
-            && await this.getPublicationNavigationStatus(publication) === 'valid';
+        try {
+            const { collectionName, totalChunks } = publication.publication.vector;
+            return this.isPublicationFormatCurrent(publication.publication)
+                && await this.hasValidPublicationPackageOwnership(publication)
+                && await this.vectorDatabase.hasCollection(collectionName)
+                && await this.countIndexedPayloadExactly(collectionName, undefined, totalChunks) === totalChunks
+                && await this.getPublicationNavigationStatus(publication) === 'valid';
+        } catch {
+            return false;
+        }
     }
 
     /**
@@ -1992,6 +2011,7 @@ export class Context {
                     progressCallback,
                     {
                         ...options,
+                        forceReindex,
                         rootMutationLease: lease,
                         publicationSignal: signal,
                         assertMutationCurrent: () => this.rootMutationRuntime.assertCurrent(codebasePath),

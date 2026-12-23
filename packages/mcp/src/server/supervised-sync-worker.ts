@@ -8,6 +8,7 @@ import type {
     RootMutationRuntime,
 } from "@satori-code/core/integration";
 import type { SyncWorkerResult } from "../core/sync.js";
+import type { SessionWorkspacePolicy } from "../core/session-workspace-policy.js";
 import {
     spawnSupervisedMutationWorker,
     type MutationWorkerProgress,
@@ -63,10 +64,11 @@ export async function startSupervisedSyncWorker(input: Readonly<{
     codebasePath: string;
     execution: RootMutationExecution;
     mutationRuntime: RootMutationRuntime;
+    workspacePolicy?: SessionWorkspacePolicy;
     /** Overrides the sync worker entry point for lifecycle tests. */
     workerPath?: string;
 }>): Promise<StartedSyncWorker> {
-    const { codebasePath, execution, mutationRuntime } = input;
+    const { codebasePath, execution, mutationRuntime, workspacePolicy } = input;
     const startedAt = performance.now();
     let terminalAt: number | undefined;
     let terminalPhase: SyncWorkerResult["terminalPhase"];
@@ -172,7 +174,10 @@ export async function startSupervisedSyncWorker(input: Readonly<{
     const worker = spawnSupervisedMutationWorker({
         operationId: execution.id,
         workerPath: input.workerPath ?? resolveMutationSyncWorkerPath(),
-        workerArgs: [JSON.stringify({ path: codebasePath })],
+        workerArgs: [JSON.stringify({
+            path: codebasePath,
+            ...(workspacePolicy?.describePolicy ? { workspacePolicy: workspacePolicy.describePolicy() } : {}),
+        })],
         signal: execution.signal,
         noProgressTimeoutMs: SYNC_NO_PROGRESS_TIMEOUT_MS,
         ...handlers,

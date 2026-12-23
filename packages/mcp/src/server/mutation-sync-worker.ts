@@ -1,6 +1,12 @@
 import { RootMutationRuntime, type MutationOperationPhase } from "@satori-code/core/integration";
 import { perfTrace } from "@satori-code/core";
 import { CapabilityResolver } from "../core/capabilities.js";
+import {
+    createSessionWorkspacePolicy,
+    createSiblingRootAuthorizer,
+    parseSessionWorkspacePolicyDescriptor,
+    type SessionWorkspacePolicyDescriptor,
+} from "../core/session-workspace-policy.js";
 import { createMcpConfig, resolveMcpRuntimeBootstrap } from "../config.js";
 import { ProviderRuntime, type ProviderSyncContext } from "./provider-runtime.js";
 import { createMutationWorkerRuntime } from "./mutation-worker-supervisor.js";
@@ -9,6 +15,7 @@ const workerRuntime = createMutationWorkerRuntime();
 
 type SyncWorkerInput = Readonly<{
     path: string;
+    workspacePolicy?: SessionWorkspacePolicyDescriptor;
 }>;
 
 function parseInput(raw: string | undefined): SyncWorkerInput {
@@ -17,11 +24,15 @@ function parseInput(raw: string | undefined): SyncWorkerInput {
     if (!parsed || typeof parsed !== "object") {
         throw new Error("Mutation sync worker input must be an object.");
     }
-    const path = (parsed as Record<string, unknown>).path;
+    const record = parsed as Record<string, unknown>;
+    const path = record.path;
     if (typeof path !== "string" || path.trim().length === 0) {
         throw new Error("Mutation sync worker path must be a non-empty string.");
     }
-    return { path };
+    const workspacePolicy = record.workspacePolicy === undefined
+        ? undefined
+        : parseSessionWorkspacePolicyDescriptor(record.workspacePolicy);
+    return workspacePolicy ? { path, workspacePolicy } : { path };
 }
 
 function cancellationReason(): string | undefined {
@@ -66,8 +77,14 @@ type WorkerProvider = Readonly<{
     syncContext: ProviderSyncContext;
 }>;
 
-async function createWorkerProvider(mutationRuntime: RootMutationRuntime): Promise<WorkerProvider> {
+async function createWorkerProvider(
+    mutationRuntime: RootMutationRuntime,
+    workspacePolicyDescriptor?: SessionWorkspacePolicyDescriptor,
+): Promise<WorkerProvider> {
     const { config, runtimeFingerprint } = await resolveMcpRuntimeBootstrap(createMcpConfig());
+    const canReadSiblingRoot = workspacePolicyDescriptor
+        ? createSiblingRootAuthorizer(createSessionWorkspacePolicy(workspacePolicyDescriptor))
+        : undefined;
     const providerRuntime = new ProviderRuntime({
         config,
         runtimeFingerprint,
@@ -77,6 +94,7 @@ async function createWorkerProvider(mutationRuntime: RootMutationRuntime): Promi
         watchSyncEnabled: false,
         startSyncLifecycle: false,
         mutationRuntime,
+        ...(canReadSiblingRoot ? { canReadSiblingRoot } : {}),
     });
     try {
         const syncContext = await providerRuntime.requireSyncContext();
@@ -106,7 +124,7 @@ async function main(): Promise<void> {
 
     const mutationRuntime = new RootMutationRuntime();
     const bootstrapStartedAt = performance.now();
-    const provider = await createWorkerProvider(mutationRuntime);
+    const provider = await createWorkerProvider(mutationRuntime, input.workspacePolicy);
     let result: Readonly<Record<string, unknown>> | undefined;
     try {
         perfTrace("sync.worker.bootstrap", performance.now() - bootstrapStartedAt, { operationId: workerRuntime.operationId });

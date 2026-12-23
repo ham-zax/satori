@@ -106,13 +106,20 @@ export class NativeVectorDatabase implements VectorDatabase {
         }
     }
 
-    async forkCollection(sourceCollectionName: string, targetCollectionName: string): Promise<CollectionForkReceipt> {
+    async forkCollection(
+        sourceCollectionName: string,
+        targetCollectionName: string,
+        options?: { readonly rewriteCodebasePath?: string },
+    ): Promise<CollectionForkReceipt> {
         const directory = this.directory(targetCollectionName);
         const source = openArtifact(this.file(sourceCollectionName), sourceCollectionName);
         try {
             fs.mkdirSync(directory, { mode: 0o700 });
             try {
-                this.candidates.set(targetCollectionName, new NativeCandidate(directory, source.dimension, source));
+                this.candidates.set(
+                    targetCollectionName,
+                    new NativeCandidate(directory, source.dimension, source, options?.rewriteCodebasePath),
+                );
             } catch (error) {
                 fs.rmdirSync(directory);
                 throw error;

@@ -31,6 +31,7 @@ import {
 } from "./backend-diagnostics.js";
 import { requireAbsoluteFilesystemPath } from "../utils.js";
 import { MutationWorkerCancelledError } from "../server/mutation-worker-supervisor.js";
+import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 import { startSupervisedSyncWorker, TERMINAL_OPERATION_PHASES } from "../server/supervised-sync-worker.js";
 import type {
     ManageIndexAction,
@@ -131,6 +132,7 @@ type ManageMaintenanceHandlersHost = {
     ): ToolTextResponse;
     /** Optional live MCP runtime owner summary for status diagnostics. */
     getLiveOwnersSummary?(): Promise<RuntimeOwnersSummary | null> | RuntimeOwnersSummary | null;
+    workspacePolicy?: SessionWorkspacePolicy;
 };
 
 function collectErrorFragments(
@@ -954,6 +956,7 @@ export class ManageMaintenanceHandlers {
                         codebasePath: absolutePath,
                         execution,
                         mutationRuntime: this.host.mutationRuntime,
+                        ...(this.host.workspacePolicy ? { workspacePolicy: this.host.workspacePolicy } : {}),
                     });
 
                     const operation = this.host.mutationRuntime.getCurrentOperation(absolutePath);

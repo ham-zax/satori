@@ -119,7 +119,7 @@ function workspaceIndexRequests(
     return {
         requestAutomaticCreate: (codebasePath) => {
             const root = indexRoot(codebasePath);
-            return root !== undefined && providerRuntime.requestAutomaticCreate(root);
+            return root !== undefined && providerRuntime.requestAutomaticCreate(root, workspacePolicy);
         },
         requestAutomaticReindex: async (codebasePath, reason) => {
             const root = indexRoot(codebasePath);
@@ -212,6 +212,7 @@ class SessionProviderRuntime {
                 isAutomaticIndexing: (codebasePath) => this.providerRuntime.isAutomaticIndexing(codebasePath),
                 ...workspaceIndexRequests(this.workspacePolicy, this.providerRuntime),
                 reclaimIdleMemoryForMutation: () => this.providerRuntime.reclaimIdleMemoryForMutation(),
+                workspacePolicy: this.workspacePolicy,
             },
         );
         const restoredBinding = this.pendingBindings.get(role);
@@ -516,7 +517,7 @@ export class SharedRuntimeHost {
                 cursor = parent;
             }
             try {
-                await this.providerRuntime.requestWorkspaceIndexing(targetPath);
+                await this.providerRuntime.requestWorkspaceIndexing(targetPath, "session_open", policy);
             } catch (error) {
                 console.warn(`[AUTO-INDEX] '${targetPath}': ${errorMessage(error)}`);
             }
@@ -629,6 +630,7 @@ export class SharedRuntimeHost {
                 isAutomaticIndexing: (codebasePath) => this.providerRuntime.isAutomaticIndexing(codebasePath),
                 ...workspaceIndexRequests(workspacePolicy, this.providerRuntime),
                 reclaimIdleMemoryForMutation: () => this.providerRuntime.reclaimIdleMemoryForMutation(),
+                workspacePolicy,
             },
         );
         if (restored) localHandlers.restoreSearchContinuationBinding(restored.owners.local);

@@ -3,6 +3,8 @@ import type {
     RootMutationOperation,
 } from "@satori-code/core/integration";
 
+import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
+
 export type AutomaticReindexReason =
     | "requires_reindex"
     | "runtime_policy_incompatible"
@@ -50,7 +52,7 @@ type IndexMaintenanceCoordinatorOptions = Readonly<{
     getActiveMutation(codebasePath: string): RootMutationActivity | undefined;
     getOperation(codebasePath: string): RootMutationOperation | undefined;
     startReindex(codebasePath: string): Promise<AutomaticReindexLaunch>;
-    startCreate?(codebasePath: string): Promise<AutomaticReindexLaunch>;
+    startCreate?(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy): Promise<AutomaticReindexLaunch>;
     now?: () => number;
     retryBackoffMs?: number;
     maxRetryBackoffMs?: number;
@@ -132,8 +134,8 @@ export class IndexMaintenanceCoordinator {
     }
 
     /** One automatic create at a time; transient failures may retry after bounded backoff. */
-    requestWorkspaceIndexing(codebasePath: string): Promise<void> {
-        return this.enqueueWorkspaceIndexing(codebasePath) ?? Promise.resolve();
+    requestWorkspaceIndexing(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy): Promise<void> {
+        return this.enqueueWorkspaceIndexing(codebasePath, workspacePolicy) ?? Promise.resolve();
     }
 
     /**
@@ -141,11 +143,14 @@ export class IndexMaintenanceCoordinator {
      * the shared completion when admitted, null when the coordinator's
      * classification, backoff, or attempt budget suppressed it.
      */
-    admitWorkspaceIndexing(codebasePath: string): Promise<void> | null {
-        return this.enqueueWorkspaceIndexing(codebasePath);
+    admitWorkspaceIndexing(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy): Promise<void> | null {
+        return this.enqueueWorkspaceIndexing(codebasePath, workspacePolicy);
     }
 
-    private enqueueWorkspaceIndexing(codebasePath: string): Promise<void> | null {
+    private enqueueWorkspaceIndexing(
+        codebasePath: string,
+        workspacePolicy?: SessionWorkspacePolicy,
+    ): Promise<void> | null {
         if (!this.options.enabled || !this.options.startCreate) return null;
         const epochKey = this.epochKey(codebasePath);
         // Coalesce onto an in-flight create before any failure bookkeeping:
@@ -197,7 +202,7 @@ export class IndexMaintenanceCoordinator {
             if (this.options.getActiveMutation(codebasePath)) return;
             let launch: AutomaticReindexLaunch;
             try {
-                launch = await this.options.startCreate!(codebasePath);
+                launch = await this.options.startCreate!(codebasePath, workspacePolicy);
             } catch (error) {
                 this.recordFailure(
                     this.workspaceFailures,

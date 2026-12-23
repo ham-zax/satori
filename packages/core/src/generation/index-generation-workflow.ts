@@ -19,10 +19,12 @@ import * as path from 'path';
 import { observeGitCheckout, stableGitCheckout, waitForGitIndexLock, type GitCheckout } from './git-checkout';
 import { describeReusablePublication } from './storage-maintenance';
 import { selectCloserPublication, type PublicationSource } from './publication-reuse';
+import { seedIndexFromSibling } from './sibling-seed';
 import type {
     IndexCodebaseResult,
     ObservedResolvedIndexPolicy,
     Publication,
+    PublicationLease,
     PublicationRef,
 } from './contracts';
 import type { StagedPublicationNavigation } from '../symbols/sidecar-lifecycle';
@@ -103,6 +105,7 @@ type ReindexByChangeOptions = {
     rootMutationLease?: RootMutationLease;
     publicationSignal?: AbortSignal;
     sourcePublication?: PublicationRef;
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
     onPhaseTiming?: (
         phase:
             | 'publication_source_navigation_load'
@@ -123,6 +126,8 @@ type MutationGuardOptions = {
     assertMutationCurrent?: () => void;
     rootMutationLease?: RootMutationLease;
     publicationSignal?: AbortSignal;
+    forceReindex?: boolean;
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
     deferPartialPublication?: boolean;
     indexPolicy?: ObservedResolvedIndexPolicy;
     /** Called once when the full-index source scan has finished. */
@@ -138,6 +143,8 @@ type ReindexByChangeResult = {
     indexedFiles?: number;
     totalChunks?: number;
     indexStatus?: 'completed' | 'limit_reached';
+    publicationId?: string;
+    indexedPaths?: readonly string[];
 };
 function boundedProviderFailureMessage(error: unknown): string {
     const message = error instanceof Error ? error.message : String(error);
@@ -257,6 +264,17 @@ export interface IndexGenerationWorkflowPorts {
         lease: RootMutationLease,
     ): void;
     listReusablePublications(canonicalRoot: string): PublicationSource[];
+    hasCurrentPublication?(canonicalRoot: string): boolean;
+    canReadSiblingRoot?: (siblingRoot: string) => boolean;
+    listSiblingPublications?(
+        canonicalRoot: string,
+        siblingRoots: readonly string[],
+        identity: string,
+    ): PublicationSource[];
+    acquireSiblingPublicationRead?(
+        siblingRoot: string,
+        publicationId: string,
+    ): PublicationLease | null;
     isPublicationIntact(publication: PublicationRef): Promise<boolean>;
     reactivatePublication(
         canonicalRoot: string,
@@ -952,6 +970,93 @@ export class IndexGenerationWorkflow {
             ?? await this.resolveIndexPolicyForCodebase(codebasePath);
         if (policyStartedAt !== undefined) perfTrace('index.policy', performance.now() - policyStartedAt);
 
+        const canReadSiblingRoot = options.canReadSiblingRoot ?? this.ports.canReadSiblingRoot;
+        if (
+            canReadSiblingRoot
+            && this.ports.listSiblingPublications
+            && this.ports.acquireSiblingPublicationRead
+        ) {
+            const seeded = await seedIndexFromSibling({
+                canonicalRoot,
+                initialGit,
+                indexPolicy,
+                forceReindex: options.forceReindex === true,
+                publicationSignal: options.publicationSignal,
+                assertMutationCurrent: options.assertMutationCurrent,
+                onSourceScanCompleted: options.onSourceScanCompleted,
+            }, {
+                canReadSiblingRoot,
+                hasCurrentPublication: (root) => (
+                    this.ports.hasCurrentPublication?.(root)
+                    ?? this.ports.getCurrentPublicationSourceCheckpoint(root) !== null
+                ),
+                supportsCollectionFork: () => (
+                    this.ports.vectorDatabase.getPublicationCapabilities?.().atomicCandidatePublication !== 'unsupported'
+                    && typeof this.ports.vectorDatabase.forkCollection === 'function'
+                ),
+                buildPublicationFormat: () => this.ports.buildPublicationFormat(),
+                listSiblingSources: (root, siblingRoots, identity) => (
+                    this.ports.listSiblingPublications!(root, siblingRoots, identity)
+                ),
+                acquireSiblingRead: (siblingRoot, siblingPublicationId) => (
+                    this.ports.acquireSiblingPublicationRead!(siblingRoot, siblingPublicationId)
+                ),
+                isPublicationIntact: (publication) => this.ports.isPublicationIntact(publication),
+                createSynchronizer: (root, policy, sourceCheckpoint) => new FileSynchronizer(
+                    root,
+                    policy.effectiveIgnorePatterns,
+                    policy.supportedExtensions,
+                    sourceCheckpoint
+                        ? { sourceCheckpoint: { ...sourceCheckpoint, canonicalRoot: root } }
+                        : undefined,
+                ),
+                prepareSourceChanges: (root, sync, signal, prepareOptions) => (
+                    this.prepareSourceChanges(root, sync, signal, prepareOptions)
+                ),
+                restoreResolutionStateFromSibling: (targetRoot, siblingRoot, siblingPublicationId) => (
+                    this.restoreResolutionStateFromSibling(targetRoot, siblingRoot, siblingPublicationId)
+                ),
+                clearResolutionState: (targetRoot) => {
+                    this.ports.resolutionAnalyzer?.clearState?.(targetRoot);
+                },
+                performSiblingDeltaPublication: async ({ sourcePublication, preparedSource }) => {
+                    const deltaResult = await this.performAtomicDeltaPublication({
+                        initialGit,
+                        codebasePath,
+                        canonicalRoot,
+                        sourcePublication,
+                        currentPublicationId: undefined,
+                        sourceCollectionName: sourcePublication.publication.vector.collectionName,
+                        sealedPolicy: indexPolicy,
+                        synchronizerKey: this.ports.resolveCollectionName(codebasePath),
+                        ...preparedSource,
+                        options: {
+                            assertMutationCurrent: options.assertMutationCurrent,
+                            rootMutationLease: mutationLease,
+                            publicationSignal: options.publicationSignal,
+                        },
+                        progressCallback,
+                        resourcePlan,
+                    });
+                    return {
+                        indexedFiles: deltaResult.indexedFiles ?? 0,
+                        totalChunks: deltaResult.totalChunks ?? 0,
+                        status: deltaResult.indexStatus ?? 'completed',
+                        collectionName: deltaResult.collectionName ?? this.ports.resolvePublicationCollectionName(codebasePath, publicationId),
+                        indexedPaths: deltaResult.indexedPaths ?? [],
+                        publication: {
+                            id: deltaResult.publicationId ?? publicationId,
+                            status: 'activated',
+                        },
+                    };
+                },
+            });
+            if (seeded) {
+                progressCallback?.({ phase: 'Indexing completed', current: 100, total: 100, percentage: 100 });
+                return seeded;
+            }
+        }
+
         progressCallback?.({ phase: 'Preparing collection...', current: 0, total: 100, percentage: 0 });
         const writeCollectionName = this.ports.resolvePublicationCollectionName(codebasePath, publicationId);
         this.ports.reserveIndexCandidate(canonicalRoot, writeCollectionName, mutationLease);
@@ -1479,8 +1584,8 @@ export class IndexGenerationWorkflow {
         codebasePath: string;
         canonicalRoot: string;
         sourcePublication: PublicationRef;
-        /** Differs from the source when a retained Publication is closer to the checkout. */
-        currentPublicationId: string;
+        /** Differs from the source when a retained Publication is closer, or undefined when seeding from a sibling root. */
+        currentPublicationId: string | undefined;
         sourceCollectionName: string;
         sealedPolicy: ResolvedIndexPolicy;
         synchronizerKey: string;
@@ -1527,26 +1632,36 @@ export class IndexGenerationWorkflow {
         if (!this.ports.vectorDatabase.forkCollection) {
             throw new AtomicIncrementalPublicationUnsupportedError();
         }
+        const sourceRoot = input.sourcePublication.publication.canonicalRoot ?? input.canonicalRoot;
         const mutationLease = input.options.rootMutationLease;
         if (!mutationLease || mutationLease.canonicalRoot !== input.canonicalRoot) {
             throw new Error('Atomic delta publication requires the Core-owned root mutation lease.');
         }
-        const currentSource = this.ports.getCurrentPublicationSourceCheckpoint(input.canonicalRoot);
-        if (!currentSource || currentSource.ref.id !== input.currentPublicationId) {
-            throw new Error(`Cannot incrementally synchronize '${input.codebasePath}': current Publication changed before candidate construction.`);
+        if (input.currentPublicationId !== undefined) {
+            const currentSource = this.ports.getCurrentPublicationSourceCheckpoint(input.canonicalRoot);
+            if (!currentSource || currentSource.ref.id !== input.currentPublicationId) {
+                throw new Error(`Cannot incrementally synchronize '${input.codebasePath}': current Publication changed before candidate construction.`);
+            }
+        } else if (
+            this.ports.hasCurrentPublication?.(input.canonicalRoot)
+            ?? this.ports.getCurrentPublicationSourceCheckpoint(input.canonicalRoot) !== null
+        ) {
+            throw new Error(`Cannot seed '${input.codebasePath}' from sibling: target root already has a current Publication.`);
         }
         const sourceNavigationResource = this.ports.getPublicationNavigation(
-            input.canonicalRoot,
+            sourceRoot,
             sourcePublicationId,
         );
         if (!sourceNavigationResource) {
             throw new Error('Atomic delta publication cannot resolve its source Publication navigation; reindex is required.');
         }
-        const reusableNavigationState = this.resolveReusableNavigationDeltaState(
-            input.canonicalRoot,
-            sourcePublicationId,
-            sourceNavigationResource.navigationRoot,
-        );
+        const reusableNavigationState = sourceRoot === input.canonicalRoot
+            ? this.resolveReusableNavigationDeltaState(
+                input.canonicalRoot,
+                sourcePublicationId,
+                sourceNavigationResource.navigationRoot,
+            )
+            : undefined;
         let existingRegistry: SymbolRegistry;
         if (reusableNavigationState) {
             existingRegistry = reusableNavigationState.registry;
@@ -1555,7 +1670,7 @@ export class IndexGenerationWorkflow {
                 'publication_source_navigation_load',
                 async () => {
                     const source = {
-                        normalizedRootPath: input.canonicalRoot,
+                        normalizedRootPath: sourceRoot,
                         publicationId: sourcePublicationId,
                         navigationRoot: sourceNavigationResource.navigationRoot,
                     };
@@ -1605,6 +1720,7 @@ export class IndexGenerationWorkflow {
         const candidateCollectionName = this.ports.resolvePublicationCollectionName(input.canonicalRoot, publicationId);
         const publicationState = { activated: false };
         try {
+            input.options.publicationSignal?.throwIfAborted();
             input.options.assertMutationCurrent?.();
             const sourceStats = new Map(input.preparedChanges.sourceCheckpoint.fileStats);
             for (const filePath of input.preparedChanges.fileHashes.keys()) {
@@ -1618,6 +1734,7 @@ export class IndexGenerationWorkflow {
                 () => this.ports.vectorDatabase.forkCollection!(
                     input.sourceCollectionName,
                     candidateCollectionName,
+                    sourceRoot !== input.canonicalRoot ? { rewriteCodebasePath: input.canonicalRoot } : undefined,
                 ),
             );
 
@@ -1626,6 +1743,7 @@ export class IndexGenerationWorkflow {
                 publicationId,
                 mutationLease,
             );
+            input.options.publicationSignal?.throwIfAborted();
 
             const payloadDelta = await measurePublicationPhase(
                 'publication_payload_delta',
@@ -1697,8 +1815,8 @@ export class IndexGenerationWorkflow {
                                 input.progressCallback?.({
                                     phase: `Indexed ${filePath}`,
                                     current: processedChanges,
-                                    total: totalChanges,
-                                    percentage: Math.round((processedChanges / totalChanges) * 80),
+                                    total: Math.max(1, totalChanges),
+                                    percentage: Math.round((processedChanges / Math.max(1, totalChanges)) * 80),
                                 });
                             },
                             candidateCollectionName,
@@ -1758,6 +1876,7 @@ export class IndexGenerationWorkflow {
                     indexedDelta.identifierTokensByFile,
                     indexedDelta.identifierValidUtf8ByFile,
                     input.options.publicationSignal,
+                    sourceRoot,
                 ),
             ).then((result) => {
                 if (!result.candidate) {
@@ -1938,6 +2057,8 @@ export class IndexGenerationWorkflow {
                 indexedFiles: searchablePreparedFileHashes.size,
                 totalChunks,
                 indexStatus: 'completed',
+                publicationId,
+                indexedPaths: [...searchablePreparedFileHashes.keys()],
             };
         } catch (error) {
             if (
@@ -2150,6 +2271,7 @@ export class IndexGenerationWorkflow {
         canonicalRoot: string,
         synchronizer: FileSynchronizer,
         publicationSignal: AbortSignal | undefined,
+        options?: { readonly forceFullHash?: boolean },
     ): Promise<PreparedSourceChanges> {
         let {
             resolutionSourceControls,
@@ -2161,7 +2283,10 @@ export class IndexGenerationWorkflow {
             this.ports.resolutionAnalyzer,
         ), { initial: true });
         synchronizer.setAdditionalObservablePaths(publicationSourceControls);
-        const prepareSource = () => synchronizer.prepareChanges({ publicationSignal });
+        const prepareSource = () => synchronizer.prepareChanges({
+            publicationSignal,
+            ...(options?.forceFullHash ? { forceFullHash: true } : {}),
+        });
         let preparedChanges = await perfSpan('sync.prepare_changes', prepareSource);
         const initialControlSet = new Set(publicationSourceControls);
         const controlsMayHaveChanged = preparedChanges.changes.added.length > 0
@@ -2212,6 +2337,17 @@ export class IndexGenerationWorkflow {
     private restoreResolutionState(canonicalRoot: string, publicationId: string): void {
         const directory = this.publicationDirectory(canonicalRoot, publicationId);
         if (directory) this.ports.resolutionAnalyzer?.restoreState?.(canonicalRoot, directory);
+    }
+
+    private restoreResolutionStateFromSibling(
+        targetRoot: string,
+        siblingRoot: string,
+        siblingPublicationId: string,
+    ): void {
+        const directory = this.publicationDirectory(siblingRoot, siblingPublicationId);
+        if (directory) {
+            this.ports.resolutionAnalyzer?.restoreState?.(targetRoot, directory, siblingRoot);
+        }
     }
 
     /**
@@ -2409,6 +2545,7 @@ export class IndexGenerationWorkflow {
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
         identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
         publicationSignal?: AbortSignal,
+        sourceNormalizedRootPath: string = canonicalRoot,
     ): Promise<NavigationDeltaBuildResult> {
         const measurePhase = async <T>(
             phase:
@@ -2451,7 +2588,7 @@ export class IndexGenerationWorkflow {
             : selected ? { ...selected, status: 'ok' as const } : await measurePhase(
                 'publication_relationship_load',
                 () => readRelationshipSidecar({
-                    normalizedRootPath: canonicalRoot,
+                    normalizedRootPath: sourceNormalizedRootPath,
                     publicationId: sourcePublicationId,
                     navigationRoot: sourceNavigationRoot,
                 }),
@@ -2744,6 +2881,7 @@ export class IndexGenerationWorkflow {
                         retainedKeys: selected?.retained,
                         basePublicationId: sourcePublicationId,
                         baseNavigationRoot: sourceNavigationRoot,
+                        baseNormalizedRootPath: sourceNormalizedRootPath,
                         symbolFilesToRewrite: [...replacedPaths],
                         relationshipFilesToRewrite: relationshipDelta.filesToRewrite,
                     },

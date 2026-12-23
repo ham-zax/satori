@@ -365,13 +365,28 @@ class BufferedFdWriter {
     }
 }
 
+function rewriteRecordCodebasePath(payload: Buffer, codebasePath: string): Buffer {
+    const parsed = JSON.parse(payload.toString('utf8')) as {
+        document?: { metadata?: Record<string, unknown> };
+    };
+    if (parsed?.document?.metadata && typeof parsed.document.metadata === 'object') {
+        parsed.document.metadata.codebasePath = codebasePath;
+    }
+    return Buffer.from(JSON.stringify(parsed));
+}
+
 // Staged documents are spooled to an anonymous file. A fork keeps the immutable
 // source open until the candidate has been sealed, even across source retirement.
 export class NativeCandidate {
     private readonly spool: number;
     readonly entries = new Map<string, RecordLocation>();
 
-    constructor(readonly directory: string, readonly dimension: number, private readonly source?: Artifact) {
+    constructor(
+        readonly directory: string,
+        readonly dimension: number,
+        private readonly source?: Artifact,
+        private readonly rewriteCodebasePath?: string,
+    ) {
         const file = path.join(directory, 'pending-' + randomUUID());
         this.spool = fs.openSync(file, 'wx+', 0o600);
         fs.unlinkSync(file);
@@ -451,16 +466,33 @@ export class NativeCandidate {
                 const lexical = new BufferedFdWriter(lexicalFd);
                 const records = new BufferedFdWriter(recordsFd);
                 const rows = this.ordered();
-                if (this.source) lexical.writeString('!runs\n');
+                const useRuns = Boolean(this.source && !this.rewriteCodebasePath);
+                if (useRuns) lexical.writeString('!runs\n');
                 // The parent stays pinned through seal. A run selects the same ordinals
                 // for vectors, postings, document payloads and their filter fields.
                 const fields: Fields[] = [];
                 for (let i = 0; i < rows.length; i++) {
                     const row = rows[i];
                     if (this.source && row.ordinal !== undefined) {
-                        const start = i;
-                        while (i + 1 < rows.length && rows[i + 1].ordinal === row.ordinal + i + 1 - start) i++;
-                        lexical.writeString('@' + row.ordinal + ':' + (i - start + 1) + '\n');
+                        if (useRuns) {
+                            const start = i;
+                            while (i + 1 < rows.length && rows[i + 1].ordinal === row.ordinal + i + 1 - start) i++;
+                            lexical.writeString('@' + row.ordinal + ':' + (i - start + 1) + '\n');
+                            continue;
+                        }
+                        // Cross-root fork reuses parent vectors and lexical postings while
+                        // updating metadata.codebasePath in each retained document payload.
+                        lexical.writeString('@' + row.ordinal + '\n');
+                        const key = String(i).padStart(10, '0') + '\t';
+                        records.writeString(key);
+                        records.writeBuffer(rewriteRecordCodebasePath(readRecord(row), this.rewriteCodebasePath!));
+                        records.writeString('\n');
+                        fields.push({
+                            id: row.id,
+                            fileExtension: row.fileExtension,
+                            relativePath: row.relativePath,
+                            lexicalSourceHash: row.lexicalSourceHash,
+                        });
                         continue;
                     }
                     const key = String(i).padStart(10, '0') + '\t';
@@ -493,7 +525,7 @@ export class NativeCandidate {
                     fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
                         lexicalSourceHash: row.lexicalSourceHash });
                 }
-                if (this.source) {
+                if (useRuns) {
                     records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension }).slice(0, -1)
                         + ',"fields":[\n');
                     for (const field of fields) records.writeString(JSON.stringify(field) + '\n');

@@ -13,10 +13,16 @@ import {
     type MutationOperationPhase,
 } from "@satori-code/core/integration";
 
+import {
+    createSiblingRootAuthorizer,
+    type SessionWorkspacePolicy,
+} from "./session-workspace-policy.js";
+
 export interface FullIndexOperationInput {
     readonly codebasePath: string;
     readonly forceReindex: boolean;
     readonly policyUpdate?: CustomIndexPolicyUpdate;
+    readonly workspacePolicy?: SessionWorkspacePolicy;
 }
 
 export type FullIndexCandidateResult = Pick<
@@ -29,6 +35,7 @@ export type FullIndexCandidateRunner = (input: Readonly<{
     forceReindex: boolean;
     indexPolicy: ObservedResolvedIndexPolicy;
     deferPartialPublication: boolean;
+    workspacePolicy?: SessionWorkspacePolicy;
     onProgress: (progress: IndexingProgress) => void;
     /** Called once when the candidate's source scan has finished. */
     onSourceScanCompleted: () => void;
@@ -61,6 +68,7 @@ export class FullIndexOperation {
         if (this.candidateRunner) {
             return this.candidateRunner(input);
         }
+        const canReadSiblingRoot = createSiblingRootAuthorizer(input.workspacePolicy);
         return this.host.context.indexCodebase(
             input.codebasePath,
             input.onProgress,
@@ -68,6 +76,7 @@ export class FullIndexOperation {
             {
                 deferPartialPublication: input.deferPartialPublication,
                 indexPolicy: input.indexPolicy,
+                ...(canReadSiblingRoot ? { canReadSiblingRoot } : {}),
                 onSourceScanCompleted: input.onSourceScanCompleted,
             },
         );
@@ -193,6 +202,7 @@ export class FullIndexOperation {
                     forceReindex,
                     indexPolicy: candidatePolicy,
                     deferPartialPublication: previousCompleteGeneration !== null,
+                    ...(input.workspacePolicy ? { workspacePolicy: input.workspacePolicy } : {}),
                     onProgress: (progress) => {
                         this.host.mutationRuntime.assertCurrent(absolutePath);
                         const publicProgress = Math.min(progress.percentage, 99);

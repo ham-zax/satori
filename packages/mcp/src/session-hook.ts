@@ -3,7 +3,7 @@ import path from "node:path";
 import { probeCurrentPublicationForPath, type PublicationPathProbe } from "@satori-code/core/integration";
 import { CODEMODE_AGENT_GUIDANCE } from "./codemode/tool-guide.js";
 import { SESSION_WORKSPACE_AGENT_GUIDANCE } from "./core/session-workspace-roots.js";
-import { buildNavigationContext, buildPreToolUseHookOutput } from "./navigation-hook.js";
+import { buildPreToolUseHookOutput, buildToolContext } from "./navigation-hook.js";
 
 /**
  * Claude Code SessionStart hook body, loaded by the installer-managed
@@ -202,6 +202,6 @@ export function runClientHook(io: HookIO): Promise<void> {
         if (payload.event === "session") return buildSessionStartHookOutput(payload)?.hookSpecificOutput ?? null;
         if (payload.event !== "navigation" || !("tool" in payload) || !("input" in payload)) return null;
         const tool = payload.tool === "bash" ? "Bash" : payload.tool === "grep" ? "Grep" : undefined;
-        return buildNavigationContext(payload.cwd, tool, payload.input);
+        return buildToolContext(payload.cwd, tool, payload.input);
     });
 }

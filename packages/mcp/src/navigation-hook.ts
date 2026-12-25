@@ -286,6 +286,11 @@ export function buildNavigationContext(
     }
 }
 
+/** What Claude Code, OpenCode and Pi nudge on: one literal lookup, or a script with several. */
+export function buildToolContext(cwd: unknown, tool: unknown, input: unknown, stateRoot?: string): NavigationContext | null {
+    return buildNavigationContext(cwd, tool, input, stateRoot) ?? buildScriptContext(cwd, tool, input, stateRoot);
+}
+
 export function buildPreToolUseHookOutput(
     payload: unknown,
     options: { stateRoot?: string; codex?: boolean } = {},
@@ -295,8 +300,8 @@ export function buildPreToolUseHookOutput(
     const name = options.codex ? codexToolName(event.tool_name) : event.tool_name;
     const input = options.codex ? codexToolInput(event.tool_input) : event.tool_input;
     const workingDir = options.codex ? record(event.tool_input)?.workdir ?? event.cwd : event.cwd;
-    const context = buildNavigationContext(workingDir, name, input, options.stateRoot)
-        ?? (options.codex ? null : buildScriptContext(workingDir, name, input, options.stateRoot));
+    // Codex keeps to literal commands; its transcript reader has no script detection.
+    const context = (options.codex ? buildNavigationContext : buildToolContext)(workingDir, name, input, options.stateRoot);
     if (!context) return null;
     try {
         if (!navigationDecision(event.transcript_path, event.tool_use_id, context.kind, options.codex === true)) return null;

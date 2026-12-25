@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { navigationHint } from "./navigation-guidance.js";
 import { buildPreToolUseHookOutput } from "./navigation-hook.js";
-import { buildCodexHookOutput, buildSessionStartHookOutput, runPreToolUseHook, runSessionStartHook } from "./session-hook.js";
+import { buildCodexHookOutput, buildSessionStartHookOutput, runClientHook, runPreToolUseHook, runSessionStartHook } from "./session-hook.js";
 
 function tempDir(t: { after(fn: () => void): void }): string {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-hook-")));
@@ -463,4 +463,21 @@ test("Claude scripts with several source lookups are nudged; other work, data an
         "python3 - <<'E'\ncat a.ts\ncat b.ts\nE", "cd /; cat a.ts; cat b.ts", "cat 'a.ts; cat b.ts",
     ]) assert.equal(invoke(command),undefined,command);
     assert.equal(buildCodexHookOutput(payload("git status; cat a.ts; cat b.ts"),{stateRoot}),null);
+});
+
+test("Pi and OpenCode are nudged for scripts with several lookups, not only single commands", async t => {
+    const {event,stateRoot} = navigationFixture(t);
+    for (const file of ["a.ts","b.ts"]) fs.writeFileSync(path.join(event.cwd,file),"ok\n");
+    const previous = process.env.SATORI_STATE_ROOT;
+    process.env.SATORI_STATE_ROOT = stateRoot;
+    t.after(() => { process.env.SATORI_STATE_ROOT = previous; });
+    const invoke = async (command: string) => {
+        const stdin = new PassThrough(), stdout = new PassThrough();
+        stdin.end(JSON.stringify({ event: "navigation", cwd: event.cwd, tool: "bash", input: { command } }));
+        await runClientHook({ stdin, stdout, cwd: event.cwd });
+        const output = stdout.read()?.toString();
+        return output ? JSON.parse(output) : null;
+    };
+    assert.deepEqual(await invoke("echo start\ncat a.ts\ncat b.ts"), { kind: "read", additionalContext: navigationHint("read") });
+    assert.equal(await invoke("echo start\ncat a.ts"), null);
 });

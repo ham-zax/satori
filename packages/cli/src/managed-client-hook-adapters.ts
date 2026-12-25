@@ -29,14 +29,12 @@ function sessionGuide(cwd) {
     return runHook({ event: "session", cwd });
 }
 
-// Cheap candidate check. The shim owns shell syntax and workspace validation.
-function candidateKind(tool, input) {
-    if (tool === "grep") return typeof input?.pattern === "string" && input.pattern ? "search" : undefined;
-    if (tool !== "bash" || typeof input?.command !== "string" || input.command.length > 4096) return;
-    const match = input.command.match(/^[ \\t]*(?:cd[ \\t]+[^;&|\\n]+&&[ \\t]*)?["']?(rg|grep|sed|nl|head|tail|cat)["']?(?=[ \\t]|$)/);
-    if (!match) return;
-    if (/(?:^|;|&&|\\n)[ \\t]*["']?(?:rg|grep)\\b/.test(input.command) && /(?:;|&&|\\n)[ \\t]*["']?(?:rg|grep|sed|nl|head|tail|cat)\\b/.test(input.command.replace(/^[ \\t]*cd[^;&|\\n]+&&/, ""))) return "combo";
-    return match[1] === "rg" || match[1] === "grep" ? "search" : "read";
+// Cheap check so unrelated commands do not start the hook. The hook owns shell syntax
+// and decides what kind of lookup it is.
+function isCandidate(tool, input) {
+    if (tool === "grep") return typeof input?.pattern === "string" && input.pattern !== "";
+    return tool === "bash" && typeof input?.command === "string"
+        && /\\b(?:rg|grep|sed|nl|head|tail|cat)\\b/.test(input.command);
 }
 
 function navigationState() {
@@ -58,9 +56,8 @@ function recoveryResult(text, tool) {
     } catch { return false; }
 }
 
-function shouldCheck(state, tool, input, content, failed) {
+async function reminder(state, directory, tool, input, content, failed) {
     const satori = satoriToolKind(tool);
-    const kind = candidateKind(tool, input);
     const text = typeof content === "string" ? content : Array.isArray(content)
         ? content.filter(item => typeof item?.text === "string").map(item => item.text).join("") : "";
     const skip = state.recovery;
@@ -70,22 +67,25 @@ function shouldCheck(state, tool, input, content, failed) {
         state.seen.add(satori);
         state.cooldown = 6;
         state.streak = 0;
-        return false;
+        return;
     }
-    if (!kind || failed || !text || skip) {
+    if (!isCandidate(tool, input) || failed || !text || skip) {
         state.streak = 0;
-        return false;
+        return;
     }
-    state.streak++;
-    return !state.seen.has(kind) || (state.streak >= 3 && !state.cooldown && Buffer.byteLength(text) >= 4096);
-}
-
-async function reminder(state, directory, tool, input, content, failed) {
-    if (!shouldCheck(state, tool, input, content, failed) || state.pending) return;
+    if (state.pending) return;
     state.pending = true;
     try {
         const hint = await navigationGuide(directory, tool, input);
-        if (!hint || state.recovery) return;
+        if (!hint) {
+            state.streak = 0;
+            return;
+        }
+        if (state.recovery) return;
+        state.streak++;
+        // One hint of each kind, then again only during a run of large lookups.
+        if (state.seen.has(hint.kind)
+            && !(state.streak >= 3 && !state.cooldown && Buffer.byteLength(text) >= 4096)) return;
         state.seen.add(hint.kind);
         state.cooldown = 6;
         state.streak = 0;
@@ -193,8 +193,11 @@ export function buildPiHookExtension(shimPath: string, nodeCommand: string): str
 export default function (pi) {
     let guide;
     let sessionSeen = navigationState();
+    // Hints raised by calls inside another call, keyed by that outer call's id.
+    const held = new Map();
     pi.on("session_start", async (_event, ctx) => {
         sessionSeen = navigationState();
+        held.clear();
         await (guide = sessionGuide(ctx.cwd));
     });
     pi.on("session_compact", async (_event, ctx) => {
@@ -209,8 +212,18 @@ export default function (pi) {
     });
     pi.on("tool_result", async (event, ctx) => {
         const seen = sessionSeen;
-        const text = await reminder(seen, ctx.cwd, event.toolName, event.input, event.content, event.isError);
-        if (!text || seen !== sessionSeen || !Array.isArray(event.content)) return;
+        let text = held.get(event.toolCallId);
+        held.delete(event.toolCallId);
+        if (!text && event.toolName !== "codemode") {
+            text = await reminder(seen, ctx.cwd, event.toolName, event.input, event.content, event.isError);
+        }
+        if (!text || seen !== sessionSeen) return;
+        // The model never sees nested results, so hand the hint to the outer call.
+        if (event.parentToolCallId) {
+            held.set(event.parentToolCallId, [held.get(event.parentToolCallId), text].filter(Boolean).join("\\n"));
+            return;
+        }
+        if (!Array.isArray(event.content)) return;
         return {
             content: [...event.content, { type: "text", text }],
             structuredContent: event.structuredContent,

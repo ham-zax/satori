@@ -20,7 +20,8 @@ function fixture(t: TestContext, build: typeof buildOpenCodeHookPlugin) {
         if (payload.event === "session") {
             console.log(JSON.stringify({ additionalContext: "session guide" }));
         } else if (payload.event === "navigation") {
-            const kind = payload.tool === "grep" || payload.input.command.startsWith("rg ") ? "search" : "read";
+            const command = payload.input.command ?? "";
+            const kind = payload.tool === "grep" ? "search" : command.includes(";") ? "combo" : command.startsWith("rg ") ? "search" : "read";
             console.log(JSON.stringify({ kind, additionalContext: kind + " hint" }));
         }
     `);
@@ -64,7 +65,7 @@ test("OpenCode keeps the system prompt stable and appends each hint to a success
     assert.equal(await execute(bash, { status: "error" }), result);
     const structuredOnly = Object.freeze({ output });
     assert.equal(await execute(bash, { result: structuredOnly }), structuredOnly);
-    assert.equal(calls().length, 1);
+    assert.equal(calls().length, 3);
     assert.deepEqual(await execute(bash), { content: [...content, text("read hint")], output });
     assert.equal(await execute(bash), result);
     assert.deepEqual(await context("one"), [text("original"), text("session guide")]);
@@ -76,7 +77,8 @@ test("OpenCode keeps the system prompt stable and appends each hint to a success
     assert.deepEqual(compaction.system, [text("compact"), text("session guide")]);
     assert.deepEqual(await context("one"), [text("original"), text("session guide")]);
     assert.deepEqual(calls().map(({ mode, event, tool }) => [mode, event, tool]), [
-        ["opencode", "session", undefined], ["opencode", "navigation", "bash"],
+        ["opencode", "session", undefined], ["opencode", "navigation", "grep"],
+        ["opencode", "navigation", "bash"], ["opencode", "navigation", "bash"], ["opencode", "navigation", "bash"],
         ["opencode", "navigation", "grep"], ["opencode", "session", undefined],
     ]);
 
@@ -119,7 +121,8 @@ test("Pi delivers its session guide and preserves tool results while suppressing
     assert.equal(await run("session_compact"), undefined);
     assert.equal(await run("tool_result", tool), undefined);
     assert.deepEqual(calls().map(({ mode, event, tool: name }) => [mode, event, name]), [
-        ["pi", "session", undefined], ["pi", "navigation", "grep"], ["pi", "session", undefined],
+        ["pi", "session", undefined], ["pi", "navigation", "bash"], ["pi", "navigation", "grep"],
+        ["pi", "session", undefined], ["pi", "navigation", "grep"],
     ]);
     assert.equal(await run("session_start"), undefined);
     assert.deepEqual(await run("tool_result", tool), {
@@ -141,7 +144,7 @@ test("Pi delivers its session guide and preserves tool results while suppressing
         await run("tool_result", {...tool, toolName});
         assert.equal(await run("tool_result", {...large, toolName:"bash", input:{command}}), undefined);
     }
-    assert.equal(calls().length, before);
+    assert.equal(calls().length, before + 3);
     await run("session_start");
     await run("tool_result", {...tool, toolName:"satori_read_file", content:[{type:"text", text:"42| index_failed"}]});
     assert.ok(await run("tool_result", tool));
@@ -154,4 +157,23 @@ test("Pi delivers its session guide and preserves tool results while suppressing
         const fallback = name === "file_outline" ? tool : {...tool, toolName:"bash", input:{command:"head -n 4 a"}};
         assert.equal(await run("tool_result", fallback), undefined);
     }
+});
+
+test("Pi nudges on scripts and hands a nested lookup's hint to the codemode result", async (t) => {
+    const { cwd, load, calls } = fixture(t, buildPiHookExtension);
+    const extension = await load();
+    const handlers = new Map<string, (event: Record<string, unknown>, ctx: { cwd: string }) => unknown>();
+    extension({ on: (name: string, handler: (event: Record<string, unknown>, ctx: { cwd: string }) => unknown) => handlers.set(name, handler) });
+    const content = Object.freeze([{ type: "text", text: "result" }]);
+    const run = (event: Record<string, unknown>) => handlers.get("tool_result")!({ content, toolCallId: "direct", ...event }, { cwd });
+    const hinted = (hint: string) => ({ content: [...content, { type: "text", text: hint }], structuredContent: undefined });
+
+    assert.deepEqual(await run({ toolName: "bash", input: { command: "echo start\nrg a src; sed -n '1,2p' b" } }), hinted("combo hint"));
+    assert.equal(await run({ toolName: "bash", input: { command: "git status" } }), undefined);
+    assert.equal(calls().length, 1);
+
+    const nested = { toolName: "bash", toolCallId: "cm/1", parentToolCallId: "cm", input: { command: "rg a src" } };
+    assert.equal(await run(nested), undefined);
+    assert.deepEqual(await run({ toolName: "codemode", toolCallId: "cm", input: {} }), hinted("search hint"));
+    assert.equal(await run({ toolName: "codemode", toolCallId: "cm", input: {} }), undefined);
 });

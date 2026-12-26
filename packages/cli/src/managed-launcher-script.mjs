@@ -513,6 +513,7 @@ try {
     case undefined: run = "runSessionStartHook"; break;
     case ${JSON.stringify(MANAGED_NAVIGATION_HOOK_ARG)}: run = "runPreToolUseHook"; break;
     case "codex": run = "runCodexHook"; break;
+    case "agy": run = "runAgyHook"; break;
     case "opencode":
     case "pi": run = "runClientHook"; break;
     default: process.exit(0);

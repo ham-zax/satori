@@ -36,6 +36,7 @@ function fixture(t: TestContext) {
         codex: path.join(homeDir, "custom-codex", "hooks.json"),
         claude: path.join(homeDir, "custom-claude", "settings.json"),
         opencode: path.join(homeDir, "custom-opencode", "plugins", "satori-navigation.js"),
+        agy: path.join(homeDir, ".gemini", "config", "hooks.json"),
         pi: path.join(homeDir, "custom-pi", "extensions", "satori-navigation.ts"),
         shim: path.join(homeDir, ".satori", "bin", "satori-hook.js"),
     };
@@ -197,7 +198,7 @@ test("native hook install, preview and selected opt-outs share one shim in custo
     const candidates = Object.values(files);
     const preview = await executeInstallCommand({ ...install, dryRun: true }, options);
     assert.deepEqual(preview.navigationHooks?.map(({ path: filePath }) => filePath),
-        [files.shim, files.codex, files.claude, files.opencode, files.pi]);
+        [files.shim, files.codex, files.claude, files.opencode, files.agy, files.pi]);
     assert.equal(candidates.some((filePath) => fs.existsSync(filePath)), false);
     const installed = await executeInstallCommand(install, options);
     assert.deepEqual(installed.navigationHooks, preview.navigationHooks);
@@ -213,10 +214,11 @@ test("native hook install, preview and selected opt-outs share one shim in custo
     const optOut = { ...install, navigationHints: false };
     const removal = await executeInstallCommand({ ...optOut, dryRun: true }, options);
     assert.deepEqual(removal.plannedChanges?.filter(({ kind }) => kind === "navigation-hook" || kind === "navigation-shim")
-        .map(({ path: filePath }) => filePath), [files.codex, files.opencode, files.pi, files.shim]);
+        .map(({ path: filePath }) => filePath), [files.codex, files.opencode, files.agy, files.pi, files.shim]);
     assert.ok(fs.existsSync(files.shim));
     await executeInstallCommand(optOut, options);
     assert.deepEqual(parse(fs.readFileSync(files.codex, "utf8")).hooks, { SessionStart: [], SubagentStart: [], PreToolUse: [] });
+    assert.deepEqual(parse(fs.readFileSync(files.agy, "utf8")), {});
     for (const filePath of [files.opencode, files.pi, files.shim]) assert.equal(fs.existsSync(filePath), false);
     assert.ok(fs.existsSync(path.join(homeDir, "custom-codex", "config.toml")));
 });

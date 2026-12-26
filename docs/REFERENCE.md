@@ -45,6 +45,7 @@ satori install --no-hooks --no-instructions --dry-run
 | Claude Code | Session and tool hooks in Claude Code settings | Restart Claude Code. |
 | OpenCode | User `AGENTS.md` and a local plugin in `plugins/satori-navigation.js` | Restart OpenCode. |
 | Pi | User `AGENTS.md` and an extension in `extensions/satori-navigation.ts` | Restart Pi. |
+| Antigravity (`--client agy`) | A `satori-navigation` entry in `~/.gemini/config/hooks.json` | Restart Antigravity. |
 
 Codex works independently of Claude Code. The installer leaves [Codex hook trust](https://learn.chatgpt.com/docs/hooks) to you. Check `/hooks` again when a hook command changes. Codex receives workspace context on session start, resume, compaction and subagent start. Navigation suggestions are advisory by default. They never grant permission or change tool inputs.
 
@@ -53,6 +54,8 @@ For indexed workspaces, Codex and Claude Code can suggest Satori before literal 
 Both hooks use the local transcript to suppress repeated suggestions. They check complete records in the most recent 256 KiB, so long sessions still get suggestions. Codex recognizes direct Satori calls and literal shell commands in completed Code Mode cells. A suggestion can recur when the earlier call falls outside that window. Neither hook stores a separate transcript.
 
 After a Satori recovery error the next shell fallback stays quiet. Sustained shell navigation can trigger a reminder after a six-call cooldown. Hooks are advisory only and always allow shell fallback.
+
+Antigravity cannot attach text to a tool result, so a suggestion after a shell lookup arrives just before the model's next step. It recognizes the same commands and scripts as OpenCode and Pi. It cannot see how large a result was, so it repeats a suggestion during any run of lookups, subject to the same cooldown. A `satori-navigation` entry that Satori did not write is left as it is.
 
 OpenCode and Pi append navigation suggestions to relevant tool results. For a lookup made inside a Pi codemode script, the suggestion goes on the codemode result, which the model sees. Repeat reminders require at least 4 KiB of output. OpenCode keeps its system prompt stable across those calls.
 

@@ -4898,3 +4898,36 @@ test("vscode install, inspection, and uninstall support JSONC comments and trail
         assert.doesNotMatch(afterLastUninstall, /"servers"/);
     });
 });
+
+test("agy install registers its navigation hooks beside the user's, and uninstall removes only ours", async () => {
+    await withTempHome(async (homeDir) => {
+        const hooksPath = path.join(homeDir, ".gemini", "config", "hooks.json");
+        fs.mkdirSync(path.dirname(hooksPath), { recursive: true });
+        const theirs = { Stop: [{ type: "command", command: "theirs", timeout: 1 }] };
+        fs.writeFileSync(hooksPath, `${JSON.stringify({ theirs }, null, 2)}\n`, "utf8");
+        const command = {
+            kind: "install", skill: true, client: "agy", runtime: "offline", reranker: "none", dryRun: false, navigationHints: true,
+        } as const;
+        await executeInstallCommand(command, installOptions(homeDir));
+        const installed = JSON.parse(readFile(hooksPath));
+        assert.deepEqual(installed.theirs, theirs);
+        const handler = installed["satori-navigation"].PreInvocation[0];
+        assert.match(handler.command, /satori-hook\.js['"] agy$/);
+        assert.deepEqual(installed["satori-navigation"].PostToolUse[0].hooks, [handler]);
+        assert.deepEqual(installed["satori-navigation"].SessionStart, [handler]);
+
+        const before = readFile(hooksPath);
+        await executeInstallCommand(command, installOptions(homeDir));
+        assert.equal(readFile(hooksPath), before);
+
+        await executeInstallCommand({ kind: "uninstall", client: "agy", dryRun: false }, installOptions(homeDir));
+        assert.deepEqual(JSON.parse(readFile(hooksPath)), { theirs });
+
+        // A hook of the same name that Satori did not write stays as it is.
+        const custom = `${JSON.stringify({ "satori-navigation": theirs }, null, 2)}\n`;
+        fs.writeFileSync(hooksPath, custom, "utf8");
+        const result = await executeInstallCommand(command, installOptions(homeDir));
+        assert.equal(readFile(hooksPath), custom);
+        assert.equal(result.navigationHooks?.find((hook) => hook.client === "agy")?.action, "skipped");
+    });
+});

@@ -7,7 +7,7 @@ import { PassThrough } from "node:stream";
 import test from "node:test";
 import { navigationHint } from "./navigation-guidance.js";
 import { buildPreToolUseHookOutput } from "./navigation-hook.js";
-import { buildCodexHookOutput, buildSessionStartHookOutput, runClientHook, runPreToolUseHook, runSessionStartHook } from "./session-hook.js";
+import { buildAgyHookOutput, buildCodexHookOutput, buildSessionStartHookOutput, runClientHook, runPreToolUseHook, runSessionStartHook } from "./session-hook.js";
 
 function tempDir(t: { after(fn: () => void): void }): string {
     const directory = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "satori-session-hook-")));
@@ -480,4 +480,49 @@ test("Pi and OpenCode are nudged for scripts with several lookups, not only sing
     };
     assert.deepEqual(await invoke("echo start\ncat a.ts\ncat b.ts"), { kind: "read", additionalContext: navigationHint("read") });
     assert.equal(await invoke("echo start\ncat a.ts"), null);
+});
+
+test("Antigravity gets a lookup hint before its next model call, throttled like the other clients", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    for (const file of ["a.ts","b.ts"]) fs.writeFileSync(path.join(event.cwd,file),"ok\n");
+    const artifactDirectoryPath = path.join(event.cwd, "..", "artifacts");
+    const send = (body: object) => buildAgyHookOutput({ cwd: event.cwd, artifactDirectoryPath, ...body }, { stateRoot });
+    const tool = (name: string, args: object, extra: object = {}) =>
+        assert.deepEqual(send({ hookEventName: "PostToolUse", error: "", toolCall: { name, args }, ...extra }), {});
+    const run = (CommandLine: string, extra?: object) => tool("run_command", { CommandLine }, extra);
+    const next = () => {
+        const output = send({ hookEventName: "PreInvocation" }) as { injectSteps?: { systemMessage: { systemMessage: string } }[] };
+        return output.injectSteps?.[0].systemMessage.systemMessage;
+    };
+    const reset = () => fs.rmSync(artifactDirectoryPath, { recursive: true, force: true });
+
+    run("git status");
+    assert.equal(next(), undefined);
+    run("rg entry src");
+    assert.equal(next(), `[satori] ${navigationHint("search")}`);
+    assert.equal(next(), undefined, "delivered once");
+    run("rg entry src");
+    assert.equal(next(), undefined, "one hint of each kind");
+    run("echo start\ncat a.ts\ncat b.ts");
+    assert.equal(next(), `[satori] ${navigationHint("read")}`);
+    for (let i = 0; i < 5; i++) { run("rg entry src"); assert.equal(next(), undefined); }
+    run("rg entry src");
+    assert.equal(next(), `[satori] ${navigationHint("search")}`, "repeats during a run of lookups");
+
+    reset();
+    run("rg entry src", { error: "exit status 1" });
+    assert.equal(next(), undefined, "failed command");
+    for (const call of [["call_mcp_tool", { ServerName: "satori", ToolName: "search_codebase" }], ["mcp_satori_search_codebase", {}]] as const) {
+        reset();
+        tool(call[0], call[1]);
+        run("rg entry src");
+        assert.equal(next(), undefined, "Satori already used");
+    }
+    reset();
+    tool("call_mcp_tool", { ServerName: "satori", ToolName: "search_codebase" }, { error: "boom" });
+    run("rg entry src");
+    assert.equal(next(), undefined, "quiet after a Satori error");
+
+    assert.match(JSON.stringify(send({ hookEventName: "SessionStart" })), /is indexed by Satori/);
+    assert.deepEqual(send({ hookEventName: "Stop" }), {});
 });

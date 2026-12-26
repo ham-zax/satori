@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { probeCurrentPublicationForPath, type PublicationPathProbe } from "@satori-code/core/integration";
+import { recordAgyToolUse, takeAgyHint } from "./agy-hook.js";
 import { CODEMODE_AGENT_GUIDANCE } from "./codemode/tool-guide.js";
 import { SESSION_WORKSPACE_AGENT_GUIDANCE } from "./core/session-workspace-roots.js";
 import { buildPreToolUseHookOutput, buildToolContext } from "./navigation-hook.js";
@@ -194,6 +195,30 @@ export function buildCodexHookOutput(payload: unknown, options: { stateRoot?: st
 
 export function runCodexHook(io: HookIO): Promise<void> {
     return runHook(io, buildCodexHookOutput);
+}
+
+/** Antigravity logs an empty reply as a hook error, so every handled event answers with JSON. */
+export function buildAgyHookOutput(payload: unknown, options: { stateRoot?: string } = {}) {
+    if (!payload || typeof payload !== "object" || !("hookEventName" in payload)) return {};
+    let message: string | undefined;
+    if (payload.hookEventName === "PostToolUse") {
+        recordAgyToolUse(payload, options.stateRoot);
+    } else if (payload.hookEventName === "PreInvocation") {
+        const hint = takeAgyHint(payload);
+        message = hint && `[satori] ${hint}`;
+    } else if (payload.hookEventName === "SessionStart") {
+        const { cwd, workspacePaths } = payload as { cwd?: unknown; workspacePaths?: unknown };
+        const root = [cwd, ...(Array.isArray(workspacePaths) ? workspacePaths : [])]
+            .find((candidate) => typeof candidate === "string" && path.isAbsolute(candidate));
+        message = root
+            ? buildSessionStartHookOutput({ cwd: root }, options)?.hookSpecificOutput.additionalContext
+            : undefined;
+    }
+    return message ? { injectSteps: [{ systemMessage: { systemMessage: message } }] } : {};
+}
+
+export function runAgyHook(io: HookIO): Promise<void> {
+    return runHook(io, buildAgyHookOutput);
 }
 
 export function runClientHook(io: HookIO): Promise<void> {

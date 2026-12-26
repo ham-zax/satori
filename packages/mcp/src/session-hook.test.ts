@@ -462,7 +462,7 @@ test("Claude scripts with several source lookups are nudged; other work, data an
         "cat absent.ts; cat missing.ts", "pnpm test; git diff", "echo 'cat a.ts; cat b.ts'",
         "python3 - <<'E'\ncat a.ts\ncat b.ts\nE", "cd /; cat a.ts; cat b.ts", "cat 'a.ts; cat b.ts",
     ]) assert.equal(invoke(command),undefined,command);
-    assert.equal(buildCodexHookOutput(payload("git status; cat a.ts; cat b.ts"),{stateRoot}),null);
+    assert.equal(buildCodexHookOutput(payload("git status; cat a.ts; cat b.ts"),{stateRoot})?.hookSpecificOutput.additionalContext,navigationHint("read"));
 });
 
 test("Pi and OpenCode are nudged for scripts with several lookups, not only single commands", async t => {
@@ -525,4 +525,22 @@ test("Antigravity gets a lookup hint before its next model call, throttled like 
 
     assert.match(JSON.stringify(send({ hookEventName: "SessionStart" })), /is indexed by Satori/);
     assert.deepEqual(send({ hookEventName: "Stop" }), {});
+});
+
+test("Codex nudges on a script with several lookups and counts an earlier one", t => {
+    const {event,stateRoot} = navigationFixture(t);
+    for (const file of ["a.ts","b.ts"]) fs.writeFileSync(path.join(event.cwd,file),"ok\n");
+    const script = "echo start\ncat a.ts\ncat b.ts";
+    const run = (command: string) => buildCodexHookOutput({...event, tool_input: {command}}, {stateRoot});
+    assert.ok(run(script), "script with two lookups");
+    assert.equal(run("echo start\ncat a.ts"), null, "one lookup is not a script");
+    const prior = [
+        codexExecRecord("literal", `await tools.exec_command({cmd: ${JSON.stringify(script)}});`),
+        codexExecRecord("template", `await tools.exec_command({cmd: \`${script}\`});`),
+        JSON.stringify({type:"response_item",payload:{type:"function_call",name:"exec_command",call_id:"direct",arguments:JSON.stringify({cmd:script})}}) + "\n",
+    ];
+    for (const record of prior) {
+        fs.writeFileSync(event.transcript_path, record);
+        assert.equal(run(script), null, "already nudged for this kind: " + record.slice(0,80));
+    }
 });

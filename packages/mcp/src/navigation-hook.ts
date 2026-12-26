@@ -57,13 +57,13 @@ function codexToolInput(input: unknown): unknown {
 
 type Action = { via: "satori" | "shell"; tool?: string; kind: NavigationOperation["kind"] } | "other";
 
-function codexExecAction(source: unknown): Action {
+function codexExecAction(source: unknown, cwd: unknown): Action {
     if (typeof source !== "string") return "other";
     let action: Action = "other";
     // Skip strings and comments, and recognize direct tool references without running the cell.
     const tokens = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|\btools\.(\w+)\s*\(/g;
     // Match a literal shell command in a flat argument object. Dynamic expressions are unknown.
-    const shell = /\s*\{\s*(?:(?:\w+|"\w+"|'\w+')\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null)\s*,\s*)*?(?:command|cmd|"command"|"cmd"|'command'|'cmd')\s*:\s*("(?:\\.|[^"\\])*"|'[^'\\\r\n]*'|`[^`\\$\r\n]*`)\s*(?=[,}])/y;
+    const shell = /\s*\{\s*(?:(?:\w+|"\w+"|'\w+')\s*:\s*(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|-?\d+(?:\.\d+)?|true|false|null)\s*,\s*)*?(?:command|cmd|"command"|"cmd"|'command'|'cmd')\s*:\s*("(?:\\.|[^"\\])*"|'[^'\\\r\n]*'|`[^`\\$]*`)\s*(?=[,}])/y;
     for (const match of source.matchAll(tokens)) {
         const tool = match[1];
         const kind = satoriNavigationKind(tool);
@@ -79,8 +79,8 @@ function codexExecAction(source: unknown): Action {
             // A JavaScript escape outside JSON's grammar leaves the command unknown.
             continue;
         }
-        const op = navigationOperation("Bash", {command});
-        if (op) action = {via:"shell", kind:op.kind};
+        const shellKind = navigationOperation("Bash", {command})?.kind ?? scriptKind("Bash", {command}, cwd);
+        if (shellKind) action = {via:"shell", kind:shellKind};
     }
     return action;
 }
@@ -128,6 +128,7 @@ function navigationDecision(
     toolUseId: unknown,
     kind: NavigationOperation["kind"],
     codex: boolean,
+    cwd: unknown,
 ): boolean {
     if (typeof toolUseId !== "string" || !toolUseId || typeof transcriptPath !== "string"
         || !path.isAbsolute(transcriptPath) || path.extname(transcriptPath) !== ".jsonl") return false;
@@ -188,7 +189,7 @@ function navigationDecision(
                 const id = payload?.call_id;
                 if (typeof id === "string" && payload?.type === "custom_tool_call" && payload.name === "exec") {
                     if (id === toolUseId) return decide();
-                    pendingExecs.set(id, codexExecAction(payload.input));
+                    pendingExecs.set(id, codexExecAction(payload.input, cwd));
                 }
                 if (typeof id === "string" && payload?.type === "custom_tool_call_output" && pendingExecs.has(id)) {
                     observe(pendingExecs.get(id)!, id);
@@ -210,8 +211,10 @@ function navigationDecision(
                 const name = codex ? codexToolName(use.tool) : use.tool;
                 if (name !== "Bash" && name !== "Grep") { observe("other", use.id); continue; }
                 const input = codex && typeof use.input === "string" ? JSON.parse(use.input) : use.input;
-                const op = navigationOperation(name, codex ? codexToolInput(input) : input);
-                const shellKind = op?.kind ?? (codex ? undefined : scriptKind(name, input, item.cwd));
+                const args = codex ? codexToolInput(input) : input;
+                // Codex transcript records carry no directory; the call or the session does.
+                const directory = codex ? record(input)?.workdir ?? cwd : item.cwd;
+                const shellKind = navigationOperation(name, args)?.kind ?? scriptKind(name, args, directory);
                 observe(shellKind ? {via:"shell", kind:shellKind} : "other", use.id);
             }
         }
@@ -286,7 +289,7 @@ export function buildNavigationContext(
     }
 }
 
-/** What Claude Code, OpenCode and Pi nudge on: one literal lookup, or a script with several. */
+/** What every client nudges on: one literal lookup, or a script with several. */
 export function buildToolContext(cwd: unknown, tool: unknown, input: unknown, stateRoot?: string): NavigationContext | null {
     return buildNavigationContext(cwd, tool, input, stateRoot) ?? buildScriptContext(cwd, tool, input, stateRoot);
 }
@@ -300,11 +303,10 @@ export function buildPreToolUseHookOutput(
     const name = options.codex ? codexToolName(event.tool_name) : event.tool_name;
     const input = options.codex ? codexToolInput(event.tool_input) : event.tool_input;
     const workingDir = options.codex ? record(event.tool_input)?.workdir ?? event.cwd : event.cwd;
-    // Codex keeps to literal commands; its transcript reader has no script detection.
-    const context = (options.codex ? buildNavigationContext : buildToolContext)(workingDir, name, input, options.stateRoot);
+    const context = buildToolContext(workingDir, name, input, options.stateRoot);
     if (!context) return null;
     try {
-        if (!navigationDecision(event.transcript_path, event.tool_use_id, context.kind, options.codex === true)) return null;
+        if (!navigationDecision(event.transcript_path, event.tool_use_id, context.kind, options.codex === true, workingDir)) return null;
         return { hookSpecificOutput: { hookEventName: "PreToolUse", additionalContext: context.additionalContext } };
     } catch {
         return null;

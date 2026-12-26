@@ -27,7 +27,7 @@ impl Front {
         let response=self.receive();assert_eq!(response["id"],id);assert_eq!(response["result"],json!({}));
     }
 }
-struct Harness { root: PathBuf, broker: Child, hash: String, socket: String }
+struct Harness { root: PathBuf, broker: Child, hash: String, socket: String, bootstrap: Value }
 impl Harness {
     fn new(mode: &str) -> Self { Self::with_engine_environment(mode,None,&[]) }
     fn with_engine_environment(mode:&str,mmap_threshold:Option<u32>,environment:&[(&str,Option<&str>)])->Self{
@@ -58,7 +58,7 @@ impl Harness {
             .stdin(Stdio::null()).stdout(Stdio::null()).stderr(File::create(root.join("broker.stderr")).unwrap());
         for (key,value) in environment{if let Some(value)=value{command.env(key,value);}else{command.env_remove(key);}}
         let broker=command.spawn().unwrap();
-        let harness=Self{root,broker,hash,socket};
+        let harness=Self{root,broker,hash,socket,bootstrap};
         let deadline=Instant::now()+Duration::from_secs(5);
         while !harness.root.join("meta/host.json").exists() {
             assert!(Instant::now()<deadline,"broker did not publish metadata: {}",harness.root.display());
@@ -128,6 +128,29 @@ impl Drop for Harness {
         }
         eprintln!("[native fixture evidence] {}",self.root.display());
     }
+}
+
+#[test]
+fn a_deleted_socket_is_restored_without_dropping_sessions() {
+    // A /tmp cleanup removes the sockets while the broker stays alive and recorded as live.
+    let harness=Harness::new("normal");
+    let mut existing=harness.connect();existing.ping(1);
+    let sockets=harness.root.join("sockets");
+    fs::remove_dir_all(&sockets).unwrap();
+    fs::create_dir(&sockets).unwrap();fs::set_permissions(&sockets,fs::Permissions::from_mode(0o700)).unwrap();
+    let mut relay=Command::new(env!("CARGO_BIN_EXE_satori-runtime-transport")).arg("relay")
+        .env("SATORI_NATIVE_BOOTSTRAP",harness.bootstrap.to_string()).env("SATORI_NATIVE_ATTACH_TIMEOUT_MS","8000")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut input=relay.stdin.take().unwrap();
+    input.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\n").unwrap();
+    let mut line=String::new();
+    BufReader::new(relay.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    drop(input);
+    let output=relay.wait_with_output().unwrap();
+    assert!(!line.is_empty(),"new session failed: {}",String::from_utf8_lossy(&output.stderr));
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["id"],2);
+    existing.ping(3);
+    harness.diagnostic("status").expect("the control socket is restored too");
 }
 
 #[test]

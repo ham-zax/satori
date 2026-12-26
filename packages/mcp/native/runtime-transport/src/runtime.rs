@@ -166,11 +166,23 @@ fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String>
             if let Some(identity) = identity_from_metadata(&metadata) {
                 if unix::identity_is_live(&identity).map_err(|e| e.to_string())? {
                     if !metadata_matches(&metadata, bootstrap) { return Err("live native broker metadata does not match this runtime".into()); }
-                    let socket_metadata = fs::symlink_metadata(&bootstrap.paths.socket_path).map_err(|e| e.to_string())?;
+                    let socket_metadata = match fs::symlink_metadata(&bootstrap.paths.socket_path) {
+                        Ok(value) => value,
+                        // A live broker restores a deleted socket; wait for it.
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            std::thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(error) => return Err(error.to_string()),
+                    };
                     if !socket_metadata.file_type().is_socket() || socket_metadata.uid() != unsafe { libc::geteuid() }
                         || socket_metadata.mode() & 0o077 != 0
                         || metadata["socketDevice"].as_u64() != Some(socket_metadata.dev())
                         || metadata["socketInode"].as_u64() != Some(socket_metadata.ino()) {
+                        // The broker may have republished between the two reads.
+                        if read_owned_json(&bootstrap.paths.metadata_path, ATTACH_MAX).is_ok_and(|current| current != metadata) {
+                            continue;
+                        }
                         return Err("native broker socket identity changed".into());
                     }
                     let mut stream = UnixStream::connect(&bootstrap.paths.socket_path).map_err(|e| e.to_string())?;

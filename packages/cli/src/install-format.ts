@@ -32,6 +32,7 @@ const HOOK_SKIP_REASONS = {
 } as const;
 
 const HOOK_LABELS = {
+    agy: "Antigravity hooks",
     codex: "Codex hooks",
     claude: "Claude Code hooks",
     opencode: "OpenCode plugin",

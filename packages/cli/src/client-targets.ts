@@ -116,6 +116,8 @@ export function resolveClientTargets(homeDir: string, env: NodeJS.ProcessEnv = p
         {
             client: "agy",
             configPath: path.join(agyConfigDir, "mcp_config.json"),
+            navigationHookPath: path.join(agyConfigDir, "hooks.json"),
+            navigationHookGitRoots: gitRoots(agyConfigDir, path.join(homeDir, ".gemini", "config")),
             companions: [
                 skill,
                 // agy scans ~/.gemini/skills. Where that directory already is the

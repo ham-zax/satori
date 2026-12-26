@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { updateAgyHookConfig } from "./agy-hook-config.js";
 import { updateCodexHookConfig, type CodexHookConfigError } from "./codex-hook-config.js";
 import { CliError } from "./errors.js";
 import type { ClientTarget, InstallCommandInput, ManagedRuntimeCommand } from "./install-contracts.js";
@@ -16,7 +17,7 @@ import {
     type UnsafeUserPath,
 } from "./managed-user-file.js";
 
-type NativeHookClient = "codex" | "opencode" | "pi";
+type NativeHookClient = "agy" | "codex" | "opencode" | "pi";
 type HookClient = NativeHookClient | "claude";
 type SkipReason = UnsafeUserPath | CodexHookConfigError;
 
@@ -122,8 +123,9 @@ function prepareNativeHook(
     const state = snapshot(filePath, gitRoots);
     if ("reason" in state) return skipped(filePath, state.reason, client);
     const { current } = state;
-    if (client === "codex") {
-        const result = updateCodexHookConfig(current?.content, shimPath, nodeCommand, install);
+    if (client === "codex" || client === "agy") {
+        const update = client === "codex" ? updateCodexHookConfig : updateAgyHookConfig;
+        const result = update(current?.content, shimPath, nodeCommand, install);
         return "reason" in result ? skipped(filePath, result.reason, client)
             : fileMutation(filePath, current, result.content, install, gitRoots, client);
     }
@@ -180,7 +182,7 @@ export function prepareNavigationHooks(
                 },
                 retainsShim: hook.retainsNavigationShim ?? install,
             });
-        } else if (manageNative && navigationHookPath && (client === "codex" || client === "pi" || client === "opencode")) {
+        } else if (manageNative && navigationHookPath && (client === "agy" || client === "codex" || client === "pi" || client === "opencode")) {
             hooks.push(prepareNativeHook(client, navigationHookPath, shimPath, nodeCommand, install, navigationHookGitRoots));
         }
     }

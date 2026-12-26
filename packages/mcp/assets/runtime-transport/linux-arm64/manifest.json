@@ -4,9 +4,9 @@
   "platform": "linux",
   "architecture": "arm64",
   "executable": "satori-runtime-transport",
-  "sha256": "c067ca4ded3af52d663b70b2c33331b8a839874669203cad338a1b011332f1b8",
+  "sha256": "bad800ce6837eee518dd0cb6ea74e8a227c8f85cd851248df7518e0656d00808",
   "lateOnSha256": "e455557b918461cd28f36c8528f32e9457fab5046652144fe63d389eaa6e27d5",
-  "sourceSha256": "c1ed5751af8bac3ed686123cab092dd8c1d0fe5dc1c3bd83886b3aa7afd0d9b0",
+  "sourceSha256": "6fa528fd8243ee8ba1c03a0a4a67e3e90485ee6b792875acdd7ab373aa50eb78",
   "rustVersion": "rustc 1.97.1 (8bab26f4f 2026-07-14)\nbinary: rustc\ncommit-hash: 8bab26f4f68e0e26f0bb7960be334d5b520ea452\ncommit-date: 2026-07-14\nhost: aarch64-unknown-linux-gnu\nrelease: 1.97.1\nLLVM version: 22.1.6",
   "target": "aarch64-unknown-linux-gnu"
 }

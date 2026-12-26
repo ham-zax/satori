@@ -83,6 +83,8 @@ struct Broker {
     listener: UnixListener,
     diagnostics: UnixListener,
     _lifecycle: Lifecycle,
+    record: Value,
+    next_socket_check: Instant,
     budget: ByteBudget,
     checkpoint_budget: ByteBudget,
     fronts: BTreeMap<u64,Front>,
@@ -150,7 +152,7 @@ impl Broker {
         let identity=unix::process_identity(std::process::id()).map_err(|e|e.to_string())?.ok_or("broker has no process identity")?;
         let socket_stat=fs::symlink_metadata(&config.paths.socket_path).map_err(|e|e.to_string())?;
         let diagnostic_stat=fs::symlink_metadata(&diagnostic_path).map_err(|e|e.to_string())?;
-        let metadata=match runtime::write_owned_json(&config.paths.metadata_path,&json!({
+        let record=json!({
             "formatVersion":1,"protocolVersion":crate::shared_protocol_version(),"nativeProtocolVersion":crate::protocol_version(),
             "hostPid":identity.pid,"bootId":identity.boot_id,"processStartTime":identity.process_start_time,
             "mcpVersion":config.runtime.mcp_version,"sharedRuntimeIdentityHash":config.runtime.hash,
@@ -158,7 +160,8 @@ impl Broker {
             "socketPath":config.paths.socket_path,"socketDevice":socket_stat.dev(),"socketInode":socket_stat.ino(),
             "diagnosticSocketPath":diagnostic_path,"diagnosticSocketDevice":diagnostic_stat.dev(),"diagnosticSocketInode":diagnostic_stat.ino(),
             "readyAt":process::timestamp()
-        })) {Ok(value)=>value,Err(error)=>{let _=socket.remove_if_same();let _=diagnostic.remove_if_same();return Err(error)}};
+        });
+        let metadata=match runtime::write_owned_json(&config.paths.metadata_path,&record) {Ok(value)=>value,Err(error)=>{let _=socket.remove_if_same();let _=diagnostic.remove_if_same();return Err(error)}};
         let budget=ByteBudget::new(protocol::BUFFER_MAX);
         let checkpoint_budget=ByteBudget::new(protocol::CHECKPOINT_MAX);
         let engine_startup_timeout=runtime::timeout_ms_from_env(
@@ -173,7 +176,7 @@ impl Broker {
             runtime::TIMEOUT_MIN_MS,
             runtime::TIMEOUT_MAX_MS,
         );
-        Ok(Some(Self{config,identity,listener,diagnostics,_lifecycle:Lifecycle{metadata,socket,diagnostic,_lock:lock},
+        Ok(Some(Self{config,identity,listener,diagnostics,_lifecycle:Lifecycle{metadata,socket,diagnostic,_lock:lock},record,next_socket_check:Instant::now(),
             engine_output:OutputQueue::new(budget.clone()),budget,checkpoint_budget,fronts:BTreeMap::new(),diagnostic_clients:BTreeMap::new(),
             next_connection:0,engine:None,engine_decoder:None,engine_sessions:BTreeSet::new(),retired_preparations:VecDeque::new(),engine_ready:false,engine_eof:false,epoch:0,phase:Phase::Sleeping,
             checkpoint:None,preparing:None,checkpoint_restored:true,watcher:Watcher::new()?,pending_watch_events:Vec::new(),
@@ -740,11 +743,39 @@ impl Broker {
         let client=self.diagnostic_clients.get_mut(&key).ok_or("diagnostic client disappeared")?;
         client.replied=true;client.output.push(vec![frame],None)?;Ok(())
     }
+    // A /tmp cleanup can unlink a live broker's sockets. Its record still says it is live,
+    // so no client would start a replacement; the broker has to put them back itself.
+    fn restore_sockets(&mut self)->Result<(),String>{
+        let front=self.config.paths.socket_path.clone();
+        let staged=format!("{front}~");
+        for (path,device,inode,is_front) in [(front.clone(),"socketDevice","socketInode",true),
+            (format!("{front}.control"),"diagnosticSocketDevice","diagnosticSocketInode",false)] {
+            if !matches!(fs::symlink_metadata(&path),Err(error) if error.kind()==io::ErrorKind::NotFound){continue;}
+            runtime::owned_directory(&self.config.paths.socket_directory)?;
+            let _=fs::remove_file(&staged);
+            let (listener,_)=bind_socket(&staged)?;
+            let stat=fs::symlink_metadata(&staged).map_err(|e|e.to_string())?;
+            self.record[device]=json!(stat.dev());self.record[inode]=json!(stat.ino());
+            // Publish the new inode before the name appears, so a client never sees a
+            // socket that the record does not describe.
+            self._lifecycle.metadata=runtime::write_owned_json(&self.config.paths.metadata_path,&self.record)?;
+            fs::rename(&staged,&path).map_err(|e|e.to_string())?;
+            let owned=OwnedPath::capture(Path::new(&path)).map_err(|e|e.to_string())?;
+            if is_front{self.listener=listener;self._lifecycle.socket=owned;}
+            else{self.diagnostics=listener;self._lifecycle.diagnostic=owned;}
+        }
+        Ok(())
+    }
     fn run_loop(&mut self)->Result<(),String>{
         loop{
             if process::stop_requested(){self.stop()?;}
             if let Some(checkpoint)=self.checkpoint.as_mut(){if checkpoint.committed&&process::now_ms()>=checkpoint.custody_until_ms{checkpoint.body=None;}}
             self.observe_exit()?;
+            if !self.stopping&&Instant::now()>=self.next_socket_check{
+                self.next_socket_check=Instant::now()+Duration::from_secs(1);
+                // Fails while the directory is absent; a connecting client recreates it.
+                let _=self.restore_sockets();
+            }
             let empty=self.fronts.is_empty()&&self.engine.is_none()&&self.diagnostic_clients.is_empty();
             if empty&&(self.stopping||self.last_activity.elapsed()>=Duration::from_millis(self.config.idle_ms)){return Ok(());}
             if self.stop_started.is_some_and(|started|started.elapsed()>Duration::from_secs(30)){return Err("native shutdown could not drain its owners".into());}

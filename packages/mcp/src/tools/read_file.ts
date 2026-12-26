@@ -103,10 +103,8 @@ const leanOpenSymbolAdvertisedSchema = z.strictObject({
     endLine: z.number().int().positive().optional(),
 });
 
-const readTargetRangeSchema = z.tuple([
-    z.number().int().positive(),
-    z.number().int().positive(),
-]).refine(([start, end]) => start <= end, {
+// Not z.tuple: its `prefixItems` JSON Schema is rejected by Gemini's function declarations.
+const readTargetRangeSchema = z.array(z.number().int().positive()).length(2).refine(([start, end]) => start <= end, {
     message: "range start must not exceed range end.",
 });
 

@@ -67,6 +67,26 @@ test("only explicit native source observation changes the warm host identity", (
     assert.notEqual(on.hash,untoggled.hash);
 });
 
+test("socket location ignores client runtime environment and keys broker identity", (t) => {
+    const env = offlineEnv("/tmp/satori-shared-socket-location");
+    const uid = process.getuid!();
+    const userRuntime = `/run/user/${uid}`;
+    const fallbackDirectory = `/tmp/satori-${uid}/runtime`;
+    const lstat = fs.lstatSync;
+    const stat = lstat(userRuntime, { throwIfNoEntry: false });
+    const identity = buildSharedRuntimeIdentity(runtimeEntry, env);
+    assert.equal(buildSharedRuntimeIdentity(runtimeEntry, { ...env, XDG_RUNTIME_DIR: "/tmp/other" }).hash, identity.hash);
+    const usable = stat?.isDirectory() && stat.uid === uid && (stat.mode & 0o777) === 0o700
+        && fs.realpathSync(userRuntime) === userRuntime;
+    assert.equal(identity.socketDirectory, usable ? path.join(userRuntime, "satori") : fallbackDirectory);
+
+    t.mock.method(fs, "lstatSync", (...args: Parameters<typeof lstat>) =>
+        args[0] === userRuntime ? undefined : lstat(...args));
+    const fallback = buildSharedRuntimeIdentity(runtimeEntry, env);
+    assert.equal(fallback.socketDirectory, fallbackDirectory);
+    if (usable) assert.notEqual(fallback.hash, identity.hash);
+});
+
 test("shared runtime identity is exact, non-secret, and bounded to eligible Linux configurations", (t) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "satori-shared-identity-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));

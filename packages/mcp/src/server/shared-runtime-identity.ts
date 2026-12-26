@@ -28,6 +28,7 @@ export type SharedRuntimeIdentity = Readonly<{
     mcpVersion: string;
     installedRuntimeRoot: string;
     stateRoot: string;
+    socketDirectory: string;
     serverName: string;
     serverVersion: string;
     runtimeProfile: string;
@@ -191,6 +192,7 @@ export function buildSharedRuntimeIdentity(
         mcpVersion: installed.version,
         installedRuntimeRoot: installed.packageRoot,
         stateRoot,
+        socketDirectory: resolveSocketDirectory(),
         serverName: env.MCP_SERVER_NAME ?? "",
         serverVersion: env.MCP_SERVER_VERSION ?? "",
         runtimeProfile: env.SATORI_RUNTIME_PROFILE ?? "",
@@ -281,20 +283,24 @@ function ensureOwnedDirectory(directory: string): void {
 }
 
 function resolveSocketDirectory(): string {
-    // Shared Linux clients need the same short socket path even when their environments differ.
+    // Shared Linux clients must agree even when XDG_RUNTIME_DIR differs.
     const uid = process.getuid!();
-    const base = path.join("/tmp", `satori-${uid}`);
-    ensureOwnedDirectory(base);
-    const directory = path.join(base, "runtime");
-    ensureOwnedDirectory(directory);
-    return directory;
+    const userRuntime = `/run/user/${uid}`;
+    const stat = fs.lstatSync(userRuntime, { throwIfNoEntry: false });
+    if (stat?.isDirectory() && stat.uid === uid && (stat.mode & 0o777) === 0o700
+        && fs.realpathSync(userRuntime) === userRuntime) {
+        return path.join(userRuntime, "satori");
+    }
+    return path.join("/tmp", `satori-${uid}`, "runtime");
 }
 
 export function resolveSharedRuntimePaths(identity: SharedRuntimeIdentity): SharedRuntimePaths {
     const stateRoot = identity.stateRoot;
     const metadataDirectory = path.join(stateRoot, "runtime-host", identity.hash);
     ensureOwnedDirectory(metadataDirectory);
-    const socketDirectory = resolveSocketDirectory();
+    const socketDirectory = identity.socketDirectory;
+    if (socketDirectory.startsWith("/tmp/")) ensureOwnedDirectory(path.dirname(socketDirectory));
+    ensureOwnedDirectory(socketDirectory);
     const socketPath = path.join(socketDirectory, `${identity.hash.slice(0, 24)}.sock`);
     if (Buffer.byteLength(socketPath, "utf8") > 100) {
         throw new Error(`Shared runtime socket path is too long: '${socketPath}'.`);

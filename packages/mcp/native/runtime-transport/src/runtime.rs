@@ -139,15 +139,27 @@ impl Drop for ManagedLeaseGuard {
         }
     }
 }
-fn spawn_broker(bootstrap: &Bootstrap) -> Result<(), String> {
+fn spawn_broker(bootstrap: &Bootstrap, scoped: bool) -> Result<std::process::Child, String> {
     let mut config = bootstrap.clone(); config.managed_lease = None;
-    let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
-    command.arg0(format!("satori-runtime-broker:{}", &bootstrap.runtime.hash[..12])).arg("broker")
+    let executable = std::env::current_exe().map_err(|e| e.to_string())?;
+    // setsid detaches the terminal, but stopping the caller's systemd unit still
+    // kills its entire cgroup. A transient scope lives until the broker exits.
+    let mut command = if scoped {
+        let mut runner = Command::new("/usr/bin/systemd-run");
+        runner.args(["--user", "--scope", "--quiet", "--collect", "--"]).arg(executable)
+            .env("XDG_RUNTIME_DIR", format!("/run/user/{}", unsafe { libc::geteuid() }))
+            .env_remove("DBUS_SESSION_BUS_ADDRESS");
+        runner
+    } else {
+        let mut direct = Command::new(executable);
+        direct.arg0(format!("satori-runtime-broker:{}", &bootstrap.runtime.hash[..12]));
+        direct
+    };
+    command.arg("broker")
         .env("SATORI_NATIVE_BOOTSTRAP", serde_json::to_string(&config).map_err(|e| e.to_string())?)
         .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     unsafe { command.pre_exec(|| { if libc::setsid() < 0 { return Err(io::Error::last_os_error()); } Ok(()) }); }
-    let _child = command.spawn().map_err(|e| format!("cannot start native broker: {e}"))?;
-    Ok(())
+    command.spawn().map_err(|e| format!("cannot start native broker: {e}"))
 }
 fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String> {
     owned_directory(&bootstrap.paths.metadata_directory)?; owned_directory(&bootstrap.paths.socket_directory)?;
@@ -158,7 +170,8 @@ fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String>
         TIMEOUT_MAX_MS,
     );
     let deadline = Instant::now() + attach_timeout;
-    let mut spawned = false;
+    let mut attempted = false;
+    let mut scope: Option<std::process::Child> = None;
     loop {
         if process::stop_requested() { return Err("native relay stopped during attach".into()); }
         if Instant::now() >= deadline { return Err("native broker attach timed out".into()); }
@@ -222,7 +235,21 @@ fn attach(bootstrap: &Bootstrap) -> Result<(UnixStream,ProcessIdentity), String>
                 }
             }
         }
-        if !spawned { spawn_broker(bootstrap)?; spawned = true; }
+        if !attempted {
+            attempted = true;
+            let manager = format!("/run/user/{}/systemd/private", unsafe { libc::geteuid() });
+            if Path::new(&manager).exists() {
+                scope = spawn_broker(bootstrap, true).ok();
+            }
+            if scope.is_none() { spawn_broker(bootstrap, false)?; }
+        } else if let Some(child) = scope.as_mut() {
+            // A manager can reject the scope after systemd-run starts. Fall back
+            // once, before publication, under the same broker election lock.
+            if child.try_wait().map_err(|e| e.to_string())?.is_some() {
+                scope = None;
+                spawn_broker(bootstrap, false)?;
+            }
+        }
         std::thread::sleep(Duration::from_millis(10));
     }
 }

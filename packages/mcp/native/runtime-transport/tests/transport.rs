@@ -131,6 +131,37 @@ impl Drop for Harness {
 }
 
 #[test]
+fn stopping_the_launching_scope_preserves_other_clients() {
+    let runtime = format!("/run/user/{}", unsafe { libc::geteuid() });
+    if !std::path::Path::new(&runtime).join("systemd/private").exists() { return; }
+    let mut harness = Harness::new("normal");
+    harness.diagnostic("shutdown").unwrap();
+    harness.wait_for_clean_broker_exit();
+    let unit = format!("satori-test-{}.scope", std::process::id());
+    let mut relay = Command::new("systemd-run")
+        .args(["--user", "--quiet", "--scope", "--unit", &unit])
+        .env("XDG_RUNTIME_DIR", &runtime)
+        .args(["/usr/bin/env", "-u", "XDG_RUNTIME_DIR", "-u", "DBUS_SESSION_BUS_ADDRESS",
+               env!("CARGO_BIN_EXE_satori-runtime-transport"), "relay"])
+        .env("SATORI_NATIVE_BOOTSTRAP", harness.bootstrap.to_string())
+        .env("SATORI_NATIVE_ATTACH_TIMEOUT_MS", "5000")
+        .env("SATORI_TEST_PROTOCOL", satori_runtime_transport::protocol_version().to_string())
+        .env("SATORI_TEST_ROOT", &harness.root).env("SATORI_TEST_MODE", "normal")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    writeln!(relay.stdin.as_mut().unwrap(), "{}", json!({"jsonrpc":"2.0","id":1,"method":"ping"})).unwrap();
+    let mut line = String::new();
+    BufReader::new(relay.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&line).unwrap()["result"], json!({}));
+    let mut other = harness.connect();
+    other.ping(2);
+    assert!(Command::new("systemctl").env("XDG_RUNTIME_DIR", runtime)
+        .args(["--user", "stop", &unit]).status().unwrap().success());
+    relay.wait().unwrap();
+    other.ping(3);
+    harness.connect().ping(4);
+}
+
+#[test]
 fn a_deleted_socket_is_restored_without_dropping_sessions() {
     // A /tmp cleanup removes the sockets while the broker stays alive and recorded as live.
     let harness=Harness::new("normal");

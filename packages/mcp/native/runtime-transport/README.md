@@ -82,6 +82,12 @@ separate opaque checkpoint body bound is 16 MiB + 64 KiB. Sessions are capped at
 at 48 KiB so it fits the 64 KiB restore header with policy/owner metadata; an
 oversized transcript closes its owning session without closing peers.
 
+When a systemd user manager is available, the relay starts the broker in a
+transient user scope so stopping the first client's unit leaves other sessions
+connected. The engine inherits the broker's scope. If the manager or
+`systemd-run` is unavailable or rejects the request, the relay falls back to
+the detached launch, which cannot protect against caller cgroup shutdown.
+
 The public socket retains the existing shared attach request/response fields.
 The response's hostPid, bootId, and processStartTime identify the broker.
 An accepted attach does not imply the engine is awake. New sessions can attach

@@ -18,6 +18,26 @@ const MANIFEST = JSON.parse(
 const KNOWN_TASK = MANIFEST.tasks.find((task) => task.id === "known-exact-target");
 const UNKNOWN_TASK = MANIFEST.tasks.find((task) => task.id === "unknown-freshness-reuse");
 
+test("replay counts first hits, visible recovery and subsequent rg without crediting in-flight work", () => {
+    const replay = tools => replayResultRecord({
+        repoRoot: "/repo", task: KNOWN_TASK, result: { tools, taskId: KNOWN_TASK.id, arm: "satori" },
+    });
+    const blocked = { tool: "satori_search_codebase", dispatchedAtMs: 100, visibleAtMs: 130,
+        output: JSON.stringify({ status: "not_ready", results: [] }) };
+    const hit = { ...blocked, dispatchedAtMs: 200, visibleAtMs: 280, output: "src/a.ts\n-- 1 results; indexed=unknown" };
+    const rg = { tool: "bash", input: { command: "rg -n foo" }, dispatchedAtMs: 120 };
+    const recovery = replay([blocked, rg, hit]);
+    assert.deepEqual(recovery.searchReliability, { firstSearchUsable: false, timeToUsableMs: 180, rgAfterSearch: false });
+    const first = replay([hit, { ...rg, dispatchedAtMs: 281 }]);
+    assert.deepEqual(first.searchReliability, { firstSearchUsable: true, timeToUsableMs: 80, rgAfterSearch: true });
+    const missing = replay([{ ...hit, visibilityObserved: false, output: "unrecognized" }, { ...rg, dispatchedAtMs: 300 }]);
+    assert.deepEqual(missing.searchReliability, { firstSearchUsable: null, timeToUsableMs: null, rgAfterSearch: null });
+    const { treatment } = evaluateErgonomicsGate({ controlRuns: [], treatmentRuns: [recovery, first, missing] });
+    assert.deepEqual(treatment.searchReliability.firstSearchUsable, { observed: 2, rate: 0.5 });
+    assert.deepEqual(treatment.searchReliability.rgAfterSearch, { observed: 2, rate: 0.5 });
+    assert.equal(treatment.searchReliability.timeToUsableMs.observed, 2);
+});
+
 const KNOWN_OWNER_PART_1 = [
     "export async function runExactRegistryFastPath(",
     "    input: SearchExactFastPathInput,",

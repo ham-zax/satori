@@ -79,6 +79,13 @@ export interface ProbeRepositoryScaleOptions {
     readonly nowMs?: () => number;
 }
 
+interface SourceCandidateVisitor {
+    readonly customIgnorePatterns?: readonly string[];
+    readonly customExtensions?: readonly string[];
+    /** Return false to stop at the caller's candidate budget. */
+    visit(file: string, extensions: ReadonlySet<string>): boolean;
+}
+
 function parsePositiveIntEnv(raw: string | undefined, fallback: number): number {
     if (!raw) return fallback;
     const parsed = Number.parseInt(raw.trim(), 10);
@@ -286,6 +293,21 @@ export function probeRepositoryScale(
     fileCeiling: number = DEFAULT_AUTO_INDEX_MAX_FILES_FUSE,
     options?: ProbeRepositoryScaleOptions,
 ): RepositoryScaleProbe {
+    return walkRepositorySources(rootPath, byteCeiling, fileCeiling, options);
+}
+
+/** Enumerate paths only. The caller owns authorization and content-based admission. */
+export function visitRepositorySourceCandidates(rootPath: string, visitor: SourceCandidateVisitor, deadlineMs: number) {
+    return walkRepositorySources(rootPath, 0, 0, { deadlineMs }, visitor).status;
+}
+
+function walkRepositorySources(
+    rootPath: string,
+    byteCeiling: number,
+    fileCeiling: number,
+    options?: ProbeRepositoryScaleOptions,
+    visitor?: SourceCandidateVisitor,
+): RepositoryScaleProbe {
     const nowMs = options?.nowMs ?? (() => Date.now());
     const deadlineMs = options?.deadlineMs ?? DEFAULT_PROBE_DEADLINE_MS;
     const deadline = nowMs() + deadlineMs;
@@ -302,10 +324,12 @@ export function probeRepositoryScale(
         supportedExtensions = new Set(normalizeSupportedExtensions([
             ...getSupportedExtensionsForIndexProfile(repoConfig.profile),
             ...getCustomExtensionsFromEnvironment(),
+            ...(visitor?.customExtensions ?? []),
         ]));
         basePatterns = [
             ...DEFAULT_IGNORE_PATTERNS,
             ...getCustomIgnorePatternsFromEnvironment(),
+            ...(visitor?.customIgnorePatterns ?? []),
         ];
         const infoExcludePatterns = readGitInfoExcludeSync(canonicalRoot);
         const rootGitignore = readPolicyControlFileSync(
@@ -421,6 +445,12 @@ export function probeRepositoryScale(
             if (!entry.isFile()) continue;
             if (matcher.ignores(entryRelativePath)) continue;
             if (classifyFilePathByPolicy(entryRelativePath, supportedExtensions) === "reject") continue;
+            if (visitor) {
+                if (!visitor.visit(entryRelativePath, supportedExtensions)) {
+                    return buildProbeResult(rootPath, isGitRepository, eligibleFiles, eligibleBytes, "budget_exceeded");
+                }
+                continue;
+            }
 
             let size: number;
             try {

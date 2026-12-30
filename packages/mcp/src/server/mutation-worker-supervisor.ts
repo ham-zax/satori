@@ -1,6 +1,22 @@
 import { fork, spawn } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
+import type { RootMutationOperation } from "@satori-code/core/integration";
 import { isIndexingMemoryStatus, type IndexingMemoryStatus, type MutationOperationPhase, type RootMutationExecutor } from "@satori-code/core/integration";
+
+// Run inside the bound worker, before it creates any analysis children.
+export function lowerBusyRebuildPriority(
+    operation: Pick<RootMutationOperation, "trigger" | "action"> | undefined,
+    system: Pick<typeof os, "loadavg" | "availableParallelism" | "setPriority"> = os,
+): void {
+    if (operation?.trigger !== "automatic" || operation.action !== "reindex") return;
+    if (system.loadavg()[0] < system.availableParallelism()) return;
+    try {
+        system.setPriority(0, os.constants.priority.PRIORITY_LOW);
+    } catch {
+        // Scheduling hints can be denied by the host. Keep recovery available.
+    }
+}
 
 const MUTATION_OPERATION_ID_ENV = "SATORI_MUTATION_OPERATION_ID";
 const MUTATION_PARENT_PID_ENV = "SATORI_MUTATION_PARENT_PID";

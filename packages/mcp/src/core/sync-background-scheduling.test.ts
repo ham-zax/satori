@@ -327,6 +327,7 @@ for (const failure of ["throw", "reported"] as const) {
         change();
         await advance(2_000);
         assert.equal(calls.length, 1);
+        assert.equal(manager.getBackgroundSyncRetryDiagnostics("/repo")?.lastErrorMessage, "injected persistent failure");
         for (let step = 0; step < 30; step += 1) {
             change();
             await advance(2_000);
@@ -344,6 +345,24 @@ for (const failure of ["throw", "reported"] as const) {
         assert.equal(calls.length, 3, "successful recovery restores prompt catch-up");
     });
 }
+
+test("a retired admission policy pauses only that publication and resumes after repair", async t => {
+    const { manager, publications, calls } = await createFixture(t, { roots: ["/old", "/healthy"] });
+    const old = publications[0]!.publication;
+    // Digest emitted by the previous admission policy for these exact inputs.
+    old.policy = {
+        profile: "default", supportedExtensions: [".ts"], effectiveIgnorePatterns: [],
+        policyHash: "a0ff27b0114efaa34d4a011cf974f85f15724fa0d855dd156820d6dedeb3f838",
+    };
+    await manager.handleSyncIndex();
+    await manager.handleSyncIndex();
+    assert.deepEqual(calls, ["/healthy"]);
+    assert.equal(manager.getBackgroundSyncRetryDiagnostics("/old")?.reason, "requires_reindex");
+    old.policy = {};
+    await manager.handleSyncIndex();
+    assert.ok(calls.includes("/old"));
+    assert.equal(manager.getBackgroundSyncRetryDiagnostics("/old"), undefined);
+});
 
 test("a failing root does not slow healthy roots or retry when their watcher events arrive", async (t) => {
     const { calls, change, advance, manager } = await createFixture(t, {

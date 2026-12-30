@@ -692,6 +692,7 @@ export class ToolHandlers {
                 ),
             },
             preparedRead: {
+                getCurrentPublication: root => this.context.getCurrentPublication(root),
                 isPublishedSource: (publication, file, hash) => (
                     this.context.getPublicationSourceCheckpoint?.(publication)?.fileHashes
                         .some(([publishedFile, publishedHash]) => file === publishedFile && hash === publishedHash) === true
@@ -2104,8 +2105,8 @@ export class ToolHandlers {
         return this.manageIndexingHandlers.startAutomaticCreate(codebasePath, workspacePolicy);
     }
 
-    public async startAutomaticReindex(codebasePath: string) {
-        return this.manageIndexingHandlers.startAutomaticReindex(codebasePath);
+    public async startAutomaticReindex(codebasePath: string, reason?: AutomaticReindexReason) {
+        return this.manageIndexingHandlers.startAutomaticReindex(codebasePath, reason);
     }
 
     public async handleSearchCodePreflight(args: ToolArgs, signal?: AbortSignal, workspacePolicy?: SessionWorkspacePolicy) {

@@ -1,3 +1,4 @@
+import { needsAdmissionUpgrade } from '../policy/index-policy-runtime-service';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as os from 'os';
@@ -183,7 +184,10 @@ export function probeCurrentPublicationForPath(
             try {
                 const publication = parsePublication(JSON.parse(fs.readFileSync(descriptorPath, 'utf8')), descriptorPath);
                 if (publication.canonicalRoot === candidate) {
-                    return { kind: 'current', canonicalRoot: candidate, publicationId: pointer.publicationId };
+                    return {
+                        kind: needsAdmissionUpgrade(publication.policy) ? 'incompatible' : 'current',
+                        canonicalRoot: candidate, publicationId: pointer.publicationId,
+                    };
                 }
             } catch (error) {
                 if (error instanceof IndexFormatIncompatibleError) {

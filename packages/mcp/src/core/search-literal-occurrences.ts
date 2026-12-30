@@ -337,10 +337,10 @@ type FileStamp =
 type PublishedFile = { path: string; language: string; hash: string };
 type ScanFile = PublishedFile | { path: string; language: string; hash: null };
 
-export function unavailableLiteralCoverage(request: LiteralRequest, publicationId: string, reason: string): SearchLiteralCoverage {
+export function unavailableLiteralCoverage(request: LiteralRequest, publicationId: string | null, reason: string): SearchLiteralCoverage {
     return {
         status: "partial", inspectionStatus: "partial",
-        scope: "published_paths", semantics: "case_sensitive_utf8_substring",
+        scope: publicationId === null ? "working_tree" : "published_paths", semantics: "case_sensitive_utf8_substring",
         publicationId, requestKind: request.kind,
         phrasesTruncated: request.phrasesTruncated,
         eligibleFiles: null, inspectedFiles: 0, skippedFiles: null,
@@ -417,7 +417,7 @@ export async function findSearchLiteralOccurrences(input: {
     files: readonly PublishedFile[];
     additions?: { files: readonly { path: string; language: string }[]; extensions: readonly string[] };
     request: LiteralRequest;
-    publicationId: string;
+    publicationId: string | null;
     limit: number;
     literalOutput?: "count" | "files";
     groupBy?: "file" | "symbol";
@@ -1303,7 +1303,7 @@ export async function findSearchLiteralOccurrences(input: {
         && unverifiedFilterOccurrences === 0 && !cappedByFiles && !cappedByBytes && !cappedByOccurrences ? "complete" : "partial";
     const coverage: SearchLiteralCoverage = {
         status: inspectionStatus, inspectionStatus,
-        scope: "published_paths", semantics: "case_sensitive_utf8_substring",
+        scope: input.publicationId === null ? "working_tree" : "published_paths", semantics: "case_sensitive_utf8_substring",
         publicationId: input.publicationId, requestKind: input.request.kind,
         phrasesTruncated: input.request.phrasesTruncated,
         eligibleFiles: totalEligibleFiles, inspectedFiles: totalInspectedFiles, skippedFiles: totalEligibleFiles - totalInspectedFiles,

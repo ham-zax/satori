@@ -112,9 +112,9 @@ export interface SearchLiteralEvidence {
 export interface SearchLiteralCoverage {
     status: "complete" | "partial";
     inspectionStatus: "complete" | "partial";
-    scope: "published_paths";
+    scope: "published_paths" | "working_tree";
     semantics: "case_sensitive_utf8_substring";
-    publicationId: string;
+    publicationId: string | null;
     requestKind: "quoted" | "diagnostic";
     phrasesTruncated: boolean;
     eligibleFiles: number | null;

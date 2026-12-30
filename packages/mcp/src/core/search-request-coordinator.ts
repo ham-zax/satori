@@ -91,6 +91,7 @@ import {
     SEARCH_GROUP_PREVIEW_MAX_BYTES,
 } from "./search-response-helpers.js";
 import { runSearchFrontDoor, type SearchFrontDoorReady } from "./search-frontdoor.js";
+import { searchRebuildFallback } from "./search-rebuild-fallback.js";
 import { resolveRequestedSearchSubdirectory } from "./search-requested-scope.js";
 import { buildSearchRetrievalScope, selectSearchPublicationFiles } from "./search-retrieval-scope.js";
 import {
@@ -569,6 +570,7 @@ export interface SearchHintPayloadCollaborator {
 }
 
 export interface SearchPreparedReadCollaborator {
+    getCurrentPublication?(root: string): PublicationRef | null;
     isPublishedSource(publication: PublicationRef, file: string, hash: string): boolean;
     getPublicationSourceHashes?(publication: PublicationRef): ReadonlyMap<string, string> | null;
     getPublicationSourceStats?(publication: PublicationRef): ReadonlyMap<string, import("@satori-code/core").SnapshotFileStatSignature> | null;
@@ -1424,6 +1426,27 @@ export class SearchRequestCoordinator {
 
             if (frontDoor.kind === 'blocked') {
                 if (preflight) return PREFLIGHT_MISS;
+                const root = frontDoor.fallbackRoot;
+                if (root && workspacePolicy && !requestedRevision()) {
+                    const fallback = await searchRebuildFallback({
+                        root, workspacePolicy, input, signal, literalRequest, parsedOperators,
+                        querySupport: this.searchQuerySupport,
+                        policy: this.preparedRead.getCurrentPublication?.(root)?.publication.policy,
+                        navigationHelpers: this.hints.getSearchNavigationHelpers(),
+                    });
+                    if (fallback) {
+                        searchDiagnostics.freshnessMode = "text_fallback";
+                        searchDiagnostics.routeKind = "literal";
+                        searchDiagnostics.retrievalMode = "lexical";
+                        searchDiagnostics.resultsBeforeFilter = fallback.hints?.literalCoverage?.matchedOccurrences ?? 0;
+                        searchDiagnostics.resultsAfterFilter = fallback.results.length;
+                        searchDiagnostics.candidatesWithCurrentSourceEvidence = fallback.results.length;
+                        return {
+                            content: [{ type: "text", text: this.hints.stringifyToolJson(fallback) }],
+                            meta: { searchDiagnostics },
+                        };
+                    }
+                }
                 return {
                     content: [{ type: "text", text: this.hints.stringifyToolJson(frontDoor.payload) }],
                     ...(frontDoor.isError ? { isError: true } : {}),
@@ -2596,7 +2619,7 @@ export class SearchRequestCoordinator {
                 if (barrierChanged) {
                     return undefined;
                 }
-                const sourceExcerpt = sourceExcerpts && input.hydrateExact !== false && !staleWhileSync
+                const sourceExcerpt = sourceExcerpts && input.hydrateExact !== false
                     && navigationAuthority === "valid" && finalized.kind === "ok"
                     && envelope.resultMode === "grouped" && envelope.status === "ok"
                     ? await perfSpan("search.source_excerpt", () => prepareSearchSourceExcerpt({

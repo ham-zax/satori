@@ -132,12 +132,19 @@ function buildSearchWarningDetail(warning: string): SearchWarningDetail {
             action: "Read a file directly when its exact current content matters; manage_index sync refreshes the index.",
         };
     }
+    if (code === WARNING_CODES.SEARCH_TEXT_FALLBACK) {
+        return {
+            code, severity: "caution", blocksUse: false,
+            message: "Index unavailable. Showing bounded, case-sensitive plain-text matches in current files.",
+            action: "Retry after the rebuild for indexed search and navigation.",
+        };
+    }
     if (code === WARNING_CODES.SOURCE_CHANGES_PENDING) {
         return {
             code,
             severity: "caution",
             blocksUse: false,
-            message: "Satori is serving a proven Publication while current-source changes are known or a synchronization is still pending.",
+            message: "Results from the previous index may be stale while changes are pending.",
             action: "Use Publication-backed evidence as historical index state and verify current source directly when current-worktree parity matters.",
         };
     }

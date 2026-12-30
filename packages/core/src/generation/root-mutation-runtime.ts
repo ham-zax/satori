@@ -5,6 +5,9 @@ import {
     isTerminalMutationOperationPhase,
     type MutationLeaseAction,
     type MutationOperationPhase,
+    maintenanceHistory,
+    type MaintenanceHistory,
+    type AutomaticReindexReason,
     type MutationTrigger,
     type RootMutationLease,
     type RootMutationOperation,
@@ -12,7 +15,7 @@ import {
 
 export type RootMutationAction = MutationLeaseAction;
 
-export type RootMutationActivity = Readonly<{
+export type RootMutationActivity = Readonly<MaintenanceHistory & {
     id: string;
     action: RootMutationAction;
     trigger?: MutationTrigger;
@@ -39,6 +42,7 @@ export type RootMutationExecutionOptions = Readonly<{
     signal?: AbortSignal;
     /** Recorded on the lease only when this call acquires it. */
     trigger?: MutationTrigger;
+    reindexReason?: AutomaticReindexReason;
 }>;
 
 export type RootMutationExecutor = Readonly<{
@@ -106,6 +110,7 @@ function isRootMutationContinuation<T>(value: unknown): value is RootMutationCon
 
 function activityFromLease(lease: RootMutationLease): RootMutationActivity {
     return Object.freeze({
+        ...maintenanceHistory(lease),
         id: lease.operationId,
         action: lease.action,
         canonicalRoot: lease.canonicalRoot,
@@ -183,7 +188,7 @@ export class RootMutationRuntime {
             }
             break;
         }
-        const acquired = coordinator.acquire(root, action, options.trigger);
+        const acquired = coordinator.acquire(root, action, options.trigger, options.reindexReason);
         if (!acquired.acquired) {
             throw new RootMutationInProgressError(activityFromLease(acquired.activeLease));
         }

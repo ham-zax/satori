@@ -51,12 +51,27 @@ export function computeIndexPolicyHash(
     supportedExtensions: readonly string[],
     effectiveIgnorePatterns: readonly string[],
 ): string {
+    return policyHashForAdmission(profile, supportedExtensions, effectiveIgnorePatterns, INDEX_FILE_ADMISSION_VERSION);
+}
+
+function policyHashForAdmission(
+    profile: IndexProfile, extensions: readonly string[], ignorePatterns: readonly string[], fileAdmissionVersion: string,
+): string {
     return crypto.createHash('sha256').update(JSON.stringify({
         profile,
-        fileAdmissionVersion: INDEX_FILE_ADMISSION_VERSION,
-        extensions: supportedExtensions,
-        ignorePatterns: effectiveIgnorePatterns,
+        fileAdmissionVersion,
+        extensions,
+        ignorePatterns,
     }), 'utf8').digest('hex');
+}
+
+// Older descriptors store the digest but omit its admission version. Recognize
+// the previous writer exactly. An arbitrary mismatch still fails closed.
+export function needsAdmissionUpgrade(policy: PublicationRef['publication']['policy']): boolean {
+    return !!policy?.policyHash && policy.policyHash === policyHashForAdmission(
+        policy.profile, policy.supportedExtensions, policy.effectiveIgnorePatterns,
+        'index-file-admission-v5-content-disambiguated-cls',
+    );
 }
 
 export interface IndexPolicyRuntimeServiceConfig {
@@ -283,7 +298,9 @@ export class IndexPolicyRuntimeService {
         );
         if (accepted.policyHash !== expectedPolicyHash) {
             throw new IndexPolicyAuthorityError(
-                `Current Publication '${ref.id}' has an invalid policy hash.`,
+                needsAdmissionUpgrade(accepted)
+                    ? `Current Publication '${ref.id}' requires reindex after a file admission policy upgrade.`
+                    : `Current Publication '${ref.id}' has an invalid policy hash.`,
                 new Error('Publication policy hash does not match its effective inputs.'),
             );
         }

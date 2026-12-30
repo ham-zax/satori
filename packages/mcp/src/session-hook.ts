@@ -98,7 +98,7 @@ function contextFor(probe: PublicationPathProbe, cwd: string): SessionStartHookO
         return {
             hookSpecificOutput: {
                 hookEventName: "SessionStart",
-                additionalContext: `[satori] ${safeRoot} is indexed by Satori. For unfamiliar behavior, ownership, or quoted exact literals/diagnostics, use search_codebase({query, format:"text"}) for verified top-owner excerpts. With this workspace as the sole root, omit the repository path for search, file_outline and call_graph. Use batched read_file (targets[]) with relative files, e.g. {targets:[{path:"src/a.ts",ranges:[[1,8],[20,30]]}],max_tokens:1500}. For multiple roots use search_codebase with path=${JSON.stringify(safeRoot)} and format="text", and set codebaseRoot for relative reads. Please reserve native shell/file tools for edits and commands.`,
+                additionalContext: `[satori] ${safeRoot} has a saved Satori index. Search checks whether it is usable and current. During a rebuild, check freshness warnings and use native search if not_ready. For unfamiliar behavior, ownership, or quoted exact literals/diagnostics, use search_codebase({query, format:"text"}) for verified top-owner excerpts. With this workspace as the sole root, omit the repository path for search, file_outline and call_graph. Use batched read_file (targets[]) with relative files, e.g. {targets:[{path:"src/a.ts",ranges:[[1,8],[20,30]]}],max_tokens:1500}. For multiple roots use search_codebase with path=${JSON.stringify(safeRoot)} and format="text", and set codebaseRoot for relative reads. Please reserve native shell/file tools for edits and commands.`,
             },
         };
     }

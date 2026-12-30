@@ -39,6 +39,7 @@ import {
 } from "../core/session-workspace-policy.js";
 
 interface SearchDiagnostics {
+    status?: string;
     resultsBeforeFilter: number;
     resultsAfterFilter: number;
     excludedByIgnore: number;
@@ -97,14 +98,19 @@ function safeNumber(value: unknown, fallback = 0): number {
     return value;
 }
 
-function getReturnedResultCount(response: ToolResponse): number | null {
+function searchStatus(value: unknown): string | undefined {
+    return typeof value === "string" && ["ok", "not_ready", "not_indexed", "requires_reindex", "error"].includes(value)
+        ? value : undefined;
+}
+
+function getReturnedPage(response: ToolResponse) {
     const text = response.content?.[0]?.text;
     if (typeof text !== "string") return null;
 
     try {
         const parsed = JSON.parse(text);
         if (!isRecord(parsed) || !Array.isArray(parsed.results)) return null;
-        return parsed.results.length;
+        return { count: parsed.results.length, status: searchStatus(parsed.status) };
     } catch {
         return null;
     }
@@ -148,11 +154,13 @@ function extractDiagnostics(response: ToolResponse): SearchDiagnostics {
         : null;
     if (metaDiagnostics) {
         const afterFilter = safeNumber(metaDiagnostics.resultsAfterFilter, 0);
+        const page = getReturnedPage(response);
         return {
             resultsBeforeFilter: safeNumber(metaDiagnostics.resultsBeforeFilter, afterFilter),
             resultsAfterFilter: afterFilter,
             excludedByIgnore: safeNumber(metaDiagnostics.excludedByIgnore, 0),
-            resultsReturned: getReturnedResultCount(response) ?? afterFilter,
+            status: page?.status,
+            resultsReturned: page?.count ?? afterFilter,
             freshnessMode: typeof metaDiagnostics.freshnessMode === "string" ? metaDiagnostics.freshnessMode : undefined,
             searchPassCount: safeNumber(metaDiagnostics.searchPassCount, 0),
             searchPassSuccessCount: safeNumber(metaDiagnostics.searchPassSuccessCount, 0),
@@ -199,6 +207,7 @@ function extractDiagnostics(response: ToolResponse): SearchDiagnostics {
             resultsBeforeFilter: safeNumber(parsedRecord?.resultsBeforeFilter, results),
             resultsAfterFilter: safeNumber(parsedRecord?.resultsAfterFilter, results),
             excludedByIgnore: safeNumber(parsedRecord?.excludedByIgnore, 0),
+            status: searchStatus(parsedRecord?.status),
             resultsReturned: results,
             freshnessMode: typeof freshnessDecision?.mode === "string" ? freshnessDecision.mode : undefined,
             searchPassCount: safeNumber(parsedRecord?.searchPassCount, 0),
@@ -247,6 +256,8 @@ function emitSearchBackendErrorTelemetry(emit: typeof emitSearchTelemetry, args:
         results_before_filter: 0,
         results_after_filter: 0,
         results_returned: 0,
+        search_status: "not_ready",
+        search_usable: false,
         excluded_by_ignore: 0,
         reranker_used: false,
         reranker_attempted: false,
@@ -563,6 +574,8 @@ export const searchCodebaseTool: McpTool = {
                 results_before_filter: 0,
                 results_after_filter: 0,
                 results_returned: 0,
+                search_status: "not_ready",
+                search_usable: false,
                 excluded_by_ignore: 0,
                 reranker_used: false,
                 reranker_attempted: false,
@@ -634,6 +647,9 @@ export const searchCodebaseTool: McpTool = {
             results_before_filter: diagnostics.resultsBeforeFilter,
             results_after_filter: diagnostics.resultsAfterFilter,
             results_returned: diagnostics.resultsReturned,
+            search_status: diagnostics.status,
+            search_usable: diagnostics.status === undefined ? undefined
+                : diagnostics.status === "ok" && diagnostics.resultsReturned > 0,
             excluded_by_ignore: diagnostics.excludedByIgnore,
             reranker_used: diagnostics.rerankerUsed === true,
             reranker_attempted: diagnostics.rerankerAttempted === true,

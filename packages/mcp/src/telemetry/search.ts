@@ -9,6 +9,8 @@ export interface SearchTelemetryEvent {
     results_before_filter: number;
     results_after_filter: number;
     results_returned: number;
+    search_status?: string;
+    search_usable?: boolean;
     excluded_by_ignore: number;
     reranker_attempted?: boolean;
     reranker_used: boolean;

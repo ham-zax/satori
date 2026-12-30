@@ -19,7 +19,30 @@ export function isTerminalMutationOperationPhase(phase: MutationOperationPhase):
     return phase === 'completed' || phase === 'failed' || phase === 'blocked' || phase === 'cancelled';
 }
 
-export interface RootMutationOperation {
+const REINDEX_REASONS = ['requires_reindex', 'runtime_policy_incompatible', 'navigation_reindex_required', 'missing_collection'] as const;
+export type AutomaticReindexReason = typeof REINDEX_REASONS[number];
+
+export interface MaintenanceHistory {
+    lastSyncFailure?: Readonly<{ at: string; error: string }>;
+    lastAutomaticReindex?: Readonly<{ at: string; reason: AutomaticReindexReason }>;
+}
+
+function validHistory(value: Record<string, unknown>): boolean {
+    const failure = value.lastSyncFailure;
+    const rebuild = value.lastAutomaticReindex;
+    return (failure === undefined || (isRecord(failure) && typeof failure.at === 'string' && typeof failure.error === 'string'))
+        && (rebuild === undefined || (isRecord(rebuild) && typeof rebuild.at === 'string'
+            && REINDEX_REASONS.some(reason => reason === rebuild.reason)));
+}
+
+export function maintenanceHistory(record?: MaintenanceHistory): MaintenanceHistory {
+    return {
+        ...(record?.lastSyncFailure && { lastSyncFailure: { ...record.lastSyncFailure } }),
+        ...(record?.lastAutomaticReindex && { lastAutomaticReindex: { ...record.lastAutomaticReindex } }),
+    };
+}
+
+export interface RootMutationOperation extends MaintenanceHistory {
     id: string;
     action: MutationLeaseAction;
     trigger?: MutationTrigger;
@@ -46,7 +69,7 @@ export interface MutationLeaseProcessInspector {
     inspect(pid: number): MutationLeaseProcessSnapshot | null;
 }
 
-export interface RootMutationLease {
+export interface RootMutationLease extends MaintenanceHistory {
     canonicalRoot: string;
     generation: number;
     operationId: string;
@@ -218,7 +241,7 @@ export class MutationLeaseCoordinator {
         this.lockRetryMs = options.lockRetryMs ?? LOCK_RETRY_MS;
     }
 
-    public acquire(root: string, action: MutationLeaseAction, trigger?: MutationTrigger): MutationLeaseAcquireResult {
+    public acquire(root: string, action: MutationLeaseAction, trigger?: MutationTrigger, reindexReason?: AutomaticReindexReason): MutationLeaseAcquireResult {
         const canonicalRoot = canonicalizeRoot(root);
         return this.withRootLock(canonicalRoot, () => {
             const state = this.readState(canonicalRoot);
@@ -230,7 +253,19 @@ export class MutationLeaseCoordinator {
                 };
             }
 
+            const acquiredAt = new Date(this.now()).toISOString();
+            // The latest receipt is replaced on acquisition. Carry only the last
+            // cause of each kind, including across a detached worker or restart.
+            const history = maintenanceHistory(state.terminalOperation ?? state.lease);
+            const previous = state.terminalOperation;
+            if (previous?.action === 'sync' && previous.error) {
+                history.lastSyncFailure = { at: previous.updatedAt, error: previous.error };
+            }
+            if (action === 'reindex' && trigger === 'automatic' && reindexReason) {
+                history.lastAutomaticReindex = { at: acquiredAt, reason: reindexReason };
+            }
             const lease: RootMutationLease = {
+                ...(action !== 'clear' && history),
                 canonicalRoot,
                 generation: state.generation + 1,
                 operationId: crypto.randomUUID(),
@@ -239,7 +274,7 @@ export class MutationLeaseCoordinator {
                 ownerId: this.ownerId,
                 pid: this.currentProcess.pid,
                 processStartTime: this.currentProcess.processStartTime,
-                acquiredAt: new Date(this.now()).toISOString(),
+                acquiredAt,
             };
             this.writeState({
                 formatVersion: 'v1',
@@ -250,6 +285,7 @@ export class MutationLeaseCoordinator {
             this.operationsByRoot.set(canonicalRoot, {
                 id: lease.operationId,
                 action: lease.action,
+                ...maintenanceHistory(lease),
                 ...(lease.trigger ? { trigger: lease.trigger } : {}),
                 canonicalRoot,
                 generation: lease.generation,
@@ -503,6 +539,7 @@ export class MutationLeaseCoordinator {
             this.operationsByRoot.set(canonicalRoot, {
                 id: lease.operationId,
                 action: lease.action,
+                ...maintenanceHistory(lease),
                 ...(lease.trigger ? { trigger: lease.trigger } : {}),
                 canonicalRoot,
                 generation: lease.generation,
@@ -724,6 +761,7 @@ export class MutationLeaseCoordinator {
             && typeof value.id === 'string'
             && ['create', 'reindex', 'sync', 'clear', 'gc'].includes(String(value.action))
             && ['completed', 'failed', 'blocked', 'cancelled'].includes(String(value.phase))
+            && validHistory(value)
             && (value.trigger === undefined || MUTATION_TRIGGERS.has(String(value.trigger)))
             && typeof value.acceptedAt === 'string'
             && typeof value.updatedAt === 'string'
@@ -746,6 +784,7 @@ export class MutationLeaseCoordinator {
             && value.generation > 0
             && typeof value.operationId === 'string'
             && ['create', 'reindex', 'sync', 'clear', 'gc'].includes(String(value.action))
+            && validHistory(value)
             && (value.trigger === undefined || MUTATION_TRIGGERS.has(String(value.trigger)))
             && typeof value.ownerId === 'string'
             && typeof value.pid === 'number'

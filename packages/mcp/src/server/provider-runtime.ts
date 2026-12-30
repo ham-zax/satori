@@ -380,12 +380,12 @@ export class ProviderRuntime {
                 if (!("toolHandlers" in toolContext)) throw new Error(toolContext.message);
                 return toolContext.toolHandlers.startAutomaticCreate(codebasePath, workspacePolicy);
             },
-            startReindex: async (codebasePath) => {
+            startReindex: async (codebasePath, reason) => {
                 const toolContext = await this.requireToolContext("embedding_vector");
                 if (!("toolHandlers" in toolContext)) {
                     return Object.freeze({ accepted: false, operationId: "", completion: null });
                 }
-                return toolContext.toolHandlers.startAutomaticReindex(codebasePath);
+                return toolContext.toolHandlers.startAutomaticReindex(codebasePath, reason);
             },
         });
     }

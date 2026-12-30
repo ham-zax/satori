@@ -222,6 +222,8 @@ function footerParts(envelope: UnknownRecord, status: string, shown: number): st
     const literal = literalCoverageText(envelope);
     if (literal) parts.push(literal);
     const codes = warningCodes(envelope);
+    if (codes.includes("SOURCE_CHANGES_PENDING")) parts.push("results may be stale");
+    if (codes.includes("SEARCH_TEXT_FALLBACK")) parts.push("limited plain-text search of current files");
     if (codes.length > 0) parts.push(`warnings=${codes.join(",")}`);
     const next = nextActionText(envelope);
     if (next) parts.push(next);

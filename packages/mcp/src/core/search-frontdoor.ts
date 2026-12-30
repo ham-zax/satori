@@ -44,6 +44,7 @@ export type SearchFrontDoorReady = {
 export type SearchFrontDoorBlocked = {
     kind: "blocked";
     payload: SearchResponseEnvelope;
+    fallbackRoot?: string;
     isError?: boolean;
 };
 
@@ -123,6 +124,12 @@ function buildReadinessWarnings(
             ? ["NAVIGATION_REINDEX_REQUIRED"]
             : []),
     ];
+}
+
+function fallbackRoot(state: TrackedRootReadinessState): string | undefined {
+    if (state.state === "requires_reindex" || state.state === "missing_collection" || state.state === "stale_local"
+        || (state.state === "indexing" && state.operation?.action === "reindex")) return state.codebasePath;
+    return undefined;
 }
 
 function buildBlockedReadinessPayload(
@@ -289,7 +296,7 @@ export async function runSearchFrontDoor(
         if (previousGeneration) return previousGeneration;
     }
     const blocked = buildBlockedReadinessPayload(state, searchContext, host);
-    if (blocked) return { kind: "blocked", payload: blocked };
+    if (blocked) return { kind: "blocked", payload: blocked, fallbackRoot: fallbackRoot(state) };
     if (state.state !== "ready") throw new Error(`Unexpected readiness state: ${state.state}`);
 
     const initialRoot = state.root.path;
@@ -301,6 +308,7 @@ export async function runSearchFrontDoor(
             const operation = host.getIndexingOperation?.(initialRoot);
             return {
                 kind: "blocked",
+                fallbackRoot: operation?.action === "reindex" ? initialRoot : undefined,
                 payload: {
                     ...freshnessBlocked,
                     retryAfterMs: freshnessBlocked.retryAfterMs ?? DEFAULT_MANAGE_RETRY_AFTER_MS,
@@ -346,8 +354,8 @@ export async function runSearchFrontDoor(
         if (previousGeneration) return previousGeneration;
     }
     const postBlocked = buildBlockedReadinessPayload(postFreshness, searchContext, host);
-    if (postBlocked) return { kind: "blocked", payload: postBlocked };
-    if (freshnessBlocked) return { kind: "blocked", payload: freshnessBlocked };
+    if (postBlocked) return { kind: "blocked", payload: postBlocked, fallbackRoot: fallbackRoot(postFreshness) };
+    if (freshnessBlocked) return { kind: "blocked", payload: freshnessBlocked, fallbackRoot: initialRoot };
     if (postFreshness.state !== "ready") {
         throw new Error(`Unexpected post-freshness readiness state: ${postFreshness.state}`);
     }

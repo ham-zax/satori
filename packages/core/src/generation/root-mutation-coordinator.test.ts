@@ -359,6 +359,22 @@ for (const phase of ['release', 'stale', 'write-failure'] as const) {
     });
 }
 
+test('keep the sync error and automatic reason through repair and later syncs', async (t) => {
+    const { root, stateDir } = fixture(t);
+    const runtime = new RootMutationRuntime({ stateDir });
+    await runtime.run(root, 'sync', execution => execution.update('failed', { error: 'policy mismatch' }));
+    await runtime.run(root, 'reindex', execution => {
+        assert.equal(runtime.getActiveMutation(root)?.lastAutomaticReindex?.reason, 'requires_reindex');
+        assert.equal(runtime.getOperation(root)?.lastSyncFailure?.error, 'policy mismatch');
+        execution.update('completed');
+    }, { trigger: 'automatic', reindexReason: 'requires_reindex' });
+    await runtime.run(root, 'sync', execution => execution.update('completed'));
+    const receipt = new RootMutationRuntime({ stateDir }).getOperation(root);
+    assert.equal(receipt?.lastSyncFailure?.error, 'policy mismatch');
+    assert.equal(receipt?.lastAutomaticReindex?.reason, 'requires_reindex');
+    assert.equal(receipt?.error, undefined);
+});
+
 test('the starting trigger is stored on the lease and kept on the terminal receipt', async (t) => {
     const { root, stateDir, statePath } = fixture(t);
     const runtime = new RootMutationRuntime({ stateDir });

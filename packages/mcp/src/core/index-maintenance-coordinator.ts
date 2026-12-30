@@ -1,15 +1,12 @@
 import type {
+    AutomaticReindexReason,
     RootMutationActivity,
     RootMutationOperation,
 } from "@satori-code/core/integration";
 
 import type { SessionWorkspacePolicy } from "./session-workspace-policy.js";
 
-export type AutomaticReindexReason =
-    | "requires_reindex"
-    | "runtime_policy_incompatible"
-    | "navigation_reindex_required"
-    | "missing_collection";
+export type { AutomaticReindexReason };
 
 export type AutomaticReindexScheduleResult = Readonly<{
     outcome: "started" | "coalesced" | "unavailable" | "suppressed";
@@ -51,7 +48,7 @@ type IndexMaintenanceCoordinatorOptions = Readonly<{
     runtimeEpoch: string;
     getActiveMutation(codebasePath: string): RootMutationActivity | undefined;
     getOperation(codebasePath: string): RootMutationOperation | undefined;
-    startReindex(codebasePath: string): Promise<AutomaticReindexLaunch>;
+    startReindex(codebasePath: string, reason: AutomaticReindexReason): Promise<AutomaticReindexLaunch>;
     startCreate?(codebasePath: string, workspacePolicy?: SessionWorkspacePolicy): Promise<AutomaticReindexLaunch>;
     now?: () => number;
     retryBackoffMs?: number;
@@ -352,7 +349,7 @@ export class IndexMaintenanceCoordinator {
         reason: AutomaticReindexReason,
         previousAttempts: number,
     ): Promise<AutomaticReindexScheduleResult> {
-        const launch = await this.options.startReindex(codebasePath);
+        const launch = await this.options.startReindex(codebasePath, reason);
         const active = this.options.getActiveMutation(codebasePath);
 
         if (!launch.accepted) {

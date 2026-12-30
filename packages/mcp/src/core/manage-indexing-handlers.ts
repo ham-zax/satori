@@ -14,6 +14,7 @@ import {
     type VectorBackendDiagnostic,
 } from "./backend-diagnostics.js";
 import { absolutePathOrRaw, requireAbsoluteFilesystemPath, trackCodebasePath } from "../utils.js";
+import type { AutomaticReindexReason } from "./index-maintenance-coordinator.js";
 import type { ReindexPreflightResult } from "./working-tree-state.js";
 import type { RuntimeOwnerMutationAction } from "./runtime-owner.js";
 import {
@@ -371,6 +372,7 @@ export class ManageIndexingHandlers {
         onMutationStarted: ((mutation: RootMutationStart<ToolTextResponse>) => void) | undefined,
         trigger: MutationTrigger,
         workspacePolicyOverride?: SessionWorkspacePolicy,
+        reindexReason?: AutomaticReindexReason,
     ): Promise<ToolTextResponse> {
         const workspacePolicy = workspacePolicyOverride ?? this.host.workspacePolicy;
         const { path: codebasePath, force, customExtensions, ignorePatterns } = args;
@@ -567,7 +569,7 @@ export class ManageIndexingHandlers {
                         { ...preflightOptions, ...(operation ? { operation } : {}) },
                     );
                 }
-            }, { trigger });
+            }, { trigger, reindexReason });
 
             onMutationStarted?.(mutation);
             this.host.ownDetachedMutationCompletion(mutation.completion);
@@ -621,14 +623,15 @@ export class ManageIndexingHandlers {
         return this.startAutomaticIndex(codebasePath, false, workspacePolicy);
     }
 
-    public startAutomaticReindex(codebasePath: string) {
-        return this.startAutomaticIndex(codebasePath, true);
+    public startAutomaticReindex(codebasePath: string, reason?: AutomaticReindexReason) {
+        return this.startAutomaticIndex(codebasePath, true, undefined, reason);
     }
 
     private async startAutomaticIndex(
         codebasePath: string,
         force: boolean,
         workspacePolicy?: SessionWorkspacePolicy,
+        reindexReason?: AutomaticReindexReason,
     ): Promise<Readonly<{
         accepted: boolean;
         operationId: string;
@@ -653,6 +656,7 @@ export class ManageIndexingHandlers {
             },
             "automatic",
             workspacePolicy,
+            reindexReason,
         );
         let accepted: boolean;
         try {

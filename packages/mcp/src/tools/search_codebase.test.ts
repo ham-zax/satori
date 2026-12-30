@@ -307,12 +307,17 @@ test('search_codebase format=text renders blocked envelopes as status-first text
         },
     } as unknown as ToolContext;
 
-    const response = await searchCodebaseTool.execute(
-        { path: '/repo', query: 'auth', format: 'text' },
-        ctx,
-    );
-    assert.ok(response.content[0].text.startsWith('status=not_ready reason=indexing\n'));
-    assert.ok(response.content[0].text.includes('Indexing in progress'));
+    const telemetry = await captureTelemetry(async () => {
+        const response = await searchCodebaseTool.execute(
+            { path: '/repo', query: 'auth', format: 'text' },
+            ctx,
+        );
+        assert.ok(response.content[0].text.startsWith('status=not_ready reason=indexing\n'));
+        assert.ok(response.content[0].text.includes('Indexing in progress'));
+    });
+    const event = JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, ''));
+    assert.equal(event.search_status, 'not_ready');
+    assert.equal(event.search_usable, false);
 });
 
 test('search_codebase text mode keeps telemetry results_returned from the JSON envelope', async () => {
@@ -346,6 +351,8 @@ test('search_codebase text mode keeps telemetry results_returned from the JSON e
     assert.equal(telemetry.length, 1);
     const payload = JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, ''));
     // Returned page size (2), not resultsAfterFilter (5): captured pre-render.
+    assert.equal(payload.search_status, 'ok');
+    assert.equal(payload.search_usable, true);
     assert.equal(payload.results_returned, 2);
     assert.equal(payload.results_after_filter, 5);
     assert.equal(payload.response_bytes, Buffer.byteLength(response!.content[0].text, 'utf8'));
@@ -1177,6 +1184,8 @@ test('search_codebase returns structured backend diagnostics when provider runti
     assert.equal(telemetry.length, 1);
     const payload = JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, ''));
     assert.equal(payload.error, 'LEGACY_CLOUD_CLUSTER_STOPPED');
+    assert.equal(payload.search_status, 'not_ready');
+    assert.equal(payload.search_usable, false);
 });
 
 test('search_codebase returns structured backend diagnostics when handler backend call fails', async () => {

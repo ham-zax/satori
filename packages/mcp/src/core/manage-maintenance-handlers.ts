@@ -237,6 +237,15 @@ function pendingSyncProjection(
     };
 }
 
+function maintenanceStatus(operation?: RootMutationOperation, activity?: RootMutationActivity): string {
+    const history = activity ?? operation;
+    const failure = operation?.action === "sync" && operation.error
+        ? { at: operation.updatedAt, error: operation.error } : history?.lastSyncFailure;
+    const rebuild = history?.lastAutomaticReindex;
+    return (failure ? `\nLast sync failure (${failure.at}): ${failure.error}` : "")
+        + (rebuild ? `\nLast automatic reindex (${rebuild.at}): ${rebuild.reason}` : "");
+}
+
 function sourceFreshnessLine(sourceFreshness: SourceFreshnessAssessment): string {
     switch (sourceFreshness.state) {
         case "verified":
@@ -420,7 +429,7 @@ export class ManageMaintenanceHandlers {
                     "status",
                     trackedRootState.codebasePath,
                     "requires_reindex",
-                    statusMessage + compatibilityStatus + activeMutationLine + pathInfo,
+                    statusMessage + compatibilityStatus + activeMutationLine + pathInfo + maintenanceStatus(operation, activeMutation),
                     {
                         detail,
                         reason: "requires_reindex",
@@ -811,7 +820,7 @@ export class ManageMaintenanceHandlers {
                         ...(envelopeHints || {}),
                         syncRetry,
                     };
-                    watcherDiagnosticsLine += `\n⏱️ Scheduled sync retry: reason=${syncRetry.reason} attempts=${syncRetry.attempts} nextRetryAt=${syncRetry.nextRetryAt}`;
+                    watcherDiagnosticsLine += `\n⏱️ Scheduled sync retry: reason=${syncRetry.reason} attempts=${syncRetry.attempts} nextRetryAt=${syncRetry.nextRetryAt}${syncRetry.lastErrorMessage ? ` message=${syncRetry.lastErrorMessage}` : ""}`;
                 }
             }
 
@@ -857,7 +866,7 @@ export class ManageMaintenanceHandlers {
                 "status",
                 envelopePath,
                 envelopeStatus,
-                statusMessage + compatibilityStatus + pathInfo + runtimeOwnersLine + watcherDiagnosticsLine + activeMutationLine,
+                statusMessage + compatibilityStatus + pathInfo + runtimeOwnersLine + watcherDiagnosticsLine + activeMutationLine + maintenanceStatus(operation, activeMutation),
                 {
                     detail,
                     reason: envelopeReason,

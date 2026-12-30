@@ -15,7 +15,7 @@ function tempDir(t: { after(fn: () => void): void }): string {
     return directory;
 }
 
-function writeCurrentPublication(stateRoot: string, canonicalRoot: string, version: number): void {
+function writeCurrentPublication(stateRoot: string, canonicalRoot: string, version: number, policyHash = "test-policy"): void {
     const key = crypto.createHash("sha256").update(canonicalRoot).digest("hex");
     const generationRoot = path.join(stateRoot, "publications", key, "generations", "current");
     fs.mkdirSync(generationRoot, { recursive: true });
@@ -28,7 +28,7 @@ function writeCurrentPublication(stateRoot: string, canonicalRoot: string, versi
         policy: {
             profile: "default", customExtensions: [], customIgnorePatterns: [],
             fileBasedIgnorePatterns: [], supportedExtensions: [".ts"], effectiveIgnorePatterns: [],
-            policyHash: "test-policy", controlSignature: "test-control",
+            policyHash, controlSignature: "test-control",
         },
         format: { indexFormatVersion: "test", embeddingIdentity: "test", relationshipVersion: "test" },
         vector: { collectionName: "test-collection", indexedFiles: 0, totalChunks: 0 },
@@ -52,6 +52,8 @@ test("indexed subdirectory points the agent at the indexed root", (t) => {
     assert.equal(output?.hookSpecificOutput.hookEventName, "SessionStart");
     assert.match(output!.hookSpecificOutput.additionalContext, new RegExp(`search_codebase with path="${repo}"`));
     assert.match(output!.hookSpecificOutput.additionalContext, /search_codebase\(\{query, format:"text"\}\)/);
+    assert.match(output!.hookSpecificOutput.additionalContext, /Search checks whether it is usable and current/);
+    assert.doesNotMatch(output!.hookSpecificOutput.additionalContext, /is indexed by Satori/);
     assert.match(output!.hookSpecificOutput.additionalContext, /omit the repository path/);
     assert.match(output!.hookSpecificOutput.additionalContext, /codebaseRoot for relative reads/);
     assert.match(output!.hookSpecificOutput.additionalContext, /quoted exact literals\/diagnostics/);
@@ -80,7 +82,17 @@ test("nested worktrees never inherit the enclosing checkout's index", (t) => {
     const guidance = () => buildSessionStartHookOutput({ cwd }, { stateRoot })?.hookSpecificOutput.additionalContext;
     assert.ok(guidance()?.includes(`${nested} is not indexed yet`));
     writeCurrentPublication(stateRoot, nested, 2);
-    assert.ok(guidance()?.includes(`${nested} is indexed by Satori`));
+    assert.ok(guidance()?.includes(`${nested} has a saved Satori index`));
+});
+
+test("a readable descriptor from the previous admission policy gets rebuild guidance", t => {
+    const directory = tempDir(t);
+    const stateRoot = path.join(directory, "state");
+    const repo = path.join(directory, "repo");
+    fs.mkdirSync(repo);
+    writeCurrentPublication(stateRoot, repo, 2, "a0ff27b0114efaa34d4a011cf974f85f15724fa0d855dd156820d6dedeb3f838");
+    const output = buildSessionStartHookOutput({ cwd: repo }, { stateRoot });
+    assert.match(output!.hookSpecificOutput.additionalContext, /rebuilds repositories/);
 });
 
 test("incompatible index reports automatic background rebuild guidance without user prompt", (t) => {
@@ -263,7 +275,7 @@ test("Codex adds only context at startup, compaction, subagent start, and native
     for (const [hook_event_name, source] of [["SessionStart", "startup"], ["SessionStart", "compact"], ["SubagentStart"]]) {
         const output = buildCodexHookOutput({ cwd: event.cwd, hook_event_name, source }, { stateRoot });
         assert.equal(output?.hookSpecificOutput.hookEventName, hook_event_name);
-        assert.match(output!.hookSpecificOutput.additionalContext, /is indexed by Satori/);
+        assert.match(output!.hookSpecificOutput.additionalContext, /has a saved Satori index/);
     }
     const shell = {
         ...event,
@@ -523,7 +535,7 @@ test("Antigravity gets a lookup hint before its next model call, throttled like 
     run("rg entry src");
     assert.equal(next(), undefined, "quiet after a Satori error");
 
-    assert.match(JSON.stringify(send({ hookEventName: "SessionStart" })), /is indexed by Satori/);
+    assert.match(JSON.stringify(send({ hookEventName: "SessionStart" })), /has a saved Satori index/);
     assert.deepEqual(send({ hookEventName: "Stop" }), {});
 });
 

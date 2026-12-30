@@ -34,6 +34,7 @@ export {
 export type {
     MutationOperationPhase,
     MutationTrigger,
+    AutomaticReindexReason,
     RootMutationOperation,
 } from './generation/root-mutation-coordinator';
 export type {
@@ -41,6 +42,7 @@ export type {
     SourceFreshnessPathComparison,
 } from './sync/synchronizer';
 
+export { needsAdmissionUpgrade } from './policy/index-policy-runtime-service';
 export type { IndexingMemoryStatus } from './indexing/resources';
 export { isIndexingMemoryStatus } from './indexing/resources';
 export {

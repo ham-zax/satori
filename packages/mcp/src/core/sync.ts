@@ -1,3 +1,4 @@
+import { needsAdmissionUpgrade } from "@satori-code/core/integration";
 import type { SearchWorkingTree } from "./working-tree-state.js";
 import * as fs from "fs";
 import { createHash } from "node:crypto";
@@ -303,10 +304,11 @@ export type PreparedReadWatcherDiagnostics = {
         | 'unverified';
 };
 
-export type BackgroundSyncRetryReason = 'source_observation_changed' | 'sync_failed';
+export type BackgroundSyncRetryReason = 'source_observation_changed' | 'sync_failed' | 'requires_reindex';
 
 export type BackgroundSyncRetryDiagnostics = Readonly<{
     reason: BackgroundSyncRetryReason;
+    lastErrorMessage?: string;
     attempts: number;
     nextRetryAt: string;
 }>;
@@ -322,6 +324,7 @@ type WatcherErrorRecord = {
 type BackgroundSyncRetryRecord = {
     retryAt: number;
     reason: BackgroundSyncRetryReason;
+    lastErrorMessage?: string;
     attempts: number;
 };
 
@@ -1146,6 +1149,7 @@ export class SyncManager {
         if (!retry) return undefined;
         return {
             reason: retry.reason,
+            ...(retry.lastErrorMessage && { lastErrorMessage: retry.lastErrorMessage }),
             attempts: retry.attempts,
             nextRetryAt: new Date(retry.retryAt).toISOString(),
         };
@@ -2390,11 +2394,10 @@ export class SyncManager {
 
     public async handleSyncIndex(): Promise<void> {
         const indexedCodebases = this.context.listCurrentPublications()
-            .filter((publication) => publication.publication.status === 'complete')
-            .map((publication) => publication.publication.canonicalRoot);
+            .filter(({ publication }) => publication.status === 'complete');
         // Another process can remove an index. Only this pass settles retry
         // records, so one for an unlisted root would keep waking it forever.
-        const indexedRoots = new Set(indexedCodebases.map((root) => this.canonicalWatcherRoot(root)));
+        const indexedRoots = new Set(indexedCodebases.map(({ publication }) => this.canonicalWatcherRoot(publication.canonicalRoot)));
         for (const root of this.backgroundSyncRetryState.keys()) {
             if (!indexedRoots.has(root)) this.backgroundSyncRetryState.delete(root);
         }
@@ -2405,7 +2408,8 @@ export class SyncManager {
         // mutation lease even for a no-op sync; that bumps mutationGeneration and invalidates
         // warm prepared-read observations mid multi-sample search sessions.
         // Recent search-driven syncs therefore skip; idle roots still recheck every interval.
-        for (const codebasePath of indexedCodebases) {
+        for (const { publication } of indexedCodebases) {
+            const codebasePath = publication.canonicalRoot;
             if (this.backgroundSyncFlight && !this.backgroundSyncEnabled) return;
             const root = this.canonicalWatcherRoot(codebasePath);
             // Automatically retry recoverable watcher failures once their backoff expires.
@@ -2420,6 +2424,18 @@ export class SyncManager {
                     await this.registerCodebaseWatcher(root);
                 }
             }
+            // An incremental operation cannot change the admission contract.
+            // Recheck the selected publication on each sweep without spawning a worker.
+            if (needsAdmissionUpgrade(publication.policy)) {
+                this.backgroundSyncRetryState.set(root, {
+                    reason: 'requires_reindex', attempts: 0, retryAt: this.now() + BACKGROUND_SYNC_INTERVAL_MS,
+                    lastErrorMessage: 'Incremental sync paused until reindex after a file admission policy upgrade.',
+                });
+                continue;
+            }
+            if (this.backgroundSyncRetryState.get(root)?.reason === 'requires_reindex') {
+                this.backgroundSyncRetryState.delete(root);
+            }
             const retryState = this.backgroundSyncRetryState.get(root);
             if (retryState && retryState.retryAt > this.now()) continue;
             const thresholdMs = retryState?.reason === 'source_observation_changed'
@@ -2431,7 +2447,7 @@ export class SyncManager {
                     || decision.mode === 'skipped_requires_reindex'
                     || decision.mode === 'skipped_source_checkpoint_unavailable'
                     || decision.mode === 'ignore_reload_failed')) {
-                    this.recordBackgroundSyncFailure(root, decision.errorMessage);
+                    this.recordBackgroundSyncFailure(root, decision.errorMessage ?? decision.mode);
                 } else {
                     this.backgroundSyncRetryState.delete(root);
                 }
@@ -2465,6 +2481,7 @@ export class SyncManager {
         this.backgroundSyncRetryState.set(root, {
             retryAt: this.now() + BACKGROUND_SYNC_INTERVAL_MS,
             reason: 'sync_failed',
+            lastErrorMessage: errorMessage(error).slice(0, 1024),
             attempts: previous?.reason === 'sync_failed' ? previous.attempts + 1 : 1,
         });
     }

@@ -5,7 +5,23 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnSupervisedMutationWorker } from './mutation-worker-supervisor.js';
+import { lowerBusyRebuildPriority, spawnSupervisedMutationWorker } from './mutation-worker-supervisor.js';
+
+test('only automatic reindex workers lower their priority on a saturated host', () => {
+    const calls: number[][] = [];
+    const system = {
+        loadavg: () => [20, 10, 5], availableParallelism: () => 2,
+        setPriority: (...args: number[]) => { calls.push(args); },
+    };
+    const automatic = { action: 'reindex', trigger: 'automatic' } as const;
+    lowerBusyRebuildPriority({ ...automatic, trigger: 'manage_index' }, system);
+    lowerBusyRebuildPriority({ ...automatic, action: 'create' }, system);
+    lowerBusyRebuildPriority(automatic, { ...system, loadavg: () => [1, 0, 0] });
+    assert.deepEqual(calls, []);
+    lowerBusyRebuildPriority(automatic, system);
+    assert.deepEqual(calls, [[0, os.constants.priority.PRIORITY_LOW]]);
+    lowerBusyRebuildPriority(automatic, { ...system, setPriority() { throw new Error('denied'); } });
+});
 
 function withDeadline<T>(promise: Promise<T>, milliseconds: number): Promise<T> {
     let timer: NodeJS.Timeout;

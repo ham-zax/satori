@@ -171,6 +171,35 @@ test("cancel accepts a supervised reindex executor and never force-unlocks", asy
     assert.equal("pendingSync" in payload, false);
 });
 
+test("status retains the failed sync and the actual automatic trigger during a rebuild", async () => {
+    const root = os.tmpdir();
+    const at = new Date(0).toISOString();
+    const operation = {
+        id: "repair", action: "reindex", trigger: "automatic", canonicalRoot: root, generation: 3,
+        acceptedAt: at, updatedAt: at, phase: "vector", progress: 90, pid: 100,
+        lastSyncFailure: { at, error: "invalid policy hash" },
+        lastAutomaticReindex: { at, reason: "runtime_policy_incompatible" },
+    };
+    const builders = new ToolResponseBuilders({} as never);
+    const handler = new ManageMaintenanceHandlers({
+        mutationRuntime: { getActiveMutation: () => operation, getOperation: () => operation },
+        prepareStatusTrackedRootRead: async () => ({ state: "indexing", codebasePath: root, operation }),
+        buildIndexingMetadata: () => ({ autoIndexing: true, progressPct: 90 }),
+        buildStatusHint: () => ({}),
+        getManageRetryAfterMs: () => 1000,
+        manageResponse: (...args: Parameters<ToolResponseBuilders["buildManageResponseEnvelope"]>) => ({
+            content: [{ type: "text", text: JSON.stringify(builders.buildManageResponseEnvelope(...args)) }],
+        }),
+    } as never);
+    const status = await handler.handleGetIndexingStatus({ path: root, detail: "summary" });
+    const payload = JSON.parse(status.content[0]!.text);
+    assert.equal(payload.status, "not_ready");
+    assert.equal(payload.operation.lastAutomaticReindex.reason, "runtime_policy_incompatible");
+    assert.match(payload.humanText, /90\.0%/);
+    assert.match(payload.humanText, /Last sync failure .*invalid policy hash/);
+    assert.match(payload.humanText, /Last automatic reindex .*runtime_policy_incompatible/);
+});
+
 test("status diagnostics detail exposes actionable watcher failure and sync retry hints", async () => {
     const root = os.tmpdir();
     const builders = new ToolResponseBuilders({} as never);

@@ -1195,6 +1195,39 @@ function knownDispatch(call) {
     return call?.dispatchObserved === false ? null : parseTimestampMs(call?.dispatchedAtMs);
 }
 
+function usableSearch(call, receipt) {
+    if (call.status === "error") return false;
+    if (call.hostTruncated || call.truncated) return null;
+    const payload = tryParseJson(call.output);
+    if (payload?.status === "ok" && Array.isArray(payload.results)) return payload.results.length > 0;
+    if (["not_ready", "not_indexed", "requires_reindex", "error"].includes(payload?.status)) return false;
+    if (typeof receipt?.search_usable === "boolean") return receipt.search_usable;
+    const output = typeof call.output === "string" ? call.output.trim() : "";
+    if (/^(?:status=(?:not_ready|not_indexed|requires_reindex|error)\b|0 results\b)/.test(output)) return false;
+    const footer = /^-- (\d+)(?:\/\d+)? results(?:;|$)/.exec(output.split("\n").at(-1));
+    return footer ? Number(footer[1]) > 0 : null;
+}
+
+// An rg dispatch after a visible search is observable. Its motivation is not.
+function searchReliability(tools, joinedCalls) {
+    const searches = tools.filter(call => isSearchTool(call?.tool));
+    if (!searches.length) return null;
+    const start = knownDispatch(searches[0]);
+    const visible = searches.map(knownVisibility);
+    const usable = searches.map((call, i) => usableSearch(call, joinedCalls?.[i]?.receipt));
+    const hits = visible.filter((time, i) => time !== null && usable[i] === true);
+    const rg = tools.filter(call => /(?:^|_)rg$/.test(call?.tool)
+        || (/(?:^|_)(?:bash|shell|exec|exec_command)$/.test(call?.tool)
+            && /^\s*(?:\S*\/)?rg(?:\s|$)/.test(call.input?.command ?? call.input?.cmd ?? "")));
+    const after = rg.some(call => knownDispatch(call) !== null
+        && visible.some(time => time !== null && time < knownDispatch(call)));
+    return {
+        firstSearchUsable: usable[0],
+        timeToUsableMs: start !== null && hits.length && Math.min(...hits) >= start ? Math.min(...hits) - start : null,
+        rgAfterSearch: after || (rg.length && (visible.includes(null) || rg.some(call => knownDispatch(call) === null)) ? null : false),
+    };
+}
+
 function completeVerifiedHydration(source) {
     const span = source?.returnedSpan;
     return source?.sourceAuthority === "publication_hash_matched"
@@ -1874,10 +1907,22 @@ function extractRunMetric(run, field) {
 
 function summarizeArmRuns(runs) {
     const list = Array.isArray(runs) ? runs : [];
+    const searches = list.map(run => run?.searchReliability).filter(Boolean);
+    const observedRate = key => {
+        const observed = searches.filter(row => typeof row[key] === "boolean");
+        return { observed: observed.length, rate: observed.length ? observed.filter(row => row[key]).length / observed.length : null };
+    };
+    const times = searches.map(row => row.timeToUsableMs).filter(Number.isFinite);
     const passedCount = list.filter((run) => extractRunMetric(run, "strictPassed") === true).length;
     const fidelityOk = list.every((run) => run?.fidelity?.matched !== false && run?.fidelityMatched !== false);
     return {
         count: list.length,
+        searchReliability: {
+            runs: searches.length,
+            firstSearchUsable: observedRate("firstSearchUsable"),
+            rgAfterSearch: observedRate("rgAfterSearch"),
+            timeToUsableMs: { observed: times.length, median: median(times) },
+        },
         fidelityOk,
         strictObserved: list.every((run) => typeof extractRunMetric(run, "strictPassed") === "boolean"),
         strictPassRate: list.length > 0 ? passedCount / list.length : 0,
@@ -2356,6 +2401,10 @@ export function replayResultRecord({
         strictGrade,
     });
 
+    const passiveTelemetry = Array.isArray(invocationReceipts) ? correlatePassiveTrajectory({
+        tools, invocationReceipts, wakeTelemetry, repoRoot: resolvedRepoRoot,
+        sessionCwd: piExtracted?.sessionCwd ?? null,
+    }) : null;
     return {
         runId: result.runId ?? null,
         taskId: result.taskId ?? resolvedTask?.id ?? null,
@@ -2371,12 +2420,8 @@ export function replayResultRecord({
         postEvidenceBreakdown: fidelityFailed ? [] : trajectory.postEvidenceBreakdown,
         fidelity,
         trajectory,
-        ...(Array.isArray(invocationReceipts) ? {
-            passiveTelemetry: correlatePassiveTrajectory({
-                tools, invocationReceipts, wakeTelemetry, repoRoot: resolvedRepoRoot,
-                sessionCwd: piExtracted?.sessionCwd ?? null,
-            }),
-        } : {}),
+        searchReliability: fidelityFailed ? null : searchReliability(tools, passiveTelemetry?.joinedCalls),
+        ...(passiveTelemetry ? { passiveTelemetry } : {}),
         outcome,
     };
 }

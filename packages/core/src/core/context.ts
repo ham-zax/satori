@@ -160,6 +160,7 @@ import {
 } from './index-policy-input-observer';
 import {
     IndexPolicyAuthorityError,
+    needsAdmissionUpgrade,
     IndexPolicyRuntimeService,
 } from '../policy/index-policy-runtime-service';
 import type { ResolvedIndexPolicy } from '../policy/index-policy-runtime-service';
@@ -1454,7 +1455,9 @@ export class Context {
         try {
             this.refreshRuntimePolicyAuthority(canonicalRoot);
         } catch (error) {
-            if (error instanceof IndexPolicyAuthorityError) return { status: 'policy_authority_invalid' };
+            if (error instanceof IndexPolicyAuthorityError) {
+                return { status: needsAdmissionUpgrade(publication.publication.policy) ? 'requires_reindex' : 'policy_authority_invalid' };
+            }
             throw error;
         }
         if (this.indexPolicyRuntimeService.getPolicyRuntimeCompatibility(canonicalRoot) !== true) {

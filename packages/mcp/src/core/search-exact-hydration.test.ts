@@ -714,7 +714,7 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
             if (staleOutcome.finalized.envelope.resultMode === "grouped") {
                 assert.equal(staleOutcome.finalized.envelope.results.length, 1);
                 assert.equal(staleOutcome.hydratedExactSource, undefined);
-                assert.equal(staleOutcome.sourceExcerpt, undefined);
+                assert.ok(staleOutcome.sourceExcerpt, "unchanged source is verified during a rebuild");
             }
         }
 
@@ -738,6 +738,14 @@ test("ambiguous, dirty, stale, hash-mismatched, and reference-pass hits fail clo
             makeInput(root, "cleanSingleTarget", { hydrateExact: true, sourceExcerpts: true }),
             host,
         );
+        const staleMismatch = await runExactRegistryFastPath(
+            makeInput(root, "cleanSingleTarget", {
+                hydrateExact: true, sourceExcerpts: true,
+                freshnessDecision: { mode: "served_previous_generation", checkedAt: new Date().toISOString(), thresholdMs: 0 },
+            }), host,
+        );
+        assert.equal(staleMismatch.kind, "handled");
+        assert.equal(staleMismatch.sourceExcerpt, undefined);
         assert.equal(hashMismatchOutcome.kind, "handled");
         if (hashMismatchOutcome.kind === "handled" && hashMismatchOutcome.finalized.kind === "ok") {
             assert.equal(hashMismatchOutcome.finalized.envelope.resultMode, "grouped");

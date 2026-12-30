@@ -1,3 +1,4 @@
+import { searchRebuildFallback } from "./search-rebuild-fallback.js";
 import { renderSearchResponseText } from "./search-text-renderer.js";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -60,7 +61,7 @@ function fixture(t: { after(fn: () => void): void }) {
             accepts: () => true,
             ...overrides,
         });
-    return {temp, root, files, publish, scan};
+    return {temp, root, files, publish, scan, workspacePolicy};
 }
 
 test("bounded parallel reads preserve ordered results and scan budgets", async t => {
@@ -284,6 +285,37 @@ const navigationHelpers = {
     sanitizeIndexedRelativeFilePath: (file: string) => file,
     getOutlineStatusForLanguage: () => "ok" as const,
 };
+
+test("rebuild fallback scans authorized current source, respecting ignores, subdirectories and cancellation", async t => {
+    const { root, workspacePolicy, publish } = fixture(t);
+    publish("src/current.ts", "export const needle = 42;");
+    publish("src/hidden.ts", "needle");
+    publish("other.ts", "needle");
+    const outsideScope = path.join(root, "other.cls");
+    fs.writeFileSync(outsideScope, "needle");
+    const opens = t.mock.method(fs, "openSync");
+    fs.writeFileSync(path.join(root, "src/.gitignore"), "hidden.ts\n");
+    fs.symlinkSync(path.join(root, "other.ts"), path.join(root, "src/link.ts"));
+    const options: Parameters<typeof searchRebuildFallback>[0] = {
+        root, workspacePolicy, navigationHelpers,
+        input: { path: path.join(root, "src"), query: "needle", limit: 5, resultMode: "grouped",
+            scope: "runtime", groupBy: "file", rankingMode: "default" },
+        parsedOperators: parseSearchOperators("needle"),
+        querySupport: { parseSearchOperators, pathMatchesAnyPattern: () => false, tokenMatchesAnyField: () => false },
+    };
+    const envelope = await searchRebuildFallback(options);
+    assert.equal(envelope?.status, "ok");
+    assert.equal(envelope.results.length, 1);
+    assert.equal(envelope.hints?.literalCoverage?.scope, "working_tree");
+    assert.equal(envelope.hints?.literalCoverage?.publicationId, null);
+    const text = renderSearchResponseText(envelope);
+    assert.match(text, /limited plain-text search/);
+    assert.match(text, /src\/current.ts/);
+    assert.doesNotMatch(text, /hidden.ts|other.ts|link.ts/);
+    assert.ok(!opens.mock.calls.some(call => call.arguments[0] === outsideScope),
+        "content probes must wait until after scope selection and authorization");
+    await assert.rejects(searchRebuildFallback({ ...options, signal: AbortSignal.abort() }), /abort/i);
+});
 
 test("file grouping and response trimming preserve exact occurrence evidence and honest omissions", async t => {
     const f = fixture(t);

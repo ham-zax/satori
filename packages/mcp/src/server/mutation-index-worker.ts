@@ -9,7 +9,7 @@ import {
 } from "../core/session-workspace-policy.js";
 import { createMcpConfig, resolveMcpRuntimeBootstrap } from "../config.js";
 import { ProviderRuntime } from "./provider-runtime.js";
-import { createMutationWorkerRuntime } from "./mutation-worker-supervisor.js";
+import { createMutationWorkerRuntime, lowerBusyRebuildPriority } from "./mutation-worker-supervisor.js";
 
 const workerRuntime = createMutationWorkerRuntime();
 
@@ -131,6 +131,7 @@ async function main(): Promise<void> {
         workerRuntime.operationId,
         async (): Promise<FullIndexWorkerResult> => {
             assertNotCancelled();
+            lowerBusyRebuildPriority(mutationRuntime.getCurrentOperation(input.path));
             workerRuntime.progress({ phase: "preflight", progress: 0 });
 
             const parsedConfig = createMcpConfig();

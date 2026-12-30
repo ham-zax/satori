@@ -523,7 +523,7 @@ export async function runExactRegistryFastPath(
         return pending;
     };
     const exactMatches = await perfSpan('search.exact_source_preview', () => Promise.all(resultSymbols.map(async (symbol) => {
-        const sourceEvidence = publicationOnlyStaleRead || !host.isPublishedSource(symbol)
+        const sourceEvidence = !host.isPublishedSource(symbol)
             ? undefined
             : (symbol.symbolInstanceId === exactRegistrySymbol.symbolInstanceId
                 ? (currentSourceEvidence ??= await readExactSource(symbol.file))
@@ -763,7 +763,7 @@ export async function runExactRegistryFastPath(
     // owner, including when A5 is ineligible or the initial page has a cursor.
     const top = finalized.envelope.resultMode === "grouped" && finalized.envelope.status === "ok"
         ? finalized.envelope.results[0] : undefined;
-    const topMatch = input.sourceExcerpts && input.hydrateExact !== false && top && !publicationOnlyStaleRead
+    const topMatch = input.sourceExcerpts && input.hydrateExact !== false && top
         ? exactMatches.find(match => match.symbol.file === top.target.file
             && match.symbol.symbolInstanceId === top.target.symbolId && match.faithfulSource)
         : undefined;

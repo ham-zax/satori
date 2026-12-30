@@ -132,6 +132,7 @@ test("runSearchFrontDoor blocks with anti-poll recovery guidance during incompat
     }));
     assert.equal(incompatibleReindex.kind, "blocked");
     if (incompatibleReindex.kind === "blocked") {
+        assert.equal(incompatibleReindex.fallbackRoot, codebasePath);
         assert.equal(incompatibleReindex.payload.status, "not_ready");
         assert.equal(incompatibleReindex.payload.reason, "indexing");
         assert.equal(incompatibleReindex.payload.retryAfterMs, DEFAULT_MANAGE_RETRY_AFTER_MS);
@@ -147,6 +148,7 @@ test("runSearchFrontDoor blocks with anti-poll recovery guidance during incompat
     }));
     assert.equal(initialCreate.kind, "blocked");
     if (initialCreate.kind === "blocked") {
+        assert.equal(initialCreate.fallbackRoot, undefined);
         assert.equal(initialCreate.payload.status, "not_ready");
         assert.equal(initialCreate.payload.reason, "indexing");
         assert.equal(initialCreate.payload.retryAfterMs, DEFAULT_MANAGE_RETRY_AFTER_MS);

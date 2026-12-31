@@ -565,6 +565,19 @@ function finalizeArtifactBuffer(
 }
 
 /**
+ * Artifact order is unsigned UTF-8 byte order. Each sort key holds those bytes
+ * as Latin-1 characters, so string comparison gives exactly that order without
+ * a native `Buffer.compare` call per comparison. Comparing the terms themselves
+ * would be wrong: UTF-16 puts U+10000 before U+E000.
+ */
+function sortTermsByUtf8Bytes(postings: ReadonlyMap<string, number[]>): { termBuf: Buffer; docIds: number[] }[] {
+    return Array.from(postings, ([term, docIds]) => {
+        const termBuf = Buffer.from(term, 'utf8');
+        return { termBuf, key: termBuf.toString('latin1'), docIds };
+    }).sort((left, right) => (left.key < right.key ? -1 : left.key > right.key ? 1 : 0));
+}
+
+/**
  * Build a deterministic, immutable `SATID001` whole-file identifier postings
  * binary buffer from complete per-file token sets.
  *
@@ -641,10 +654,7 @@ export function buildIdentifierPostingsBuffer(
         }
     }
 
-    const sortedTerms = Array.from(postingsMap.entries(), ([term, docIds]) => ({
-        termBuf: Buffer.from(term, 'utf8'),
-        docIds,
-    })).sort((left, right) => left.termBuf.compare(right.termBuf));
+    const sortedTerms = sortTermsByUtf8Bytes(postingsMap);
 
     const termCount = sortedTerms.length;
     let totalTermBytes = 0;
@@ -786,10 +796,7 @@ export function updateIdentifierPostingsBuffer(
         }
     }
 
-    const sortedNew = Array.from(newPostings.entries(), ([term, docIds]) => ({
-        termBuf: Buffer.from(term, 'utf8'),
-        docIds,
-    })).sort((left, right) => left.termBuf.compare(right.termBuf));
+    const sortedNew = sortTermsByUtf8Bytes(newPostings);
 
     const termBytesOut = new GrowableBuffer(base.termBytesLength + sortedNew.length * 16);
     const termMetaOut = new GrowableUint32Triple(base.termCount + sortedNew.length);

@@ -1,3 +1,5 @@
+import { pipeline } from 'node:stream/promises';
+import { sectionChunks, type Section, type SnapshotSpool } from './snapshot-spool';
 import { spawn } from 'node:child_process';
 import { queryExecutable } from '../vectordb/native-artifact';
 import { nativeExit } from '../vectordb/native-child';
@@ -44,9 +46,9 @@ export function spliceRows(parent: PackedRows, local: PackedRows, files: readonl
 
 type Mapping = ReturnType<typeof spliceRows>;
 export async function queryDirectories(
-    claims: Buffer, directory: Buffer, lengths: number[],
+    claims: Section, directory: Section, lengths: number[],
     fork?: { parent: PackedSnapshot; symbols: Mapping; edges: Mapping; files: Uint32Array },
-    signal?: AbortSignal,
+    signal?: AbortSignal, spool?: SnapshotSpool,
 ) {
     signal?.throwIfAborted();
     const docs = Buffer.alloc(lengths.length);
@@ -59,9 +61,9 @@ export async function queryDirectories(
     }
     const idfs = Buffer.alloc(8 * (count + 1));
     for (let df = 1; df <= count; df++) idfs.writeDoubleLE(metadataIdf(count, df), df * 8);
-    const frames: Buffer[] = [];
-    function field(data?: Uint32Array | Buffer) {
-        const bytes = data ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : Buffer.alloc(0);
+    const frames: Section[] = [];
+    function field(data?: Uint32Array | Section) {
+        const bytes = data instanceof Uint32Array ? Buffer.from(data.buffer, data.byteOffset, data.byteLength) : data ?? Buffer.alloc(0);
         const size = Buffer.alloc(4);
         size.writeUInt32LE(bytes.length);
         frames.push(size, bytes);
@@ -75,22 +77,29 @@ export async function queryDirectories(
     field(fork?.symbols.oldIds); field(fork?.edges.oldIds); field(fork?.parent.directory);
     field(fork?.symbols.newIds); field(fork?.edges.newIds); field(directory);
     field(docs);
-    const child = spawn(queryExecutable(), ['query-index']);
+    const outputStart = spool?.offset ?? 0;
+    spool?.flush();
+    const child = spawn(queryExecutable(), ['query-index'], { stdio: ['pipe', spool?.fd ?? 'pipe', 'pipe'] });
     const chunks: Buffer[] = [];
-    let writeFailure: NodeJS.ErrnoException | undefined;
     let diagnostic = '';
-    child.stderr.setEncoding('utf8').on('data', text => { diagnostic += text; });
-    child.stdout.on('data', bytes => chunks.push(bytes));
-    child.stdin.on('error', cause => { writeFailure ??= cause; });
-    const exit = nativeExit(child, signal);
-    for (const frame of frames) if (frame.length) child.stdin.write(frame);
-    child.stdin.end();
-    const { code, crash } = await exit;
+    child.stderr!.setEncoding('utf8').on('data', text => { diagnostic += text; });
+    child.stdout?.on('data', bytes => chunks.push(bytes));
+    function* input() {
+        for (const frame of frames) yield* sectionChunks(frame);
+    }
+    const [exit, write] = await Promise.allSettled([
+        nativeExit(child, signal),
+        pipeline(input(), child.stdin!),
+    ]);
+    if (exit.status === 'rejected') throw exit.reason;
+    const { code, crash } = exit.value;
+    const writeFailure = write.status === 'rejected' ? write.reason as NodeJS.ErrnoException : undefined;
     // A native rejection can break the pipe before its explanation arrives.
     // Only demote EPIPE when the failed process supplied a diagnostic.
     const message = diagnostic.trim();
     if (writeFailure && (writeFailure.code !== 'EPIPE' || code === 0 || !message)) throw writeFailure;
     if (code !== 0) throw new Error(message || `Index builder failed (${crash ?? code})`, { cause: writeFailure });
+    if (spool) return spool.directories(outputStart);
     const output = Buffer.concat(chunks);
     const end = 4 + output.readUInt32LE(0);
     if (end + 4 + output.readUInt32LE(end) !== output.length) throw Error('Invalid query directory response');

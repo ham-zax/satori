@@ -1,3 +1,4 @@
+import { sectionChunks, type Section } from '../navigation/snapshot-spool';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
@@ -95,7 +96,10 @@ export class NavigationPack {
     }
 }
 
-type Contribution = { bytes: Buffer; hash: string } | { bytes?: undefined; hash?: string; length?: number };
+type Contribution =
+    | { bytes: Buffer; hash: string }
+    | { chunks: readonly Section[]; length: number; hash: string }
+    | { bytes?: undefined; chunks?: undefined; hash?: string; length?: number };
 
 export class NavigationPackWriter {
     private readonly entries = new Map<string, Contribution>();
@@ -103,6 +107,20 @@ export class NavigationPackWriter {
     async add(key: string, bytes: Buffer): Promise<string> {
         const hash = digest(bytes).toString('hex');
         this.entries.set(key, { bytes, hash });
+        return hash;
+    }
+
+    /** Queues a multi-buffer contribution without concatenating it into one contiguous Buffer. */
+    async addChunks(key: string, chunks: readonly Section[]): Promise<string> {
+        const hasher = createHash('sha256');
+        let length = 0;
+        for (const chunk of chunks) {
+            if (chunk.length === 0) continue;
+            for (const part of sectionChunks(chunk)) hasher.update(part);
+            length += chunk.length;
+        }
+        const hash = hasher.digest('hex');
+        this.entries.set(key, { chunks, length, hash });
         return hash;
     }
 
@@ -129,13 +147,20 @@ export class NavigationPackWriter {
                 row[0] = match[1] === 'symbols' ? 0 : 1;
                 row.write(match[2], 1, 'hex');
             }
-            if (local && local !== source && !item.bytes && localKeys.has(key)) {
+            if ('chunks' in item && item.chunks) {
+                row.writeUInt32LE(item.length, 17);
+                row.write(item.hash, 21, 'hex');
+                yield row;
+                for (const chunk of item.chunks) {
+                    yield* sectionChunks(chunk);
+                }
+            } else if (local && local !== source && !('bytes' in item && item.bytes) && localKeys.has(key)) {
                 const bytes = await local.read(key);
                 row.writeUInt32LE(bytes.length, 17);
                 row.write(local.extent(key).hash, 21, 'hex');
                 yield row;
                 yield bytes;
-            } else if (item.bytes) {
+            } else if ('bytes' in item && item.bytes) {
                 row.writeUInt32LE(item.bytes.length, 17);
                 row.write(item.hash, 21, 'hex');
                 yield row;

@@ -34,7 +34,7 @@ export class Utf8SourceMap {
             for (let index = 1; index < character.length; index += 1) {
                 utf16ToByte[utf16Offset + index] = startByte;
             }
-            byteOffset += Buffer.byteLength(character, 'utf8');
+            byteOffset += character.charCodeAt(0) < 0x80 ? 1 : Buffer.byteLength(character, 'utf8');
             utf16Offset += character.length;
             utf16ToByte[utf16Offset] = byteOffset;
         }
@@ -79,8 +79,10 @@ export class Utf8SourceMap {
     }
 
     private byteOffsetForUtf16(offset: number): number {
-        this.utf16ToByte ??= this.buildUtf16ToByte();
         const boundedOffset = Math.min(this.source.length, Math.max(0, Math.trunc(offset)));
+        // ASCII offsets are identical. NaN previously missed the table and fell back to EOF.
+        if (this.sourceIsAscii) return Number.isNaN(boundedOffset) ? this.source.length : boundedOffset;
+        this.utf16ToByte ??= this.buildUtf16ToByte();
         return this.utf16ToByte[boundedOffset] ?? this.sourceBytes.length;
     }
 

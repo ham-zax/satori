@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { IndexingResourcePlanner, restoreIndexingResourcePlan } from './resources';
+import { compilerLaneLimit, IndexingResourcePlanner, restoreIndexingResourcePlan } from './resources';
 import { readIndexingResourceOverrides } from '../config/indexing-resources';
 
 const GIB = 1024 ** 3;
@@ -244,4 +244,13 @@ test('mutation IPC restores the same frozen resource plan and rejects malformed 
     ]) {
         assert.throws(() => restoreIndexingResourcePlan(invalid), /Invalid indexing resource plan/);
     }
+});
+
+test('compiler dispatch respects the plan ceiling and measured resident memory', () => {
+    const plan = { ...new IndexingResourcePlanner().createPlan(),
+        budgetBytes: 5 * GIB, burstReserveBytes: GIB, typescriptProjectConcurrency: 2 };
+    assert.equal(compilerLaneLimit(plan, 0), 2);
+    assert.equal(compilerLaneLimit(plan, 2 * GIB), 2);
+    assert.equal(compilerLaneLimit(plan, 2 * GIB + 1), 1);
+    assert.equal(compilerLaneLimit(plan, 5 * GIB), 1);
 });

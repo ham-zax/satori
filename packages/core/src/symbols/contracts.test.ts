@@ -85,6 +85,7 @@ test('canonicalizeSymbolSpanForHash omits absent optional fields and preserves f
 
 test('relationship manifest validates compatibility anchor', () => {
     assert.equal(RELATIONSHIP_MANIFEST_SCHEMA_VERSION, 'relationship_v5');
+    assert.equal(RELATIONSHIP_FILE_CONTRIBUTION_SCHEMA_VERSION, 'relationship_file_contribution_v6');
 
     const manifest: RelationshipManifest = {
         schemaVersion: RELATIONSHIP_MANIFEST_SCHEMA_VERSION,
@@ -109,6 +110,10 @@ test('relationship manifest validates compatibility anchor', () => {
     assert.equal(isRelationshipManifest({
         ...manifest,
         fileContributionSchemaVersion: 'relationship_file_contribution_v3',
+    }), false);
+    assert.equal(isRelationshipManifest({
+        ...manifest,
+        fileContributionSchemaVersion: 'relationship_file_contribution_v5',
     }), false);
     assert.equal(isRelationshipManifest({ ...manifest, files: [] }), true);
     assert.equal(isRelationshipManifest({ ...manifest, files: [{ ...manifest.files[0], relationshipCount: -1 }] }), false);

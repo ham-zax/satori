@@ -1,7 +1,7 @@
 use anyhow::{anyhow, bail, Context, Result};
 use satori_potion_l0_l1::{
-    benchmark, freeze_fixtures, verify_conformance, Role, StrictPotionModel,
-    DEFAULT_RETAINED_TOKEN_LIMIT, MAX_WORKER_FRAME_BYTES,
+    benchmark, freeze_fixtures, verify_conformance, Role, StrictEncoding, StrictPotionModel,
+    DEFAULT_RETAINED_TOKEN_LIMIT, EXPECTED_DIMENSION, MAX_WORKER_FRAME_BYTES,
 };
 use serde::{Deserialize, Serialize};
 use std::env;
@@ -69,6 +69,12 @@ fn require_argument_count(arguments: &[String], expected: usize) -> Result<()> {
     Ok(())
 }
 
+const BINARY_FRAME_MAGIC: &[u8; 4] = b"PTF1";
+const BINARY_FRAME_HEADER_BYTES: usize = 16;
+const BINARY_FRAME_KIND_SINGLE: u8 = 1;
+const BINARY_FRAME_KIND_BATCH: u8 = 2;
+const MAX_BINARY_REQUEST_ID_BYTES: usize = 256;
+
 /// Worker protocol frame: compact JSON written with one syscall. Stdout is
 /// line-buffered, so pretty output flushed once per vector element.
 fn write_frame(value: &impl Serialize) -> Result<()> {
@@ -77,6 +83,112 @@ fn write_frame(value: &impl Serialize) -> Result<()> {
     let stdout = io::stdout();
     let mut output = stdout.lock();
     output.write_all(&frame).context("failed to write output")?;
+    output.flush().context("failed to flush output")
+}
+
+/// Encode a raw binary little-endian f32 worker response frame (`PTF1`).
+/// Layout (4-byte aligned arrays before variable-length UTF-8 id):
+///   [0..4]   magic "PTF1"
+///   [4]      kind (1 = encode, 2 = encode_batch)
+///   [5]      reserved (0)
+///   [6..8]   id_len (u16 LE)
+///   [8..12]  count (u32 LE)
+///   [12..16] dim (u32 LE)
+///   [16..]   retained_token_counts (count * u32 LE)
+///   next     vectors (count * dim * f32 LE)
+///   end      id (id_len UTF-8 bytes)
+/// Returns `Ok(false)` when the response cannot fit the binary frame contract
+/// (for example an oversized request id), letting the caller fall back to JSON.
+fn encode_binary_frame(
+    kind: u8,
+    id: &str,
+    items: &[StrictEncoding],
+    out: &mut Vec<u8>,
+) -> Result<bool> {
+    let id_bytes = id.as_bytes();
+    if id_bytes.is_empty() || id_bytes.len() > MAX_BINARY_REQUEST_ID_BYTES {
+        return Ok(false);
+    }
+    let count = items.len();
+    if count == 0 || (kind == BINARY_FRAME_KIND_SINGLE && count != 1) {
+        return Ok(false);
+    }
+    let dim = items[0].vector.len();
+    if dim != EXPECTED_DIMENSION || items.iter().any(|item| item.vector.len() != dim) {
+        return Ok(false);
+    }
+    let count_u32 = match u32::try_from(count) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    let dim_u32 = match u32::try_from(dim) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    let id_len_u16 = match u16::try_from(id_bytes.len()) {
+        Ok(value) => value,
+        Err(_) => return Ok(false),
+    };
+    let counts_bytes = count
+        .checked_mul(4)
+        .ok_or_else(|| anyhow!("binary frame token count byte overflow"))?;
+    let vectors_bytes = count
+        .checked_mul(dim)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| anyhow!("binary frame vector byte overflow"))?;
+    let total_bytes = BINARY_FRAME_HEADER_BYTES
+        .checked_add(counts_bytes)
+        .and_then(|n| n.checked_add(vectors_bytes))
+        .and_then(|n| n.checked_add(id_bytes.len()))
+        .ok_or_else(|| anyhow!("binary frame total byte overflow"))?;
+    if total_bytes > MAX_WORKER_FRAME_BYTES {
+        return Ok(false);
+    }
+
+    out.clear();
+    if out.capacity() < total_bytes {
+        out.reserve(total_bytes - out.capacity());
+    }
+    out.extend_from_slice(BINARY_FRAME_MAGIC);
+    out.push(kind);
+    out.push(0u8);
+    out.extend_from_slice(&id_len_u16.to_le_bytes());
+    out.extend_from_slice(&count_u32.to_le_bytes());
+    out.extend_from_slice(&dim_u32.to_le_bytes());
+    for item in items {
+        let token_count = u32::try_from(item.retained_token_count)
+            .context("retained token count exceeds u32")?;
+        out.extend_from_slice(&token_count.to_le_bytes());
+    }
+    for item in items {
+        #[cfg(target_endian = "little")]
+        {
+            // SAFETY: `f32` has no padding bytes and on little-endian targets
+            // its in-memory representation is already IEEE-754 little-endian.
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    item.vector.as_ptr() as *const u8,
+                    item.vector.len() * std::mem::size_of::<f32>(),
+                )
+            };
+            out.extend_from_slice(raw);
+        }
+        #[cfg(target_endian = "big")]
+        {
+            for &value in &item.vector {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
+    out.extend_from_slice(id_bytes);
+    debug_assert_eq!(out.len(), total_bytes);
+    Ok(true)
+}
+
+fn write_binary_frame(bytes: &[u8]) -> Result<()> {
+    let stdout = io::stdout();
+    let mut output = stdout.lock();
+    output.write_all(bytes).context("failed to write output")?;
     output.flush().context("failed to flush output")
 }
 
@@ -89,6 +201,14 @@ fn write_json(value: &impl Serialize) -> Result<()> {
         .context("failed to terminate output")
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResponseFormat {
+    #[default]
+    Json,
+    F32Le,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 enum WorkerRequest {
@@ -96,10 +216,14 @@ enum WorkerRequest {
         id: String,
         role: Role,
         text: String,
+        #[serde(default)]
+        format: ResponseFormat,
     },
     EncodeBatch {
         id: String,
         texts: Vec<String>,
+        #[serde(default)]
+        format: ResponseFormat,
     },
     InjectPanic {
         id: String,
@@ -142,6 +266,15 @@ struct WorkerResponse {
     error_code: Option<String>,
 }
 
+enum WorkerReply {
+    Json(WorkerResponse),
+    Binary {
+        kind: u8,
+        id: String,
+        items: Vec<StrictEncoding>,
+    },
+}
+
 fn run_worker(model_dir: PathBuf, block_network: bool) -> Result<()> {
     if block_network {
         install_network_block()?;
@@ -153,12 +286,14 @@ fn run_worker(model_dir: PathBuf, block_network: bool) -> Result<()> {
         "ready": true,
         "modelLoadedOnce": true,
         "retainedTokenLimit": DEFAULT_RETAINED_TOKEN_LIMIT,
-        "networkBlocked": block_network
+        "networkBlocked": block_network,
+        "binaryF32Frames": true
     }))?;
 
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut line = Vec::new();
+    let mut binary_scratch = Vec::with_capacity(64 * 1024 + 512);
     loop {
         line.clear();
         let read = input
@@ -198,71 +333,120 @@ fn run_worker(model_dir: PathBuf, block_network: bool) -> Result<()> {
         let id = request.id().to_owned();
         let should_shutdown = matches!(request, WorkerRequest::Shutdown { .. });
         let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match request {
-            WorkerRequest::Encode { role, text, .. } => {
+            WorkerRequest::Encode { role, text, format, .. } => {
                 let result = match role {
                     Role::Query => model.encode_query(&text),
                     Role::Document => model.encode_document(&text),
                 };
                 match result {
-                    Ok(encoded) => WorkerResponse {
-                        id,
-                        ok: true,
-                        retained_token_count: Some(encoded.retained_token_count),
-                        vector: Some(encoded.vector),
-                        items: None,
-                        error_code: None,
-                    },
-                    Err(error) => WorkerResponse {
-                        id,
-                        ok: false,
-                        retained_token_count: None,
-                        vector: None,
-                        items: None,
-                        error_code: Some(error.code().to_owned()),
-                    },
-                }
-            }
-            WorkerRequest::EncodeBatch { texts, .. } => {
-                match model.encode_batch(&texts) {
-                    Ok(encodings) => {
-                        let items = encodings
-                            .into_iter()
-                            .map(|enc| WorkerBatchItem {
-                                retained_token_count: enc.retained_token_count,
-                                vector: enc.vector,
+                    Ok(encoded) => {
+                        if format == ResponseFormat::F32Le {
+                            WorkerReply::Binary {
+                                kind: BINARY_FRAME_KIND_SINGLE,
+                                id,
+                                items: vec![encoded],
+                            }
+                        } else {
+                            WorkerReply::Json(WorkerResponse {
+                                id,
+                                ok: true,
+                                retained_token_count: Some(encoded.retained_token_count),
+                                vector: Some(encoded.vector),
+                                items: None,
+                                error_code: None,
                             })
-                            .collect();
-                        WorkerResponse {
-                            id,
-                            ok: true,
-                            retained_token_count: None,
-                            vector: None,
-                            items: Some(items),
-                            error_code: None,
                         }
                     }
-                    Err(error) => WorkerResponse {
+                    Err(error) => WorkerReply::Json(WorkerResponse {
                         id,
                         ok: false,
                         retained_token_count: None,
                         vector: None,
                         items: None,
                         error_code: Some(error.code().to_owned()),
-                    },
+                    }),
+                }
+            }
+            WorkerRequest::EncodeBatch { texts, format, .. } => {
+                match model.encode_batch(&texts) {
+                    Ok(encodings) => {
+                        if format == ResponseFormat::F32Le {
+                            WorkerReply::Binary {
+                                kind: BINARY_FRAME_KIND_BATCH,
+                                id,
+                                items: encodings,
+                            }
+                        } else {
+                            let items = encodings
+                                .into_iter()
+                                .map(|enc| WorkerBatchItem {
+                                    retained_token_count: enc.retained_token_count,
+                                    vector: enc.vector,
+                                })
+                                .collect();
+                            WorkerReply::Json(WorkerResponse {
+                                id,
+                                ok: true,
+                                retained_token_count: None,
+                                vector: None,
+                                items: Some(items),
+                                error_code: None,
+                            })
+                        }
+                    }
+                    Err(error) => WorkerReply::Json(WorkerResponse {
+                        id,
+                        ok: false,
+                        retained_token_count: None,
+                        vector: None,
+                        items: None,
+                        error_code: Some(error.code().to_owned()),
+                    }),
                 }
             }
             WorkerRequest::InjectPanic { .. } => panic!("injected worker boundary panic"),
-            WorkerRequest::Shutdown { .. } => WorkerResponse {
+            WorkerRequest::Shutdown { .. } => WorkerReply::Json(WorkerResponse {
                 id,
                 ok: true,
                 retained_token_count: None,
                 vector: None,
                 items: None,
                 error_code: None,
-            },
+            }),
         }));
         match handled {
-            Ok(response) => write_frame(&response)?,
+            Ok(WorkerReply::Json(response)) => write_frame(&response)?,
+            Ok(WorkerReply::Binary { kind, id, items }) => {
+                if encode_binary_frame(kind, &id, &items, &mut binary_scratch)? {
+                    write_binary_frame(&binary_scratch)?;
+                } else if kind == BINARY_FRAME_KIND_SINGLE {
+                    let encoded = items.into_iter().next().expect("single binary item");
+                    write_frame(&WorkerResponse {
+                        id,
+                        ok: true,
+                        retained_token_count: Some(encoded.retained_token_count),
+                        vector: Some(encoded.vector),
+                        items: None,
+                        error_code: None,
+                    })?;
+                } else {
+                    let json_items = items
+                        .into_iter()
+                        .map(|enc| WorkerBatchItem {
+                            retained_token_count: enc.retained_token_count,
+                            vector: enc.vector,
+                        })
+                        .collect();
+                    write_frame(&WorkerResponse {
+                        id,
+                        ok: true,
+                        retained_token_count: None,
+                        vector: None,
+                        items: Some(json_items),
+                        error_code: None,
+                    })?;
+                }
+            }
             Err(_) => write_frame(&WorkerResponse {
                 id: request_id_after_panic(&line),
                 ok: false,
@@ -385,4 +569,63 @@ fn install_network_block() -> Result<()> {
 #[cfg(not(target_os = "linux"))]
 fn install_network_block() -> Result<()> {
     bail!("network blocking is implemented only for the pinned Linux target")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_encodes_exact_f32_bits_and_header() {
+        let mut v0 = vec![0.0f32; EXPECTED_DIMENSION];
+        v0[0] = -0.0;
+        v0[1] = f32::from_bits(0x3f80_0001);
+        v0[2] = f32::from_bits(0x0000_0001); // smallest positive subnormal
+        v0[255] = -0.12345679;
+        let mut v1 = vec![0.0f32; EXPECTED_DIMENSION];
+        v1[0] = 1.0;
+        let items = vec![
+            StrictEncoding {
+                vector: v0.clone(),
+                retained_token_count: 17,
+            },
+            StrictEncoding {
+                vector: v1.clone(),
+                retained_token_count: 4096,
+            },
+        ];
+        let mut buf = Vec::new();
+        assert!(encode_binary_frame(BINARY_FRAME_KIND_BATCH, "potion-42", &items, &mut buf).unwrap());
+        assert_eq!(&buf[0..4], b"PTF1");
+        assert_eq!(buf[4], BINARY_FRAME_KIND_BATCH);
+        assert_eq!(buf[5], 0);
+        assert_eq!(u16::from_le_bytes([buf[6], buf[7]]), 9);
+        assert_eq!(u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]), 2);
+        assert_eq!(
+            u32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            EXPECTED_DIMENSION as u32
+        );
+        assert_eq!(u32::from_le_bytes(buf[16..20].try_into().unwrap()), 17);
+        assert_eq!(u32::from_le_bytes(buf[20..24].try_into().unwrap()), 4096);
+        let vec_start = 16 + 8;
+        for (idx, expected) in v0.iter().enumerate() {
+            let off = vec_start + idx * 4;
+            let actual = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+            assert_eq!(actual, expected.to_bits(), "bit mismatch at v0[{idx}]");
+        }
+        let id_start = vec_start + 2 * EXPECTED_DIMENSION * 4;
+        assert_eq!(&buf[id_start..], b"potion-42");
+    }
+
+    #[test]
+    fn binary_frame_falls_back_on_oversized_id_or_empty_items() {
+        let mut buf = Vec::new();
+        assert!(!encode_binary_frame(BINARY_FRAME_KIND_BATCH, "potion-1", &[], &mut buf).unwrap());
+        let item = StrictEncoding {
+            vector: vec![0.0f32; EXPECTED_DIMENSION],
+            retained_token_count: 1,
+        };
+        let long_id = "x".repeat(MAX_BINARY_REQUEST_ID_BYTES + 1);
+        assert!(!encode_binary_frame(BINARY_FRAME_KIND_SINGLE, &long_id, &[item], &mut buf).unwrap());
+    }
 }

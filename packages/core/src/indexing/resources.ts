@@ -47,6 +47,14 @@ export interface IndexingResourcePlan {
     readonly memoryBudget: IndexingMemoryStatus;
 }
 
+// The initial plan is a ceiling. At dispatch the coordinator and already
+// running isolates share one RSS measurement. Keep the burst reserve intact
+// and always permit one lane so memory pressure cannot stall progress.
+export function compilerLaneLimit(plan: IndexingResourcePlan, residentBytes: number): number {
+    const available = plan.budgetBytes - plan.burstReserveBytes - Math.max(residentBytes, SHARED_WORKING_SET_BYTES);
+    return Math.max(1, Math.min(plan.typescriptProjectConcurrency, Math.floor(available / TYPESCRIPT_JOB_BYTES)));
+}
+
 export interface IndexingResourceObservationPort {
     platform(): string;
     readFile(file: string): string;

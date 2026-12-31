@@ -175,3 +175,13 @@ for (const [name, source, expectedDecodesPerSpan] of [
         assert.equal(current['utf16ToByte'], undefined);
     });
 }
+
+test('ASCII UTF16 spans need no byte-offset table', () => {
+    const source = 'a\0b\r\nnext';
+    const current = new Utf8SourceMap(source);
+    const old = new OldUtf8SourceMap(source);
+    for (const offset of offsets(source.length)) {
+        assert.deepEqual(current.spanFromUtf16(0, offset), old.spanFromUtf16(0, offset));
+    }
+    assert.equal(current['utf16ToByte'], undefined);
+});

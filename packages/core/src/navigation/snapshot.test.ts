@@ -1,13 +1,14 @@
 import { indexForks } from './query-index';
 import { contribution } from '../symbols/navigation-pack-fixture';
-import { encodeShard, packSnapshot, stripUndefinedValuedKeys } from './snapshot-writer';
+import { SnapshotSpool, sectionChunks } from './snapshot-spool';
+import { buildSnapshot, encodeShard, packSnapshot, stripUndefinedValuedKeys } from './snapshot-writer';
 import { rankSymbolMetadataBm25 } from './metadata';
 import { openSnapshotIndex, type PackedSnapshot, lookupStructuralEdges, prepareWorkerSymbolIndex, registryLookupView, selectSnapshotEdges, snapshotEdges, snapshotSymbols } from './snapshot-index';
 import { getGraphNeighbors, getRelationshipsForSymbol } from './query';
 import { traceRelationshipPath } from './trace-path';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import { decodeSnapshot, encodeSnapshot } from './snapshot-codec';
+import { decodeSnapshot, encodeSnapshot, encodeSnapshotSections } from './snapshot-codec';
 import { NavigationPack, NAVIGATION_PACK, QUERY_INDEX } from '../symbols/navigation-pack';
 import os from 'node:os';
 import path from 'node:path';
@@ -1623,6 +1624,21 @@ test('chunked packSnapshot keeps the event loop responsive on a large synthetic 
     await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(packed.symbols.offsets.length - 1, symbolCount);
     assert.ok(maxGapMs < 250, `event-loop gap during pack must stay bounded, saw ${maxGapMs.toFixed(1)}ms`);
+
+    const controller = new AbortController();
+    const spool = new SnapshotSpool(controller.signal);
+    try {
+        const streamed = await buildSnapshot({ ...reg, registry }, verification, tamperedAdjacency, shards, controller.signal, spool);
+        const sections = encodeSnapshotSections(streamed);
+        for (const section of [streamed.symbols.bytes, streamed.edges.bytes, streamed.claims, streamed.directory]) {
+            assert.ok(!Buffer.isBuffer(section), 'payload sections must stay file-backed');
+        }
+        const chunks = sections.chunks.flatMap(section => [...sectionChunks(section)]);
+        assert.ok(chunks.every(chunk => chunk.length <= 256 * 1024));
+        assert.deepEqual(Buffer.concat(chunks), encodeSnapshot(packed));
+        controller.abort();
+        assert.throws(() => [...sectionChunks(streamed.symbols.bytes)], { name: 'AbortError' });
+    } finally { spool.close(); }
 });
 
 test('packSnapshot rejects incomplete adjacency without publishing a snapshot', async (t) => {

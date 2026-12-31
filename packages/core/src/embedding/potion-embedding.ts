@@ -1,6 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
     Embedding,
@@ -29,6 +30,17 @@ const POTION_STARTUP_SMOKE_TEXT = 'satori potion runtime conformance smoke';
 // exit. This bound only guards against a process stuck in uninterruptible
 // sleep; the normal kill is observed within a few milliseconds.
 const CHILD_EXIT_TIMEOUT_MS = 1_000;
+const BINARY_FRAME_MAGIC_0 = 0x50; // 'P'
+const BINARY_FRAME_MAGIC_1 = 0x54; // 'T'
+const BINARY_FRAME_MAGIC_2 = 0x46; // 'F'
+const BINARY_FRAME_MAGIC_3 = 0x31; // '1'
+const BINARY_FRAME_HEADER_BYTES = 16;
+const BINARY_FRAME_KIND_SINGLE = 1;
+const BINARY_FRAME_KIND_BATCH = 2;
+const MAX_BINARY_REQUEST_ID_BYTES = 256;
+const MAX_BINARY_DIMENSION = 4096;
+const EMPTY_BUFFER = Buffer.alloc(0);
+const HOST_IS_LITTLE_ENDIAN = os.endianness() === 'LE';
 
 export interface PotionEmbeddingConfig {
     helperPath: string;
@@ -63,6 +75,7 @@ interface WorkerResponse {
     modelLoadedOnce?: unknown;
     retainedTokenLimit?: unknown;
     networkBlocked?: unknown;
+    binaryF32Frames?: unknown;
 }
 
 interface PendingRequest {
@@ -104,12 +117,11 @@ function boundedPositiveInteger(
 function serializeBatchRequest(
     id: string,
     texts: readonly string[],
+    binaryF32 = false,
 ): string {
-    return `${JSON.stringify({
-        op: 'encode_batch',
-        id,
-        texts,
-    })}\n`;
+    return `${JSON.stringify(binaryF32
+        ? { op: 'encode_batch', id, texts, format: 'f32_le' }
+        : { op: 'encode_batch', id, texts })}\n`;
 }
 
 function classifyNativePotionError(response: WorkerResponse): EmbeddingProviderError | null {
@@ -311,7 +323,8 @@ export class PotionEmbedding extends Embedding {
     private activeOperations = 0;
     private child: ChildProcessWithoutNullStreams | null = null;
     private state: WorkerState = 'starting';
-    private stdoutBuffer = Buffer.alloc(0);
+    private binaryF32Frames = false;
+    private stdoutBuffer: Buffer = EMPTY_BUFFER;
     /**
      * Scan state of the frame at the start of stdoutBuffer. A reply larger than
      * one pipe read arrives in several chunks, and each chunk resumes the scan
@@ -378,7 +391,7 @@ export class PotionEmbedding extends Embedding {
         this.idleShutdownTimer.unref?.();
     }
 
-    public async releaseIdleWorker(): Promise<void> {
+    public override async releaseIdleWorker(): Promise<void> {
         const child = this.child;
         if (this.state === 'ready' && this.activeOperations === 0 && this.pending.size === 0 && child) {
             this.clearIdleShutdown();
@@ -572,7 +585,7 @@ export class PotionEmbedding extends Embedding {
         // a helper being torn down must not drive provider state.
         if (this.state === 'idle' || this.state === 'closing' || this.state === 'closed' || this.state === 'failed') return;
         this.lastHelperOutputAt = Date.now();
-        this.stdoutBuffer = Buffer.concat([this.stdoutBuffer, chunk]);
+        this.stdoutBuffer = this.stdoutBuffer.length === 0 ? chunk : Buffer.concat([this.stdoutBuffer, chunk]);
         while (true) {
             const scan = this.frameScan;
             if (scan.index === 0) {
@@ -584,9 +597,76 @@ export class PotionEmbedding extends Embedding {
                     leadingWhitespace += 1;
                 }
                 if (leadingWhitespace > 0) {
-                    this.stdoutBuffer = this.stdoutBuffer.subarray(leadingWhitespace);
+                    this.stdoutBuffer = leadingWhitespace === this.stdoutBuffer.length
+                        ? EMPTY_BUFFER
+                        : this.stdoutBuffer.subarray(leadingWhitespace);
                 }
                 if (this.stdoutBuffer.length === 0) return;
+
+                if (this.stdoutBuffer[0] === BINARY_FRAME_MAGIC_0) {
+                    const available = this.stdoutBuffer.length;
+                    if (
+                        (available >= 2 && this.stdoutBuffer[1] !== BINARY_FRAME_MAGIC_1)
+                        || (available >= 3 && this.stdoutBuffer[2] !== BINARY_FRAME_MAGIC_2)
+                        || (available >= 4 && this.stdoutBuffer[3] !== BINARY_FRAME_MAGIC_3)
+                    ) {
+                        this.failWorker(providerError({
+                            code: 'EMBEDDING_PROVIDER_ERROR',
+                            retryable: false,
+                            message: 'Potion worker returned an invalid frame.',
+                        }));
+                        return;
+                    }
+                    if (available < BINARY_FRAME_HEADER_BYTES) return;
+                    if (this.state === 'starting') {
+                        this.failWorker(providerError({
+                            code: 'EMBEDDING_PROVIDER_ERROR',
+                            retryable: false,
+                            message: 'Potion worker readiness contract did not match.',
+                        }));
+                        return;
+                    }
+                    const kind = this.stdoutBuffer[4]!;
+                    const reserved = this.stdoutBuffer[5]!;
+                    const idLen = this.stdoutBuffer.readUInt16LE(6);
+                    const count = this.stdoutBuffer.readUInt32LE(8);
+                    const dim = this.stdoutBuffer.readUInt32LE(12);
+                    const validKind = (kind === BINARY_FRAME_KIND_SINGLE && count === 1)
+                        || (kind === BINARY_FRAME_KIND_BATCH && count >= 1 && count <= MAX_BATCH_ITEMS);
+                    if (
+                        reserved !== 0
+                        || !validKind
+                        || idLen === 0
+                        || idLen > MAX_BINARY_REQUEST_ID_BYTES
+                        || dim === 0
+                        || dim > MAX_BINARY_DIMENSION
+                    ) {
+                        this.failWorker(providerError({
+                            code: 'EMBEDDING_PROVIDER_ERROR',
+                            retryable: false,
+                            message: 'Potion worker returned an invalid frame.',
+                        }));
+                        return;
+                    }
+                    const totalBytes = BINARY_FRAME_HEADER_BYTES + count * 4 + count * dim * 4 + idLen;
+                    if (totalBytes > MAX_WORKER_FRAME_BYTES) {
+                        this.failWorker(providerError({
+                            code: 'EMBEDDING_PROVIDER_ERROR',
+                            retryable: false,
+                            message: 'Potion worker returned an oversized frame.',
+                        }));
+                        return;
+                    }
+                    if (available < totalBytes) return;
+                    const frame = this.stdoutBuffer.subarray(0, totalBytes);
+                    this.stdoutBuffer = totalBytes === available
+                        ? EMPTY_BUFFER
+                        : this.stdoutBuffer.subarray(totalBytes);
+                    this.handleBinaryFrame(frame, kind, idLen, count, dim);
+                    if (this.isTerminal()) return;
+                    continue;
+                }
+
                 if (this.stdoutBuffer[0] !== 0x7b) {
                     this.failWorker(providerError({
                         code: 'EMBEDDING_PROVIDER_ERROR',
@@ -637,7 +717,9 @@ export class PotionEmbedding extends Embedding {
                 return;
             }
             const frame = this.stdoutBuffer.subarray(0, frameEnd);
-            this.stdoutBuffer = this.stdoutBuffer.subarray(frameEnd);
+            this.stdoutBuffer = frameEnd === this.stdoutBuffer.length
+                ? EMPTY_BUFFER
+                : this.stdoutBuffer.subarray(frameEnd);
             this.frameScan = { index: 0, depth: 0, inString: false, escaped: false };
             if (frame.length > MAX_WORKER_FRAME_BYTES) {
                 this.failWorker(providerError({
@@ -650,6 +732,57 @@ export class PotionEmbedding extends Embedding {
             this.handleFrame(frame);
             if (this.isTerminal()) return;
         }
+    }
+
+    private handleBinaryFrame(
+        frame: Buffer,
+        kind: number,
+        idLen: number,
+        count: number,
+        dim: number,
+    ): void {
+        const countsOffset = BINARY_FRAME_HEADER_BYTES;
+        const vectorsOffset = countsOffset + count * 4;
+        const idOffset = vectorsOffset + count * dim * 4;
+        const id = frame.toString('utf8', idOffset, idOffset + idLen);
+        const alignedF32 = HOST_IS_LITTLE_ENDIAN && ((frame.byteOffset + vectorsOffset) & 3) === 0
+            ? new Float32Array(frame.buffer, frame.byteOffset + vectorsOffset, count * dim)
+            : null;
+
+        const decodeVector = (itemIndex: number): number[] => {
+            const vector = new Array<number>(dim);
+            if (alignedF32) {
+                const base = itemIndex * dim;
+                for (let d = 0; d < dim; d += 1) {
+                    vector[d] = alignedF32[base + d]!;
+                }
+            } else {
+                const baseByte = vectorsOffset + itemIndex * dim * 4;
+                for (let d = 0; d < dim; d += 1) {
+                    vector[d] = frame.readFloatLE(baseByte + d * 4);
+                }
+            }
+            return vector;
+        };
+
+        if (kind === BINARY_FRAME_KIND_SINGLE) {
+            this.handleResponse({
+                id,
+                ok: true,
+                retainedTokenCount: frame.readUInt32LE(countsOffset),
+                vector: decodeVector(0),
+            });
+            return;
+        }
+
+        const items = new Array<{ retainedTokenCount: number; vector: number[] }>(count);
+        for (let i = 0; i < count; i += 1) {
+            items[i] = {
+                retainedTokenCount: frame.readUInt32LE(countsOffset + i * 4),
+                vector: decodeVector(i),
+            };
+        }
+        this.handleResponse({ id, ok: true, items });
     }
 
     private isTerminal(): boolean {
@@ -682,6 +815,7 @@ export class PotionEmbedding extends Embedding {
                 }));
                 return;
             }
+            this.binaryF32Frames = response.binaryF32Frames === true;
             this.state = 'ready';
             this.resolveStartup?.();
             this.resolveStartup = null;
@@ -793,7 +927,9 @@ export class PotionEmbedding extends Embedding {
             }));
         }
         const id = this.nextRequestId();
-        const frame = `${JSON.stringify({ op: 'encode', id, role, text })}\n`;
+        const frame = `${JSON.stringify(this.binaryF32Frames
+            ? { op: 'encode', id, role, text, format: 'f32_le' }
+            : { op: 'encode', id, role, text })}\n`;
         if (Buffer.byteLength(frame) > MAX_WORKER_FRAME_BYTES) {
             return Promise.reject(providerError({
                 code: 'EMBEDDING_PROVIDER_INVALID_REQUEST',
@@ -874,7 +1010,6 @@ export class PotionEmbedding extends Embedding {
             || (record.retainedTokenCount as number) > POTION_RETAINED_TOKEN_LIMIT
             || !Array.isArray(record.vector)
             || record.vector.length !== POTION_DIMENSION
-            || record.vector.some((value) => typeof value !== 'number' || !Number.isFinite(value))
         ) {
             throw providerError({
                 code: 'EMBEDDING_PROVIDER_ERROR',
@@ -883,7 +1018,18 @@ export class PotionEmbedding extends Embedding {
             });
         }
         const vector = record.vector as number[];
-        const squaredNorm = vector.reduce((sum, value) => sum + value * value, 0);
+        let squaredNorm = 0;
+        for (let index = 0; index < POTION_DIMENSION; index += 1) {
+            const value = vector[index];
+            if (typeof value !== 'number' || !Number.isFinite(value)) {
+                throw providerError({
+                    code: 'EMBEDDING_PROVIDER_ERROR',
+                    retryable: false,
+                    message: 'Potion worker returned an invalid embedding.',
+                });
+            }
+            squaredNorm += value * value;
+        }
         const norm = Math.sqrt(squaredNorm);
         if (!Number.isFinite(norm) || norm <= Number.EPSILON) {
             throw providerError({
@@ -953,47 +1099,54 @@ export class PotionEmbedding extends Embedding {
             });
         }
 
-        // One native frame per sub-batch, bounded by items and by exact frame
-        // bytes. Frame size is additive: an empty frame plus each JSON-encoded
-        // text plus one comma between texts, so it is summed, not re-serialized.
-        const NATIVE_SUBBATCH_LIMIT = MAX_BATCH_ITEMS;
-        type PlannedSubbatch = { id: string; texts: string[]; frame: string };
-        const subbatches: PlannedSubbatch[] = [];
-        let currentTexts: string[] = [];
-        let currentId = this.nextRequestId();
-        let currentBytes = 0;
-        const emptyFrameBytes = (id: string) => Buffer.byteLength(serializeBatchRequest(id, []), 'utf8');
-        const closeSubbatch = () => {
-            subbatches.push({ id: currentId, texts: currentTexts, frame: serializeBatchRequest(currentId, currentTexts) });
+        const planSubbatches = (binaryF32: boolean) => {
+            const NATIVE_SUBBATCH_LIMIT = MAX_BATCH_ITEMS;
+            type PlannedSubbatch = { id: string; texts: string[]; frame: string };
+            const planned: PlannedSubbatch[] = [];
+            let currentTexts: string[] = [];
+            let currentId = this.nextRequestId();
+            let currentBytes = 0;
+            const emptyFrameBytes = (id: string) => Buffer.byteLength(serializeBatchRequest(id, [], binaryF32), 'utf8');
+            const closeSubbatch = () => {
+                planned.push({ id: currentId, texts: currentTexts, frame: serializeBatchRequest(currentId, currentTexts, binaryF32) });
+            };
+
+            for (const text of texts) {
+                const textBytes = Buffer.byteLength(JSON.stringify(text), 'utf8');
+                if (emptyFrameBytes(currentId) + textBytes > MAX_WORKER_FRAME_BYTES) {
+                    throw providerError({
+                        code: 'EMBEDDING_PROVIDER_INVALID_REQUEST',
+                        retryable: false,
+                        message: 'Potion embedding input exceeds the bounded worker frame.',
+                    });
+                }
+                if (
+                    currentTexts.length >= NATIVE_SUBBATCH_LIMIT
+                    || (currentTexts.length > 0 && currentBytes + 1 + textBytes > MAX_WORKER_FRAME_BYTES)
+                ) {
+                    closeSubbatch();
+                    currentId = this.nextRequestId();
+                    currentTexts = [];
+                }
+                currentBytes = currentTexts.length === 0
+                    ? emptyFrameBytes(currentId) + textBytes
+                    : currentBytes + 1 + textBytes;
+                currentTexts.push(text);
+            }
+            if (currentTexts.length > 0) closeSubbatch();
+            return planned;
         };
 
-        for (const text of texts) {
-            const textBytes = Buffer.byteLength(JSON.stringify(text), 'utf8');
-            if (emptyFrameBytes(currentId) + textBytes > MAX_WORKER_FRAME_BYTES) {
-                throw providerError({
-                    code: 'EMBEDDING_PROVIDER_INVALID_REQUEST',
-                    retryable: false,
-                    message: 'Potion embedding input exceeds the bounded worker frame.',
-                });
-            }
-            if (
-                currentTexts.length >= NATIVE_SUBBATCH_LIMIT
-                || (currentTexts.length > 0 && currentBytes + 1 + textBytes > MAX_WORKER_FRAME_BYTES)
-            ) {
-                closeSubbatch();
-                currentId = this.nextRequestId();
-                currentTexts = [];
-            }
-            currentBytes = currentTexts.length === 0
-                ? emptyFrameBytes(currentId) + textBytes
-                : currentBytes + 1 + textBytes;
-            currentTexts.push(text);
-        }
-        if (currentTexts.length > 0) closeSubbatch();
+        let plannedBinary = this.binaryF32Frames;
+        let subbatches = planSubbatches(plannedBinary);
 
         this.activeOperations += 1;
         try {
             await this.ensureStarted();
+            if (this.binaryF32Frames !== plannedBinary) {
+                plannedBinary = this.binaryF32Frames;
+                subbatches = planSubbatches(plannedBinary);
+            }
             const results: EmbeddingVector[] = [];
             for (const subbatch of subbatches) {
                 const response = await this.requestBatchFrame(subbatch.id, subbatch.frame, subbatch.texts.length);

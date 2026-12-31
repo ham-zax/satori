@@ -1181,6 +1181,13 @@ export interface TypeScriptSemanticAnalyzerOptions {
      */
     readonly stateDirectory?: string;
     /**
+     * Optional directory for reading validated declaration proofs without
+     * enabling full root-state persistence on ephemeral project workers.
+     */
+    readonly referenceCacheDirectory?: string;
+    /** Prevent concurrent ephemeral project workers from rewriting the shared cache. */
+    readonly referenceCacheReadOnly?: boolean;
+    /**
      * Analyze only the projects this shard owns; other shards analyze the rest
      * and their evidence is merged (see typescript-resolution-shards).
      */
@@ -1279,7 +1286,11 @@ export class TypeScriptSemanticProjectAnalyzer implements ResolutionProjectAnaly
         this.referenceDeclarations = new TypeScriptReferenceDeclarationCache(
             DEFAULT_REFERENCE_CACHE_ENTRIES,
             DEFAULT_REFERENCE_CACHE_BYTES,
-            { stateDirectory: this.options.stateDirectory, resourceBudget: this.resourceBudget },
+            {
+                stateDirectory: this.options.referenceCacheDirectory ?? this.options.stateDirectory,
+                readOnly: this.options.referenceCacheReadOnly,
+                resourceBudget: this.resourceBudget,
+            },
         );
     }
 

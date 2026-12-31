@@ -130,6 +130,22 @@ function digest(fd: number, size: number): Buffer {
     return hash.digest();
 }
 
+/**
+ * Seal reads the spool in ID order, which is random relative to append order.
+ * Under memory pressure the kernel has already evicted those pages, and each
+ * row then waits for its own disk read. One sequential pass brings them back.
+ * A short read is not an error here: the row reads still verify their sizes.
+ */
+function loadIntoPageCache(fd: number): void {
+    const block = Buffer.allocUnsafe(1024 * 1024);
+    let offset = 0;
+    let length: number;
+    do {
+        length = fs.readSync(fd, block, 0, block.length, offset);
+        offset += length;
+    } while (length > 0);
+}
+
 export function readRecord(row: RecordLocation): Buffer {
     return read(row.fd, row.position.offset, row.position.length);
 }
@@ -325,14 +341,24 @@ class BufferedFdWriter {
     private readonly buf = Buffer.allocUnsafe(WRITE_BUFFER_BYTES);
     private pos = 0;
 
-    constructor(private readonly fd: number) {}
+    constructor(private readonly fd: number, public position?: number) {}
+
+    private send(data: Buffer): void {
+        if (this.position === undefined) return write(this.fd, data);
+        for (let offset = 0; offset < data.length;) {
+            const n = fs.writeSync(this.fd, data, offset, data.length - offset, this.position);
+            if (!n) throw new Error('Incomplete native staging write');
+            this.position += n;
+            offset += n;
+        }
+    }
 
     writeBuffer(data: Buffer): void {
         if (data.length === 0) return;
         if (this.pos + data.length > this.buf.length) {
             this.flush();
             if (data.length >= this.buf.length) {
-                write(this.fd, data);
+                this.send(data);
                 return;
             }
         }
@@ -347,7 +373,7 @@ class BufferedFdWriter {
             this.flush();
             const encoded = Buffer.from(data, 'utf8');
             if (encoded.length >= this.buf.length) {
-                write(this.fd, encoded);
+                this.send(encoded);
                 return;
             }
             encoded.copy(this.buf, 0);
@@ -359,7 +385,7 @@ class BufferedFdWriter {
 
     flush(): void {
         if (this.pos > 0) {
-            write(this.fd, this.buf.subarray(0, this.pos));
+            this.send(this.buf.subarray(0, this.pos));
             this.pos = 0;
         }
     }
@@ -375,11 +401,20 @@ function rewriteRecordCodebasePath(payload: Buffer, codebasePath: string): Buffe
     return Buffer.from(JSON.stringify(parsed));
 }
 
+function openSpool(directory: string): number {
+    const file = path.join(directory, 'pending-' + randomUUID());
+    const fd = fs.openSync(file, 'wx+', 0o600);
+    try { fs.unlinkSync(file); } catch (error) { fs.closeSync(fd); throw error; }
+    return fd;
+}
+
 // Staged documents are spooled to an anonymous file. A fork keeps the immutable
 // source open until the candidate has been sealed, even across source retirement.
 export class NativeCandidate {
     private readonly spool: number;
-    readonly entries = new Map<string, RecordLocation>();
+    private locations?: Map<string, RecordLocation>;
+    private indexFd?: number;
+    private committed = 0;
 
     constructor(
         readonly directory: string,
@@ -387,15 +422,33 @@ export class NativeCandidate {
         private readonly source?: Artifact,
         private readonly rewriteCodebasePath?: string,
     ) {
-        const file = path.join(directory, 'pending-' + randomUUID());
-        this.spool = fs.openSync(file, 'wx+', 0o600);
-        fs.unlinkSync(file);
-        for (const row of source?.rows ?? []) this.entries.set(row.id, row);
+        this.spool = openSpool(directory);
+        if (source) this.locations = new Map(source.rows.map(row => [row.id, row]));
     }
 
     close(): void {
+        if (this.indexFd !== undefined) fs.closeSync(this.indexFd);
         fs.closeSync(this.spool);
         this.source?.close();
+    }
+
+    // Only staged reads and deletes need random access in JS. From the
+    // first such operation the mutable map owns all subsequent updates.
+    get entries(): Map<string, RecordLocation> {
+        if (this.locations) return this.locations;
+        const result = new Map<string, RecordLocation>();
+        for (let pos = 0; pos < this.committed;) {
+            const header = read(this.indexFd!, pos, 24);
+            const vectorOffset = Number(header.readBigUInt64LE(0));
+            const position = { offset: vectorOffset + VECTOR_BYTES, length: header.readUInt32LE(8) };
+            const termsPosition = { offset: position.offset + position.length, length: header.readUInt32LE(12) };
+            pos += 24 + header.readUInt32LE(16);
+            const length = header.readUInt32LE(20);
+            const fields = JSON.parse(read(this.indexFd!, pos, length).toString()) as Fields;
+            result.set(fields.id, { ...fields, fd: this.spool, vectorOffset, position, termsPosition });
+            pos += length;
+        }
+        return this.locations = result;
     }
 
     ordered() {
@@ -451,99 +504,44 @@ export class NativeCandidate {
             });
         }
         spoolWriter.flush();
-        for (const [id, row] of pending) this.entries.set(id, row);
+        this.commitBatch(pending);
+    }
+
+    private commitBatch(pending: Map<string, RecordLocation>): void {
+        if (this.locations) {
+            for (const [id, row] of pending) this.locations.set(id, row);
+            return;
+        }
+        if (!pending.size) return;
+        // Private build-spool records. Rust sorts big-endian UTF-16 keys
+        // bytewise so even non-BMP IDs follow compareContractStrings.
+        const writer = new BufferedFdWriter(this.indexFd ??= openSpool(this.directory), this.committed);
+        const header = Buffer.allocUnsafe(24);
+        for (const [id, row] of pending) {
+            const key = Buffer.from(id, 'utf16le').swap16();
+            const fields = JSON.stringify({ id, fileExtension: row.fileExtension, relativePath: row.relativePath,
+                lexicalSourceHash: row.lexicalSourceHash });
+            header.writeBigUInt64LE(BigInt(row.vectorOffset));
+            header.writeUInt32LE(row.position.length, 8);
+            header.writeUInt32LE(row.termsPosition!.length, 12);
+            header.writeUInt32LE(key.length, 16);
+            header.writeUInt32LE(Buffer.byteLength(fields), 20);
+            writer.writeBuffer(header);
+            writer.writeBuffer(key);
+            writer.writeString(fields);
+        }
+        // A failed batch leaves an invisible tail. Retry overwrites that
+        // tail and both consumers stop at the last successful flush.
+        writer.flush();
+        this.committed = writer.position!;
     }
 
     async seal(name: string, signal?: AbortSignal): Promise<void> {
         signal?.throwIfAborted();
         const work = fs.mkdtempSync(path.join(this.directory, 'build-'));
-        const files: number[] = [];
+        const output = path.join(work, 'index');
         try {
-            try {
-                for (const file of ['vectors.f32', 'terms.txt', 'nav.tsv']) files.push(fs.openSync(path.join(work, file), 'wx'));
-                const [vectorsFd, lexicalFd, recordsFd] = files;
-                const vectors = new BufferedFdWriter(vectorsFd);
-                const lexical = new BufferedFdWriter(lexicalFd);
-                const records = new BufferedFdWriter(recordsFd);
-                const rows = this.ordered();
-                const useRuns = Boolean(this.source && !this.rewriteCodebasePath);
-                if (useRuns) lexical.writeString('!runs\n');
-                // The parent stays pinned through seal. A run selects the same ordinals
-                // for vectors, postings, document payloads and their filter fields.
-                const fields: Fields[] = [];
-                for (let i = 0; i < rows.length; i++) {
-                    const row = rows[i];
-                    if (this.source && row.ordinal !== undefined) {
-                        if (useRuns) {
-                            const start = i;
-                            while (i + 1 < rows.length && rows[i + 1].ordinal === row.ordinal + i + 1 - start) i++;
-                            lexical.writeString('@' + row.ordinal + ':' + (i - start + 1) + '\n');
-                            continue;
-                        }
-                        // Cross-root fork reuses parent vectors and lexical postings while
-                        // updating metadata.codebasePath in each retained document payload.
-                        lexical.writeString('@' + row.ordinal + '\n');
-                        const key = String(i).padStart(10, '0') + '\t';
-                        records.writeString(key);
-                        records.writeBuffer(rewriteRecordCodebasePath(readRecord(row), this.rewriteCodebasePath!));
-                        records.writeString('\n');
-                        fields.push({
-                            id: row.id,
-                            fileExtension: row.fileExtension,
-                            relativePath: row.relativePath,
-                            lexicalSourceHash: row.lexicalSourceHash,
-                        });
-                        continue;
-                    }
-                    const key = String(i).padStart(10, '0') + '\t';
-                    if (
-                        row.termsPosition
-                        && row.position.offset === row.vectorOffset + VECTOR_BYTES
-                        && row.termsPosition.offset === row.position.offset + row.position.length
-                    ) {
-                        // Single contiguous read from spool for vector + doc JSON + terms.
-                        const totalBytes = VECTOR_BYTES + row.position.length + row.termsPosition.length;
-                        const combined = read(row.fd, row.vectorOffset, totalBytes);
-                        const docEnd = VECTOR_BYTES + row.position.length;
-                        vectors.writeBuffer(combined.subarray(0, VECTOR_BYTES));
-                        lexical.writeBuffer(combined.subarray(docEnd, totalBytes));
-                        lexical.writeString('\n');
-                        records.writeString(key);
-                        records.writeBuffer(combined.subarray(VECTOR_BYTES, docEnd));
-                        records.writeString('\n');
-                    } else {
-                        const payload = readRecord(row);
-                        vectors.writeBuffer(vectorAt(row));
-                        if (row.termsPosition) {
-                            lexical.writeBuffer(read(row.fd, row.termsPosition.offset, row.termsPosition.length));
-                        }
-                        lexical.writeString('\n');
-                        records.writeString(key);
-                        records.writeBuffer(payload);
-                        records.writeString('\n');
-                    }
-                    fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
-                        lexicalSourceHash: row.lexicalSourceHash });
-                }
-                if (useRuns) {
-                    records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension }).slice(0, -1)
-                        + ',"fields":[\n');
-                    for (const field of fields) records.writeString(JSON.stringify(field) + '\n');
-                } else {
-                    records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
-                }
-                vectors.flush();
-                lexical.flush();
-                records.flush();
-            } finally {
-                for (const fd of files) fs.closeSync(fd);
-            }
-            const output = path.join(work, 'index');
-            const child = spawn(queryExecutable(), [this.source ? 'fork' : 'build', work, output], {
-                stdio: ['ignore', 'ignore', 'inherit', this.source?.fd ?? 'ignore'],
-            });
-            const { code } = await nativeExit(child, signal);
-            if (code !== 0) throw new Error('Native collection build failed with code ' + code);
+            await this.buildIndex(name, work, output, signal);
             const fd = fs.openSync(output, 'a+');
             try {
                 write(fd, digest(fd, fs.fstatSync(fd).size));
@@ -555,5 +553,103 @@ export class NativeCandidate {
         } finally {
             fs.rmSync(work, { recursive: true, force: true });
         }
+    }
+
+    private async buildIndex(name: string, work: string, output: string, signal?: AbortSignal): Promise<void> {
+        if (!this.locations && this.indexFd !== undefined) {
+            const prefix = JSON.stringify({ name, dimension: this.dimension }).slice(0, -1) + ',"fields":[';
+            const child = spawn(queryExecutable(), ['build-spool', work, output, String(this.committed), prefix], {
+                stdio: ['ignore', 'ignore', 'inherit', this.spool, this.indexFd],
+            });
+            const { code } = await nativeExit(child, signal);
+            if (code !== 0) throw new Error('Native collection build failed with code ' + code);
+            return;
+        }
+        const files: number[] = [];
+        try {
+            for (const file of ['vectors.f32', 'terms.txt', 'nav.tsv']) files.push(fs.openSync(path.join(work, file), 'wx'));
+            const [vectorsFd, lexicalFd, recordsFd] = files;
+            const vectors = new BufferedFdWriter(vectorsFd);
+            const lexical = new BufferedFdWriter(lexicalFd);
+            const records = new BufferedFdWriter(recordsFd);
+            const rows = this.ordered();
+            loadIntoPageCache(this.spool);
+            const useRuns = Boolean(this.source && !this.rewriteCodebasePath);
+            if (useRuns) lexical.writeString('!runs\n');
+            // The parent stays pinned through seal. A run selects the same ordinals
+            // for vectors, postings, document payloads and their filter fields.
+            const fields: Fields[] = [];
+            for (let i = 0; i < rows.length; i++) {
+                const row = rows[i];
+                if (this.source && row.ordinal !== undefined) {
+                    if (useRuns) {
+                        const start = i;
+                        while (i + 1 < rows.length && rows[i + 1].ordinal === row.ordinal + i + 1 - start) i++;
+                        lexical.writeString('@' + row.ordinal + ':' + (i - start + 1) + '\n');
+                        continue;
+                    }
+                    // Cross-root fork reuses parent vectors and lexical postings while
+                    // updating metadata.codebasePath in each retained document payload.
+                    lexical.writeString('@' + row.ordinal + '\n');
+                    const key = String(i).padStart(10, '0') + '\t';
+                    records.writeString(key);
+                    records.writeBuffer(rewriteRecordCodebasePath(readRecord(row), this.rewriteCodebasePath!));
+                    records.writeString('\n');
+                    fields.push({
+                        id: row.id,
+                        fileExtension: row.fileExtension,
+                        relativePath: row.relativePath,
+                        lexicalSourceHash: row.lexicalSourceHash,
+                    });
+                    continue;
+                }
+                const key = String(i).padStart(10, '0') + '\t';
+                if (
+                    row.termsPosition
+                    && row.position.offset === row.vectorOffset + VECTOR_BYTES
+                    && row.termsPosition.offset === row.position.offset + row.position.length
+                ) {
+                    // Single contiguous read from spool for vector + doc JSON + terms.
+                    const totalBytes = VECTOR_BYTES + row.position.length + row.termsPosition.length;
+                    const combined = read(row.fd, row.vectorOffset, totalBytes);
+                    const docEnd = VECTOR_BYTES + row.position.length;
+                    vectors.writeBuffer(combined.subarray(0, VECTOR_BYTES));
+                    lexical.writeBuffer(combined.subarray(docEnd, totalBytes));
+                    lexical.writeString('\n');
+                    records.writeString(key);
+                    records.writeBuffer(combined.subarray(VECTOR_BYTES, docEnd));
+                    records.writeString('\n');
+                } else {
+                    const payload = readRecord(row);
+                    vectors.writeBuffer(vectorAt(row));
+                    if (row.termsPosition) {
+                        lexical.writeBuffer(read(row.fd, row.termsPosition.offset, row.termsPosition.length));
+                    }
+                    lexical.writeString('\n');
+                    records.writeString(key);
+                    records.writeBuffer(payload);
+                    records.writeString('\n');
+                }
+                fields.push({ id: row.id, fileExtension: row.fileExtension, relativePath: row.relativePath,
+                    lexicalSourceHash: row.lexicalSourceHash });
+            }
+            if (useRuns) {
+                records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension }).slice(0, -1)
+                    + ',"fields":[\n');
+                for (const field of fields) records.writeString(JSON.stringify(field) + '\n');
+            } else {
+                records.writeString('meta\t' + JSON.stringify({ name, dimension: this.dimension, fields }) + '\n');
+            }
+            vectors.flush();
+            lexical.flush();
+            records.flush();
+        } finally {
+            for (const fd of files) fs.closeSync(fd);
+        }
+        const child = spawn(queryExecutable(), [this.source ? 'fork' : 'build', work, output], {
+            stdio: ['ignore', 'ignore', 'inherit', this.source?.fd ?? 'ignore'],
+        });
+        const { code } = await nativeExit(child, signal);
+        if (code !== 0) throw new Error('Native collection build failed with code ' + code);
     }
 }

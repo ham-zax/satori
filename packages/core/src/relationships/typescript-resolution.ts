@@ -13,6 +13,12 @@ import type {
     ResolutionProofStep,
 } from './resolution';
 import { resolutionAuthorityForProof } from './resolution';
+import {
+    compactTableHasDependencyPrefix,
+    getPackedResolutionClaims,
+    unpackCompactResolutionClaims,
+} from './claim-codec';
+import type { RelationshipAnalysisEvidence } from './builder';
 
 function spanMatches(
     symbol: SymbolRecord,
@@ -132,20 +138,25 @@ export function sourceSpanForSymbol(symbol: SymbolRecord): SourceSpan | undefine
     };
 }
 
+const EMPTY_CANDIDATES: readonly ResolutionObservedCandidate[] = Object.freeze([]);
+
 function dependencyKeys(
     occurrence: TypeScriptCallEvidence,
-    environmentConfigId: string,
-    language: 'typescript' | 'javascript' = 'typescript',
-): string[] {
-    const keys = new Set<string>([
-        `${language}-project:${environmentConfigId}`,
-        `${language}-call:${occurrence.sourceFile}:${occurrence.callSpan.startByte}:${occurrence.callSpan.endByte}:${occurrence.calleeName}`,
-    ]);
-    for (const candidate of occurrence.candidates ?? []) {
-        keys.add(`${language}-target:${candidate.file}:${candidate.span.startByte}:${candidate.span.endByte}`);
+    projectKey: string,
+    language: 'typescript' | 'javascript',
+): readonly string[] {
+    // A missing or unsupported target still depends on the project and call site.
+    const { candidates, target, sourceFile, callSpan, calleeName } = occurrence;
+    const callKey = `${language}-call:${sourceFile}:${callSpan.startByte}:${callSpan.endByte}:${calleeName}`;
+    if (!candidates?.length && !target) return [callKey, projectKey];
+    const keys = new Set<string>([callKey, projectKey]);
+    if (candidates) {
+        for (const candidate of candidates) {
+            keys.add(`${language}-target:${candidate.file}:${candidate.span.startByte}:${candidate.span.endByte}`);
+        }
     }
-    if (occurrence.target) {
-        keys.add(`${language}-target:${occurrence.target.file}:${occurrence.target.span.startByte}:${occurrence.target.span.endByte}`);
+    if (target) {
+        keys.add(`${language}-target:${target.file}:${target.span.startByte}:${target.span.endByte}`);
     }
     return [...keys].sort();
 }
@@ -196,13 +207,13 @@ function proofSteps(
         proof.push({
             kind: 'ambiguity',
             subject: occurrence.reason,
-            detail,
+            ...(detail !== undefined ? { detail } : {}),
         });
     } else if (decision === 'unresolved') {
         proof.push({
             kind: 'unresolved_dependency',
             subject: occurrence.reason,
-            detail,
+            ...(detail !== undefined ? { detail } : {}),
         });
     }
     return proof;
@@ -219,6 +230,7 @@ export function buildTypeScriptResolutionClaims(input: {
 }): ReadonlyMap<string, readonly ResolutionClaim[]> {
     const claimsByFile = new Map<string, ResolutionClaim[]>();
     const language = input.language ?? 'typescript';
+    const projectKey = `${language}-project:${input.environmentConfigId}`;
 
     for (const [sourceFile, occurrences] of input.occurrencesByFile) {
         if (input.sourceFiles && !input.sourceFiles.has(sourceFile)) continue;
@@ -268,6 +280,17 @@ export function buildTypeScriptResolutionClaims(input: {
             if (decision === 'resolved') {
                 authority = resolutionAuthorityForProof({ decision, proofSteps: proof, flowHops });
             }
+            const receiverText = receiverTextForCall(occurrence);
+            const candidates = occurrence.candidates && occurrence.candidates.length > 0
+                ? [...occurrence.candidates]
+                    .map((candidate) => observedCandidate(input.registry, candidate))
+                    .sort((left, right) => (
+                        left.file.localeCompare(right.file)
+                        || left.span.startByte - right.span.startByte
+                        || left.span.endByte - right.span.endByte
+                        || left.name.localeCompare(right.name)
+                    ))
+                : EMPTY_CANDIDATES;
             claims.push({
                 providerId: input.providerId,
                 providerVersion: input.providerVersion,
@@ -283,23 +306,16 @@ export function buildTypeScriptResolutionClaims(input: {
                     kind: 'call',
                     calleeName: occurrence.calleeName,
                     calleeText: occurrence.calleeText,
-                    ...(receiverTextForCall(occurrence) ? { receiverText: receiverTextForCall(occurrence) } : {}),
+                    ...(receiverText ? { receiverText } : {}),
                     ...(occurrence.receiverType ? { receiverType: occurrence.receiverType } : {}),
                     construct: callConstruct(occurrence),
-                    candidates: [...(occurrence.candidates ?? [])]
-                        .map((candidate) => observedCandidate(input.registry, candidate))
-                        .sort((left, right) => (
-                            left.file.localeCompare(right.file)
-                            || left.span.startByte - right.span.startByte
-                            || left.span.endByte - right.span.endByte
-                            || left.name.localeCompare(right.name)
-                        )),
+                    candidates,
                 },
                 decision,
                 relationshipType,
                 resolutionAuthority: authority,
                 proofSteps: proof,
-                dependencyKeys: dependencyKeys(occurrence, input.environmentConfigId, language),
+                dependencyKeys: dependencyKeys(occurrence, projectKey, language),
                 flowHops,
             });
         }
@@ -321,6 +337,14 @@ export function previousTypeScriptTargetClaims(
     const result = new Map<string, readonly ResolutionClaim[]>();
     for (const [owner, evidence] of analysis) {
         if (owner === file) continue;
+        const packed = getPackedResolutionClaims(evidence as RelationshipAnalysisEvidence);
+        if (packed) {
+            if (compactTableHasDependencyPrefix(packed.table, prefix)) {
+                const unpacked = unpackCompactResolutionClaims(packed.file, packed.table, { validateClaims: false });
+                if (unpacked) result.set(owner, unpacked);
+            }
+            continue;
+        }
         const claims = evidence.resolutionClaims;
         if (claims?.some(claim => claim.dependencyKeys.some(key => key.startsWith(prefix)))) result.set(owner, claims);
     }

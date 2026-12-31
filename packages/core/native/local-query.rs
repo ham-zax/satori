@@ -38,6 +38,12 @@ fn try_main() -> Result<(), String> {
     match args.get(1).map(String::as_str) {
         Some("query-index") if args.len() == 2 => query_index(),
         Some("pack-navigation") if args.len() == 3 => pack_navigation(Path::new(&args[2])),
+        Some("build-spool") if args.len() == 6 => {
+            let dir = Path::new(&args[2]);
+            let committed = args[4].parse().map_err(|_| "invalid committed length")?;
+            convert_spool(dir, committed, &args[5]).map_err(|e| e.to_string())?;
+            cmd_build(dir, Path::new(&args[3]), None)
+        }
         Some("build") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), None),
         Some("fork") if args.len() == 4 => cmd_build(Path::new(&args[2]), Path::new(&args[3]), Some(Path::new("/proc/self/fd/3"))),
         Some("run") if args.len() == 4 => cmd_run(Path::new(&args[2]), Path::new(&args[3])),
@@ -338,6 +344,65 @@ fn create_pending_db(path: &Path) -> Result<(File, PendingDb), String> {
         }
     }
     Err("could not reserve temporary DB".into())
+}
+
+// Full-build spool. The caller owns both anonymous files until nativeExit.
+// Only the committed prefix belongs to this build, even after an append retry.
+fn convert_spool(dir: &Path, committed: u64, prefix: &str) -> io::Result<()> {
+    let spool = File::open("/proc/self/fd/3")?;
+    let size = spool.metadata()?.len();
+    let mut records = Vec::new();
+    File::open("/proc/self/fd/4")?.take(committed).read_to_end(&mut records)?;
+    let invalid = || io::Error::other("invalid native staging record");
+    if records.len() as u64 != committed { return Err(invalid()); }
+    let mut input = records.as_slice();
+    let mut rows = std::collections::BTreeMap::new();
+    while !input.is_empty() {
+        let h = input.split_off(..24).ok_or_else(invalid)?;
+        let word = |at: usize| u32::from_le_bytes(h[at..at+4].try_into().unwrap()) as usize;
+        let start = u64::from_le_bytes(h[..8].try_into().unwrap());
+        let doc = word(8);
+        let terms = word(12);
+        let key = input.split_off(..word(16)).ok_or_else(invalid)?;
+        let fields = input.split_off(..word(20)).ok_or_else(invalid)?;
+        if key.is_empty() || key.len() % 2 != 0 || fields.is_empty()
+            || start.checked_add((DIM * 4 + doc + terms) as u64).is_none_or(|end| end > size)
+        { return Err(invalid()); }
+        // Last committed write wins across batches.
+        rows.insert(key, (start, doc, terms, fields));
+    }
+    let writer = |name: &str| File::create_new(dir.join(name)).map(BufWriter::new);
+    let mut vectors = writer("vectors.f32")?;
+    let mut terms = writer("terms.txt")?;
+    let mut nav = writer("nav.tsv")?;
+    let mut buf = [0; 65536];
+    for (i, &(start, doc, lexical, _)) in rows.values().enumerate() {
+        write!(nav, "{i:010}\t")?;
+        let doc_end = DIM * 4 + doc;
+        let end = doc_end + lexical;
+        let mut pos = 0;
+        while pos < end {
+            let n = (end - pos).min(buf.len());
+            spool.read_exact_at(&mut buf[..n], start + pos as u64)?;
+            let a = (DIM * 4).saturating_sub(pos).min(n);
+            let b = doc_end.saturating_sub(pos).min(n);
+            vectors.write_all(&buf[..a])?;
+            nav.write_all(&buf[a..b])?;
+            terms.write_all(&buf[b..n])?;
+            pos += n;
+        }
+        nav.write_all(b"\n")?;
+        terms.write_all(b"\n")?;
+    }
+    write!(nav, "meta\t{prefix}")?;
+    for (i, row) in rows.values().enumerate() {
+        if i > 0 { nav.write_all(b",")?; }
+        nav.write_all(row.3)?;
+    }
+    nav.write_all(b"]}\n")?;
+    vectors.flush()?;
+    terms.flush()?;
+    nav.flush()
 }
 
 fn cmd_build(dir: &Path, db_path: &Path, source: Option<&Path>) -> Result<(), String> {
@@ -682,9 +747,126 @@ fn validate_postings(h: &Header, dfs: &[u32], offsets: &[u64], lens: &[u32]) -> 
     Ok(())
 }
 
+/// Postings in arrival order, one column per field. Grouping them by term at the
+/// end avoids growing a separate list for every distinct term.
+#[derive(Default)]
+struct PostingColumns<'a> {
+    ids: HashMap<&'a str, u32>,
+    terms: Vec<TermColumn<'a>>,
+    term_ids: Vec<u32>,
+    docs: Vec<u32>,
+    tfs: Vec<u32>,
+}
+
+struct TermColumn<'a> {
+    text: &'a str,
+    df: u32,
+    last_doc: u32,
+    last_posting: u32,
+}
+
+impl<'a> PostingColumns<'a> {
+    fn term(&mut self, text: &'a str) -> Result<u32, String> {
+        if let Some(&id) = self.ids.get(text) {
+            return Ok(id);
+        }
+        let id = u32::try_from(self.terms.len()).map_err(|_| "too many terms")?;
+        self.ids.insert(text, id);
+        self.terms.push(TermColumn { text, df: 0, last_doc: 0, last_posting: 0 });
+        Ok(id)
+    }
+
+    /// One more occurrence of the term in the document being read.
+    fn count(&mut self, term: u32, doc: u32) -> Result<(), String> {
+        let entry = &self.terms[term as usize];
+        if entry.df > 0 && entry.last_doc == doc {
+            self.tfs[entry.last_posting as usize] += 1;
+            return Ok(());
+        }
+        self.push(term, doc, 1)
+    }
+
+    fn push(&mut self, term: u32, doc: u32, tf: u32) -> Result<(), String> {
+        let posting = u32::try_from(self.docs.len()).map_err(|_| "too many postings")?;
+        let entry = &mut self.terms[term as usize];
+        entry.df += 1;
+        entry.last_doc = doc;
+        entry.last_posting = posting;
+        self.term_ids.push(term);
+        self.docs.push(doc);
+        self.tfs.push(tf);
+        Ok(())
+    }
+
+    fn finish(self, doc_lengths: Vec<u32>, total_tokens: u64) -> Result<LexBuilt, String> {
+        let Self { ids, terms, term_ids, docs, tfs } = self;
+        drop(ids);
+        // Counting sort by term. It is stable, so arrival order survives in each list.
+        let mut ends = Vec::with_capacity(terms.len());
+        let mut start = 0u32;
+        for term in &terms {
+            ends.push(start);
+            start += term.df;
+        }
+        let mut grouped = vec![0u32; docs.len()];
+        for (posting, &term) in term_ids.iter().enumerate() {
+            let end = &mut ends[term as usize];
+            grouped[*end as usize] = posting as u32;
+            *end += 1;
+        }
+        drop(term_ids);
+        let num_terms = terms.len();
+        let mut order: Vec<u32> = (0..num_terms as u32).collect();
+        order.sort_unstable_by_key(|&term| terms[term as usize].text);
+        let mut sorted_term_bytes = Vec::new();
+        let mut term_ends = Vec::with_capacity(num_terms);
+        let mut dfs = Vec::with_capacity(num_terms);
+        let mut postings_blob = Vec::new();
+        let mut posting_rel_offsets = Vec::with_capacity(num_terms);
+        let mut posting_lens = Vec::with_capacity(num_terms);
+        for id in order {
+            let term = &terms[id as usize];
+            sorted_term_bytes.extend_from_slice(term.text.as_bytes());
+            term_ends.push(
+                u32::try_from(sorted_term_bytes.len()).map_err(|_| "dictionary exceeds 4 GiB")?,
+            );
+            dfs.push(term.df);
+            let end = ends[id as usize] as usize;
+            let list = &mut grouped[end - term.df as usize..end];
+            // A fork appends the parent's postings after the new rows, under new ordinals.
+            if list.windows(2).any(|w| docs[w[0] as usize] > docs[w[1] as usize]) {
+                list.sort_unstable_by_key(|&posting| docs[posting as usize]);
+            }
+            let rel_off = postings_blob.len() as u64;
+            let mut prev_doc = 0u32;
+            for &posting in list.iter() {
+                let doc = docs[posting as usize];
+                encode_varint(doc - prev_doc, &mut postings_blob);
+                encode_varint(tfs[posting as usize], &mut postings_blob);
+                prev_doc = doc;
+            }
+            let byte_len = u32::try_from(postings_blob.len() as u64 - rel_off)
+                .map_err(|_| "single posting list exceeds 4 GiB".to_string())?;
+            posting_rel_offsets.push(rel_off);
+            posting_lens.push(byte_len);
+        }
+        Ok(LexBuilt {
+            doc_lengths,
+            total_tokens,
+            num_terms: num_terms as u32,
+            sorted_term_bytes,
+            term_ends,
+            dfs,
+            posting_rel_offsets,
+            posting_lens,
+            postings_blob,
+        })
+    }
+}
+
 fn build_lex(text: &str, source: Option<&mut ForkSource>) -> Result<LexBuilt, String> {
-    // Build only. Repeated occurrences of a term bump the current document's tf.
-    let mut lists: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+    let dictionary;
+    let mut columns = PostingColumns::default();
     let mut doc_lengths = Vec::new();
     let mut retained = Vec::new();
     for (doc, line) in text.lines().enumerate() {
@@ -701,18 +883,14 @@ fn build_lex(text: &str, source: Option<&mut ForkSource>) -> Result<LexBuilt, St
         }
         let mut length = 0;
         for term in line.split_whitespace() {
-            let list = lists.entry(term).or_default();
-            match list.last_mut() {
-                Some((last, tf)) if *last == id => *tf += 1,
-                _ => list.push((id, 1)),
-            }
+            let term = columns.term(term)?;
+            columns.count(term, id)?;
             length += 1;
         }
         doc_lengths.push(length);
     }
     // Read the parent's dictionary and postings only. Reassign ordinals before
     // recomputing corpus statistics so a delta has the same bytes as a rebuild.
-    let dictionary;
     if let Some(src) = source {
         let header = &src.header;
         let mut remap = vec![None; header.num_lex_docs as usize];
@@ -726,7 +904,7 @@ fn build_lex(text: &str, source: Option<&mut ForkSource>) -> Result<LexBuilt, St
         src.file.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         dictionary = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         let n = header.num_terms as usize;
-        lists.reserve(n);
+        columns.ids.reserve(n);
         let ends = read_u32_vec(&mut src.file, n)?;
         let dfs = read_u32_vec(&mut src.file, n)?;
         let offsets = read_u64_vec(&mut src.file, n)?;
@@ -744,65 +922,27 @@ fn build_lex(text: &str, source: Option<&mut ForkSource>) -> Result<LexBuilt, St
             let term = dictionary.get(start..end as usize).ok_or("invalid term boundary")?;
             start = end as usize;
             let mut old = 0;
+            let mut known = None;
             for _ in 0..df {
                 let (doc, tf) = decode_posting(&postings, &mut pos, old, header.num_lex_docs)?;
                 old = doc;
                 if let Some(id) = remap[old as usize] {
                     let length: &mut u32 = &mut doc_lengths[id as usize];
                     *length = length.checked_add(tf).ok_or("document length overflow")?;
-                    lists.entry(term).or_default().push((id, tf));
+                    let term = match known {
+                        Some(term) => term,
+                        None => *known.insert(columns.term(term)?),
+                    };
+                    columns.push(term, id, tf)?;
                 }
             }
             if pos != postings.len() {
                 return Err("trailing posting bytes".into());
             }
         }
-        for list in lists.values_mut() {
-            if list.windows(2).any(|w| w[0].0 > w[1].0) {
-                list.sort_unstable_by_key(|p| p.0);
-            }
-        }
     }
     let total_tokens = doc_lengths.iter().map(|&n| n as u64).sum();
-    let mut terms: Vec<_> = lists.into_iter().collect();
-    terms.sort_unstable_by_key(|(term, _)| *term);
-    let num_terms = terms.len();
-    let mut sorted_term_bytes = Vec::new();
-    let mut term_ends = Vec::with_capacity(num_terms);
-    let mut dfs = Vec::with_capacity(num_terms);
-    let mut postings_blob = Vec::new();
-    let mut posting_rel_offsets = Vec::with_capacity(num_terms);
-    let mut posting_lens = Vec::with_capacity(num_terms);
-    for (term, postings) in terms {
-        sorted_term_bytes.extend_from_slice(term.as_bytes());
-        term_ends
-            .push(u32::try_from(sorted_term_bytes.len()).map_err(|_| "dictionary exceeds 4 GiB")?);
-        dfs.push(postings.len() as u32);
-        let rel_off = postings_blob.len() as u64;
-        let mut prev_doc = 0u32;
-        for (did, tf) in postings {
-            let delta = did - prev_doc;
-            prev_doc = did;
-            encode_varint(delta, &mut postings_blob);
-            encode_varint(tf, &mut postings_blob);
-        }
-        let byte_len = u32::try_from(postings_blob.len() as u64 - rel_off)
-            .map_err(|_| "single posting list exceeds 4 GiB".to_string())?;
-        posting_rel_offsets.push(rel_off);
-        posting_lens.push(byte_len);
-    }
-
-    Ok(LexBuilt {
-        doc_lengths,
-        total_tokens,
-        num_terms: num_terms as u32,
-        sorted_term_bytes,
-        term_ends,
-        dfs,
-        posting_rel_offsets,
-        posting_lens,
-        postings_blob,
-    })
+    columns.finish(doc_lengths, total_tokens)
 }
 
 struct NavBuilt {
@@ -2817,6 +2957,47 @@ mod tests {
         fs::write(dir.join("nav.tsv"), nav).unwrap();
         let bytes: Vec<_> = vectors.iter().flat_map(|x| x.to_le_bytes()).collect();
         fs::write(dir.join("vectors.f32"), bytes).unwrap();
+    }
+
+    #[test]
+    fn lexical_postings_keep_counts_and_document_order_when_a_fork_moves_rows() {
+        fn postings(lex: &LexBuilt) -> Vec<(&str, Vec<(u32, u32)>)> {
+            let mut start = 0;
+            (0..lex.num_terms as usize).map(|t| {
+                let end = lex.term_ends[t] as usize;
+                let term = std::str::from_utf8(&lex.sorted_term_bytes[start..end]).unwrap();
+                start = end;
+                let from = lex.posting_rel_offsets[t] as usize;
+                let bytes = &lex.postings_blob[from..from + lex.posting_lens[t] as usize];
+                let (mut pos, mut doc) = (0, 0);
+                let list = (0..lex.dfs[t]).map(|_| {
+                    let (next, tf) = decode_posting(bytes, &mut pos, doc, lex.doc_lengths.len() as u32).unwrap();
+                    doc = next;
+                    (doc, tf)
+                }).collect();
+                assert_eq!(pos, bytes.len());
+                (term, list)
+            }).collect()
+        }
+        fixture("moved-rows", |dir| {
+            let parent = dir.join("parent");
+            inputs(dir, "b a b\na\nc b\n", "", &[1.; 3 * DIM]);
+            cmd_build(dir, &parent, None).unwrap();
+            let mut file = File::open(&parent).unwrap();
+            let header = Header::read(&mut file).unwrap();
+            // Rows 0 and 2 swap places around a new row, and row 1 disappears.
+            let fork = build_lex("@2\nb z b\n@0\n", Some(&mut ForkSource { file, header })).unwrap();
+            let full = build_lex("c b\nb z b\nb a b\n", None).unwrap();
+            for lex in [&fork, &full] {
+                assert_eq!(postings(lex), [
+                    ("a", vec![(2, 1)]),
+                    ("b", vec![(0, 1), (1, 2), (2, 2)]),
+                    ("c", vec![(0, 1)]),
+                    ("z", vec![(1, 1)]),
+                ]);
+                assert_eq!((&lex.doc_lengths, lex.total_tokens), (&vec![2, 3, 3], 8));
+            }
+        });
     }
 
     #[test]

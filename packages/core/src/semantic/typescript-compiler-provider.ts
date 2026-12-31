@@ -22,10 +22,10 @@ export {
 const VIRTUAL_ROOT = '/__satori__';
 // Bounded call-site batch size: keeps generator frames small while amortizing
 // TS 7.1 IPC round-trips and warming per-program caches across chunks.
-const CALL_BATCH_CHUNK_SIZE = 256;
-// A call chunk can expand to every receiver branch crossed with every class.
-// Bound the number of generators passed as arguments to any prewarm batch.
-const ASSIGNABILITY_BATCH_SIZE = 16_384;
+const CALL_BATCH_CHUNK_SIZE = 1024;
+// Up to one page per call advances in each IPC wave. Bound the total
+// assignability fanout even when every class exposes the same member.
+const DISPATCH_PAGE_SIZE = 16_384 / CALL_BATCH_CHUNK_SIZE;
 
 export type TypeScriptSemanticDecision =
     | 'resolved'
@@ -120,19 +120,30 @@ interface CandidateSet {
     readonly bindingProofs?: readonly TypeScriptBindingProof[];
 }
 
+// null marks a request in the current batch. A completed lookup can
+// legitimately contain undefined (a missing property).
+type LookupCache<K, V> = Map<K, { value: V } | null>;
+
 interface AnalysisCaches {
+    readonly assignableByPair: LookupCache<string, boolean>;
+    readonly constructedTypes: LookupCache<ts.NewExpression, ts.Type>;
+    readonly symbolsByLocation?: LookupCache<ts.Node, ts.Symbol | undefined>;
     readonly resolvedSymbolById: Map<number, ts.Symbol>;
-    readonly propertyOfTypeByKey: Map<string, ts.Symbol | undefined>;
+    readonly propertyOfTypeByKey: LookupCache<string, ts.Symbol | undefined>;
     readonly implementationsBySymbolId: Map<number, readonly TypeScriptSemanticTarget[]>;
-    readonly assignableClassesByTypeId: Map<number, readonly ts.Type[]>;
     readonly baseConstraintByTypeId: Map<number, ts.Type | undefined>;
 }
 
 type DeclarationTargets = ReadonlyMap<string, ReadonlyMap<string, TypeScriptSemanticTarget>>;
 
 interface AnalysisContext {
+    // Only the current chunk owns these results. Lookups outside it use the checker.
+    readonly typesByNode?: ReadonlyMap<ts.Node, ts.Type>;
+    readonly symbolsByNode?: ReadonlyMap<ts.Node, ts.Symbol | undefined>;
     readonly declarationTargets?: DeclarationTargets;
     readonly projectFilesByVirtualPath: ReadonlyMap<string, ProjectFile>;
+    // Membership is fixed for this analysis, including misses on library declarations.
+    readonly externalPaths: Set<string>;
     readonly projectCanonicalPaths: ReadonlySet<string>;
     readonly caches: AnalysisCaches;
     readonly skipExternalHandles: boolean;
@@ -140,7 +151,9 @@ interface AnalysisContext {
 
 interface ProjectDispatchContext {
     readonly classTypes: readonly ts.Type[];
-    readonly targetsByTypeAndMember: Map<ts.Type, Map<string, readonly TypeScriptSemanticTarget[]>>;
+    readonly classesByMember?: ReadonlyMap<string, readonly ts.Type[]>;
+    readonly memberResults?: Map<string, CandidateSet>;
+    readonly writesByClass: Map<ts.ClassLikeDeclaration, Map<string, ts.BinaryExpression[]>>;
     readonly fieldBindingProofs: Map<ts.Symbol, TypeScriptBindingProof[]>;
 }
 
@@ -160,6 +173,14 @@ type CallWorkItem =
         readonly fileOccurrences: TypeScriptCallEvidence[];
     };
 
+function projectFileForSource(
+    sourceFile: ts.SourceFile,
+    files: ReadonlyMap<string, ProjectFile>,
+): ProjectFile | undefined {
+    const name = sourceFile.fileName;
+    return files.get(name) ?? files.get(path.posix.normalize(name.replace(/\\/g, '/')));
+}
+
 function bindingProof(
     kind: TypeScriptBindingProof['kind'],
     node: ts.Node,
@@ -167,7 +188,7 @@ function bindingProof(
     detail?: string,
 ): TypeScriptBindingProof[] {
     const sourceFile = node.getSourceFile();
-    const file = projectFilesByVirtualPath.get(path.posix.normalize(sourceFile.fileName.replace(/\\/g, '/')));
+    const file = projectFileForSource(sourceFile, projectFilesByVirtualPath);
     if (!file) return [];
     return [{
         kind,
@@ -205,8 +226,11 @@ function handleBelongsToProject(
 ): boolean {
     const rawPath = String(handle.path);
     if (context.projectCanonicalPaths.has(rawPath)) return true;
+    if (context.externalPaths.has(rawPath)) return false;
     const normalized = path.posix.normalize(rawPath.replace(/\\/g, '/'));
-    return context.projectFilesByVirtualPath.has(normalized);
+    if (context.projectFilesByVirtualPath.has(normalized)) return true;
+    context.externalPaths.add(rawPath);
+    return false;
 }
 
 function* resolveHandlesGen<T extends ts.Node>(
@@ -257,19 +281,38 @@ function* resolvedSymbolGen(
     return current;
 }
 
-function* propertyOfTypeGen(
+// Sibling generators in the same batch can miss the same cache before
+// the first response arrives. Yield an empty request group for one wave,
+// then fall back to the checker if the result is still unavailable.
+function* sharedLookupGen<K, V>(
+    cache: LookupCache<K, V>,
+    key: K,
+    lookup: () => ts.APIRequestGenerator<V>,
+): ts.APIRequestGenerator<V> {
+    let cached = cache.get(key);
+    if (cached === null) {
+        yield [];
+        cached = cache.get(key);
+    }
+    if (cached) return cached.value;
+    cache.set(key, null);
+    const result = yield* lookup();
+    cache.set(key, { value: result });
+    return result;
+}
+
+function propertyKey(type: ts.Type, name: string): string {
+    return type.id + ':' + name;
+}
+
+function propertyOfTypeGen(
     checker: ts.Checker,
     type: ts.Type,
     propertyName: string,
     caches: AnalysisCaches,
 ): ts.APIRequestGenerator<ts.Symbol | undefined> {
-    const key = `${type.id}\0${propertyName}`;
-    if (caches.propertyOfTypeByKey.has(key)) {
-        return caches.propertyOfTypeByKey.get(key);
-    }
-    const property = yield* checker.getPropertyOfType.gen(type, propertyName);
-    caches.propertyOfTypeByKey.set(key, property);
-    return property;
+    return sharedLookupGen(caches.propertyOfTypeByKey, propertyKey(type, propertyName),
+        () => checker.getPropertyOfType.gen(type, propertyName));
 }
 
 function declarationName(declaration: ts.Declaration): string | undefined {
@@ -392,7 +435,7 @@ function classTargetFromDeclaration(
 ): TypeScriptSemanticTarget | undefined {
     if (!ts.isClassDeclaration(declaration) || !declaration.name) return undefined;
     const sourceFile = declaration.getSourceFile();
-    const projectFile = projectFilesByVirtualPath.get(path.posix.normalize(sourceFile.fileName.replace(/\\/g, '/')));
+    const projectFile = projectFileForSource(sourceFile, projectFilesByVirtualPath);
     if (!projectFile) return undefined;
     return {
         file: projectFile.projectPath,
@@ -420,7 +463,7 @@ function targetFromDeclaration(
     if (!kind || !name) return undefined;
 
     const sourceFile = declaration.getSourceFile();
-    const projectFile = projectFilesByVirtualPath.get(path.posix.normalize(sourceFile.fileName.replace(/\\/g, '/')));
+    const projectFile = projectFileForSource(sourceFile, projectFilesByVirtualPath);
     if (!projectFile) return undefined;
 
     return {
@@ -492,11 +535,8 @@ function* signatureTargetGen(
     checker: ts.Checker,
     call: ts.CallExpression | ts.NewExpression,
     context: AnalysisContext,
-    preResolvedSignature?: ts.Signature,
 ): ts.APIRequestGenerator<TypeScriptSemanticTarget | undefined> {
-    const signature = preResolvedSignature !== undefined
-        ? preResolvedSignature
-        : yield* checker.getResolvedSignature.gen(call);
+    const signature = yield* checker.getResolvedSignature.gen(call);
     const declHandle = signature?.declaration;
     if (!declHandle) return undefined;
     if (context.skipExternalHandles && !handleBelongsToProject(declHandle, context)) {
@@ -555,30 +595,14 @@ function receiverForExpression(expression: ts.Expression): ts.Expression | undef
     return undefined;
 }
 
-function collectNonAbstractClassNames(sourceFiles: readonly ts.SourceFile[]): ts.Identifier[] {
-    const classNames: ts.Identifier[] = [];
-    for (const sourceFile of sourceFiles) {
-        const visit = (node: ts.Node): void => {
-            if (ts.isClassDeclaration(node) && node.name) {
-                const isAbstract = node.modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.AbstractKeyword);
-                if (!isAbstract) classNames.push(node.name);
-            }
-            node.forEachChild(visit);
-        };
-        visit(sourceFile);
-    }
-    return classNames;
-}
-
 type NativeTypeScriptApi = InstanceType<typeof ts.API>;
 
 function collectProjectDispatchContext(
     api: NativeTypeScriptApi | undefined,
     checker: ts.Checker,
-    projectSourceFiles: readonly ts.SourceFile[],
+    classNames: readonly ts.Identifier[],
     batched: boolean,
 ): ProjectDispatchContext {
-    const classNames = collectNonAbstractClassNames(projectSourceFiles);
     const classTypes: ts.Type[] = [];
     if (classNames.length > 0) {
         if (batched && api) {
@@ -596,9 +620,27 @@ function collectProjectDispatchContext(
             }
         }
     }
+    // The checker enumerates inherited as well as own class members.
+    // Preserve class order and keep the serial path exhaustive for comparison.
+    const classesByMember = batched && api ? new Map<string, ts.Type[]>() : undefined;
+    if (classesByMember && api) {
+        for (let start = 0; start < classTypes.length; start += CALL_BATCH_CHUNK_SIZE) {
+            const types = classTypes.slice(start, start + CALL_BATCH_CHUNK_SIZE);
+            const properties = api.batch(...types.map(type => type.getProperties.gen()));
+            for (let i = 0; i < types.length; i++) {
+                for (const property of properties[i]) {
+                    const list = classesByMember.get(property.name);
+                    if (list) list.push(types[i]);
+                    else classesByMember.set(property.name, [types[i]]);
+                }
+            }
+        }
+    }
     return {
         classTypes,
-        targetsByTypeAndMember: new Map(),
+        classesByMember,
+        memberResults: batched ? new Map() : undefined,
+        writesByClass: new Map(),
         fieldBindingProofs: new Map(),
     };
 }
@@ -610,31 +652,20 @@ function* dispatchTargetsForTypeGen(
     dispatchContext: ProjectDispatchContext,
     context: AnalysisContext,
 ): ts.APIRequestGenerator<readonly TypeScriptSemanticTarget[]> {
-    const cachedByMember = dispatchContext.targetsByTypeAndMember.get(receiverType);
-    const cached = cachedByMember?.get(propertyName);
-    if (cached) return cached;
-
-    let assignableClasses = context.caches.assignableClassesByTypeId.get(receiverType.id);
-    if (assignableClasses === undefined) {
-        if (dispatchContext.classTypes.length === 0) {
-            assignableClasses = [];
-        } else {
-            const flags = yield* ts.all(
-                ...dispatchContext.classTypes.map((candidateType) => (
-                    checker.isTypeAssignableTo.gen(candidateType, receiverType)
-                )),
-            );
-            const matched: ts.Type[] = [];
-            for (let index = 0; index < dispatchContext.classTypes.length; index++) {
-                if (flags[index]) matched.push(dispatchContext.classTypes[index]);
-            }
-            assignableClasses = matched;
-        }
-        context.caches.assignableClassesByTypeId.set(receiverType.id, assignableClasses);
-    }
-
+    const candidates = dispatchContext.classesByMember
+        ? dispatchContext.classesByMember.get(propertyName) ?? []
+        : dispatchContext.classTypes;
     const targets: TypeScriptSemanticTarget[] = [];
-    if (assignableClasses.length > 0) {
+    for (let start = 0; start < candidates.length; start += DISPATCH_PAGE_SIZE) {
+        const batch = candidates.slice(start, start + DISPATCH_PAGE_SIZE);
+        // Assignability is directional and independent of the member name.
+        // Leave the serial traversal exhaustive for differential checks.
+        const flags = yield* ts.all(...batch.map(type => dispatchContext.classesByMember
+            ? sharedLookupGen(context.caches.assignableByPair, type.id + ':' + receiverType.id,
+                () => checker.isTypeAssignableTo.gen(type, receiverType))
+            : checker.isTypeAssignableTo.gen(type, receiverType)));
+        const assignableClasses = batch.filter((_, i) => flags[i]);
+        if (assignableClasses.length === 0) continue;
         const properties = yield* ts.all(
             ...assignableClasses.map((candidateType) => (
                 propertyOfTypeGen(checker, candidateType, propertyName, context.caches)
@@ -649,23 +680,42 @@ function* dispatchTargetsForTypeGen(
         }
     }
 
-    const unique = uniqueTargets(targets);
-    const byMember = cachedByMember ?? new Map<string, readonly TypeScriptSemanticTarget[]>();
-    byMember.set(propertyName, unique);
-    if (!cachedByMember) dispatchContext.targetsByTypeAndMember.set(receiverType, byMember);
-    return unique;
+    return uniqueTargets(targets);
+}
+
+// An assertion or spread around a literal still needs the checker's type.
+function needsArgumentType(argument: ts.Expression): boolean {
+    return !ts.isStringLiteralLikeNode(argument)
+        && !ts.isNumericLiteral(argument)
+        && argument.kind !== ts.SyntaxKind.TrueKeyword
+        && argument.kind !== ts.SyntaxKind.FalseKeyword;
 }
 
 function* hasUncertainArgumentGen(
     checker: ts.Checker,
     call: ts.CallExpression | ts.NewExpression,
+    context: AnalysisContext,
 ): ts.APIRequestGenerator<boolean> {
     const args = call.arguments;
-    if (!args || args.length === 0) return false;
-    const types = yield* ts.all(...args.map((argument) => checker.getTypeAtLocation.gen(argument)));
-    return types.some((type) => (
-        (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0
-    ));
+    if (!args?.length) return false;
+    const uncertain = ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter;
+    if (context.typesByNode) {
+        // Direct identifiers prefetch the callee instead of its arguments.
+        // Keep deferred overload checks bounded even for very large calls.
+        const types = context.typesByNode.has(call.expression)
+            ? yield* callTypesGen(checker, args.filter(needsArgumentType))
+            : context.typesByNode;
+        for (const argument of args) {
+            if (!needsArgumentType(argument)) continue;
+            const type = types.get(argument) ?? (yield* checker.getTypeAtLocation.gen(argument));
+            if ((type.flags & uncertain) !== 0) return true;
+        }
+        return false;
+    }
+    const remaining = args.filter(needsArgumentType);
+    if (!remaining.length) return false;
+    const types = yield* ts.all(...remaining.map(arg => checker.getTypeAtLocation.gen(arg)));
+    return types.some(type => (type.flags & uncertain) !== 0);
 }
 
 function* overloadCandidatesGen(
@@ -673,8 +723,9 @@ function* overloadCandidatesGen(
     call: ts.CallExpression | ts.NewExpression,
     context: AnalysisContext,
 ): ts.APIRequestGenerator<readonly TypeScriptSemanticTarget[]> {
-    if (!(yield* hasUncertainArgumentGen(checker, call))) return [];
-    const calleeType = yield* checker.getTypeAtLocation.gen(call.expression);
+    if (!(yield* hasUncertainArgumentGen(checker, call, context))) return [];
+    const calleeType = context.typesByNode?.get(call.expression)
+        ?? (yield* checker.getTypeAtLocation.gen(call.expression));
     const signatures = ts.isNewExpression(call)
         ? yield* calleeType.getConstructSignatures.gen()
         : yield* calleeType.getCallSignatures.gen();
@@ -702,15 +753,6 @@ function unwrapTransparentExpression(expression: ts.Expression): ts.Expression {
     return current;
 }
 
-function* symbolAtIdentifierGen(
-    checker: ts.Checker,
-    node: ts.Identifier,
-    caches: AnalysisCaches,
-): ts.APIRequestGenerator<ts.Symbol | undefined> {
-    const symbol = yield* checker.getSymbolAtLocation.gen(node);
-    return yield* resolvedSymbolGen(checker, symbol, caches);
-}
-
 function* assignmentTargetsForExpressionGen(
     checker: ts.Checker,
     expression: ts.Expression,
@@ -730,7 +772,7 @@ function* assignmentTargetsForExpressionGen(
     }
 
     if (ts.isIdentifier(current)) {
-        const symbol = yield* symbolAtIdentifierGen(checker, current, context.caches);
+        const symbol = yield* resolvedSymbolFromLocationGen(checker, current, context.caches);
         if (!symbol || seenSymbols.has(symbol)) return undefined;
         const declHandle = symbol.valueDeclaration;
         if (!declHandle) return undefined;
@@ -760,7 +802,7 @@ function* assignmentTargetsForExpressionGen(
         ts.isPropertyAccessExpression(current)
         && current.expression.kind === ts.SyntaxKind.ThisKeyword
     ) {
-        const rawProperty = yield* checker.getSymbolAtLocation.gen(current.name);
+        const rawProperty = yield* callSymbolGen(checker, current.name, context);
         const property = yield* resolvedSymbolGen(checker, rawProperty, context.caches);
         const declHandle = property?.valueDeclaration;
         if (declHandle && (!context.skipExternalHandles || handleBelongsToProject(declHandle, context))) {
@@ -784,7 +826,11 @@ function* assignmentTargetsForExpressionGen(
 
     if (!ts.isNewExpression(current)) return undefined;
 
-    const type = yield* checker.getTypeAtLocation.gen(current);
+    const type = context.typesByNode
+        ? context.typesByNode.get(current) ?? (yield* sharedLookupGen(
+            context.caches.constructedTypes, current, () => checker.getTypeAtLocation.gen(current),
+        ))
+        : yield* checker.getTypeAtLocation.gen(current);
     const property = yield* propertyOfTypeGen(checker, type, propertyName, context.caches);
     if (!property) return undefined;
     const targets = yield* implementationsForSymbolGen(checker, property, context);
@@ -808,9 +854,8 @@ function* privateThisMemberCandidatesGen(
 ): ts.APIRequestGenerator<CandidateSet | undefined> {
     if (receiver.kind !== ts.SyntaxKind.ThisKeyword || ts.isNewExpression(call)) return undefined;
     const expression = call.expression;
-    const rawSymbol = ts.isPropertyAccessExpression(expression)
-        ? yield* checker.getSymbolAtLocation.gen(expression.name)
-        : yield* checker.getSymbolAtLocation.gen(expression);
+    const node = ts.isPropertyAccessExpression(expression) ? expression.name : expression;
+    const rawSymbol = yield* callSymbolGen(checker, node, context);
     const symbol = yield* resolvedSymbolGen(checker, rawSymbol, context.caches);
     const declarations = symbol ? yield* resolveHandlesGen(symbol.declarations, context, false) : [];
     const executableDeclarations = declarations.filter(isExecutableDeclaration);
@@ -831,7 +876,7 @@ function* privateThisMemberCandidatesGen(
     };
 }
 
-function* immutableLocalOriginCandidatesGen(
+function* localOriginCandidatesGen(
     checker: ts.Checker,
     receiver: ts.Expression,
     propertyName: string,
@@ -840,20 +885,20 @@ function* immutableLocalOriginCandidatesGen(
 ): ts.APIRequestGenerator<CandidateSet | undefined> {
     if (!ts.isIdentifier(receiver)) return undefined;
 
-    const symbol = yield* symbolAtIdentifierGen(checker, receiver, context.caches);
+    const raw = yield* callSymbolGen(checker, receiver, context);
+    const symbol = yield* resolvedSymbolGen(checker, raw, context.caches);
     const declHandle = symbol?.valueDeclaration;
-    if (!declHandle) return undefined;
+    if (!symbol || !declHandle) return undefined;
     if (context.skipExternalHandles && !handleBelongsToProject(declHandle, context)) return undefined;
     const declaration = yield* declHandle.resolve.gen();
-    if (
-        !declaration
-        || !ts.isVariableDeclaration(declaration)
-        || !declaration.initializer
-        || !ts.isVariableDeclarationList(declaration.parent)
-        || (declaration.parent.flags & ts.NodeFlags.Const) === 0
-    ) {
+    if (!declaration || !ts.isVariableDeclaration(declaration) || !ts.isVariableDeclarationList(declaration.parent)) {
         return undefined;
     }
+    const flags = declaration.parent.flags;
+    if ((flags & ts.NodeFlags.Let) !== 0) {
+        return yield* mutableLocalOriginCandidatesGen(checker, symbol, declaration, propertyName, context);
+    }
+    if ((flags & ts.NodeFlags.Const) === 0 || !declaration.initializer) return undefined;
 
     const targets = yield* assignmentTargetsForExpressionGen(
         checker,
@@ -922,7 +967,7 @@ function* nodeReferencesSymbolGen(
 ): ts.APIRequestGenerator<boolean> {
     const candidates = collectIdentifiersWithName(node, symbol.name);
     if (candidates.length === 0) return false;
-    const symbols = yield* ts.all(...candidates.map((id) => symbolAtIdentifierGen(checker, id, caches)));
+    const symbols = yield* ts.all(...candidates.map((id) => resolvedSymbolFromLocationGen(checker, id, caches)));
     return symbols.some((resolved) => resolved === symbol);
 }
 
@@ -934,26 +979,11 @@ function isDirectEvalCall(call: ts.CallExpression): boolean {
 
 function* mutableLocalOriginCandidatesGen(
     checker: ts.Checker,
-    receiver: ts.Expression,
+    symbol: ts.Symbol,
+    declaration: ts.VariableDeclaration,
     propertyName: string,
     context: AnalysisContext,
 ): ts.APIRequestGenerator<CandidateSet | undefined> {
-    if (!ts.isIdentifier(receiver)) return undefined;
-
-    const symbol = yield* symbolAtIdentifierGen(checker, receiver, context.caches);
-    const declHandle = symbol?.valueDeclaration;
-    if (!symbol || !declHandle) return undefined;
-    if (context.skipExternalHandles && !handleBelongsToProject(declHandle, context)) return undefined;
-    const declaration = yield* declHandle.resolve.gen();
-    if (
-        !declaration
-        || !ts.isVariableDeclaration(declaration)
-        || !ts.isVariableDeclarationList(declaration.parent)
-        || (declaration.parent.flags & ts.NodeFlags.Let) === 0
-    ) {
-        return undefined;
-    }
-
     const owner = enclosingFunctionLike(declaration);
     if (!owner?.body) return undefined;
 
@@ -1014,7 +1044,7 @@ function* mutableLocalOriginCandidatesGen(
         if (
             node.operatorToken.kind !== ts.SyntaxKind.EqualsToken
             || !ts.isIdentifier(node.left)
-            || (yield* symbolAtIdentifierGen(checker, node.left, context.caches)) !== symbol
+            || (yield* resolvedSymbolFromLocationGen(checker, node.left, context.caches)) !== symbol
         ) {
             return undefined;
         }
@@ -1141,10 +1171,8 @@ function* memberCandidatesWithoutBindingProofsGen(
     // Descriptive evidence only. Do not call TypeChecker.typeToString here:
     // project noErrorTruncation settings can force anonymous structural types
     // to expand into very large strings retained once per call during indexing.
-    const [receiverTypeText, privateThisCandidates] = yield* ts.all(
-        describeReceiverTypeGen(receiverType),
-        privateThisMemberCandidatesGen(checker, call, receiver, context),
-    );
+    const receiverTypeText = yield* describeReceiverTypeGen(receiverType);
+    const privateThisCandidates = yield* privateThisMemberCandidatesGen(checker, call, receiver, context);
     if (privateThisCandidates) {
         return {
             ...privateThisCandidates,
@@ -1201,7 +1229,7 @@ function* memberCandidatesWithoutBindingProofsGen(
         }
     }
 
-    const originCandidates = yield* immutableLocalOriginCandidatesGen(
+    const originCandidates = yield* localOriginCandidatesGen(
         checker,
         receiver,
         propertyName,
@@ -1215,20 +1243,28 @@ function* memberCandidatesWithoutBindingProofsGen(
         };
     }
 
-    const mutableOriginCandidates = yield* mutableLocalOriginCandidatesGen(
-        checker,
-        receiver,
-        propertyName,
-        context,
-    );
-    if (mutableOriginCandidates) {
-        return {
-            ...mutableOriginCandidates,
-            receiverType: receiverTypeText,
-        };
-    }
-
+    // Overloads, assignments and local origins above depend on the call site.
+    // Only the remaining type-based decision is shared. Proofs stay per call.
     const optionalReceiver = callUsesOptionalReceiver(call);
+    const key = receiverType.id + (optionalReceiver ? '?' : '.') + propertyName;
+    const cached = dispatchContext.memberResults?.get(key);
+    if (cached) return cached;
+    const result = yield* memberDispatchGen(
+        checker, context, dispatchContext, receiverType, propertyName, optionalReceiver, receiverTypeText,
+    );
+    dispatchContext.memberResults?.set(key, result);
+    return result;
+}
+
+function* memberDispatchGen(
+    checker: ts.Checker,
+    context: AnalysisContext,
+    dispatchContext: ProjectDispatchContext,
+    receiverType: ts.Type,
+    propertyName: string,
+    optionalReceiver: boolean,
+    receiverTypeText: string,
+): ts.APIRequestGenerator<CandidateSet> {
     const branches = receiverType.isUnionType()
         ? ((yield* receiverType.getTypes.gen()) ?? []).filter((part) => !(optionalReceiver && nullableType(part)))
         : [receiverType];
@@ -1344,21 +1380,43 @@ function* memberCandidatesWithoutBindingProofsGen(
     };
 }
 
+function collectFieldWrites(owner: ts.ClassLikeDeclaration): Map<string, ts.BinaryExpression[]> {
+    // Index syntactic candidates once per owner. The checker still verifies
+    // each write so a nested class with the same field name cannot match.
+    const writes = new Map<string, ts.BinaryExpression[]>();
+    const visit = (node: ts.Node): void => {
+        if (ts.isBinaryExpression(node)
+            && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
+            && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
+            && ts.isPropertyAccessExpression(node.left)
+            && node.left.expression.kind === ts.SyntaxKind.ThisKeyword) {
+            const name = node.left.name.text;
+            const list = writes.get(name);
+            if (list) list.push(node);
+            else writes.set(name, [node]);
+        }
+        node.forEachChild(visit);
+    };
+    visit(owner);
+    return writes;
+}
+
 function* fieldBindingProofsGen(
     checker: ts.Checker,
     receiver: ts.Expression,
     context: AnalysisContext,
-    cache: Map<ts.Symbol, TypeScriptBindingProof[]>,
+    dispatchContext: ProjectDispatchContext,
 ): ts.APIRequestGenerator<TypeScriptBindingProof[]> {
     if (!ts.isPropertyAccessExpression(receiver)
         || receiver.expression.kind !== ts.SyntaxKind.ThisKeyword) return [];
-    const rawSymbol = yield* checker.getSymbolAtLocation.gen(receiver.name);
+    const rawSymbol = yield* callSymbolGen(checker, receiver.name, context);
     const symbol = yield* resolvedSymbolGen(checker, rawSymbol, context.caches);
     const declHandle = symbol?.valueDeclaration;
     if (!symbol || !declHandle) return [];
     if (context.skipExternalHandles && !handleBelongsToProject(declHandle, context)) return [];
     const declaration = yield* declHandle.resolve.gen();
     if (!declaration || declaration.getSourceFile().fileName !== receiver.getSourceFile().fileName) return [];
+    const cache = dispatchContext.fieldBindingProofs;
     const cached = cache.get(symbol);
     if (cached) return cached;
     const save = (proof: TypeScriptBindingProof[]): TypeScriptBindingProof[] => {
@@ -1381,19 +1439,12 @@ function* fieldBindingProofsGen(
     }
     const owner = declaration.parent;
     if (!ts.isClassLikeDeclaration(owner)) return save([]);
-    const candidateWrites: ts.BinaryExpression[] = [];
-    const visit = (node: ts.Node): void => {
-        if (ts.isBinaryExpression(node)
-            && node.operatorToken.kind >= ts.SyntaxKind.FirstAssignment
-            && node.operatorToken.kind <= ts.SyntaxKind.LastAssignment
-            && ts.isPropertyAccessExpression(node.left)
-            && node.left.expression.kind === ts.SyntaxKind.ThisKeyword
-            && node.left.name.text === symbol.name) {
-            candidateWrites.push(node);
-        }
-        node.forEachChild(visit);
-    };
-    visit(owner);
+    let writesByName = dispatchContext.writesByClass.get(owner);
+    if (!writesByName) {
+        writesByName = collectFieldWrites(owner);
+        dispatchContext.writesByClass.set(owner, writesByName);
+    }
+    const candidateWrites = writesByName.get(symbol.name) ?? [];
     const writes: ts.BinaryExpression[] = [];
     if (candidateWrites.length > 0) {
         const writeSymbols = yield* ts.all(
@@ -1416,7 +1467,7 @@ function* fieldBindingProofsGen(
     const constructor = write.parent.parent.parent;
     const value = unwrapTransparentExpression(write.right);
     if (!ts.isIdentifier(value)) return save([]);
-    const paramSymbol = yield* symbolAtIdentifierGen(checker, value, context.caches);
+    const paramSymbol = yield* resolvedSymbolFromLocationGen(checker, value, context.caches);
     const paramHandle = paramSymbol?.valueDeclaration;
     const parameter = paramHandle ? yield* paramHandle.resolve.gen() : undefined;
     if (parameter?.kind !== ts.SyntaxKind.Parameter || parameter.parent !== constructor) return save([]);
@@ -1433,7 +1484,9 @@ function* resolvedSymbolFromLocationGen(
     node: ts.Node,
     caches: AnalysisCaches,
 ): ts.APIRequestGenerator<ts.Symbol | undefined> {
-    const raw = yield* checker.getSymbolAtLocation.gen(node);
+    const raw = caches.symbolsByLocation
+        ? yield* sharedLookupGen(caches.symbolsByLocation, node, () => checker.getSymbolAtLocation.gen(node))
+        : yield* checker.getSymbolAtLocation.gen(node);
     return yield* resolvedSymbolGen(checker, raw, caches);
 }
 
@@ -1442,8 +1495,6 @@ function* memberCandidatesGen(
     call: ts.CallExpression | ts.NewExpression,
     context: AnalysisContext,
     dispatchContext: ProjectDispatchContext,
-    preFetchedRawReceiverType?: ts.Type,
-    preFetchedReceiverType?: ts.Type,
 ): ts.APIRequestGenerator<CandidateSet | undefined> {
     const receiver = receiverForExpression(call.expression);
     if (!receiver) return undefined;
@@ -1457,24 +1508,13 @@ function* memberCandidatesGen(
         };
     }
 
-    const rawReceiverType = preFetchedRawReceiverType ?? (yield* checker.getTypeAtLocation.gen(receiver));
-    const receiverType = preFetchedReceiverType
-        ?? (yield* thisReceiverDispatchTypeGen(checker, receiver, rawReceiverType, context.caches));
+    const rawReceiverType = context.typesByNode?.get(receiver) ?? (yield* checker.getTypeAtLocation.gen(receiver));
+    const receiverType = yield* thisReceiverDispatchTypeGen(checker, receiver, rawReceiverType, context.caches);
 
-    const [candidates, fieldProof] = yield* ts.all(
-        memberCandidatesWithoutBindingProofsGen(
-            checker,
-            call,
-            context,
-            dispatchContext,
-            rawReceiverType,
-            receiverType,
-            receiver,
-            propertyName,
-        ),
-        fieldBindingProofsGen(checker, receiver, context, dispatchContext.fieldBindingProofs),
+    const candidates = yield* memberCandidatesWithoutBindingProofsGen(
+        checker, call, context, dispatchContext, rawReceiverType, receiverType, receiver, propertyName,
     );
-
+    const fieldProof = yield* fieldBindingProofsGen(checker, receiver, context, dispatchContext);
     const proof = [...(candidates.bindingProofs ?? []), ...fieldProof];
     if (callUsesOptionalReceiver(call)) {
         proof.push(...bindingProof('optional_receiver', call.expression, context.projectFilesByVirtualPath));
@@ -1545,16 +1585,59 @@ function* memberCandidatesGen(
     return { ...candidates, bindingProofs: proof };
 }
 
+function* callSymbolGen(
+    checker: ts.Checker,
+    node: ts.Node,
+    context: AnalysisContext,
+): ts.APIRequestGenerator<ts.Symbol | undefined> {
+    // An absent symbol is a valid checker result.
+    if (context.symbolsByNode?.has(node)) return context.symbolsByNode.get(node);
+    return yield* checker.getSymbolAtLocation.gen(node);
+}
+
+// Skip resolution only when every compiler candidate adds no project target.
+// Flow narrowing can change an identifier's callable type, so compare the
+// exact declaration in this program, even for a single signature.
+function signaturesCoveredByBinding(
+    signatures: readonly ts.Signature[],
+    symbol: ts.Symbol | undefined,
+    context: AnalysisContext,
+): boolean {
+    const binding = symbol?.declarations.length === 1 ? symbol.declarations[0] : undefined;
+    return signatures.length > 0 && signatures.every(signature => {
+        const declaration = signature.declaration;
+        if (!declaration) return false;
+        // These unnamed signatures cannot produce a direct target or a name lookup.
+        if (declaration.kind === ts.SyntaxKind.ArrowFunction
+            || declaration.kind === ts.SyntaxKind.FunctionType
+            || declaration.kind === ts.SyntaxKind.CallSignature
+            || declaration.kind === ts.SyntaxKind.ConstructSignature
+            || declaration.kind === ts.SyntaxKind.ConstructorType) return true;
+        if (!handleBelongsToProject(declaration, context)) return true;
+        return declaration.kind === ts.SyntaxKind.FunctionDeclaration
+            && binding !== undefined
+            && binding.sourceFileId === declaration.sourceFileId
+            && binding.index === declaration.index;
+    });
+}
+
 function* directCandidatesGen(
     checker: ts.Checker,
     call: ts.CallExpression | ts.NewExpression,
     context: AnalysisContext,
 ): ts.APIRequestGenerator<CandidateSet> {
-    const [overloads, binding, resolvedSig] = yield* ts.all(
-        overloadCandidatesGen(checker, call, context),
-        checker.getSymbolAtLocation.gen(call.expression),
-        checker.getResolvedSignature.gen(call),
-    );
+    const binding = yield* callSymbolGen(checker, call.expression, context);
+    const symbol = yield* resolvedSymbolGen(checker, binding, context.caches);
+    const type = context.typesByNode?.get(call.expression);
+    const signatures = type && (type.flags & ts.TypeFlags.Object) !== 0
+        ? ts.isNewExpression(call)
+            ? yield* type.getConstructSignatures.gen()
+            : yield* type.getCallSignatures.gen()
+        : undefined;
+    const covered = signatures && signaturesCoveredByBinding(signatures, symbol, context);
+    const overloads = covered || (signatures && signatures.length <= 1)
+        ? []
+        : yield* overloadCandidatesGen(checker, call, context);
     if (overloads.length > 1) {
         return {
             decision: 'ambiguous',
@@ -1563,12 +1646,9 @@ function* directCandidatesGen(
         };
     }
 
-    const symbol = yield* resolvedSymbolGen(checker, binding, context.caches);
-    const [symbolTargets, signature] = yield* ts.all(
-        implementationsForSymbolGen(checker, symbol, context),
-        signatureTargetGen(checker, call, context, resolvedSig),
-    );
-    const targets = uniqueTargets(signature ? [...symbolTargets, signature] : symbolTargets);
+    const symbolTargets = yield* implementationsForSymbolGen(checker, symbol, context);
+    const signature = covered ? undefined : yield* signatureTargetGen(checker, call, context);
+    const targets = signature ? uniqueTargets([...symbolTargets, signature]) : symbolTargets;
 
     if (targets.length > 1) {
         return {
@@ -1583,7 +1663,7 @@ function* directCandidatesGen(
             proofs.push(...bindingProof('constructor_origin', call, context.projectFilesByVirtualPath));
         }
         // A signature target alone does not prove a lexical symbol binding.
-        if (symbolTargets.some((target) => targetKey(target) === targetKey(targets[0]))) {
+        if (symbolTargets.length > 0) {
             if (binding && (binding.flags & ts.SymbolFlags.Alias) !== 0) {
                 const aliasDeclarations = yield* resolveHandlesGen(binding.declarations, context, false);
                 for (let declaration of aliasDeclarations as (ts.Node | undefined)[]) {
@@ -1601,9 +1681,7 @@ function* directCandidatesGen(
                     ));
                     proofs.push(...bindingProof('alias_binding', call.expression, context.projectFilesByVirtualPath, module.text));
                 }
-            } else if (targets[0].file === context.projectFilesByVirtualPath.get(
-                path.posix.normalize(call.getSourceFile().fileName.replace(/\\/g, '/')),
-            )?.projectPath) {
+            } else if (targets[0].file === projectFileForSource(call.getSourceFile(), context.projectFilesByVirtualPath)?.projectPath) {
                 proofs.push(...bindingProof('same_file_definition', call.expression, context.projectFilesByVirtualPath));
             }
         }
@@ -1746,16 +1824,12 @@ function* evidenceForCallGen(
     projectFile: ProjectFile,
     context: AnalysisContext,
     dispatchContext: ProjectDispatchContext,
-    preFetchedRawReceiverType?: ts.Type,
-    preFetchedReceiverType?: ts.Type,
 ): ts.APIRequestGenerator<TypeScriptCallEvidence> {
     const member = yield* memberCandidatesGen(
         checker,
         call,
         context,
         dispatchContext,
-        preFetchedRawReceiverType,
-        preFetchedReceiverType,
     );
     const candidates = member ?? (yield* directCandidatesGen(checker, call, context));
     const [target] = candidates.targets;
@@ -1785,132 +1859,115 @@ function resolveBatchApi(program: ts.Program, explicitApi?: NativeTypeScriptApi)
     return projectApi && typeof projectApi.batch === 'function' ? projectApi : undefined;
 }
 
-/**
- * Pre-fetches receiver types and deduplicated `isTypeAssignableTo` checks for
- * a chunk of calls so repeated receiver types across calls in the same batch
- * never send duplicate assignability checks over IPC.
- */
-function prewarmMemberReceiversForChunk(
-    api: NativeTypeScriptApi,
+// A chunk bounds the number of receivers and bindings, but one call may
+// have many arguments. Keep each native location request bounded as well.
+function* callTypesGen(
+    checker: ts.Checker,
+    nodes: readonly ts.Node[],
+): ts.APIRequestGenerator<Map<ts.Node, ts.Type>> {
+    const types = new Map<ts.Node, ts.Type>();
+    const pageSize = 1024;
+    for (let start = 0; start < nodes.length; start += pageSize) {
+        const page = nodes.slice(start, start + pageSize);
+        const results = yield* checker.getTypeAtLocation.gen(page);
+        for (let i = 0; i < page.length; i++) types.set(page[i], results[i]);
+    }
+    return types;
+}
+
+// The checker accepts arrays of AST locations. Group lookups by operation,
+// then resolve each distinct alias and polymorphic this constraint once.
+function* prewarmCallsGen(
     checker: ts.Checker,
     chunk: readonly CallWorkItem[],
-    dispatchContext: ProjectDispatchContext,
-    caches: AnalysisCaches,
-): {
-    readonly rawByIndex: Map<number, ts.Type>;
-    readonly effectiveByIndex: Map<number, ts.Type>;
-} {
-    const rawByIndex = new Map<number, ts.Type>();
-    const effectiveByIndex = new Map<number, ts.Type>();
-
-    const memberEntries: { readonly index: number; readonly receiver: ts.Expression }[] = [];
-    for (let index = 0; index < chunk.length; index++) {
-        const item = chunk[index];
+    context: AnalysisContext,
+): ts.APIRequestGenerator<AnalysisContext> {
+    const typeNodes: ts.Node[] = [];
+    const symbolNodes: ts.Node[] = [];
+    const thisReceivers: ts.Expression[] = [];
+    const members: [receiver: ts.Expression, name: string][] = [];
+    const directCalls: (ts.CallExpression | ts.NewExpression)[] = [];
+    for (const item of chunk) {
         if (item.kind !== 'call') continue;
         const expr = item.call.expression;
         const receiver = receiverForExpression(expr);
-        if (receiver && propertyNameForExpression(expr)) {
-            memberEntries.push({ index, receiver });
-        }
-    }
-    if (memberEntries.length === 0) return { rawByIndex, effectiveByIndex };
-
-    // Wave 1: raw receiver types for every member call in the chunk.
-    const rawTypes = api.batch(
-        ...memberEntries.map(({ receiver }) => checker.getTypeAtLocation.gen(receiver)),
-    );
-    const thisParamIndices: { readonly entryIndex: number; readonly type: ts.Type }[] = [];
-    for (let i = 0; i < memberEntries.length; i++) {
-        const entry = memberEntries[i];
-        const rawType = rawTypes[i];
-        rawByIndex.set(entry.index, rawType);
-        if (entry.receiver.kind === ts.SyntaxKind.ThisKeyword && (rawType.flags & ts.TypeFlags.TypeParameter) !== 0) {
-            thisParamIndices.push({ entryIndex: i, type: rawType });
-        } else {
-            effectiveByIndex.set(entry.index, rawType);
-        }
-    }
-
-    // Wave 2: polymorphic `this` constraints (only for class methods calling `this.m()`).
-    if (thisParamIndices.length > 0) {
-        const uncachedThisTypes = new Map<number, ts.Type>();
-        for (const { type } of thisParamIndices) {
-            if (!caches.baseConstraintByTypeId.has(type.id)) {
-                uncachedThisTypes.set(type.id, type);
-            }
-        }
-        if (uncachedThisTypes.size > 0) {
-            const uniqueList = [...uncachedThisTypes.values()];
-            const constraints = api.batch(
-                ...uniqueList.map((type) => checker.getBaseConstraintOfType.gen(type)),
-            );
-            for (let i = 0; i < uniqueList.length; i++) {
-                caches.baseConstraintByTypeId.set(uniqueList[i].id, constraints[i]);
-            }
-        }
-        for (const { entryIndex, type } of thisParamIndices) {
-            const constraint = caches.baseConstraintByTypeId.get(type.id);
-            const effective = constraint && (constraint.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) === 0
-                ? constraint
-                : type;
-            effectiveByIndex.set(memberEntries[entryIndex].index, effective);
-        }
-    }
-
-    // Wave 3 & 4: expand union branches and precompute deduplicated class assignability.
-    if (dispatchContext.classTypes.length === 0) return { rawByIndex, effectiveByIndex };
-
-    const unionTypes = new Map<number, ts.UnionType>();
-    for (const type of effectiveByIndex.values()) {
-        if (type.isUnionType()) unionTypes.set(type.id, type);
-    }
-    const unionBranchesById = new Map<number, readonly ts.Type[]>();
-    if (unionTypes.size > 0) {
-        const uniqueUnions = [...unionTypes.values()];
-        const expanded = api.batch(...uniqueUnions.map((type) => type.getTypes.gen()));
-        for (let i = 0; i < uniqueUnions.length; i++) {
-            unionBranchesById.set(uniqueUnions[i].id, expanded[i] ?? []);
-        }
-    }
-
-    const uncachedBranches = new Map<number, ts.Type>();
-    for (const type of effectiveByIndex.values()) {
-        if ((type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0 || nullableType(type)) continue;
-        const branches = type.isUnionType() ? (unionBranchesById.get(type.id) ?? []) : [type];
-        for (const branch of branches) {
-            if ((branch.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0 || nullableType(branch)) continue;
-            if (!caches.assignableClassesByTypeId.has(branch.id)) {
-                uncachedBranches.set(branch.id, branch);
-            }
-        }
-    }
-
-    if (uncachedBranches.size > 0) {
-        const branchList = [...uncachedBranches.values()];
-        const classTypes = dispatchContext.classTypes;
-        const classCount = classTypes.length;
-        const matchedByBranch = branchList.map((): ts.Type[] => []);
-        const checkCount = branchList.length * classCount;
-        for (let start = 0; start < checkCount; start += ASSIGNABILITY_BATCH_SIZE) {
-            const end = Math.min(start + ASSIGNABILITY_BATCH_SIZE, checkCount);
-            const checks: ts.AnyAPIRequestGenerator<boolean>[] = [];
-            for (let index = start; index < end; index++) {
-                const branch = branchList[Math.floor(index / classCount)];
-                checks.push(checker.isTypeAssignableTo.gen(classTypes[index % classCount], branch));
-            }
-            const results = api.batch(...checks);
-            for (let index = start; index < end; index++) {
-                if (results[index - start]) {
-                    matchedByBranch[Math.floor(index / classCount)].push(classTypes[index % classCount]);
+        if (receiver) {
+            const name = propertyNameForExpression(expr);
+            if (!name) continue;
+            members.push([receiver, name]);
+            typeNodes.push(receiver);
+            if (receiver.kind === ts.SyntaxKind.ThisKeyword) {
+                thisReceivers.push(receiver);
+                if (!ts.isNewExpression(item.call)) {
+                    symbolNodes.push(ts.isPropertyAccessExpression(expr) ? expr.name : expr);
                 }
+            } else if (ts.isPropertyAccessExpression(receiver) && receiver.expression.kind === ts.SyntaxKind.ThisKeyword) {
+                symbolNodes.push(receiver.name);
+            }
+            if (ts.isIdentifier(receiver)) symbolNodes.push(receiver);
+        } else {
+            symbolNodes.push(expr);
+            if (ts.isIdentifier(expr) && (ts.isNewExpression(item.call) || !item.call.questionDotToken)) {
+                typeNodes.push(expr);
+                directCalls.push(item.call);
+                continue;
             }
         }
-        for (let index = 0; index < branchList.length; index++) {
-            caches.assignableClassesByTypeId.set(branchList[index].id, matchedByBranch[index]);
+        for (const arg of item.call.arguments ?? []) {
+            if (needsArgumentType(arg)) typeNodes.push(arg);
         }
     }
-
-    return { rawByIndex, effectiveByIndex };
+    if (!typeNodes.length && !symbolNodes.length) return context;
+    const [typesByNode, symbols] = yield* ts.all(
+        callTypesGen(checker, typeNodes),
+        checker.getSymbolAtLocation.gen(symbolNodes),
+    );
+    const symbolsByNode = new Map<ts.Node, ts.Symbol | undefined>();
+    const aliases = new Map<number, ts.Symbol>();
+    for (let i = 0; i < symbolNodes.length; i++) {
+        const symbol = symbols[i];
+        symbolsByNode.set(symbolNodes[i], symbol);
+        if (symbol && (symbol.flags & ts.SymbolFlags.Alias) !== 0 && !context.caches.resolvedSymbolById.has(symbol.id)) {
+            aliases.set(symbol.id, symbol);
+        }
+    }
+    const constraints = new Map<number, ts.Expression>();
+    for (const receiver of thisReceivers) {
+        const type = typesByNode.get(receiver)!;
+        if ((type.flags & ts.TypeFlags.TypeParameter) !== 0 && !context.caches.baseConstraintByTypeId.has(type.id)) {
+            constraints.set(type.id, receiver);
+        }
+    }
+    // The native API caches these lists on each type only after the request
+    // completes. Group concurrent lookups by both type and signature kind.
+    const calls = new Set<ts.Type>();
+    const constructs = new Set<ts.Type>();
+    for (const call of directCalls) {
+        const type = typesByNode.get(call.expression)!;
+        if ((type.flags & ts.TypeFlags.Object) === 0) continue;
+        (ts.isNewExpression(call) ? constructs : calls).add(type);
+    }
+    // Overlap ordinary receiver lookups with the current chunk. Unions
+    // need individual branch lookups after optional-chain filtering.
+    const properties = new Map<string, ts.APIRequestGenerator<ts.Symbol | undefined>>();
+    for (const [receiver, name] of members) {
+        const type = typesByNode.get(receiver)!;
+        if (type.isUnionType()
+            || (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.TypeParameter)) !== 0) continue;
+        const key = propertyKey(type, name);
+        if (context.caches.propertyOfTypeByKey.has(key) || properties.has(key)) continue;
+        properties.set(key, propertyOfTypeGen(checker, type, name, context.caches));
+    }
+    if (aliases.size || constraints.size || calls.size || constructs.size || properties.size) {
+        yield* ts.all(
+            ...properties.values(),
+            ...[...calls].map(type => type.getCallSignatures.gen()),
+            ...[...constructs].map(type => type.getConstructSignatures.gen()),
+            ...[...aliases.values()].map(symbol => resolvedSymbolGen(checker, symbol, context.caches)),
+            ...[...constraints.values()].map(receiver => thisReceiverDispatchTypeGen(checker, receiver, typesByNode.get(receiver)!, context.caches)),
+        );
+    }
+    return { ...context, typesByNode, symbolsByNode };
 }
 
 function analyzeProgramEvidence(
@@ -1957,55 +2014,29 @@ function analyzeProgramEvidence(
         }
     }
 
-    // Preserve program.getSourceFileNames() order so concrete class dispatch
-    // candidates keep the compiler program's exact order without fetching
-    // external .d.ts files over IPC.
-    const allProjectSourceFiles: ts.SourceFile[] = [];
-    const seenDispatchFiles = new Set<string>();
-    for (const fileName of program.getSourceFileNames()) {
-        const normalized = path.posix.normalize(fileName.replace(/\\/g, '/'));
-        const sf = resolvedSourceFilesByVirtualPath.get(normalized);
-        if (sf && !seenDispatchFiles.has(normalized)) {
-            seenDispatchFiles.add(normalized);
-            allProjectSourceFiles.push(sf);
-        }
-    }
-    for (const [normalized, sf] of resolvedSourceFilesByVirtualPath) {
-        if (!seenDispatchFiles.has(normalized)) {
-            allProjectSourceFiles.push(sf);
-        }
-    }
-    const dispatchContext = collectProjectDispatchContext(api, checker, allProjectSourceFiles, batched);
-    const caches: AnalysisCaches = {
-        resolvedSymbolById: new Map(),
-        propertyOfTypeByKey: new Map(),
-        implementationsBySymbolId: new Map(),
-        assignableClassesByTypeId: new Map(),
-        baseConstraintByTypeId: new Map(),
-    };
-    const context: AnalysisContext = {
-        projectFilesByVirtualPath,
-        projectCanonicalPaths,
-        caches,
-        skipExternalHandles: batched,
-        declarationTargets,
-    };
-
     const occurrencesByFile = new Map<string, TypeScriptCallEvidence[]>();
     const workItems: CallWorkItem[] = [];
 
+    const classesByPath = new Map<string, ts.Identifier[]>();
     for (const projectFile of projectFiles) {
-        if (sourceFiles && !sourceFiles.has(projectFile.projectPath)) continue;
-        const sourceFile = resolvedSourceFilesByVirtualPath.get(projectFile.virtualPath);
+        const selected = !sourceFiles || sourceFiles.has(projectFile.projectPath);
         const fileOccurrences: TypeScriptCallEvidence[] = [];
-        occurrencesByFile.set(projectFile.projectPath, fileOccurrences);
-        if (!sourceFile || sourceFile.isDeclarationFile) continue;
+        if (selected) occurrencesByFile.set(projectFile.projectPath, fileOccurrences);
+        const sourceFile = resolvedSourceFilesByVirtualPath.get(projectFile.virtualPath);
+        if (!sourceFile) continue;
 
+        // Even an unselected file can implement a member called from a selected file.
+        const collectCalls = selected && !sourceFile.isDeclarationFile;
+        const classes: ts.Identifier[] = [];
+        classesByPath.set(projectFile.virtualPath, classes);
         const visit = (node: ts.Node): void => {
-            if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+            if (ts.isClassDeclaration(node) && node.name) {
+                const isAbstract = node.modifiers?.some(modifier => modifier.kind === ts.SyntaxKind.AbstractKeyword);
+                if (!isAbstract) classes.push(node.name);
+            } else if (collectCalls && (ts.isCallExpression(node) || ts.isNewExpression(node))) {
                 workItems.push({ kind: 'call', call: node, sourceFile, projectFile, fileOccurrences });
-            } else if (
-                (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))
+            } else if (collectCalls
+                && (ts.isJsxOpeningElement(node) || ts.isJsxSelfClosingElement(node))
                 && !isIntrinsicJsxTag(node.tagName)
             ) {
                 workItems.push({ kind: 'jsx', element: node, sourceFile, projectFile, fileOccurrences });
@@ -2015,18 +2046,53 @@ function analyzeProgramEvidence(
         visit(sourceFile);
     }
 
+    // Preserve program.getSourceFileNames() order so concrete class dispatch
+    // candidates keep the compiler program's exact order without fetching
+    // external .d.ts files over IPC.
+    const classNames: ts.Identifier[] = [];
+    const appendClasses = (fileName: string): void => {
+        const classes = classesByPath.get(fileName);
+        if (!classes) return;
+        for (const name of classes) classNames.push(name);
+        classesByPath.delete(fileName);
+    };
+    for (const fileName of program.getSourceFileNames()) {
+        appendClasses(path.posix.normalize(fileName.replace(/\\/g, '/')));
+    }
+    for (const fileName of resolvedSourceFilesByVirtualPath.keys()) appendClasses(fileName);
+    const dispatchContext = collectProjectDispatchContext(api, checker, classNames, batched);
+    const caches: AnalysisCaches = {
+        symbolsByLocation: batched ? new Map() : undefined,
+        resolvedSymbolById: new Map(),
+        assignableByPair: new Map(),
+        constructedTypes: new Map(),
+        propertyOfTypeByKey: new Map(),
+        implementationsBySymbolId: new Map(),
+        baseConstraintByTypeId: new Map(),
+    };
+    const context: AnalysisContext = {
+        projectFilesByVirtualPath,
+        projectCanonicalPaths,
+        externalPaths: new Set(),
+        caches,
+        skipExternalHandles: batched,
+        declarationTargets,
+    };
+
     if (workItems.length > 0) {
         if (!api) {
             throw new Error('TypeScript 7.1 native batch API is unavailable on the active program; cannot analyze call occurrences.');
         }
         const chunkSize = batched ? CALL_BATCH_CHUNK_SIZE : 1;
-        for (let start = 0; start < workItems.length; start += chunkSize) {
-            const chunk = workItems.slice(start, start + chunkSize);
-            const prewarmed = batched
-                ? prewarmMemberReceiversForChunk(api, checker, chunk, dispatchContext, caches)
-                : undefined;
-            const results = api.batch(
-                ...chunk.map((item, index) => (
+        let chunk = workItems.slice(0, chunkSize);
+        let callContext = batched ? api.batch(prewarmCallsGen(checker, chunk, context))[0] : context;
+        // The next chunk's location requests share the current chunk's IPC
+        // round trips. batch() finishes both before we advance or publish rows.
+        for (let start = chunkSize; chunk.length; start += chunkSize) {
+            const next = workItems.slice(start, start + chunkSize);
+            const [nextContext, results] = api.batch(
+                prewarmCallsGen(checker, batched ? next : [], context),
+                ts.all(...chunk.map(item => (
                     item.kind === 'jsx'
                         ? evidenceForJsxComponentGen(
                             checker,
@@ -2040,16 +2106,16 @@ function analyzeProgramEvidence(
                             item.call,
                             item.sourceFile,
                             item.projectFile,
-                            context,
+                            callContext,
                             dispatchContext,
-                            prewarmed?.rawByIndex.get(index),
-                            prewarmed?.effectiveByIndex.get(index),
                         )
-                )),
+                ))),
             );
             for (let index = 0; index < chunk.length; index++) {
                 chunk[index].fileOccurrences.push(results[index]);
             }
+            chunk = next;
+            callContext = nextContext;
         }
     }
 

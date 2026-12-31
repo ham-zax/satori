@@ -95,6 +95,8 @@ export class TypeScriptReferenceDeclarationCache {
         private readonly maxBytes = DEFAULT_REFERENCE_CACHE_BYTES,
         private readonly options: {
             readonly stateDirectory?: string;
+            /** Read and validate saved proofs without writing back to disk. */
+            readonly readOnly?: boolean;
             /** Re-establishes admission when a saved proof is reused. */
             readonly resourceBudget?: TypeScriptSourceBudget;
         } = {},
@@ -228,7 +230,7 @@ export class TypeScriptReferenceDeclarationCache {
      * still validates each entry, so a lost update only costs a future miss.
      */
     flush(): void {
-        if (!this.savedTarget || !this.dirty) return;
+        if (this.options.readOnly || !this.savedTarget || !this.dirty) return;
         const payload = this.snapshotDocument();
         if (payload === undefined) return;
         const { filePath } = this.savedTarget;

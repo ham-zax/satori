@@ -1,3 +1,4 @@
+import type { Section, SnapshotSpool } from './snapshot-spool';
 import { indexForks, queryDirectories, spliceRows } from './query-index';
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import type { RelationshipManifest, RelationshipRecord, SymbolRecord } from '../symbols';
@@ -8,7 +9,8 @@ import { buildSymbolMetadataCorpusChunked } from './metadata';
 import type { PackedRows, SymbolColumn } from './snapshot-index';
 import type { SnapshotAdjacencyInput, SnapshotRegistryOk, SnapshotVerificationOk } from './snapshot';
 
-type EncodedEdge = { file: string; imports: boolean; source?: string; target?: string; bytes: Buffer };
+type EncodedEdge = { file: string; imports: boolean; source?: string; target?: string }
+    & ({ bytes: Buffer } | { record: RelationshipRecord });
 export type EdgeShards = Map<string, { edges: EncodedEdge[]; claimKeys: string[] }>;
 
 /** Elapsed-time budget between event-loop yields while packing a snapshot. */
@@ -146,16 +148,25 @@ function isJsonLossless(value: unknown): boolean {
 }
 
 /** Preserve both stable sort passes of the full reader without retaining its graph. */
+function edgeBytes(record: RelationshipRecord): Buffer {
+    return isJsonLossless(record) ? Buffer.from(JSON.stringify(record)) : encodeExceptionalRow(record);
+}
+
+function orderedEdges(records: readonly RelationshipRecord[]) {
+    return [...records].sort(compareRelationshipRecords).sort(compareNavigationRelationshipRecords)
+        .map(record => ({ file: record.file, imports: record.type === 'IMPORTS',
+            source: record.sourceInstanceId, target: record.targetInstanceId, record }));
+}
+
 export function encodeShard(records: readonly RelationshipRecord[], claimKeys: string[] = []) {
-    const edges = [...records].sort(compareRelationshipRecords).sort(compareNavigationRelationshipRecords)
-        .map(r => ({ file: r.file, imports: r.type === 'IMPORTS', source: r.sourceInstanceId, target: r.targetInstanceId, bytes: isJsonLossless(r) ? Buffer.from(JSON.stringify(r)) : encodeExceptionalRow(r) }));
+    const edges = orderedEdges(records).map(({ record, ...edge }) => ({ ...edge, bytes: edgeBytes(record) }));
     return { edges, claimKeys };
 }
 
 export async function encodePublicationEdges(
     records: readonly RelationshipRecord[],
     manifest: RelationshipManifest,
-    claimsFor: (file: string) => readonly ResolutionClaim[] | undefined,
+    claimsFor: (file: string) => readonly ResolutionClaim[] | readonly string[] | undefined,
 ) {
     const recordsByFile = new Map<string, RelationshipRecord[]>();
     for (const record of records) {
@@ -173,32 +184,45 @@ export async function encodePublicationEdges(
         const fileRecords = recordsByFile.get(file.path) ?? [];
         for (const record of fileRecords) if (record.sourceInstanceId && record.targetInstanceId) recordCount++;
         validatedRecordCount += fileRecords.length;
-        edgeShards.set(
-            file.path,
-            encodeShard(
-                fileRecords,
-                shardClaimKeys(claimsFor(file.path)),
-            ),
-        );
+        const claimsOrKeys = claimsFor(file.path);
+        const claimKeys = claimsOrKeys === undefined || claimsOrKeys.length === 0
+            ? []
+            : typeof claimsOrKeys[0] === 'string'
+                ? [...(claimsOrKeys as readonly string[])]
+                : shardClaimKeys(claimsOrKeys as readonly ResolutionClaim[]);
+        // Defer JSON encoding until the row can be sent to its section.
+        edgeShards.set(file.path, { edges: orderedEdges(fileRecords), claimKeys });
         await packBudget.checkpoint();
     }
 
     return { edgeShards, recordCount, validatedRecordCount };
 }
 
-async function pack(rows: Buffer[]): Promise<PackedRows> {
-    const budget = new YieldBudget();
-    const offsets = new Uint32Array(rows.length + 1);
-    for (let i = 0; i < rows.length; i++) {
-        offsets[i + 1] = offsets[i] + rows[i].length;
-        if (budget.shouldYield()) await budget.yield();
-    }
-    const bytes = Buffer.allocUnsafe(offsets[rows.length]!);
-    for (let i = 0; i < rows.length; i++) {
-        rows[i]!.copy(bytes, offsets[i]!);
-        if (budget.shouldYield()) await budget.yield();
-    }
-    return { offsets, bytes };
+function rowWriter(count: number, spool?: SnapshotSpool) {
+    const offsets: Uint32Array = new Uint32Array(count + 1);
+    const start = spool?.offset ?? 0;
+    const chunks: Buffer[] = [];
+    let next = 0;
+    return {
+        append(row: Buffer) {
+            const id = next++;
+            const end = offsets[id] + row.length;
+            if (end > 0xffffffff) throw Error('Oversized navigation section');
+            offsets[next] = end;
+            if (spool) spool.write(row);
+            else chunks.push(row);
+            return id;
+        },
+        finish() {
+            if (next !== count) throw Error('Incomplete navigation snapshot');
+            return { offsets, bytes: spool ? spool.range(start) : Buffer.concat(chunks, offsets[next]) };
+        },
+    };
+}
+
+function resident<T extends { bytes: Section }>(rows: T): T & PackedRows {
+    if (!Buffer.isBuffer(rows.bytes)) throw Error('A snapshot fork requires addressable rows');
+    return { ...rows, bytes: rows.bytes } as T & PackedRows;
 }
 
 // JSON.stringify normally erases the sign of zero. Keep it for direct
@@ -213,7 +237,7 @@ function encodeExceptionalRow(symbol: SymbolRecord | RelationshipRecord): Buffer
 
 // Shard records are parsed JSON. Share ordered property names and the
 // publication's common extractor version, retaining any per-row override.
-async function packSymbols(symbols: readonly SymbolRecord[], parent?: { shapes: string[][]; extractorVersion?: string }) {
+async function packSymbols(symbols: readonly SymbolRecord[], parent?: { shapes: string[][]; extractorVersion?: string }, spool?: SnapshotSpool) {
     const budget = new YieldBudget();
     const extractorVersion = parent ? parent.extractorVersion : symbols[0]?.extractorVersion;
     const shapes: string[][] = parent?.shapes.slice() ?? [];
@@ -222,7 +246,7 @@ async function packSymbols(symbols: readonly SymbolRecord[], parent?: { shapes: 
         return keys.some(key => key.includes('\0')) ? 'j:' + JSON.stringify(keys) : 'k:' + keys.join('\0');
     }
     shapes.forEach((keys, id) => ids.set(signature(keys), id));
-    const rows: Buffer[] = new Array(symbols.length);
+    const rows = rowWriter(symbols.length, spool);
     for (let index = 0; index < symbols.length; index++) {
         // Symbols persist in JSON shards, so explicit undefined-valued keys
         // must not survive packing via the object fallback below: normalize to
@@ -233,7 +257,7 @@ async function packSymbols(symbols: readonly SymbolRecord[], parent?: { shapes: 
         const version = keys.indexOf('extractorVersion');
         if (version >= 0 && symbol.extractorVersion === extractorVersion) values[version] = null;
         if (keys.includes('__proto__') || !isJsonLossless(values)) {
-            rows[index] = encodeExceptionalRow(symbol);
+            rows.append(encodeExceptionalRow(symbol));
         } else {
             const key = signature(keys);
             let id = ids.get(key);
@@ -241,11 +265,11 @@ async function packSymbols(symbols: readonly SymbolRecord[], parent?: { shapes: 
                 id = shapes.push(keys) - 1;
                 ids.set(key, id);
             }
-            rows[index] = Buffer.from(JSON.stringify([id, ...values]));
+            rows.append(Buffer.from(JSON.stringify([id, ...values])));
         }
         if (budget.shouldYield()) await budget.yield();
     }
-    return { ...(await pack(rows)), shapes, extractorVersion };
+    return { ...rows.finish(), shapes, extractorVersion };
 }
 
 /**
@@ -339,25 +363,45 @@ function posting(ids: number[]): Buffer {
 }
 
 // The Rust builder orders these entries and merges parent posting lists.
-function directory(entries: Map<string, Buffer>): Buffer {
-    let size = 8 + 4 * entries.size;
-    for (const [key, data] of entries) size += 4 + Buffer.byteLength(key) + data.length;
-    const result = Buffer.allocUnsafe(size);
-    result.writeUInt32LE(entries.size);
-    let offset = 8 + 4 * entries.size;
+function directory(entries: Map<string, Buffer>, spool?: SnapshotSpool): Section {
+    const header = Buffer.allocUnsafe(8 + 4 * entries.size);
+    header.writeUInt32LE(entries.size);
+    let size = header.length;
     let i = 4;
     for (const [key, data] of entries) {
-        i = result.writeUInt32LE(offset, i);
-        offset = result.writeUInt32LE(Buffer.byteLength(key), offset);
-        offset += result.write(key, offset, 'utf8');
-        offset += data.copy(result, offset);
+        i = header.writeUInt32LE(size, i);
+        size += 4 + Buffer.byteLength(key) + data.length;
     }
-    result.writeUInt32LE(offset, i);
-    return result;
+    header.writeUInt32LE(size, i);
+    const start = spool?.offset ?? 0;
+    const result = spool ? undefined : Buffer.allocUnsafe(size);
+    let offset = 0;
+    const append = (bytes: Buffer) => {
+        if (spool) spool.write(bytes);
+        else offset += bytes.copy(result!, offset);
+    };
+    append(header);
+    const length = Buffer.allocUnsafe(4);
+    for (const [key, data] of entries) {
+        const text = Buffer.from(key);
+        length.writeUInt32LE(text.length);
+        append(length);
+        append(text);
+        append(data);
+    }
+    return spool ? spool.range(start) : result!;
 }
 
 export async function packSnapshot(registry: SnapshotRegistryOk, verification: SnapshotVerificationOk,
     adjacency: SnapshotAdjacencyInput, shards: EdgeShards, signal?: AbortSignal) {
+    const index = await buildSnapshot(registry, verification, adjacency, shards, signal);
+    const { claims, directory } = index;
+    if (!Buffer.isBuffer(claims) || !Buffer.isBuffer(directory)) throw Error('Expected resident snapshot');
+    return { ...index, symbols: resident(index.symbols), edges: resident(index.edges), claims, directory };
+}
+
+export async function buildSnapshot(registry: SnapshotRegistryOk, verification: SnapshotVerificationOk,
+    adjacency: SnapshotAdjacencyInput, shards: EdgeShards, signal?: AbortSignal, spool?: SnapshotSpool) {
     const budget = new YieldBudget();
     const fork = indexForks.get(registry.registry);
     const reg = fork?.replacement ?? registry.registry;
@@ -379,7 +423,10 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
             if (budget.shouldYield()) await budget.yield();
         }
     }
-    const edges: Buffer[] = [];
+    // Selective forks splice byte ranges by ordinal. Only replacement rows
+    // need random access. Full builds write directly to the private spool.
+    const rowSpool = fork ? undefined : spool;
+    const edges = rowWriter([...shards.values()].reduce((sum, shard) => sum + shard.edges.length, 0), rowSpool);
     // A file contributes every source seen in its records, even on partial
     // edges. Only sources with a resolved import can extend its frontier.
     const importers = new Set<string>();
@@ -392,13 +439,14 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
     const importersByFile = new Map<string, Set<string>>();
     const endpoints = new Map<string, number[]>();
     for (const file of [...shards.keys()].sort()) {
-        for (const { source, target, bytes, file: path } of shards.get(file)!.edges) {
+        for (const edge of shards.get(file)!.edges) {
+            const { source, target, file: path } = edge;
             if (source && importers.has(source)) {
                 let owners = importersByFile.get(path);
                 if (!owners) importersByFile.set(path, owners = new Set());
                 owners.add(source);
             }
-            const id = edges.push(bytes) - 1;
+            const id = edges.append('bytes' in edge ? edge.bytes : edgeBytes(edge.record));
             for (const key of [source && 'out:' + source, target && 'in:' + target]) {
                 if (!key) continue;
                 const list = endpoints.get(key);
@@ -408,23 +456,33 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
             if (budget.shouldYield()) await budget.yield();
         }
     }
-    if (!fork && edges.length !== adjacency.adjacency.validatedRecordCount) throw Error('Incomplete navigation snapshot');
+    let packedEdges = edges.finish();
+    if (!fork && packedEdges.offsets.length - 1 !== adjacency.adjacency.validatedRecordCount) throw Error('Incomplete navigation snapshot');
     for (const [key, ids] of endpoints) {
         add(key, ids);
         if (budget.shouldYield()) await budget.yield();
     }
+    endpoints.clear();
+    importers.clear();
 
     // Preserve JavaScript Unicode segmentation, Math.log and UTF-16 tie ordering.
     const corpus = await buildSymbolMetadataCorpusChunked(reg, registry.manifestHash);
     let lengths = new Array<number>(reg.symbols.length).fill(-1);
-    corpus.docs.forEach((symbol, i) => { lengths[ordinals.get(symbol)!] = corpus.docLengths[i]; });
+    // The corpus excludes file and unnamed symbols. Translate each document
+    // to its registry ordinal once, across all terms that reference it.
+    const docOrdinals = corpus.docs.map((symbol, doc) => {
+        const ordinal = ordinals.get(symbol)!;
+        lengths[ordinal] = corpus.docLengths[doc];
+        return ordinal;
+    });
+    ordinals.clear();
     for (const [term, postings] of corpus.postings) {
         const bytes = Buffer.allocUnsafe(16 + 16 * postings.length);
         bytes.fill(0, 0, 16);
-        for (const [i, { doc, tf }] of postings.entries()) {
-            const s = corpus.docs[doc];
+        for (let i = 0; i < postings.length; i++) {
+            const { doc, tf } = postings[i];
             const p = 16 + 16 * i;
-            bytes.writeUInt32LE(ordinals.get(s)!, p);
+            bytes.writeUInt32LE(docOrdinals[doc], p);
             bytes.writeUInt32LE(0, p + 4);
             bytes.writeUInt32LE(tf, p + 8);
             bytes.writeUInt32LE(corpus.docLengths[doc], p + 12);
@@ -432,6 +490,8 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
         entries.set('term:' + term, bytes);
         if (budget.shouldYield()) await budget.yield();
     }
+    const entriesBuffer = directory(entries, spool);
+    entries.clear();
     // Keep only file ordinals. Evidence is read from the verified shards on demand.
     const semanticKeys = new Map(fork?.parent.semanticKeys);
     const claims = new Map<string, number[]>();
@@ -451,9 +511,11 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
         claimDirectory.set(key, posting(ids));
         if (budget.shouldYield()) await budget.yield();
     }
+    claims.clear();
+    const claimDirectoryBuffer = directory(claimDirectory, spool);
+    claimDirectory.clear();
     const { recordCount, validatedRecordCount } = adjacency.adjacency;
-    let symbols = await packSymbols(reg.symbols, fork?.parent.symbols);
-    let packedEdges = await pack(edges);
+    let symbols = await packSymbols(reg.symbols, fork?.parent.symbols, rowSpool);
     // Match the full build's metadata order even when replaced rows came first.
     const orderedSemanticKeys: [string, string][] = [];
     const orderedImportersByFile = fork ? new Map<string, Set<string>>() : importersByFile;
@@ -461,11 +523,11 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
     if (fork) {
         const { parent, retained, changed } = fork;
         const files = new Uint32Array(adjacency.manifest.files.length);
-        const symbolMap = spliceRows(parent.symbols, symbols, registry.registry.manifest.files.map((file, i) => ({
+        const symbolMap = spliceRows(parent.symbols, resident(symbols), registry.registry.manifest.files.map((file, i) => ({
             before: parent.registry.registry.manifest.files[i].symbolCount,
             after: file.symbolCount, replace: changed.has(file.path),
         })));
-        const edgeMap = spliceRows(parent.edges, packedEdges, adjacency.manifest.files.map((file, i) => {
+        const edgeMap = spliceRows(parent.edges, resident(packedEdges), adjacency.manifest.files.map((file, i) => {
             const replace = !retained.has(file.path);
             files[i] = replace ? 0xffffffff : i;
             const owners = (replace ? importersByFile : parent.importersByFile).get(file.path);
@@ -482,7 +544,7 @@ export async function packSnapshot(registry: SnapshotRegistryOk, verification: S
         packedEdges = edgeMap.rows;
         mapping = { parent, symbols: symbolMap, edges: edgeMap, files };
     }
-    const directories = await queryDirectories(directory(claimDirectory), directory(entries), lengths, mapping, signal);
+    const directories = await queryDirectories(claimDirectoryBuffer, entriesBuffer, lengths, mapping, signal, spool);
     return {
         registry: { ...registry, registry: { manifest: registry.registry.manifest, warnings: reg.warnings } },
         verification,

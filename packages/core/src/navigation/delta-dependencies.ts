@@ -1,3 +1,7 @@
+import {
+    dependencyTargetFilesFromCompactTable,
+    getPackedResolutionClaims,
+} from '../relationships/claim-codec';
 import { inheritedSemanticKeys } from './semantic-delta';
 import type { RelationshipAnalysisEvidence } from '../relationships/builder';
 import { resolveRelativeModulePath } from '../relationships/python-resolution';
@@ -23,11 +27,18 @@ export function dependencyKeys(
         const resolved = resolveRelativeModulePath(file, binding.moduleSpecifier, registry, language, files);
         if (resolved) keys.add(target(resolved));
     }
-    for (const claim of evidence.resolutionClaims ?? []) {
-        for (const key of claim.dependencyKeys) {
-            const path = key.startsWith('typescript-target:') ? key.slice('typescript-target:'.length) : key;
-            const colon = path.indexOf(':');
-            if (colon > 0) keys.add(target(path.slice(0, colon)));
+    const packed = getPackedResolutionClaims(evidence);
+    if (packed) {
+        for (const targetFile of dependencyTargetFilesFromCompactTable(packed.table)) {
+            keys.add(target(targetFile));
+        }
+    } else {
+        for (const claim of evidence.resolutionClaims ?? []) {
+            for (const key of claim.dependencyKeys) {
+                const path = key.startsWith('typescript-target:') ? key.slice('typescript-target:'.length) : key;
+                const colon = path.indexOf(':');
+                if (colon > 0) keys.add(target(path.slice(0, colon)));
+            }
         }
     }
     return [...keys];

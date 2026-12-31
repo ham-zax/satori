@@ -1256,3 +1256,321 @@ test('pinned L1 helper satisfies frozen reference fixtures contract for potion_s
         );
     }
 });
+
+test('Potion binary PTF1 framing handles fragmented chunks, unaligned offsets, and mixed JSON/binary frames', async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-potion-bin-'));
+    const helperPath = path.join(root, 'binary-worker.cjs');
+    const modelPath = path.join(root, 'model');
+    fs.mkdirSync(modelPath);
+    fs.writeFileSync(helperPath, `${NODE_SHEBANG}
+const readline = require('node:readline');
+process.stdout.write(JSON.stringify({
+  ready: true,
+  modelLoadedOnce: true,
+  retainedTokenLimit: 4096,
+  networkBlocked: true,
+  binaryF32Frames: true,
+}) + '\\n');
+
+function makeUnitVec(seed) {
+  const f32 = new Float32Array(256);
+  let sumSq = 0;
+  for (let i = 0; i < 256; i++) {
+    const v = Math.sin(seed * 13.37 + i * 0.71) * (i % 2 === 0 ? 1 : -1);
+    f32[i] = v;
+    sumSq += v * v;
+  }
+  const inv = 1 / Math.sqrt(sumSq);
+  for (let i = 0; i < 256; i++) f32[i] = f32[i] * inv;
+  return f32;
+}
+
+function encodeBinary(kind, id, items) {
+  const idBuf = Buffer.from(id, 'utf8');
+  const count = items.length;
+  const dim = 256;
+  const total = 16 + count * 4 + count * dim * 4 + idBuf.length;
+  const buf = Buffer.allocUnsafe(total);
+  buf.write('PTF1', 0, 'ascii');
+  buf[4] = kind;
+  buf[5] = 0;
+  buf.writeUInt16LE(idBuf.length, 6);
+  buf.writeUInt32LE(count, 8);
+  buf.writeUInt32LE(dim, 12);
+  let off = 16;
+  for (const item of items) {
+    buf.writeUInt32LE(item.tokens, off);
+    off += 4;
+  }
+  for (const item of items) {
+    Buffer.from(item.vec.buffer, item.vec.byteOffset, item.vec.byteLength).copy(buf, off);
+    off += dim * 4;
+  }
+  idBuf.copy(buf, off);
+  return buf;
+}
+
+let pendingQueue = [];
+const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + '\\n', () => process.exit(0));
+    return;
+  }
+  if (req.format !== 'f32_le') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: false, errorCode: 'EXPECTED_F32_LE' }) + '\\n');
+    return;
+  }
+  if (req.op === 'encode') {
+    if (req.text === '__dribble__') {
+      const frame = encodeBinary(1, req.id, [{ tokens: 7, vec: makeUnitVec(11) }]);
+      // Split across odd byte boundaries: 1B, 2B, 5B, 11B, 17B, ...
+      const pieces = [1, 2, 5, 11, 17, 63];
+      let pos = 0, step = 0;
+      const sendNext = () => {
+        if (pos >= frame.length) return;
+        const len = pieces[step++ % pieces.length];
+        process.stdout.write(frame.subarray(pos, Math.min(frame.length, pos + len)), () => setTimeout(sendNext, 1));
+        pos += len;
+      };
+      sendNext();
+      return;
+    }
+    if (req.text === '__combine_err__') {
+      // Combine a JSON error + a queued binary frame in one write to force unaligned offset!
+      const errBuf = Buffer.from(JSON.stringify({ id: req.id, ok: false, errorCode: 'EMPTY_INPUT' }) + '\\n', 'utf8');
+      const queued = pendingQueue.splice(0);
+      process.stdout.write(Buffer.concat([errBuf, ...queued]));
+      return;
+    }
+    if (req.text === '__queue_bin__') {
+      pendingQueue.push(encodeBinary(1, req.id, [{ tokens: 5, vec: makeUnitVec(29) }]));
+      return;
+    }
+    process.stdout.write(encodeBinary(1, req.id, [{ tokens: 3, vec: makeUnitVec(req.text.length) }]));
+    return;
+  }
+  if (req.op === 'encode_batch') {
+    const items = req.texts.map((text, idx) => ({ tokens: idx + 1, vec: makeUnitVec(text.length + idx) }));
+    process.stdout.write(encodeBinary(2, req.id, items));
+  }
+});
+`, { mode: 0o755 });
+
+    const embedding = new TestPotionEmbedding({
+        helperPath,
+        modelPath,
+        requestTimeoutMs: 5_000,
+        startupTimeoutMs: 5_000,
+        maxBatchItems: 16,
+    });
+    t.after(async () => {
+        await embedding.close();
+        fs.rmSync(root, { recursive: true, force: true });
+    });
+    await (embedding as unknown as { start(): Promise<void> }).start();
+
+    const dribbled = await embedding.embedQuery('__dribble__');
+    assert.equal(dribbled.dimension, POTION_DIMENSION);
+    assert.equal(dribbled.vector.length, POTION_DIMENSION);
+    assert.ok(dribbled.vector.every((v) => Number.isFinite(v) && Math.fround(v) === v));
+
+    // Coalesce JSON error + binary reply in one stdout write (forces non-4-byte-aligned offset).
+    const queuedPromise = embedding.embedQuery('__queue_bin__');
+    const errPromise = embedding.embedQuery('__combine_err__');
+    await assert.rejects(
+        errPromise,
+        (error: unknown) => error instanceof EmbeddingProviderError
+            && error.code === 'EMBEDDING_PROVIDER_INVALID_REQUEST'
+            && error.message.includes('EMPTY_INPUT'),
+    );
+    const unaligned = await queuedPromise;
+    assert.equal(unaligned.vector.length, POTION_DIMENSION);
+    assert.ok(unaligned.vector.every((v) => Number.isFinite(v) && Math.fround(v) === v));
+
+    const batch = await embedding.embedDocuments(['alpha', 'beta', 'gamma', 'delta']);
+    assert.equal(batch.length, 4);
+    for (const item of batch) {
+        assert.equal(item.vector.length, POTION_DIMENSION);
+        assert.ok(item.vector.every((v) => Number.isFinite(v) && Math.fround(v) === v));
+    }
+});
+
+test('Potion binary PTF1 framing fails closed on malformed headers, oversized frames, and invalid floats', async (t) => {
+    const cases: Array<{ name: string; buildFrame: (id: string) => Buffer }> = [
+        {
+            name: 'bad magic',
+            buildFrame: () => Buffer.from('PTF20000000000000000', 'ascii'),
+        },
+        {
+            name: 'non-zero reserved byte',
+            buildFrame: (id) => {
+                const buf = Buffer.alloc(16 + 4 + 256 * 4 + id.length);
+                buf.write('PTF1', 0, 'ascii');
+                buf[4] = 1;
+                buf[5] = 1;
+                buf.writeUInt16LE(id.length, 6);
+                buf.writeUInt32LE(1, 8);
+                buf.writeUInt32LE(256, 12);
+                buf.write(id, 16 + 4 + 256 * 4, 'utf8');
+                return buf;
+            },
+        },
+        {
+            name: 'single kind with count=2',
+            buildFrame: (id) => {
+                const buf = Buffer.alloc(16 + 8 + 2 * 256 * 4 + id.length);
+                buf.write('PTF1', 0, 'ascii');
+                buf[4] = 1;
+                buf[5] = 0;
+                buf.writeUInt16LE(id.length, 6);
+                buf.writeUInt32LE(2, 8);
+                buf.writeUInt32LE(256, 12);
+                buf.write(id, 16 + 8 + 2 * 256 * 4, 'utf8');
+                return buf;
+            },
+        },
+        {
+            name: 'oversized frame count',
+            buildFrame: (id) => {
+                const buf = Buffer.alloc(16);
+                buf.write('PTF1', 0, 'ascii');
+                buf[4] = 2;
+                buf[5] = 0;
+                buf.writeUInt16LE(id.length, 6);
+                buf.writeUInt32LE(64, 8);
+                buf.writeUInt32LE(4096, 12);
+                return buf;
+            },
+        },
+        {
+            name: 'NaN float inside binary vector',
+            buildFrame: (id) => {
+                const buf = Buffer.alloc(16 + 4 + 256 * 4 + id.length);
+                buf.write('PTF1', 0, 'ascii');
+                buf[4] = 1;
+                buf[5] = 0;
+                buf.writeUInt16LE(id.length, 6);
+                buf.writeUInt32LE(1, 8);
+                buf.writeUInt32LE(256, 12);
+                buf.writeUInt32LE(5, 16);
+                buf.writeFloatLE(Number.NaN, 20);
+                buf.write(id, 20 + 256 * 4, 'utf8');
+                return buf;
+            },
+        },
+        {
+            name: 'wrong dimension inside binary frame',
+            buildFrame: (id) => {
+                const buf = Buffer.alloc(16 + 4 + 128 * 4 + id.length);
+                buf.write('PTF1', 0, 'ascii');
+                buf[4] = 1;
+                buf[5] = 0;
+                buf.writeUInt16LE(id.length, 6);
+                buf.writeUInt32LE(1, 8);
+                buf.writeUInt32LE(128, 12);
+                buf.writeUInt32LE(5, 16);
+                buf.writeFloatLE(1.0, 20);
+                buf.write(id, 20 + 128 * 4, 'utf8');
+                return buf;
+            },
+        },
+    ];
+
+    for (const testCase of cases) {
+        const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-potion-badbin-'));
+        const helperPath = path.join(root, 'bad-binary-worker.cjs');
+        const modelPath = path.join(root, 'model');
+        fs.mkdirSync(modelPath);
+        const frameFactory = testCase.buildFrame.toString();
+        fs.writeFileSync(helperPath, `${NODE_SHEBANG}
+const readline = require('node:readline');
+const buildFrame = ${frameFactory};
+process.stdout.write(JSON.stringify({
+  ready: true, modelLoadedOnce: true, retainedTokenLimit: 4096, networkBlocked: true, binaryF32Frames: true,
+}) + '\\n');
+const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+lines.on('line', (line) => {
+  const req = JSON.parse(line);
+  if (req.op === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: req.id, ok: true }) + '\\n', () => process.exit(0));
+    return;
+  }
+  process.stdout.write(buildFrame(req.id));
+});
+`, { mode: 0o755 });
+        const embedding = new TestPotionEmbedding({
+            helperPath,
+            modelPath,
+            requestTimeoutMs: 2_000,
+            startupTimeoutMs: 2_000,
+            maxBatchItems: 4,
+        });
+        t.after(async () => {
+            await embedding.close();
+            fs.rmSync(root, { recursive: true, force: true });
+        });
+        await (embedding as unknown as { start(): Promise<void> }).start();
+        await assert.rejects(
+            embedding.embedQuery('trigger'),
+            (error: unknown) => error instanceof EmbeddingProviderError
+                && error.code === 'EMBEDDING_PROVIDER_ERROR',
+            `Expected EMBEDDING_PROVIDER_ERROR for malformed binary case: ${testCase.name}`,
+        );
+    }
+});
+
+test('pinned L1 helper binary PTF1 frames match JSON frames bit-for-bit in float32', {
+    skip: !realHelperPath || !realModelPath,
+}, async (t) => {
+    const rawWorker = await createRawWorkerClient(realHelperPath as string, realModelPath as string);
+    const embedding = await PotionEmbedding.create({
+        helperPath: realHelperPath as string,
+        modelPath: realModelPath as string,
+        startupTimeoutMs: REAL_HELPER_TEST_TIMEOUT_MS,
+        requestTimeoutMs: REAL_HELPER_TEST_TIMEOUT_MS,
+    });
+    t.after(async () => {
+        await rawWorker.close();
+        await embedding.close();
+    });
+
+    const binaryActive = (embedding as unknown as { binaryF32Frames: boolean }).binaryF32Frames;
+    assert.equal(binaryActive, true, 'real helper should negotiate binaryF32Frames: true');
+
+    const toF32Bits = (vec: readonly number[]): Uint32Array => new Uint32Array(Float32Array.from(vec).buffer);
+
+    const texts = [
+        'export function buildIdentifierPostingsBuffer(files: readonly string[]): Buffer { return Buffer.alloc(0); }',
+        'where is runtime configuration resolved for offline potion embeddings?',
+        'const café = "naïve résumé 東京";',
+        'SELECT source_key, target_key FROM relationships WHERE confidence = 1;',
+        'class NativeCandidate { private readonly spool: number; }',
+    ];
+
+    // 1. Single query parity (binary PTF1 vs raw JSON)
+    for (const text of texts) {
+        const jsonRes = await rawWorker.send({ op: 'encode', role: 'query', text });
+        assert.equal(jsonRes.ok, true);
+        const binRes = await embedding.embedQuery(text);
+        assert.deepEqual(
+            Array.from(toF32Bits(binRes.vector)),
+            Array.from(toF32Bits(jsonRes.vector!)),
+            `Single query float32 bits diverged for: ${text.slice(0, 40)}`,
+        );
+    }
+
+    // 2. Multi-item batch parity (binary PTF1 vs raw JSON)
+    const jsonBatch = await rawWorker.send({ op: 'encode_batch', texts });
+    assert.equal(jsonBatch.ok, true);
+    const binBatch = await embedding.embedDocuments(texts);
+    assert.equal(binBatch.length, texts.length);
+    for (let i = 0; i < texts.length; i += 1) {
+        assert.deepEqual(
+            Array.from(toF32Bits(binBatch[i]!.vector)),
+            Array.from(toF32Bits(jsonBatch.items![i]!.vector)),
+            `Batch item ${i} float32 bits diverged`,
+        );
+    }
+});

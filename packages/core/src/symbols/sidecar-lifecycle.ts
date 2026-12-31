@@ -1,4 +1,6 @@
+import { SnapshotSpool } from '../navigation/snapshot-spool';
 import { indexForks } from '../navigation/query-index';
+import { getPackedResolutionClaims, shardClaimKeysFromCompactTable } from '../relationships/claim-codec';
 import { dependencyKeys } from '../navigation/delta-dependencies';
 import { NavigationPackWriter } from './navigation-pack';
 import childProcess from 'node:child_process';
@@ -83,6 +85,11 @@ export interface StagePublicationNavigationInput {
     identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>;
     /** Per-file strict UTF-8 witness over the hashed source bytes (persisted postings flag). */
     identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>;
+    /** Pre-built full-index identifier postings buffer (built early so raw token maps can be freed before TS resolution). */
+    prebuiltIdentifierPostings?: {
+        readonly buffer: Buffer | null;
+        readonly buildMs?: number;
+    };
     providerCoverage?: readonly SemanticProviderCoverage[];
     deltaReuse?: {
         retainedKeys?: ReadonlyMap<string, string[]>;
@@ -136,6 +143,7 @@ export async function writePublicationNavigationSnapshot(
     input: PublicationNavigationSnapshotInput,
     pack?: NavigationPackWriter,
     signal?: AbortSignal,
+    spool?: SnapshotSpool,
 ): Promise<boolean> {
     const navigationRoot = path.resolve(input.navigationRoot);
     if (!NavigationDirectory || !resolveNavigationSnapshotPath(navigationRoot, input.publicationId)) return false;
@@ -144,7 +152,12 @@ export async function writePublicationNavigationSnapshot(
 
     const { edgeShards, recordCount, validatedRecordCount } = await encodePublicationEdges(
         input.records, input.relationshipManifest,
-        file => getRelationshipAnalysisEvidence(input.analysisByFile, file)?.resolutionClaims,
+        file => {
+            const evidence = getRelationshipAnalysisEvidence(input.analysisByFile, file);
+            const packed = getPackedResolutionClaims(evidence);
+            if (packed) return shardClaimKeysFromCompactTable(packed.table);
+            return evidence?.resolutionClaims;
+        },
     );
 
     const paths = new Set(input.symbolManifest.files.map(file => file.path));
@@ -196,7 +209,7 @@ export async function writePublicationNavigationSnapshot(
         normalizedRootPath: input.normalizedRootPath,
         publicationId: input.publicationId,
         navigationRoot,
-        initialWitness: initialWitness ?? undefined, pack,
+        initialWitness: initialWitness ?? undefined, pack, spool,
         registry,
         verification,
         adjacency,
@@ -437,6 +450,7 @@ export async function stagePublicationNavigation(
     const buildRoot = path.join(path.dirname(navigationRoot), uniqueSidecarEntryName(TEMP_ENTRY_PREFIX));
     let navigationStat: fs.Stats | undefined;
     let renamed = false;
+    let spool: SnapshotSpool | undefined;
     try {
         const pack = new NavigationPackWriter();
         const symbolsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -498,6 +512,9 @@ export async function stagePublicationNavigation(
                 });
                 identifierPostingsBudgetExceeded = identifierPostingsBuffer === null;
             }
+        } else if (input.prebuiltIdentifierPostings !== undefined) {
+            identifierPostingsBuffer = input.prebuiltIdentifierPostings.buffer;
+            identifierPostingsBudgetExceeded = identifierPostingsBuffer === null;
         } else if (input.identifierTokensByFile) {
             identifierPostingsBuffer = buildIdentifierPostingsBuffer(
                 input.registry.manifest.files.map((file) => ({
@@ -516,20 +533,29 @@ export async function stagePublicationNavigation(
                 { flag: 'wx' },
             );
             if (identifierPostingsStartedAt !== undefined) {
-                perfTrace('navigation.stage.identifier_postings', performance.now() - identifierPostingsStartedAt, {
-                    bytes: identifierPostingsBuffer.length,
-                    delta: Boolean(reuse),
-                });
+                perfTrace(
+                    'navigation.stage.identifier_postings',
+                    (performance.now() - identifierPostingsStartedAt) + (input.prebuiltIdentifierPostings?.buildMs ?? 0),
+                    {
+                        bytes: identifierPostingsBuffer.length,
+                        delta: Boolean(reuse),
+                    },
+                );
             }
         } else if (identifierPostingsBudgetExceeded && identifierPostingsStartedAt !== undefined) {
-            perfTrace('navigation.stage.identifier_postings', performance.now() - identifierPostingsStartedAt, {
-                bytes: 0,
-                delta: Boolean(reuse),
-                budgetExceeded: true,
-            });
+            perfTrace(
+                'navigation.stage.identifier_postings',
+                (performance.now() - identifierPostingsStartedAt) + (input.prebuiltIdentifierPostings?.buildMs ?? 0),
+                {
+                    bytes: 0,
+                    delta: Boolean(reuse),
+                    budgetExceeded: true,
+                },
+            );
         }
         const snapshotStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
         try {
+            spool = new SnapshotSpool(input.signal);
             await writePublicationNavigationSnapshot({
                 semanticKeys: input.semanticKeys,
                 retainedKeys: input.deltaReuse?.retainedKeys,
@@ -543,7 +569,7 @@ export async function stagePublicationNavigation(
                 analysisByFile: input.analysisByFile,
                 relationshipManifestHash: relationshipResult.manifestHash,
                 relationshipManifest: relationshipResult.manifest,
-            }, pack, input.signal);
+            }, pack, input.signal, spool);
         } catch (snapshotError) {
             input.signal?.throwIfAborted();
             // If the snapshot write already recorded and threw this error
@@ -620,6 +646,7 @@ export async function stagePublicationNavigation(
         }
         throw error;
     } finally {
+        spool?.close();
         await fs.promises.rm(buildRoot, { recursive: true, force: true }).catch(() => undefined);
     }
 }

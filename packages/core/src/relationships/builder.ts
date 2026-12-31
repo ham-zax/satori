@@ -1,7 +1,14 @@
 import {
-    canonicalizeRelationshipAnalysisEvidence,
     compareRelationshipRecords as compareShardRecords,
+    serializeRelationshipAnalysisEvidenceForShard,
 } from './shard-format';
+import {
+    attachPackedResolutionClaims,
+    compactTableMatchesChangedFiles,
+    extractResolvedCallClaimsFromCompactTable,
+    getPackedResolutionClaims,
+    type CompactResolutionClaimsTable,
+} from './claim-codec';
 import { drainResolutionWork, drainResolutionWorkAsync, type RelationshipResolutionWork, type RelationshipResolutionWorkOptions } from './resolution-work';
 import { isLanguageCapabilitySupportedForLanguage } from '../language';
 import type { LanguageAnalysisResult } from '../language-analysis';
@@ -145,6 +152,7 @@ function getEvidenceEntries(
 function attachResolutionClaims(
     analysisByFile: Map<string, RelationshipAnalysisEvidence> | Record<string, RelationshipAnalysisEvidence>,
     claimsByFile: Map<string, ResolutionClaim[]>,
+    packedClaimsByFile: Map<string, CompactResolutionClaimsTable>,
     sourceFiles?: ReadonlySet<string>,
 ): void {
     for (const [file, evidence] of getEvidenceEntries(analysisByFile)) {
@@ -152,18 +160,25 @@ function attachResolutionClaims(
         // Rebuilt owners replace all claims, even when a provider returns none.
         // Retained evidence can still belong to the previous publication, so
         // copy instead of mutating. No claims omits the field, as a fresh build does.
+        const packed = packedClaimsByFile.get(file);
         const claims = claimsByFile.get(file);
-        if (!claims && evidence.resolutionClaims === undefined) continue;
+        if (!packed && !claims && evidence.resolutionClaims === undefined && !getPackedResolutionClaims(evidence)) continue;
         const rest: { -readonly [K in keyof RelationshipAnalysisEvidence]: RelationshipAnalysisEvidence[K] } = { ...evidence };
         delete rest.resolutionClaims;
-        const nextEvidence: RelationshipAnalysisEvidence = claims
-            ? {
+        let nextEvidence: RelationshipAnalysisEvidence;
+        if (packed) {
+            nextEvidence = rest;
+            attachPackedResolutionClaims(nextEvidence, file, packed);
+        } else if (claims) {
+            nextEvidence = {
                 ...rest,
                 resolutionClaims: [...claims].sort((left, right) =>
                     left.callSpan.startByte - right.callSpan.startByte
                 ),
-            }
-            : rest;
+            };
+        } else {
+            nextEvidence = rest;
+        }
         if (analysisByFile instanceof Map) {
             analysisByFile.set(file, nextEvidence);
         } else {
@@ -201,6 +216,7 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
     const strategyRegistry = input.strategyRegistry ?? (input.semanticRegistry ? new DefaultLanguageResolutionStrategyRegistry(undefined, semanticRegistry) : defaultResolutionStrategyRegistry);
     const recordsByKey = new Map<string, RelationshipRecord>();
     const allClaimsByFile = new Map<string, ResolutionClaim[]>();
+    const allPackedClaimsByFile = new Map<string, CompactResolutionClaimsTable>();
 
     // 1. Partition files by strategy and language, evaluating capability eligibility per language
     const filesByStrategyAndLanguage = new Map<string, Map<string, Set<string>>>();
@@ -220,7 +236,7 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
             if (jsEvidence && (
                 jsEvidence.ownedSourceFiles !== undefined
                     ? jsEvidence.ownedSourceFiles.has(file.path)
-                    : jsEvidence.claimsByFile.has(file.path)
+                    : (jsEvidence.claimsByFile.has(file.path) || jsEvidence.packedClaimsByFile?.has(file.path) === true)
             )) {
                 strategy = 'typescript_semantic';
             }
@@ -306,9 +322,31 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
                 // Generic delta invalidation can select unchanged semantic owners.
                 // The provider's explicit affected set witnesses which retained
                 // claims remain current; all claims still pass central admission.
-                const fileClaims = evidence.affectedSourceFiles !== undefined && !evidence.affectedSourceFiles.has(file)
-                    ? getEvidence(input.analysisByFile, file)?.resolutionClaims ?? []
-                    : evidence.claimsByFile.get(file) ?? [];
+                const useRetained = evidence.affectedSourceFiles !== undefined && !evidence.affectedSourceFiles.has(file);
+                if (useRetained) {
+                    const retainedEvidence = getEvidence(input.analysisByFile, file);
+                    const retainedPacked = getPackedResolutionClaims(retainedEvidence);
+                    if (retainedPacked && retainedPacked.file === file) {
+                        const resolvedCalls = extractResolvedCallClaimsFromCompactTable(file, retainedPacked.table);
+                        if (resolvedCalls.length > 0) claims.push(...resolvedCalls);
+                        allPackedClaimsByFile.set(file, retainedPacked.table);
+                        continue;
+                    }
+                    const fileClaims = retainedEvidence?.resolutionClaims ?? [];
+                    if (fileClaims.length > 0) claims.push(...fileClaims);
+                    allClaimsByFile.set(file, [...fileClaims]);
+                    continue;
+                }
+                const packed = evidence.packedClaimsByFile?.get(file);
+                if (packed) {
+                    // Extract only resolved CALLS for central admission; keep the
+                    // full claim set in compact form without allocating JS objects.
+                    const resolvedCalls = extractResolvedCallClaimsFromCompactTable(file, packed);
+                    if (resolvedCalls.length > 0) claims.push(...resolvedCalls);
+                    allPackedClaimsByFile.set(file, packed);
+                    continue;
+                }
+                const fileClaims = evidence.claimsByFile.get(file) ?? [];
                 if (fileClaims.length > 0) {
                     claims.push(...fileClaims);
                 }
@@ -386,7 +424,7 @@ function* buildCallRelationshipsForRegistryWork(input: BuildCallRelationshipsFor
         record.strategy = record.resolutionAuthority === 'direct_binding' || record.resolutionAuthority === 'origin_flow'
             ? 'rule' : 'heuristic';
     }
-    attachResolutionClaims(input.analysisByFile, allClaimsByFile, input.sourceFiles);
+    attachResolutionClaims(input.analysisByFile, allClaimsByFile, allPackedClaimsByFile, input.sourceFiles);
     return [...recordsByKey.values()].sort(compareRelationshipRecords);
 }
 
@@ -541,7 +579,15 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
         const changedPrefixes = hasColonInChanged
             ? changedFilesList.map((file) => `${file}:`)
             : undefined;
-        for (const [, evidence] of getEvidenceEntries(input.previousAnalysisByFile)) {
+        for (const [ownerFile, evidence] of getEvidenceEntries(input.previousAnalysisByFile)) {
+            if (affectedFiles.has(ownerFile)) continue;
+            const packed = getPackedResolutionClaims(evidence);
+            if (packed) {
+                if (compactTableMatchesChangedFiles(packed.table, input.changedFiles, changedPrefixes)) {
+                    affectedFiles.add(packed.file);
+                }
+                continue;
+            }
             for (const claim of evidence.resolutionClaims ?? []) {
                 if (affectedFiles.has(claim.sourceFile)) continue;
                 const matched = changedPrefixes
@@ -654,7 +700,8 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
     const existingEvidenceByFile = new Map<string, string>();
     for (const file of affectedFiles) {
         if (!input.changedFiles.has(file)) {
-            existingEvidenceByFile.set(file, relationshipJson(canonicalizeRelationshipAnalysisEvidence(
+            existingEvidenceByFile.set(file, relationshipJson(serializeRelationshipAnalysisEvidenceForShard(
+                file,
                 getEvidence(input.previousAnalysisByFile, file),
             )));
         }
@@ -693,7 +740,7 @@ function* buildRelationshipDeltaWork(input: BuildRelationshipDeltaInput): Relati
     const filesToRewrite = [...affectedFiles].filter((file) => (
         input.changedFiles.has(file)
         || (finalRecordsByFile.get(file) ?? '[]') !== (existingRecordsByFile.get(file) ?? '[]')
-        || relationshipJson(canonicalizeRelationshipAnalysisEvidence(getEvidence(input.analysisByFile, file))) !== existingEvidenceByFile.get(file)
+        || relationshipJson(serializeRelationshipAnalysisEvidenceForShard(file, getEvidence(input.analysisByFile, file))) !== existingEvidenceByFile.get(file)
     )).sort(compareStrings);
     return {
         records,

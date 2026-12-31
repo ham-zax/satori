@@ -95,3 +95,33 @@ test('standalone reuse preserves only contributions belonging to the destination
         await pack.file.close();
     }
 });
+
+test('chunked navigation contributions match single-buffer contributions byte for byte', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-nav-chunks-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const singleDir = path.join(root, 'single');
+    const chunkedDir = path.join(root, 'chunked');
+    fs.mkdirSync(singleDir);
+    fs.mkdirSync(chunkedDir);
+    const chunks = [
+        Buffer.from('header:'),
+        Buffer.alloc(0),
+        Buffer.alloc(64 * 1024, 0x33),
+        Buffer.from(':tail'),
+    ];
+    const combined = Buffer.concat(chunks);
+
+    const single = new NavigationPackWriter();
+    const singleHash = await single.add(QUERY_INDEX, combined);
+    await single.publish(singleDir);
+
+    const chunked = new NavigationPackWriter();
+    const chunkedHash = await chunked.addChunks(QUERY_INDEX, chunks);
+    await chunked.publish(chunkedDir);
+
+    assert.equal(chunkedHash, singleHash);
+    assert.deepEqual(
+        fs.readFileSync(path.join(chunkedDir, NAVIGATION_PACK)),
+        fs.readFileSync(path.join(singleDir, NAVIGATION_PACK)),
+    );
+});

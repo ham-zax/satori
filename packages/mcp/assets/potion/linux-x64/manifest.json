@@ -22,7 +22,7 @@
       "glibc",
       "libgcc_s"
     ],
-    "sourceSha256": "d9db3905f43e88f57127bca3252d26c15ce39b677f3aa783860fc80ba21a62d0",
+    "sourceSha256": "ad1125cc327823dcda5ec93a5e63f05818182b55862ee8f6f36eb37dc5992d15",
     "sourceDigestFormat": "SHA-256 of compact JSON files array, preserving listed key order",
     "sourceFiles": [
       {
@@ -67,8 +67,8 @@
       },
       {
         "path": "experiments/potion-l0-l1/src/main.rs",
-        "bytes": 13209,
-        "sha256": "1aa38881621ea9f6f078201b1433bb4af637b82a947a67893981ceb0f6477e18"
+        "bytes": 22535,
+        "sha256": "0726357010a01c9e54b1e601ed6cb2fdb5b756f4312fb49f00802ddbae581fc3"
       },
       {
         "path": "experiments/potion-l0-l1/src/mapped_model.rs",
@@ -81,8 +81,8 @@
   "files": [
     {
       "path": "satori-potion",
-      "bytes": 4343792,
-      "sha256": "f069577fd53350fce6e16bf6cc1cf4de98ba5b0c8ecb3442075be0b9bb207ed5",
+      "bytes": 4355656,
+      "sha256": "e68d72e21432f3c4e8b7c4bb3b3e5aa5a5667ec43e76b297bf8655b933fe0f1f",
       "executable": true
     },
     {

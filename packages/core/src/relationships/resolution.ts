@@ -189,6 +189,11 @@ export interface ResolutionProjectInput {
     /** Complete retained claim lists of owners with a target in the single edited TS file. */
     readonly previousTargetClaims?: ReadonlyMap<string, readonly ResolutionClaim[]>;
     readonly changedFiles?: ReadonlySet<string>;
+    /**
+     * Allow worker-backed analyzers to return compact per-file claim tables in
+     * `packedClaimsByFile` instead of expanding all claims into JS objects.
+     */
+    readonly allowPackedClaims?: boolean;
 }
 
 export interface ResolutionProjectEvidence {
@@ -197,6 +202,8 @@ export interface ResolutionProjectEvidence {
     readonly providerVersion: string;
     readonly environmentConfigId: string;
     readonly claimsByFile: ReadonlyMap<string, readonly ResolutionClaim[]>;
+    /** Optional compact per-file claim tables returned when `allowPackedClaims` is set. */
+    readonly packedClaimsByFile?: ReadonlyMap<string, import('./claim-codec').CompactResolutionClaimsTable>;
     readonly moduleTargetsByFile?: ReadonlyMap<string, ReadonlyMap<string, string | undefined>>;
     /**
      * Complete conservative set of owners whose claims need replacement.
@@ -228,7 +235,8 @@ export interface ResolutionProjectDiscoveryInput {
 
 export interface ResolutionProjectAnalyzer {
     supportsLanguage(language: string): boolean;
-    analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence>;
+    /** During a full build, additional project workers wait for native finalization. */
+    analyze(input: ResolutionProjectInput, parallelReady?: Promise<void>): Promise<ResolutionProjectEvidence>;
     getProviderMetadata?(language: string): Readonly<{
         providerId: string;
         providerVersion: string;
@@ -262,6 +270,8 @@ export interface ResolutionProjectAnalyzer {
     }): Promise<ReadonlyMap<string, readonly string[]>>;
     getOwnedSourceFiles?(input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>):
         Promise<ReadonlySet<string> | undefined> | ReadonlySet<string> | undefined;
+    /** Release idle worker isolates/sessions between phases without disposing the analyzer. */
+    releaseIdleWorkers?(): Promise<void>;
     dispose?(): Promise<void>;
 }
 

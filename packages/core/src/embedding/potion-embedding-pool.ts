@@ -159,7 +159,7 @@ export class PotionEmbeddingPool extends Embedding {
         };
     }
 
-    async releaseIdleWorker(): Promise<void> {
+    override async releaseIdleWorker(): Promise<void> {
         await Promise.all(
             this.members
                 .filter((_, index) => this.inFlight[index] === 0)

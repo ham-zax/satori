@@ -34,8 +34,8 @@ const DEFAULT_POTION_REQUEST_TIMEOUT_MS = "5000";
 const PREFLIGHT_COLLECTION = "satori_install_preflight";
 // Trusted manifest digests, one per supported host target. Selection uses the
 // resolved host target only; never a field from the candidate manifest.
-const POTION_MANIFEST_SHA256 = "c28368d2d8516d19da5d93cc63fd523862a05d38476ed698ed1146d77e33bdca";
-const POTION_ARM64_MANIFEST_SHA256 = "fa754b79386e93c0354e6020379d22b7f92b19b21476efeae549593423ee0cb9";
+const POTION_MANIFEST_SHA256 = "15bbc17f27b78d5f8083e958bfcb84375930d44303f03eb8e0a4e389281b1ccd";
+const POTION_ARM64_MANIFEST_SHA256 = "683143c36fe145af0cea3607feed5d4bdfd0c3d1d217673e968953387c03a6e4";
 
 export interface InstallPreflightInput {
     runtime: InstallRuntime;

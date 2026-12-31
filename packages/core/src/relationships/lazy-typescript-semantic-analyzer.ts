@@ -1,9 +1,11 @@
+import { compilerLaneLimit } from '../indexing/resources';
 import { indexForks } from '../navigation/query-index';
 import { prepareWorkerSymbolIndex } from '../navigation/snapshot-index';
 import type { DiscoveredPlans } from './typescript-semantic-analyzer';
 import os from 'node:os';
 import { Worker } from 'node:worker_threads';
 import { filterWorkerExecArgv, resolveWorkerScriptPath } from '../utils/worker-threads';
+import type { SymbolRecord, SymbolRegistry } from '../symbols';
 import type {
     ResolutionProjectAnalyzer,
     ResolutionProjectDiscoveryInput,
@@ -15,10 +17,60 @@ import type {
     TypeScriptResolutionWorkerResponse,
 } from './typescript-resolution-worker-runner';
 import { clearResolutionState, restoreResolutionState, retainResolutionState } from './typescript-resolution-retention';
-import { mergeTypeScriptShardEvidence, type TypeScriptShardEvidence } from './typescript-resolution-shards';
+import {
+    mergeTypeScriptShardEvidence,
+    unpackTypeScriptShardEvidence,
+    type TypeScriptShardEvidence,
+} from './typescript-resolution-shards';
 
 /** TypeScript projects are analyzed on this many worker threads at most. */
 const MAX_TYPESCRIPT_RESOLUTION_SHARDS = 3;
+
+const TS_JS_WORKER_EXTENSIONS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'] as const;
+
+function isTsOrJsWorkerFile(filePath: string, language?: string): boolean {
+    if (language === 'typescript' || language === 'javascript') return true;
+    const lower = filePath.toLowerCase();
+    return TS_JS_WORKER_EXTENSIONS.some((ext) => lower.endsWith(ext));
+}
+
+/**
+ * Full-index TypeScript project workers only read `registry.manifest` and
+ * non-file symbol records in `registry.symbolsByFile` for TS/JS files (to map
+ * compiler call targets/callers and declaration origins). Projecting down to
+ * those exact fields once avoids structured-cloning all 6 lookup maps and
+ * non-TS/JS symbols into every concurrent worker isolate.
+ */
+function projectFullIndexWorkerRegistry(registry: SymbolRegistry): SymbolRegistry {
+    const languageByPath = new Map(registry.manifest.files.map((file) => [file.path, file.language]));
+    const symbolsByFile = new Map<string, SymbolRecord[]>();
+    for (const [file, records] of registry.symbolsByFile) {
+        if (!isTsOrJsWorkerFile(file, languageByPath.get(file))) continue;
+        const projected: SymbolRecord[] = [];
+        for (const symbol of records) {
+            if (symbol.kind === 'file') continue;
+            projected.push({
+                symbolInstanceId: symbol.symbolInstanceId,
+                name: symbol.name,
+                qualifiedName: symbol.qualifiedName,
+                parentQualifiedNamePath: symbol.parentQualifiedNamePath,
+                kind: symbol.kind,
+                span: symbol.span,
+            } as SymbolRecord);
+        }
+        if (projected.length > 0) symbolsByFile.set(file, projected);
+    }
+    return {
+        manifest: registry.manifest,
+        symbols: [],
+        symbolsByInstanceId: new Map(),
+        symbolsByKey: new Map(),
+        symbolsByFile,
+        symbolsByLabel: new Map(),
+        symbolsByQualifiedName: new Map(),
+        warnings: [],
+    };
+}
 
 type ProjectJobEvidence = TypeScriptShardEvidence & { readonly state?: string };
 
@@ -64,6 +116,7 @@ class WorkerTypeScriptResolutionAnalyzer {
         private readonly stateDirectory: string | undefined,
         private readonly shard: Readonly<{ index: number; count: number }> | undefined,
         private readonly projectKey?: string,
+        private readonly referenceCacheDirectory?: string,
     ) {}
 
     isRunning(): boolean {
@@ -124,7 +177,14 @@ class WorkerTypeScriptResolutionAnalyzer {
     private startWorker(): Worker {
         const worker = new Worker(resolveWorkerScriptPath(__filename, 'typescript-resolution-worker-runner'), {
             execArgv: filterWorkerExecArgv(),
-            workerData: { maxSessions: this.maxSessions, stateDirectory: this.stateDirectory, shard: this.shard, projectKey: this.projectKey },
+            workerData: {
+                maxSessions: this.maxSessions,
+                stateDirectory: this.stateDirectory,
+                referenceCacheDirectory: this.referenceCacheDirectory,
+                referenceCacheReadOnly: this.referenceCacheDirectory !== undefined && this.stateDirectory === undefined,
+                shard: this.shard,
+                projectKey: this.projectKey,
+            },
         });
         worker.unref();
         worker.on('message', (response: TypeScriptResolutionWorkerResponse) => {
@@ -197,12 +257,14 @@ class WorkerTypeScriptResolutionAnalyzer {
  */
 class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
     readonly shards: readonly WorkerTypeScriptResolutionAnalyzer[];
+    private readonly stateDirectory: string | undefined;
     private readonly activeJobs = new Set<WorkerTypeScriptResolutionAnalyzer>();
     private disposed = false;
     private analysisTail: Promise<void> = Promise.resolve();
     private readonly providerMetadataByLanguage = new Map<string, Awaited<ReturnType<WorkerTypeScriptResolutionAnalyzer['getProviderMetadata']>>>();
 
     constructor(maxSessions: number, stateDirectory: string | undefined, count: number) {
+        this.stateDirectory = stateDirectory;
         this.shards = Array.from({ length: count }, (_, index) => new WorkerTypeScriptResolutionAnalyzer(
             count === 1 ? maxSessions : Math.max(2, Math.ceil(maxSessions / count)),
             stateDirectory,
@@ -215,13 +277,13 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         return canonical === 'typescript' || canonical === 'javascript';
     }
 
-    analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
+    analyze(input: ResolutionProjectInput, parallelReady?: Promise<void>): Promise<ResolutionProjectEvidence> {
         // A full index must not overlap a previous warm analysis's Programs.
         const operation = this.analysisTail.then(async () => {
             if (this.disposed) throw new Error('TypeScript resolution analyzer was disposed.');
             try {
                 return input.changedFiles === undefined
-                    ? await this.analyzeFullIndex(input)
+                    ? await this.analyzeFullIndex(input, parallelReady)
                     : await this.analyzeWarm(input);
             } catch (error) {
                 await Promise.all([...this.shards, ...this.activeJobs].map((shard) => shard.releaseWorker()));
@@ -233,23 +295,41 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         return operation;
     }
 
-    private async analyzeFullIndex(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
+    private async analyzeFullIndex(input: ResolutionProjectInput, parallelReady?: Promise<void>): Promise<ResolutionProjectEvidence> {
         await Promise.all(this.shards.map((shard) => shard.releaseWorker()));
         await this.getProviderMetadata(input.language);
         const { rootPath, language, registry: { manifest } } = input;
         const jobs = await this.shards[0].getProjectJobs({ rootPath, language, manifest }, this.shards.length);
+        // Validated declaration proofs are already flushed to `this.stateDirectory`.
+        // Release the discovery shard before spawning project jobs so its V8 isolate
+        // and parsed config state do not sit resident alongside the project workers.
+        await this.shards[0].releaseWorker();
         // An empty input still gets the established empty-provider evidence.
         const keys: readonly (string | undefined)[] = jobs.length ? jobs.map((job) => job.key) : [undefined];
         const settled: PromiseSettledResult<ProjectJobEvidence>[] = new Array(keys.length);
         const concurrency = input.resourcePlan?.typescriptProjectConcurrency ?? 1;
         let nextIndex = 0;
+        const workerInput: ResolutionProjectInput = indexForks.has(input.registry)
+            ? input
+            : { ...input, registry: projectFullIndexWorkerRegistry(input.registry) };
+        // The first lane can overlap payload writes. Keep the barrier out
+        // of workerInput: it belongs to the coordinator, not a worker isolate.
         const runLane = async () => {
             while (nextIndex < keys.length && !this.disposed) {
+                if (input.resourcePlan && this.activeJobs.size >= compilerLaneLimit(input.resourcePlan, process.memoryUsage.rss())) {
+                    return;
+                }
                 const index = nextIndex++;
-                const worker = new WorkerTypeScriptResolutionAnalyzer(1, undefined, undefined, keys[index]);
+                const worker = new WorkerTypeScriptResolutionAnalyzer(
+                    1,
+                    undefined,
+                    undefined,
+                    keys[index],
+                    this.stateDirectory,
+                );
                 this.activeJobs.add(worker);
                 try {
-                    const value = await worker.analyzeShard(input);
+                    const value = await worker.analyzeShard(workerInput);
                     settled[index] = { status: 'fulfilled', value };
                 } catch (reason) {
                     settled[index] = { status: 'rejected', reason };
@@ -261,7 +341,12 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
                 }
             }
         };
-        const lanes = await Promise.allSettled(Array.from({ length: Math.min(keys.length, concurrency) }, runLane));
+        const first = runLane();
+        const lanes = await Promise.allSettled([first, ...Array.from({ length: Math.min(keys.length, concurrency) - 1 }, async () => {
+            // A completed or disposed first lane must not wait on unrelated payload work.
+            if (parallelReady) await Promise.race([parallelReady, first]);
+            await runLane();
+        })]);
         const laneFailure = lanes.find((lane): lane is PromiseRejectedResult => lane.status === 'rejected');
         if (laneFailure) throw laneFailure.reason;
         if (this.disposed) throw new Error('TypeScript resolution analyzer was disposed.');
@@ -285,7 +370,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
             if (terminal.result.status === 'rejected') throw terminal.result.reason;
         }
         const results = settled.flatMap((result) => result.status === 'fulfilled' ? [result.value] : []);
-        const evidence = mergeTypeScriptShardEvidence(results);
+        const evidence = mergeTypeScriptShardEvidence(results, { keepPacked: input.allowPackedClaims === true });
         if (!results.some((result) => result.resourceFailure)) {
             const states = results.flatMap((result) => result.state ? [result.state] : []);
             // Seed the same in-memory/disk snapshots warm sync already consumes.
@@ -307,7 +392,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
             && this.shards.slice(1).every((shard) => !shard.isRunning())
         ) {
             const single = await this.shards[0].analyzeUnsharded(input);
-            if ('evidence' in single) return single.evidence;
+            if ('evidence' in single) return unpackTypeScriptShardEvidence(single, { keepPacked: input.allowPackedClaims === true });
             plans = single.plans;
         }
         // Wait for every shard, even after one fails, so no worker is still
@@ -317,7 +402,7 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         if (failed) throw failed.reason;
         return mergeTypeScriptShardEvidence(settled.map((result) => (
             (result as PromiseFulfilledResult<TypeScriptShardEvidence>).value
-        )));
+        )), { keepPacked: input.allowPackedClaims === true });
     }
 
     async getProviderMetadata(language: string) {
@@ -345,6 +430,15 @@ class ShardedTypeScriptResolutionAnalyzer implements ResolutionProjectAnalyzer {
         input: Pick<ResolutionProjectInput, 'rootPath' | 'language' | 'registry'>,
     ): Promise<ReadonlySet<string> | undefined> {
         return this.shards[0].getOwnedSourceFiles(input);
+    }
+
+    releaseIdleWorkers(): Promise<void> {
+        const operation = this.analysisTail.then(async () => {
+            if (this.disposed) return;
+            await Promise.all(this.shards.map((shard) => shard.releaseWorker()));
+        });
+        this.analysisTail = operation.then(() => {}, () => {});
+        return operation;
     }
 
     async dispose(): Promise<void> {
@@ -385,8 +479,8 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
         if (this.stateDirectory) clearResolutionState(this.stateDirectory, rootPath);
     }
 
-    analyze(input: ResolutionProjectInput): Promise<ResolutionProjectEvidence> {
-        return this.loadAnalyzer().then((analyzer) => analyzer.analyze(input));
+    analyze(input: ResolutionProjectInput, parallelReady?: Promise<void>): Promise<ResolutionProjectEvidence> {
+        return this.loadAnalyzer().then((analyzer) => analyzer.analyze(input, parallelReady));
     }
 
     async getProviderMetadata(language: string) {
@@ -427,6 +521,12 @@ export class LazyTypeScriptSemanticProjectAnalyzer implements ResolutionProjectA
         if (!this.supportsLanguage(input.language)) return undefined;
         const analyzer = await this.loadAnalyzer();
         return analyzer.getOwnedSourceFiles?.(input);
+    }
+
+    async releaseIdleWorkers(): Promise<void> {
+        if (!this.analyzerPromise) return;
+        const analyzer = await this.analyzerPromise;
+        await analyzer.releaseIdleWorkers?.();
     }
 
     async dispose(): Promise<void> {

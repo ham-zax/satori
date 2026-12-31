@@ -1,5 +1,5 @@
 import { indexForks } from '../navigation/query-index';
-import { canonicalizeRelationshipAnalysisEvidence } from '../relationships/shard-format';
+import { serializeRelationshipAnalysisEvidenceForShard } from '../relationships/shard-format';
 import { NavigationPackWriter } from './navigation-pack';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -551,7 +551,8 @@ async function writeRelationshipSidecarInternal(
 
                 const records = groupedRelationships.get(filePath) ?? [];
                 const analysisEvidence = !allowedEvidencePaths || allowedEvidencePaths.has(filePath)
-                    ? canonicalizeRelationshipAnalysisEvidence(
+                    ? serializeRelationshipAnalysisEvidenceForShard(
+                        filePath,
                         getRelationshipAnalysisEvidence(input.analysisByFile, filePath),
                     )
                     : undefined;

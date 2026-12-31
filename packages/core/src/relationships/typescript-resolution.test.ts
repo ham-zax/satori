@@ -129,6 +129,11 @@ test('compiler binding and allocation proofs survive exact canonical conversion'
     const aliasClaim = claims.find((claim) => claim.observation?.calleeText === 'alias')!;
     assert.equal(aliasClaim.resolutionAuthority, 'direct_binding');
     assert.ok(aliasClaim.proofSteps.some((step) => step.kind === 'relative_import'));
+    assert.deepEqual(aliasClaim.dependencyKeys, [
+        `typescript-call:caller.ts:${alias.callSpan.startByte}:${alias.callSpan.endByte}:alias`,
+        'typescript-project:test',
+        `typescript-target:targets.ts:${alias.target!.span.startByte}:${alias.target!.span.endByte}`,
+    ]);
 
     for (const text of ['Worker', 'new Worker().run']) {
         const claim = claims.find((item) => item.observation?.calleeText === text)!;
@@ -143,6 +148,27 @@ test('compiler binding and allocation proofs survive exact canonical conversion'
     assert.ok(direct.proofSteps.some((step) => step.kind === 'constructor_origin'));
     const withoutProof = convert(new Map([['caller.ts', calls.map(({ bindingProofs: _proof, ...call }) => call)]]));
     assert.equal(withoutProof.find((claim) => claim.observation?.calleeText === 'worker.run')?.resolutionAuthority, 'direct_binding');
+});
+
+test('an unsupported target retains its call site, binding proof and project dependencies', () => {
+    const { evidence, convert } = fixture();
+    const call = evidence.occurrencesByFile.get('caller.ts')!.find(
+        item => item.bindingProofs?.some(step => step.kind === 'flow_hop'),
+    )!;
+    const [claim] = convert(new Map([['caller.ts', [{
+        ...call, target: undefined, candidates: [], decision: 'unsupported', reason: 'target_not_indexable',
+    }]]]));
+    assert.equal(claim.resolutionAuthority, 'unsupported');
+    assert.equal(claim.proofSteps[0].kind, 'call_site');
+    assert.deepEqual(claim.proofSteps[0].span, call.callSpan);
+    assert.equal(claim.proofSteps.at(-1)?.subject, 'target_not_indexable');
+    assert.equal(claim.flowHops, 1);
+    assert.deepEqual(claim.proofSteps.filter(step => step.kind === 'flow_hop'),
+        call.bindingProofs!.filter(step => step.kind === 'flow_hop'));
+    assert.deepEqual(claim.dependencyKeys, [
+        `typescript-call:caller.ts:${call.callSpan.startByte}:${call.callSpan.endByte}:${call.calleeName}`,
+        'typescript-project:test',
+    ]);
 });
 
 test('ambiguous, dynamic, and unmapped targets retain abstention', () => {

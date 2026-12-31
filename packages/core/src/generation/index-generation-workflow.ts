@@ -3,6 +3,7 @@ import { indexSemanticEvidence } from '../navigation/semantic-delta';
 import { selectDeltaSource, snapshotSemanticKeys } from '../navigation/delta-dependencies';
 import { previousTypeScriptTargetClaims } from '../relationships/typescript-resolution';
 import { registryLookupView, overlayRegistry } from '../navigation/snapshot-index';
+import { buildIdentifierPostingsBuffer } from '../navigation/identifier-postings';
 import { readNavigationSnapshot, writeNavigationReceipt } from '../navigation/snapshot';
 import { IndexingResourcePlanner, type IndexingResourcePlan, type IndexingMemoryStatus, type IndexingProgress } from '../indexing/resources';
 /**
@@ -539,6 +540,8 @@ export class IndexGenerationWorkflow {
         identifierTokensByFile?: ReadonlyMap<string, readonly string[] | null>,
         identifierValidUtf8ByFile?: ReadonlyMap<string, boolean>,
         publicationSignal?: AbortSignal,
+        releaseIdentifierTokens = false,
+        parallelResolutionReady?: Promise<void>,
     ): Promise<StagedPublicationNavigation | undefined> {
         if (indexPolicy) {
             this.ports.assertResolvedIndexPolicyRoot(codebasePath, indexPolicy);
@@ -604,10 +607,38 @@ export class IndexGenerationWorkflow {
         }
 
 
-        const providerCoverageByKey = new Map<string, SemanticProviderCoverage>();
+        // Pre-build the compact identifier-postings binary immediately while the
+        // manifest and extracted tokens are ready, so raw token arrays (and any
+        // sliced source strings they retain) can be freed before semantic/TS
+        // resolution allocates its peak working set.
+        let prebuiltIdentifierPostings: { readonly buffer: Buffer | null; readonly buildMs?: number } | undefined;
+        if (identifierTokensByFile) {
+            const postingsStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
+            const buffer = buildIdentifierPostingsBuffer(
+                manifestFiles.map((file) => ({
+                    path: file.path,
+                    hash: file.hash,
+                    tokens: identifierTokensByFile.get(file.path) ?? null,
+                    validUtf8: identifierValidUtf8ByFile?.get(file.path) === true,
+                })),
+            );
+            prebuiltIdentifierPostings = {
+                buffer,
+                buildMs: postingsStartedAt !== undefined ? performance.now() - postingsStartedAt : undefined,
+            };
+            if (releaseIdentifierTokens && identifierTokensByFile instanceof Map) {
+                identifierTokensByFile.clear();
+            }
+        }
+
+        const semanticCoverageEntries: Array<[string, SemanticProviderCoverage]> = [];
+        const resolutionCoverageEntries: Array<[string, SemanticProviderCoverage]> = [];
         const semanticKeys = new Map<string, string>();
         const semanticEvidenceByLanguage = new Map<string, SemanticProjectEvidence>();
-        if (this.ports.semanticAnalyzer) {
+        const resolutionEvidenceByLanguage = new Map<string, ResolutionProjectEvidence>();
+
+        const runSemanticAnalysis = async (): Promise<void> => {
+            if (!this.ports.semanticAnalyzer) return;
             const semanticRegistry = this.ports.semanticLanguageRegistry ?? defaultSemanticLanguageRegistry;
             const semanticManifestByLanguage = new Map<string, SymbolRegistryManifestFile[]>();
             for (const file of manifestFiles) {
@@ -632,7 +663,7 @@ export class IndexGenerationWorkflow {
                     sourceFileCount,
                     error,
                 });
-                providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                semanticCoverageEntries.push([providerCoverageKey(coverage), coverage]);
                 semanticEvidenceByLanguage.set(language, {
                     language,
                     occurrencesByFile: new Map(),
@@ -643,89 +674,92 @@ export class IndexGenerationWorkflow {
                     + `continuing with degraded relationship coverage: ${coverage.failureMessage}`,
                 );
             };
-            for (const [language, semanticFiles] of semanticManifestByLanguage) {
-                const semanticLoopStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
-                try {
-                    // Skip re-reading every source when captured sizes already prove
-                    // the provider session would fail; the outcome is the same
-                    // degraded coverage analyze() reports for that failure.
-                    const capturedSizes = semanticFiles.map((file) => capturedSourcesByPath.get(validateRepositoryRelativePath(file.path))?.sourceStat?.size);
-                    const limitFailure = capturedSizes.every((size): size is number => size !== undefined)
-                        ? this.ports.semanticAnalyzer.provableLimitFailure?.(language, capturedSizes)
-                        : undefined;
-                    if (limitFailure !== undefined) {
-                        recordUnavailableProvider(language, semanticFiles.length, new Error(limitFailure));
-                        continue;
-                    }
-                    const sourceFiles: SemanticSourceFile[] = [];
-                    for (const file of semanticFiles) {
-                        const absoluteFile = path.resolve(canonicalRoot, file.path);
-                        const sourceObservation = await this.ports.readIndexableFileObservationInsideRoot(
-                            absoluteFile,
-                            canonicalRoot,
-                            indexPolicy,
-                        );
-                        if (sourceObservation === null) {
-                            throw new Error(`Semantic source no longer satisfies the active policy for '${file.path}'.`);
-                        }
-                        if (sourceObservation.sourceHash !== file.hash) {
-                            throw new Error(`Source changed before semantic navigation publication for '${file.path}'.`);
-                        }
-                        sourceFiles.push({
-                            path: file.path,
-                            source: sourceObservation.content,
-                            sourceHash: sourceObservation.sourceHash,
-                        });
-                    }
-
-                    const auxiliaryFiles = await this.collectSemanticAuxiliariesForLanguage(
-                        canonicalRoot,
-                        language,
-                        semanticRegistry,
-                        observedFileHashes,
-                    );
-                    const descriptor = semanticRegistry.getDescriptor(language);
-                    if (!descriptor) {
-                        throw new Error(`Semantic provider metadata is unavailable for '${language}'.`);
-                    }
+            try {
+                for (const [language, semanticFiles] of semanticManifestByLanguage) {
+                    const semanticLoopStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                     try {
-                        const evidence = await perfSpan('navigation.semantic', () => this.ports.semanticAnalyzer!.analyze({
+                        // Skip re-reading every source when captured sizes already prove
+                        // the provider session would fail; the outcome is the same
+                        // degraded coverage analyze() reports for that failure.
+                        const capturedSizes = semanticFiles.map((file) => capturedSourcesByPath.get(validateRepositoryRelativePath(file.path))?.sourceStat?.size);
+                        const limitFailure = capturedSizes.every((size): size is number => size !== undefined)
+                            ? this.ports.semanticAnalyzer.provableLimitFailure?.(language, capturedSizes)
+                            : undefined;
+                        if (limitFailure !== undefined) {
+                            recordUnavailableProvider(language, semanticFiles.length, new Error(limitFailure));
+                            continue;
+                        }
+                        const sourceFiles: SemanticSourceFile[] = [];
+                        for (const file of semanticFiles) {
+                            const absoluteFile = path.resolve(canonicalRoot, file.path);
+                            const sourceObservation = await this.ports.readIndexableFileObservationInsideRoot(
+                                absoluteFile,
+                                canonicalRoot,
+                                indexPolicy,
+                            );
+                            if (sourceObservation === null) {
+                                throw new Error(`Semantic source no longer satisfies the active policy for '${file.path}'.`);
+                            }
+                            if (sourceObservation.sourceHash !== file.hash) {
+                                throw new Error(`Source changed before semantic navigation publication for '${file.path}'.`);
+                            }
+                            sourceFiles.push({
+                                path: file.path,
+                                source: sourceObservation.content,
+                                sourceHash: sourceObservation.sourceHash,
+                            });
+                        }
+
+                        const auxiliaryFiles = await this.collectSemanticAuxiliariesForLanguage(
+                            canonicalRoot,
                             language,
-                            sourceRoot: canonicalRoot,
-                            sourceFiles,
-                            auxiliaryFiles,
-                        }), { language: language, files: sourceFiles.length });
-                        const coverage = evidence.coverage ?? {
-                            language,
-                            providerId: descriptor.providerId,
-                            providerVersion: descriptor.providerVersion,
-                            environmentConfigId: descriptor.environmentConfigId,
-                            status: 'complete' as const,
-                            sourceFileCount: sourceFiles.length,
-                            analyzedSourceFileCount: sourceFiles.length,
-                        };
-                        semanticEvidenceByLanguage.set(language, indexSemanticEvidence(
-                            semanticKeys, sourceFiles, evidence, coverage,
-                        ));
-                        providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
-                    } catch (error) {
-                        recordUnavailableProvider(language, sourceFiles.length, error);
-                    }
-                } finally {
-                    if (semanticLoopStartedAt !== undefined) {
-                        perfTrace('navigation.semantic.language', performance.now() - semanticLoopStartedAt, {
-                            language, files: semanticFiles.length,
-                        });
+                            semanticRegistry,
+                            observedFileHashes,
+                        );
+                        const descriptor = semanticRegistry.getDescriptor(language);
+                        if (!descriptor) {
+                            throw new Error(`Semantic provider metadata is unavailable for '${language}'.`);
+                        }
+                        try {
+                            const evidence = await perfSpan('navigation.semantic', () => this.ports.semanticAnalyzer!.analyze({
+                                language,
+                                sourceRoot: canonicalRoot,
+                                sourceFiles,
+                                auxiliaryFiles,
+                            }), { language: language, files: sourceFiles.length });
+                            const coverage = evidence.coverage ?? {
+                                language,
+                                providerId: descriptor.providerId,
+                                providerVersion: descriptor.providerVersion,
+                                environmentConfigId: descriptor.environmentConfigId,
+                                status: 'complete' as const,
+                                sourceFileCount: sourceFiles.length,
+                                analyzedSourceFileCount: sourceFiles.length,
+                            };
+                            semanticEvidenceByLanguage.set(language, indexSemanticEvidence(
+                                semanticKeys, sourceFiles, evidence, coverage,
+                            ));
+                            semanticCoverageEntries.push([providerCoverageKey(coverage), coverage]);
+                        } catch (error) {
+                            recordUnavailableProvider(language, sourceFiles.length, error);
+                        }
+                    } finally {
+                        if (semanticLoopStartedAt !== undefined) {
+                            perfTrace('navigation.semantic.language', performance.now() - semanticLoopStartedAt, {
+                                language, files: semanticFiles.length,
+                            });
+                        }
                     }
                 }
+            } finally {
+                if (semanticManifestByLanguage.size > 0 && !resourcePlan?.releaseSemanticBeforeResolution) {
+                    await this.ports.semanticAnalyzer?.releaseIdleWorker?.().catch(() => undefined);
+                }
             }
-        }
+        };
 
-        if (resourcePlan?.releaseSemanticBeforeResolution) {
-            await this.ports.semanticAnalyzer?.releaseIdleWorker?.();
-        }
-        const resolutionEvidenceByLanguage = new Map<string, ResolutionProjectEvidence>();
-        if (this.ports.resolutionAnalyzer) {
+        const runResolutionAnalysis = async (): Promise<void> => {
+            if (!this.ports.resolutionAnalyzer) return;
             for (const language of new Set(manifestFiles.map((file) => file.language))) {
                 if (!this.ports.resolutionAnalyzer.supportsLanguage(language)) continue;
                 const sourceFileCount = manifestFiles.filter((file) => file.language === language).length;
@@ -735,7 +769,8 @@ export class IndexGenerationWorkflow {
                         language,
                         registry,
                         resourcePlan,
-                    }), { language, files: sourceFileCount });
+                        allowPackedClaims: true,
+                    }, parallelResolutionReady), { language, files: sourceFileCount });
                     resolutionEvidenceByLanguage.set(language, evidence);
                     const coverage = evidence.coverage ?? {
                         language,
@@ -747,7 +782,7 @@ export class IndexGenerationWorkflow {
                         analyzedSourceFileCount: sourceFileCount,
                     };
                     if (!(language === 'javascript' && coverage.sourceFileCount === 0 && coverage.status === 'complete')) {
-                        providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                        resolutionCoverageEntries.push([providerCoverageKey(coverage), coverage]);
                     }
                 } catch (error) {
                     let metadata: Awaited<ReturnType<NonNullable<ResolutionProjectAnalyzer['getProviderMetadata']>>>;
@@ -789,7 +824,7 @@ export class IndexGenerationWorkflow {
                         sourceFileCount: unavailableLanguageFiles.size,
                         error,
                     });
-                    providerCoverageByKey.set(providerCoverageKey(coverage), coverage);
+                    resolutionCoverageEntries.push([providerCoverageKey(coverage), coverage]);
                     resolutionEvidenceByLanguage.set(language, {
                         language,
                         providerId: coverage.providerId,
@@ -806,7 +841,27 @@ export class IndexGenerationWorkflow {
                     );
                 }
             }
+        };
+
+        if (resourcePlan?.releaseSemanticBeforeResolution) {
+            await runSemanticAnalysis();
+            await this.ports.semanticAnalyzer?.releaseIdleWorker?.();
+            await runResolutionAnalysis();
+        } else {
+            // Semantic (C++/Rust/Go/Java/C#) and resolution (TS/JS) analyze disjoint
+            // languages; overlap them when the memory plan permits both workers,
+            // draining both before propagating any failure.
+            const [semanticOutcome, resolutionOutcome] = await Promise.allSettled([
+                runSemanticAnalysis(),
+                runResolutionAnalysis(),
+            ]);
+            if (semanticOutcome.status === 'rejected') throw semanticOutcome.reason;
+            if (resolutionOutcome.status === 'rejected') throw resolutionOutcome.reason;
         }
+
+        const providerCoverageByKey = new Map<string, SemanticProviderCoverage>();
+        for (const [key, coverage] of semanticCoverageEntries) providerCoverageByKey.set(key, coverage);
+        for (const [key, coverage] of resolutionCoverageEntries) providerCoverageByKey.set(key, coverage);
 
         const relationshipRecords = await perfSpan('navigation.relationships', () => buildRelationshipsForRegistryAsync({
             registry,
@@ -826,8 +881,9 @@ export class IndexGenerationWorkflow {
             registry,
             records: relationshipRecords,
             analysisByFile,
-            identifierTokensByFile,
-            identifierValidUtf8ByFile,
+            identifierTokensByFile: prebuiltIdentifierPostings ? undefined : identifierTokensByFile,
+            identifierValidUtf8ByFile: prebuiltIdentifierPostings ? undefined : identifierValidUtf8ByFile,
+            prebuiltIdentifierPostings,
             providerCoverage: [...providerCoverageByKey.values()],
         }));
         this.stagePreparedNavigationDelta(result, {
@@ -1092,6 +1148,11 @@ export class IndexGenerationWorkflow {
             scannedRelativePaths,
             this.ports.resolutionAnalyzer,
         );
+        // Full indexing rebuilds TypeScript projects in isolated workers and
+        // discards shard sessions before analysis. Release the discovery shard
+        // now so its compiler sessions do not stay resident during file parsing
+        // and embedding.
+        await this.ports.resolutionAnalyzer?.releaseIdleWorkers?.();
         const publicationControlSet = new Set(publicationSourceControls);
         const codeFiles = scannedCodeFiles.filter((filePath, index) => !publicationControlSet.has(scannedRelativePaths[index]));
         scanFilesMs = Date.now() - scanStartedAt;
@@ -1134,6 +1195,10 @@ export class IndexGenerationWorkflow {
             payloadDrain = (async () => {
                 await processed.payloadSettled;
                 payloadPipelineMs = Date.now() - payloadStartedAt;
+                // All document embeddings for this full index are complete.
+                // Release idle local embedding helpers before finalization and
+                // TypeScript/navigation peaks so they do not hold memory idle.
+                await this.ports.embedding.releaseIdleWorker?.().catch(() => undefined);
                 const finalizeStartedAt = Date.now();
                 const collectionFinalizeStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
                 await this.finalizePreparedCollection(writeCollectionName, options.assertMutationCurrent, options.publicationSignal);
@@ -1216,6 +1281,8 @@ export class IndexGenerationWorkflow {
                     result.identifierTokensByFile,
                     result.identifierValidUtf8ByFile,
                     options.publicationSignal,
+                    true,
+                    this.ports.getIsHybrid() && this.ports.vectorDatabase.finalizeCollectionForSearch ? payloadDrain : undefined,
                 );
                 navigationMs = Date.now() - navigationStartedAt;
                 const payloadDrainStartedAt = isPerfTraceEnabled() ? performance.now() : undefined;
@@ -2753,6 +2820,7 @@ export class IndexGenerationWorkflow {
                                 ? previousTypeScriptTargetClaims(replacedPaths, previousAnalysisByFile) : undefined,
                             changedFiles: replacedPaths,
                             resourcePlan,
+                            allowPackedClaims: true,
                         }), { language, files: languageFiles.length });
                         resolutionEvidenceByLanguage.set(language, evidence);
                         const coverage = evidence.coverage ?? {

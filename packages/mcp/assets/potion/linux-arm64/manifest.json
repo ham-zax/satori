@@ -23,7 +23,7 @@
       "libgcc_s"
     ],
     "buildCommand": "cargo +1.97.1 build --release --locked --offline",
-    "sourceSha256": "d9db3905f43e88f57127bca3252d26c15ce39b677f3aa783860fc80ba21a62d0",
+    "sourceSha256": "ad1125cc327823dcda5ec93a5e63f05818182b55862ee8f6f36eb37dc5992d15",
     "sourceDigestFormat": "SHA-256 of compact JSON files array, preserving listed key order",
     "sourceFiles": [
       {
@@ -68,8 +68,8 @@
       },
       {
         "path": "experiments/potion-l0-l1/src/main.rs",
-        "bytes": 13209,
-        "sha256": "1aa38881621ea9f6f078201b1433bb4af637b82a947a67893981ceb0f6477e18"
+        "bytes": 22535,
+        "sha256": "0726357010a01c9e54b1e601ed6cb2fdb5b756f4312fb49f00802ddbae581fc3"
       },
       {
         "path": "experiments/potion-l0-l1/src/mapped_model.rs",
@@ -82,7 +82,7 @@
     {
       "path": "satori-potion",
       "bytes": 3937576,
-      "sha256": "a7f587f7d596b404b046b68b21ff309b1dc7ee36f86fb358fc5196439699ac61",
+      "sha256": "d77f156e60e7aa78104fd1c41e48406d79b32cf122a6bc990c73750f6d42fb3a",
       "executable": true
     },
     {

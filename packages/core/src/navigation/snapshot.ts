@@ -1,11 +1,12 @@
 import { setImmediate as yieldToEventLoop } from 'node:timers/promises';
 import { openSnapshotIndex, snapshotSymbols } from './snapshot-index';
 import { readRelationshipSidecar } from '../symbols/sidecar-reads';
-import { encodePublicationEdges, packSnapshot, type EdgeShards } from './snapshot-writer';
+import { SnapshotSpool, type Section } from './snapshot-spool';
+import { encodePublicationEdges, buildSnapshot, type EdgeShards } from './snapshot-writer';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { decodeSnapshot, encodeSnapshot } from './snapshot-codec';
+import { decodeSnapshot, encodeSnapshotSections } from './snapshot-codec';
 import { NAVIGATION_PACK, NavigationPack, NavigationPackWriter, QUERY_INDEX } from '../symbols/navigation-pack';
 import { SATORI_NAVIGATION_SNAPSHOT_VERSION } from '../runtime-contract';
 import { recordBackgroundError } from '../runtime/background-diagnostics';
@@ -386,26 +387,29 @@ export function warnSnapshotPersistenceOnce(publicationId: string, phase: string
 }
 
 /**
- * Packs an already-validated trio into its serialized payload. `packSnapshot`
- * yields to the event loop between chunks, so packing a publication's snapshot
- * never blocks query traffic for longer than one yield budget.
+ * Packs an already-validated trio into its serialized section buffers without
+ * concatenating them into one contiguous buffer. `packSnapshot` yields to the
+ * event loop between chunks, so packing a publication's snapshot never blocks
+ * query traffic for longer than one yield budget.
  */
-async function packNavigationSnapshotPayload(input: {
+async function packNavigationSnapshotSections(input: {
     publicationId: string;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyInput;
     signal?: AbortSignal;
-}): Promise<Buffer | null> {
+    spool?: SnapshotSpool;
+}): Promise<{ readonly chunks: readonly Section[]; readonly length: number } | null> {
     try {
         if (!input.edgeShards) return null;
-        return encodeSnapshot(await packSnapshot(
+        return encodeSnapshotSections(await buildSnapshot(
             input.registry,
             input.verification,
             input.adjacency,
             input.edgeShards,
             input.signal,
+            input.spool,
         ));
     } catch (error) {
         // A skipped index is acceptable; continuing cancelled work is not.
@@ -535,18 +539,28 @@ export async function readNavigationSnapshot(input: {
  * stale witness is what stops an obsolete payload from being published. `signal`
  * is the publication's own cancellation and is the one failure that propagates.
  */
-export async function writeNavigationSnapshot(input: {
+interface SnapshotWriteInput {
     normalizedRootPath: string;
     publicationId: string;
     navigationRoot: string;
     initialWitness?: NavigationDirectoryWitness;
     pack?: NavigationPackWriter;
+    spool?: SnapshotSpool;
     edgeShards?: EdgeShards;
     registry: SnapshotRegistryOk;
     verification: SnapshotVerificationOk;
     adjacency: SnapshotAdjacencyInput;
     signal?: AbortSignal;
-}): Promise<boolean> {
+}
+
+export async function writeNavigationSnapshot(input: SnapshotWriteInput): Promise<boolean> {
+    if (input.pack) return writeSnapshot(input);
+    const spool = new SnapshotSpool(input.signal);
+    try { return await writeSnapshot({ ...input, spool }); }
+    finally { spool.close(); }
+}
+
+async function writeSnapshot(input: SnapshotWriteInput): Promise<boolean> {
     const resolvedNavRoot = path.resolve(input.navigationRoot);
     const snapshotPath = resolveNavigationSnapshotPath(resolvedNavRoot, input.publicationId);
     if (!snapshotPath) return false;
@@ -576,10 +590,10 @@ export async function writeNavigationSnapshot(input: {
             source.records, source.manifest, file => source.analysisByFile.get(file)?.resolutionClaims,
         ));
     }
-    const payload = await packNavigationSnapshotPayload({ ...input, edgeShards });
+    const payload = await packNavigationSnapshotSections({ ...input, edgeShards });
     if (!payload || payload.length > MAX_SNAPSHOT_BYTES) return false;
     if (input.pack) {
-        await input.pack.add(QUERY_INDEX, payload);
+        await input.pack.addChunks(QUERY_INDEX, payload.chunks);
         return true;
     }
 
@@ -598,7 +612,7 @@ export async function writeNavigationSnapshot(input: {
     } finally {
         await source.file.close();
     }
-    await writer.add(QUERY_INDEX, payload);
+    await writer.addChunks(QUERY_INDEX, payload.chunks);
     await writer.publish(resolvedNavRoot, resolvedNavRoot, undefined, input.signal);
     return writeNavigationReceipt({
         ...input, symbolRegistryManifestHash: input.registry.manifestHash,

@@ -216,3 +216,37 @@ test('compact forks preserve complete artifact bytes across retained runs and es
     assert.deepEqual(fs.readFileSync(delta), fs.readFileSync(full));
     assert.deepEqual(fs.readFileSync(await seal('again', [], delta)), fs.readFileSync(full));
 });
+
+test('native staging matches staged reads after replacement and a partial metadata write', async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-staged-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const build = async (readEarly: boolean) => {
+        const dir = fs.mkdtempSync(path.join(root, 'case-'));
+        const candidate = new NativeCandidate(dir, 2);
+        try {
+            await candidate.append([indexedDocument('😀', 'first'), indexedDocument('\ue000', 'other')]);
+            if (readEarly) {
+                assert.deepEqual(candidate.ordered().map(row => row.id), ['😀', '\ue000']);
+            } else {
+                const original = fs.writeSync;
+                let failed = false;
+                const mock = t.mock.method(fs, 'writeSync', (...args: Parameters<typeof original>) => {
+                    const [fd, bytes, offset, length, position] = args as unknown as [number, Buffer, number, number, number];
+                    if (typeof position === 'number') {
+                        if (failed) throw new Error('metadata write failed');
+                        failed = true;
+                        return original(fd, bytes, offset, Math.min(7, length), position);
+                    }
+                    return Reflect.apply(original, fs, args);
+                });
+                try {
+                    await assert.rejects(candidate.append([indexedDocument('lost', 'never publish')]), /metadata write failed/);
+                } finally { mock.mock.restore(); }
+            }
+            await candidate.append([indexedDocument('😀', 'new'), indexedDocument('a"b', 'abc '.repeat(40000))]);
+            await candidate.seal('same');
+            return fs.readFileSync(path.join(dir, 'index'));
+        } finally { candidate.close(); }
+    };
+    assert.deepEqual(await build(false), await build(true));
+});

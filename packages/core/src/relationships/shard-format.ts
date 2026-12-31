@@ -9,6 +9,13 @@ import type {
     ResolutionClaim,
     ResolutionProofStep,
 } from './resolution';
+import {
+    compareResolutionClaims,
+    getPackedResolutionClaims,
+    packCompactResolutionClaims,
+    unpackCompactResolutionClaims,
+    type CompactResolutionClaimsTable,
+} from './claim-codec';
 
 export function compareStrings(a: string, b: string): number {
     return a < b ? -1 : a > b ? 1 : 0;
@@ -78,21 +85,15 @@ function canonicalizePythonFlowFact(fact: PythonFlowFact): PythonFlowFact {
     };
 }
 
-function compareResolutionClaims(left: ResolutionClaim, right: ResolutionClaim): number {
-    if (left.sourceFile !== right.sourceFile) return compareStrings(left.sourceFile, right.sourceFile);
-    if (left.callSpan.startByte !== right.callSpan.startByte) return left.callSpan.startByte - right.callSpan.startByte;
-    if (left.callSpan.endByte !== right.callSpan.endByte) return left.callSpan.endByte - right.callSpan.endByte;
-    if (left.decision !== right.decision) return compareStrings(left.decision, right.decision);
-    return compareStrings(left.targetSymbol ?? '', right.targetSymbol ?? '');
-}
-
+// Both shard writes and delta comparisons consume JSON. Keep a stable object
+// shape for these high-volume records and let JSON omit undefined fields.
 function canonicalizeResolutionProofStep(step: ResolutionProofStep): ResolutionProofStep {
     return {
         kind: step.kind,
         subject: step.subject,
-        ...(step.detail === undefined ? {} : { detail: step.detail }),
-        ...(step.span === undefined ? {} : { span: canonicalizeSourceSpan(step.span) }),
-        ...(step.hop === undefined ? {} : { hop: step.hop }),
+        detail: step.detail,
+        span: step.span === undefined ? undefined : canonicalizeSourceSpan(step.span),
+        hop: step.hop,
     };
 }
 
@@ -103,16 +104,16 @@ function canonicalizeResolutionCallObservation(
         kind: 'call',
         calleeName: observation.calleeName,
         calleeText: observation.calleeText,
-        ...(observation.receiverText === undefined ? {} : { receiverText: observation.receiverText }),
-        ...(observation.receiverType === undefined ? {} : { receiverType: observation.receiverType }),
+        receiverText: observation.receiverText,
+        receiverType: observation.receiverType,
         construct: observation.construct,
         candidates: [...observation.candidates]
             .map((candidate) => ({
                 file: candidate.file,
                 span: canonicalizeSourceSpan(candidate.span),
                 name: candidate.name,
-                ...(candidate.qualifiedName === undefined ? {} : { qualifiedName: candidate.qualifiedName }),
-                ...(candidate.symbolInstanceId === undefined ? {} : { symbolInstanceId: candidate.symbolInstanceId }),
+                qualifiedName: candidate.qualifiedName,
+                symbolInstanceId: candidate.symbolInstanceId,
             }))
             .sort((left, right) => (
                 compareStrings(left.file, right.file)
@@ -130,9 +131,9 @@ function canonicalizeResolutionClaim(claim: ResolutionClaim): ResolutionClaim {
         providerVersion: claim.providerVersion,
         environmentConfigId: claim.environmentConfigId,
         sourceFile: claim.sourceFile,
-        ...(claim.sourceInstanceId === undefined ? {} : { sourceInstanceId: claim.sourceInstanceId }),
-        ...(claim.targetInstanceId === undefined ? {} : { targetInstanceId: claim.targetInstanceId }),
-        ...(claim.targetSymbol === undefined ? {} : { targetSymbol: claim.targetSymbol }),
+        sourceInstanceId: claim.sourceInstanceId,
+        targetInstanceId: claim.targetInstanceId,
+        targetSymbol: claim.targetSymbol,
         callSpan: canonicalizeSourceSpan(claim.callSpan),
         observation: canonicalizeResolutionCallObservation(claim.observation),
         decision: claim.decision,
@@ -141,6 +142,62 @@ function canonicalizeResolutionClaim(claim: ResolutionClaim): ResolutionClaim {
         proofSteps: claim.proofSteps.map((step) => canonicalizeResolutionProofStep(step)),
         dependencyKeys: [...claim.dependencyKeys].sort(compareStrings),
         flowHops: claim.flowHops,
+    };
+}
+
+export type SerializedRelationshipAnalysisEvidence =
+    Omit<RelationshipAnalysisEvidence, 'resolutionClaims'> & {
+        readonly resolutionClaims?: readonly ResolutionClaim[];
+        readonly resolutionClaimsTable?: CompactResolutionClaimsTable;
+    };
+
+/**
+ * Prepares per-file relationship analysis evidence for persisted shard JSON,
+ * encoding non-empty resolution claims into the lossless string-interned
+ * compact table while keeping empty/fallback cases canonically ordered.
+ */
+export function serializeRelationshipAnalysisEvidenceForShard(
+    filePath: string,
+    evidence: RelationshipAnalysisEvidence | undefined,
+): SerializedRelationshipAnalysisEvidence | undefined {
+    if (!evidence) return undefined;
+    const base = {
+        moduleBindings: [...evidence.moduleBindings],
+        callSites: [...evidence.callSites],
+        receiverTypeBindings: [...(evidence.receiverTypeBindings ?? [])],
+        ...(evidence.pythonFlowFacts && evidence.pythonFlowFacts.length > 0
+            ? { pythonFlowFacts: evidence.pythonFlowFacts.map((fact) => canonicalizePythonFlowFact(fact)) }
+            : {}),
+    };
+    const attachedPacked = getPackedResolutionClaims(evidence);
+    if (attachedPacked && attachedPacked.file === filePath) {
+        if (attachedPacked.table.r.length >= 2) {
+            return { ...base, resolutionClaimsTable: attachedPacked.table };
+        }
+        const unpacked = unpackCompactResolutionClaims(filePath, attachedPacked.table, { validateClaims: false });
+        if (unpacked) {
+            return {
+                ...base,
+                resolutionClaims: unpacked.map((claim) => canonicalizeResolutionClaim(claim)),
+            };
+        }
+    }
+    if (evidence.resolutionClaims === undefined) return base;
+    if (evidence.resolutionClaims.length < 2) {
+        return {
+            ...base,
+            resolutionClaims: evidence.resolutionClaims.map((claim) => canonicalizeResolutionClaim(claim)),
+        };
+    }
+    const packed = packCompactResolutionClaims(filePath, evidence.resolutionClaims);
+    if (packed) {
+        return { ...base, resolutionClaimsTable: packed };
+    }
+    return {
+        ...base,
+        resolutionClaims: [...evidence.resolutionClaims]
+            .sort(compareResolutionClaims)
+            .map((claim) => canonicalizeResolutionClaim(claim)),
     };
 }
 

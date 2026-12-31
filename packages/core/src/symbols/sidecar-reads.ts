@@ -21,8 +21,8 @@ import type { SymbolRegistry } from './registry';
 import type { RelationshipAnalysisEvidence } from '../relationships';
 import {
     SYMBOL_INDEX_SCHEMA_VERSION,
+    decodeRelationshipAnalysisEvidence,
     isRecord,
-    isRelationshipAnalysisEvidence,
     isRelationshipRecord,
     isSymbolIndexFile,
     isSymbolRecord,
@@ -1121,16 +1121,17 @@ function parseRelationshipShard(
     if (shard.analysisEvidence === undefined) {
         return { status: 'ok', records: shardRecords as RelationshipRecord[] };
     }
-    if (!isRelationshipAnalysisEvidence(shard.analysisEvidence)) {
+    const decodedEvidence = decodeRelationshipAnalysisEvidence(shard.path, shard.analysisEvidence);
+    if (!decodedEvidence) {
         return { status: 'incompatible', reason: `relationship analysis evidence is invalid for ${file.path}` };
     }
-    if ((shard.analysisEvidence.resolutionClaims ?? []).some((claim) => claim.sourceFile !== shard.path)) {
+    if ((decodedEvidence.resolutionClaims ?? []).some((claim) => claim.sourceFile !== shard.path)) {
         return { status: 'incompatible', reason: `relationship resolution claim source does not match ${file.path}` };
     }
     return {
         status: 'ok',
         records: shardRecords as RelationshipRecord[],
-        analysisEvidence: shard.analysisEvidence,
+        analysisEvidence: decodedEvidence,
     };
 }
 

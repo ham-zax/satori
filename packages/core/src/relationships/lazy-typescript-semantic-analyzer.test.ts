@@ -247,3 +247,96 @@ test('the TypeScript resolution worker is replaced after it dies', { timeout: 30
         await analyzer.dispose();
     }
 });
+
+test('full-index project jobs reuse read-only declaration proofs and releaseIdleWorkers releases discovery shards', { timeout: 60_000 }, async () => {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'satori-ts-ref-reuse-')));
+    const stateDir = path.join(root, 'state');
+    const write = (file: string, source: string) => {
+        fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+        fs.writeFileSync(path.join(root, file), source);
+    };
+    const compilerOptions = { types: [], target: 'ES2022', declaration: true, composite: true, outDir: 'dist', noLib: true };
+    write('lib/tsconfig.json', JSON.stringify({ compilerOptions, include: ['src'] }));
+    write('lib/src/math.ts', 'export function add(a: number, b: number): number { return a + b; }\n');
+    write('lib/dist/src/math.d.ts', 'export declare function add(a: number, b: number): number;\n');
+    write('app/tsconfig.json', JSON.stringify({ compilerOptions, include: ['src'], references: [{ path: '../lib' }] }));
+    write('app/src/main.ts', 'import { add } from "../../lib/src/math";\nexport const total = add(1, 2);\n');
+
+    const files = ['lib/src/math.ts', 'app/src/main.ts'];
+    const analyzer = new LazyTypeScriptSemanticProjectAnalyzer(4, stateDir, 2);
+    const baseline = new TypeScriptSemanticProjectAnalyzer(4, undefined, 0);
+    try {
+        await analyzer.getSourceControlFilesForLanguages({
+            rootPath: root,
+            requests: [{ language: 'typescript', sourceFiles: files }],
+        });
+        const inner = await (analyzer as unknown as {
+            analyzerPromise: Promise<{ shards: readonly { worker?: Worker }[] }>;
+        }).analyzerPromise;
+        assert.ok(inner.shards[0]?.worker, 'discovery should start shard 0');
+        await analyzer.releaseIdleWorkers();
+        assert.equal(inner.shards[0]?.worker, undefined, 'releaseIdleWorkers should release discovery shard');
+
+        const cacheFiles = fs.readdirSync(stateDir).filter((name) => name.endsWith('.reference-declarations.json'));
+        assert.equal(cacheFiles.length, 1, 'discovery should persist validated reference declarations');
+        const cachePath = path.join(stateDir, cacheFiles[0]!);
+        const backdated = new Date('2001-01-01T00:00:00.000Z');
+        fs.utimesSync(cachePath, backdated, backdated);
+
+        const input = inputFor(root, files);
+        assert.deepEqual(await analyzer.analyze(input), await baseline.analyze(input));
+        assert.equal(
+            fs.statSync(cachePath).mtimeMs,
+            backdated.getTime(),
+            'project jobs should reuse the persisted declaration proof read-only without rewriting it',
+        );
+
+        // Mutate the referenced library source (same byte length): proof must invalidate
+        // and evidence must still match a fresh uncached baseline.
+        write('lib/src/math.ts', 'export function add(a: number, b: number): number { return a - b; }\n');
+        const edited = inputFor(root, files);
+        assert.deepEqual(await analyzer.analyze(edited), await baseline.analyze(edited));
+    } finally {
+        await analyzer.dispose();
+        await baseline.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});
+
+test('only the first full-index project starts before native finalization', { timeout: 30_000 }, async t => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-project-gate-'));
+    const analyzer = new LazyTypeScriptSemanticProjectAnalyzer();
+    const files = ['one', 'two'].map(project => {
+        fs.mkdirSync(path.join(root, project));
+        fs.writeFileSync(path.join(root, project, 'tsconfig.json'), '{"include":["*.ts"]}');
+        fs.writeFileSync(path.join(root, project, 'a.ts'), 'export const a = 1;');
+        return project + '/a.ts';
+    });
+    const plan = { ...new IndexingResourcePlanner().createPlan(), typescriptProjectConcurrency: 2,
+        budgetBytes: 8 * 1024 ** 3, burstReserveBytes: 1024 ** 3 };
+    const original = Worker.prototype.postMessage;
+    const jobs: Array<() => void> = [];
+    let start!: () => void, both!: () => void, release!: () => void;
+    const first = new Promise<void>(resolve => { start = resolve; });
+    const second = new Promise<void>(resolve => { both = resolve; });
+    const ready = new Promise<void>(resolve => { release = resolve; });
+    t.mock.method(Worker.prototype, 'postMessage', function(this: Worker, ...[message, ...args]: Parameters<Worker['postMessage']>) {
+        if (message.method !== 'analyze') return original.call(this, message, ...args);
+        jobs.push(() => this.emit('message', { id: message.id, ok: false, error: 'injected failure' }));
+        if (jobs.length === 1) start();
+        else both();
+    });
+    const rejected = assert.rejects(analyzer.analyze({ ...inputFor(root, files), resourcePlan: plan }, ready), /injected failure/);
+    try {
+        await first;
+        assert.equal(jobs.length, 1);
+        release();
+        await second;
+        jobs.forEach(fail => fail());
+        await rejected;
+    } finally {
+        release();
+        await analyzer.dispose();
+        fs.rmSync(root, { recursive: true, force: true });
+    }
+});

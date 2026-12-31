@@ -1,9 +1,13 @@
 import type { PackedSnapshot } from './snapshot-index';
-import type { packSnapshot } from './snapshot-writer';
+import { sectionChunks, type Section } from './snapshot-spool';
+import type { buildSnapshot, packSnapshot } from './snapshot-writer';
 
 // Seven length-prefixed sections. Row data and posting directories stay
 // binary so opening the index never materializes individual symbols or edges.
-export function encodeSnapshot(index: Awaited<ReturnType<typeof packSnapshot>>): Buffer {
+export function encodeSnapshotSections(index: Awaited<ReturnType<typeof buildSnapshot>>): {
+    readonly chunks: readonly Section[];
+    readonly length: number;
+} {
     const { symbols, edges, importersByFile, claims, directory, ...state } = index;
     const metadata = JSON.stringify({
         ...state, shapes: symbols.shapes, extractorVersion: symbols.extractorVersion,
@@ -13,8 +17,17 @@ export function encodeSnapshot(index: Awaited<ReturnType<typeof packSnapshot>>):
     const sections = [Buffer.from(metadata), offsets(symbols.offsets), symbols.bytes,
         offsets(edges.offsets), edges.bytes, claims, directory];
     const lengths = Buffer.alloc(sections.length * 4);
-    sections.forEach((section, i) => lengths.writeUInt32LE(section.length, i * 4));
-    return Buffer.concat([lengths, ...sections]);
+    let length = lengths.length;
+    sections.forEach((section, i) => {
+        lengths.writeUInt32LE(section.length, i * 4);
+        length += section.length;
+    });
+    return { chunks: [lengths, ...sections], length };
+}
+
+export function encodeSnapshot(index: Awaited<ReturnType<typeof packSnapshot>>): Buffer {
+    const { chunks, length } = encodeSnapshotSections(index);
+    return Buffer.concat(chunks.flatMap(section => [...sectionChunks(section)]), length);
 }
 
 export function decodeSnapshot(bytes: Buffer): PackedSnapshot {

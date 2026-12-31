@@ -1,5 +1,6 @@
 import { overlayRegistry, registryLookupView, reopenWorkerSymbols, type WorkerSymbolIndex } from '../navigation/snapshot-index';
-import { parentPort, workerData } from 'node:worker_threads';
+import { parentPort, workerData, type Transferable } from 'node:worker_threads';
+import { encodeWorkerClaimsMap } from './claim-codec';
 import { type DiscoveredPlans, TypeScriptSemanticProjectAnalyzer, TypeScriptShardsRequired } from './typescript-semantic-analyzer';
 import type { ResolutionProjectDiscoveryInput, ResolutionProjectInput } from './resolution';
 import type { TypeScriptResourceFailureRank } from './typescript-resolution-shards';
@@ -21,11 +22,15 @@ export type TypeScriptResolutionWorkerResponse =
 const options = workerData as {
     maxSessions: number;
     stateDirectory?: string;
+    referenceCacheDirectory?: string;
+    referenceCacheReadOnly?: boolean;
     shard?: { index: number; count: number };
     projectKey?: string;
 };
 const analyzer = new TypeScriptSemanticProjectAnalyzer(options.maxSessions, undefined, undefined, {
     stateDirectory: options.stateDirectory,
+    referenceCacheDirectory: options.referenceCacheDirectory,
+    referenceCacheReadOnly: options.referenceCacheReadOnly,
     shard: options.shard,
     projectKey: options.projectKey,
 });
@@ -35,6 +40,7 @@ if (parentPort) {
     port.on('message', async (request: TypeScriptResolutionWorkerRequest) => {
         try {
             let value: unknown;
+            const transfer: Transferable[] = [];
             switch (request.method) {
                 case 'analyze': {
                     const previous = request.parent && reopenWorkerSymbols(request.parent);
@@ -47,9 +53,24 @@ if (parentPort) {
                         if (request.unsharded && error instanceof TypeScriptShardsRequired) return { plans: error.plans };
                         throw error;
                     });
-                    value = options.projectKey === undefined ? result : {
-                        ...result, state: analyzer.exportRootState(request.input.rootPath, request.input.language),
-                    };
+                    if ('evidence' in result && result.evidence.claimsByFile.size > 0) {
+                        const packedClaims = encodeWorkerClaimsMap(result.evidence.claimsByFile, {
+                            canonicalOrder: request.input.allowPackedClaims === true,
+                        });
+                        transfer.push(packedClaims.buffer);
+                        const packedResult = {
+                            ...result,
+                            evidence: { ...result.evidence, claimsByFile: new Map() },
+                            packedClaims,
+                        };
+                        value = options.projectKey === undefined ? packedResult : {
+                            ...packedResult, state: analyzer.exportRootState(request.input.rootPath, request.input.language),
+                        };
+                    } else {
+                        value = options.projectKey === undefined ? result : {
+                            ...result, state: analyzer.exportRootState(request.input.rootPath, request.input.language),
+                        };
+                    }
                     break;
                 }
                 case 'getProjectJobs': value = analyzer.getProjectJobs(request.input, request.shardCount); break;
@@ -59,7 +80,7 @@ if (parentPort) {
                 case 'getSourceControlFilesForLanguages': value = await analyzer.getSourceControlFilesForLanguages(request.input); break;
                 case 'getOwnedSourceFiles': value = analyzer.discoverOwnedSourceFiles(request.input); break;
             }
-            port.postMessage({ id: request.id, ok: true, value } satisfies TypeScriptResolutionWorkerResponse);
+            port.postMessage({ id: request.id, ok: true, value } satisfies TypeScriptResolutionWorkerResponse, transfer);
         } catch (error) {
             port.postMessage({
                 id: request.id,

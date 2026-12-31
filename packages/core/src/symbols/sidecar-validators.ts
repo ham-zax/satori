@@ -11,6 +11,7 @@ import {
 import {
     isCanonicalResolutionClaim,
 } from '../relationships/resolution-claim-validation';
+import { unpackCompactResolutionClaims } from '../relationships/claim-codec';
 export {
     isResolutionProofStep,
 } from '../relationships/resolution-claim-validation';
@@ -229,6 +230,14 @@ const RELATIONSHIP_ANALYSIS_EVIDENCE_KEYS = new Set([
     'pythonFlowFacts',
     'resolutionClaims',
 ]);
+const RELATIONSHIP_SHARD_ANALYSIS_EVIDENCE_KEYS = new Set([
+    'moduleBindings',
+    'callSites',
+    'receiverTypeBindings',
+    'pythonFlowFacts',
+    'resolutionClaims',
+    'resolutionClaimsTable',
+]);
 
 function hasOnlyKeys(value: Record<string, unknown>, allowed: ReadonlySet<string>): boolean {
     for (const key in value) {
@@ -287,11 +296,9 @@ export function isResolutionClaim(value: unknown): value is ResolutionClaim {
         && (value.providerId !== NATIVE_PYTHON_PROVIDER_ID || value.flowHops <= MAX_PYTHON_FLOW_HOPS);
 }
 
-export function isRelationshipAnalysisEvidence(value: unknown): value is RelationshipAnalysisEvidence {
+function hasValidAnalysisEvidenceCore(value: Record<string, unknown>): boolean {
     if (
-        !isRecord(value)
-        || !hasOnlyKeys(value, RELATIONSHIP_ANALYSIS_EVIDENCE_KEYS)
-        || !Array.isArray(value.moduleBindings)
+        !Array.isArray(value.moduleBindings)
         || !Array.isArray(value.callSites)
         || !Array.isArray(value.receiverTypeBindings)
     ) {
@@ -334,7 +341,57 @@ export function isRelationshipAnalysisEvidence(value: unknown): value is Relatio
     });
     const flowFactsValid = value.pythonFlowFacts === undefined
         || (Array.isArray(value.pythonFlowFacts) && value.pythonFlowFacts.every(isPythonFlowFact));
-    const claimsValid = value.resolutionClaims === undefined
+    return bindingsValid && callsValid && receiverTypesValid && flowFactsValid;
+}
+
+export function isRelationshipAnalysisEvidence(value: unknown): value is RelationshipAnalysisEvidence {
+    if (
+        !isRecord(value)
+        || !hasOnlyKeys(value, RELATIONSHIP_ANALYSIS_EVIDENCE_KEYS)
+        || !hasValidAnalysisEvidenceCore(value)
+    ) {
+        return false;
+    }
+    return value.resolutionClaims === undefined
         || (Array.isArray(value.resolutionClaims) && value.resolutionClaims.every(isResolutionClaim));
-    return bindingsValid && callsValid && receiverTypesValid && flowFactsValid && claimsValid;
+}
+
+/**
+ * Validates and decodes persisted relationship shard analysis evidence,
+ * supporting both the legacy `resolutionClaims` array and the lossless compact
+ * `resolutionClaimsTable` encoding (mutually exclusive).
+ */
+export function decodeRelationshipAnalysisEvidence(
+    filePath: string,
+    value: unknown,
+): RelationshipAnalysisEvidence | undefined {
+    if (
+        !isRecord(value)
+        || !hasOnlyKeys(value, RELATIONSHIP_SHARD_ANALYSIS_EVIDENCE_KEYS)
+        || !hasValidAnalysisEvidenceCore(value)
+    ) {
+        return undefined;
+    }
+    const hasClaims = value.resolutionClaims !== undefined;
+    const hasTable = value.resolutionClaimsTable !== undefined;
+    if (hasClaims && hasTable) return undefined;
+    if (hasTable) {
+        const claims = unpackCompactResolutionClaims(filePath, value.resolutionClaimsTable);
+        if (!claims) return undefined;
+        return {
+            moduleBindings: value.moduleBindings as RelationshipAnalysisEvidence['moduleBindings'],
+            callSites: value.callSites as RelationshipAnalysisEvidence['callSites'],
+            receiverTypeBindings: value.receiverTypeBindings as RelationshipAnalysisEvidence['receiverTypeBindings'],
+            ...(value.pythonFlowFacts !== undefined
+                ? { pythonFlowFacts: value.pythonFlowFacts as RelationshipAnalysisEvidence['pythonFlowFacts'] }
+                : {}),
+            resolutionClaims: claims,
+        };
+    }
+    if (hasClaims) {
+        if (!Array.isArray(value.resolutionClaims) || !value.resolutionClaims.every(isResolutionClaim)) {
+            return undefined;
+        }
+    }
+    return value as unknown as RelationshipAnalysisEvidence;
 }

@@ -168,6 +168,11 @@ export abstract class Embedding {
         return null;
     }
 
+    /** Release idle local helper processes without permanently closing the provider. */
+    async releaseIdleWorker(): Promise<void> {
+        return undefined;
+    }
+
     /** Release provider-owned runtime resources. Remote providers are no-ops. */
     async close(): Promise<void> {
         return undefined;

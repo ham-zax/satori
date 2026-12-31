@@ -3,7 +3,9 @@ import test from 'node:test';
 
 import { analyzeWithOxc } from '../language-analysis/oxc-adapter';
 import type { SemanticProjectInput } from './contracts';
+import * as ts from './typescript-api';
 import {
+    analyzeTypeScriptProgram,
     analyzeTypeScriptProject,
     type TypeScriptCallEvidence,
 } from './typescript-compiler-provider';
@@ -569,4 +571,233 @@ test('batched dispatch matches serial when calls and classes exceed one request 
 
     assert.equal(serial.occurrencesByFile.get(file)?.length, calls.length);
     assert.deepEqual(batched.occurrencesByFile, serial.occurrencesByFile);
+});
+
+test('batched dispatch preserves inherited, disjoint and shared class members across receiver branches', () => {
+    const file = 'src/dispatch.ts';
+    const source = `
+        interface Service { first(): void; second(): void }
+        abstract class Base { first() {} }
+        class Left extends Base { second() {} }
+        class Right { first() {} second() {} }
+        class Unrelated { first() {} }
+        function invoke(service: Service, maybe: Left | Right | undefined) {
+            service.first();
+            service.second();
+            maybe?.['first']();
+            service.toString();
+        }
+    `;
+    const input: SemanticProjectInput = {
+        language: 'typescript', sourceFiles: [{ path: file, source, sourceHash: 'dispatch' }], auxiliaryFiles: [],
+    };
+    const serial = analyzeTypeScriptProject(input, { executionMode: 'serial' });
+    const batched = analyzeTypeScriptProject(input);
+    const calls = batched.occurrencesByFile.get(file)!;
+    assert.deepEqual(calls[0].candidates?.map(target => target.ownerName).sort(), ['Base', 'Right']);
+    assert.deepEqual(calls[1].candidates?.map(target => target.ownerName).sort(), ['Left', 'Right']);
+    assert.deepEqual(batched.occurrencesByFile, serial.occurrencesByFile);
+});
+
+test('primitive arguments do not hide an uncertain argument in an overloaded call', () => {
+    const file = 'src/overload.ts';
+    const source = `
+        function choose(key: string, value: number, flag: boolean): number;
+        function choose(key: string, value: string, flag: boolean): string;
+        function choose(key: string, value: number | string, flag: boolean) { return value; }
+        choose('key', 1, true);
+        choose('key', 1 as any, false);
+    `;
+    const evidence = analyzeTypeScriptProject({
+        language: 'typescript', sourceFiles: [{ path: file, source, sourceHash: 'overload' }], auxiliaryFiles: [],
+    });
+    const [concrete, uncertain] = evidence.occurrencesByFile.get(file)!;
+    assert.equal(concrete.decision, 'resolved');
+    assert.equal(uncertain.reason, 'multiple_overload_candidates');
+});
+
+test('call batches keep symbols and argument types attached to their original nodes across pages', () => {
+    const file = 'src/batches.ts';
+    // Put the missing symbol last in a 1024-call chunk, then cross the type page inside pick.
+    const prefix = 1023;
+    const source = `
+        import { run as alias, Worker } from './worker';
+        function pick(...args: number[]): number;
+        function pick(...args: string[]): string;
+        function pick(...args: (string | number)[]) { return args[0]; }
+        function invoke(value: number, worker: Worker, dynamic: any, key: string) {
+            ${'alias();'.repeat(prefix)}
+            missing();
+            worker.run();
+            dynamic[key](value);
+            pick(${'value, '.repeat(1024)}value as any);
+            pick(value);
+            alias();
+        }
+    `;
+    const input: SemanticProjectInput = {
+        language: 'typescript',
+        sourceFiles: [
+            { path: file, source, sourceHash: 'batches' },
+            {
+                path: 'src/worker.ts', sourceHash: 'worker',
+                source: 'export function run() {} export class Worker { run() { this.stop(); } stop() {} }',
+            },
+        ],
+        auxiliaryFiles: [],
+    };
+    const serial = analyzeTypeScriptProject(input, { executionMode: 'serial', collectDiagnostics: true });
+    const batched = analyzeTypeScriptProject(input, { collectDiagnostics: true });
+    const [missing, member, dynamic, uncertain, concrete, alias] = batched.occurrencesByFile.get(file)!.slice(prefix);
+    assert.equal(missing.decision, 'unsupported');
+    assert.equal(missing.reason, 'missing_symbol');
+    assert.equal(member.target?.ownerName, 'Worker');
+    assert.equal(dynamic.reason, 'dynamic_callee');
+    assert.equal(uncertain.reason, 'multiple_overload_candidates');
+    assert.equal(concrete.decision, 'resolved');
+    assert.equal(alias.target?.name, 'run');
+    assert.deepEqual(batched.occurrencesByFile, serial.occurrencesByFile);
+    assert.deepEqual(batched.diagnostics, serial.diagnostics);
+});
+
+test('direct calls preserve signature-only targets across assignments and constructor proofs', () => {
+    const file = 'src/direct.ts';
+    const source = `
+        function first(value: number) { return value; }
+        function second(value: string) { return value; }
+        declare const uncertain: any;
+        first(uncertain);
+        let fn: typeof first | typeof second = first;
+        fn(1);
+        fn = second;
+        fn('two');
+        function apply<T extends typeof first>(callback: T) { callback(1); }
+        class Job { constructor(value: number) {} }
+        new Job(1);
+        declare const optional: typeof first | undefined;
+        optional?.(1);
+        String(uncertain);
+        new String(uncertain);
+        const arrow = (value: string) => value;
+        arrow('a');
+        declare const typed: (value: string) => string;
+        typed('b');
+        interface Callable { (arg: number): void; new (arg: number): Job }
+        declare const factory: Callable;
+        factory(1);
+        new factory(1);
+    `;
+    const input: SemanticProjectInput = {
+        language: 'typescript', sourceFiles: [{ path: file, source, sourceHash: 'direct' }], auxiliaryFiles: [],
+    };
+    const serial = analyzeTypeScriptProject(input, { executionMode: 'serial', collectDiagnostics: true });
+    const batched = analyzeTypeScriptProject(input, { collectDiagnostics: true });
+    const calls = batched.occurrencesByFile.get(file)!;
+    assert.deepEqual(calls.slice(0, 6).map(call => call.target?.name),
+        ['first', 'first', 'second', 'first', 'constructor', 'first']);
+    assert.equal(calls[4].bindingProofs?.[0].kind, 'constructor_origin');
+    assert.deepEqual(batched.occurrencesByFile, serial.occurrencesByFile);
+    assert.deepEqual(batched.diagnostics, serial.diagnostics);
+});
+
+test('member dispatch shares checker answers without sharing call-site evidence across batches', () => {
+    const file = 'src/members.ts';
+    const source = `
+        interface Service { run(): void; stop(): void }
+        class First {
+            private first = true;
+            run() {}
+            stop() {}
+        }
+        class Second {
+            private second = true;
+            run() {}
+            stop() {}
+        }
+        class Owner {
+            private readonly left: Service = new First();
+            private readonly right: Service = new Second();
+            private notify() {}
+            use() { this.left.run(); this.right.run(); this.notify(); this['notify'](); }
+        }
+        function use(service: Service, first: First, maybe: First | undefined) {
+            service.run();
+            first.run();
+            maybe?.run();
+            first.missing();
+            ${'service.stop();'.repeat(1024)}
+            first.stop();
+            service.run();
+            maybe.run();
+            maybe?.run();
+            first.missing();
+            const left: Service = new First();
+            const right: Service = new Second();
+            left.run();
+            right.run();
+        }
+    `;
+    const input: SemanticProjectInput = {
+        language: 'typescript', sourceFiles: [{ path: file, source, sourceHash: 'members' }], auxiliaryFiles: [],
+    };
+    const serial = analyzeTypeScriptProject(input, { executionMode: 'serial', collectDiagnostics: true });
+    const batched = analyzeTypeScriptProject(input, { collectDiagnostics: true });
+    const calls = batched.occurrencesByFile.get(file)!;
+    const runs = calls.filter(call => call.calleeText === 'service.run');
+    assert.equal(runs.length, 2);
+    assert.deepEqual(runs[1].candidates?.map(target => target.ownerName).sort(), ['First', 'Second']);
+    assert.deepEqual(calls.slice(-2).map(call => call.target?.ownerName), ['First', 'Second']);
+    // Compare rows separately so a repeated error has a bounded failure diff.
+    assert.deepEqual([...batched.occurrencesByFile.keys()], [...serial.occurrencesByFile.keys()]);
+    const expected = serial.occurrencesByFile.get(file)!;
+    assert.equal(calls.length, expected.length);
+    for (let i = 0; i < calls.length; i++) assert.deepEqual(calls[i], expected[i]);
+    assert.deepEqual(batched.diagnostics, serial.diagnostics);
+});
+
+test('selected calls retain program-order dispatch and distinct constructor writes', () => {
+    const main = '/project/main.ts';
+    const implementations = '/project/workers.ts';
+    const api = new ts.API({ runExternalCode: false });
+    try {
+        const snapshot = api.createSnapshot({
+            fileSystem: ts.createFileSystemLayer([
+                [implementations, 'class First { run() {} } class Second { run() {} }'],
+                [main, `
+                    interface WorkerLike { run(): void }
+                    class Last { run() {} }
+                    class Owner {
+                        left: WorkerLike;
+                        right: WorkerLike;
+                        constructor(a: WorkerLike, b: WorkerLike) {
+                            this.left = a;
+                            this.right = b;
+                        }
+                        replace(other: WorkerLike) { this.right = other; }
+                        invoke() { this.left.run(); this.right.run(); }
+                    }
+                    class Other {
+                        left: WorkerLike;
+                        constructor(c: WorkerLike) { this.left = c; }
+                        invoke() { this.left.run(); }
+                    }
+                `],
+            ]),
+            createPrograms: [{ rootFiles: [implementations, main], compilerOptions: { noLib: true, types: [] } }],
+        });
+        try {
+            const program = snapshot.operation.createdPrograms[0];
+            const files = [main, implementations].map(projectPath => ({
+                projectPath, sourceFile: program.getSourceFile(projectPath)!,
+            }));
+            const full = analyzeTypeScriptProgram(program, files, { api, executionMode: 'serial' });
+            const selected = analyzeTypeScriptProgram(program, files, { api, sourceFiles: new Set([main]) });
+            const calls = selected.occurrencesByFile.get(main)!;
+            assert.deepEqual([...selected.occurrencesByFile.keys()], [main]);
+            assert.deepEqual(calls, full.occurrencesByFile.get(main));
+            assert.deepEqual(calls[0].candidates?.map(target => target.ownerName), ['First', 'Second', 'Last']);
+            assert.deepEqual(calls.map(call => call.bindingProofs?.find(proof =>
+                proof.kind === 'constructor_origin')?.subject), ['a: WorkerLike', undefined, 'c: WorkerLike']);
+        } finally { snapshot.dispose(); }
+    } finally { api.close(); }
 });

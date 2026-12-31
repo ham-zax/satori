@@ -238,6 +238,34 @@ test('incremental update is byte-for-byte identical to full build across modify,
     assert.deepEqual([...complexParsed.index.resolveCandidates(['addedSym'], hashes).candidatePaths], ['f.ts']);
 });
 
+test('full and incremental builds store terms in UTF-8 byte order with their own postings', () => {
+    // UTF-16 order puts U+10000 before U+FA0E; UTF-8 byte order does not.
+    const terms = ['b', 'a', 'ab', 'a0', 'Z', '_', '$', 'é', 'e\u0301', 'ÿ', 'z', 'Ω', 'ab\u0301', '東京', '\uFA0E', '\u{10000}', '\u{20BB7}', 'a\uFA0E', 'a\u{10000}'];
+    const input = (docId: number) => ({
+        path: `f${docId}.ts`,
+        hash: sha256(`f${docId}`),
+        tokens: extractWholeFileIdentifierTokens(terms.filter((_, index) => index % 3 !== docId).join(' ')),
+    });
+    const expected = terms
+        .map((term, index) => ({ bytes: Buffer.from(term, 'utf8'), docIds: [0, 1, 2].filter((docId) => index % 3 !== docId) }))
+        .sort((left, right) => left.bytes.compare(right.bytes));
+    const expectedTerms = Buffer.concat(expected.map(({ bytes }) => bytes));
+    const expectedPostings = Buffer.from(expected.flatMap(({ docIds }) => [docIds[0]!, docIds[1]! - docIds[0]!]));
+
+    const full = buildIdentifierPostingsBuffer([input(0), input(1), input(2)]);
+    const base = parseIdentifierPostingsBuffer(buildIdentifierPostingsBuffer([input(0)])!);
+    assert.equal(base.status, 'ok');
+    const incremental = updateIdentifierPostingsBuffer(base.index, { replaced: [input(1), input(2)], deletedPaths: [] });
+    for (const buffer of [full, incremental]) {
+        assert.ok(buffer);
+        const parsed = parseIdentifierPostingsBuffer(buffer);
+        assert.equal(parsed.status, 'ok');
+        assert.equal(parsed.index.termCount, terms.length);
+        assert.deepEqual(Buffer.from(parsed.index.rawTermBytes), expectedTerms);
+        assert.deepEqual(Buffer.from(parsed.index.rawPostings), expectedPostings);
+    }
+});
+
 test('reader rejects missing, truncated, corrupted, incompatible-version, and symlinked artifacts safely', async (t) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-id-postings-'));
     t.after(() => fs.rmSync(dir, { recursive: true, force: true }));

@@ -176,10 +176,10 @@
             <div class="lane-steps" aria-hidden="true"><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i></div>
             <p class="lane-foot">23 steps, 387k tokens read, right answer</p>
           </div>
-          <div class="lane is-satori" data-seconds="40">
-            <div class="lane-head"><b>With Satori</b><span class="lane-time">40 s</span></div>
-            <div class="lane-steps" aria-hidden="true"><i></i><i></i><i class="is-open"></i><i class="is-open"></i><i class="is-open"></i></div>
-            <p class="lane-foot">5 steps, 37k tokens read, right answer</p>
+          <div class="lane is-satori" data-seconds="29">
+            <div class="lane-head"><b>With Satori</b><span class="lane-time">29 s</span></div>
+            <div class="lane-steps" aria-hidden="true"><i></i><i></i><i class="is-open"></i><i class="is-open"></i><i></i><i></i><i></i><i></i></div>
+            <p class="lane-foot">8 steps, 44k tokens read, right answer</p>
           </div>
           <figcaption class="race-foot">
             <span>Real runs, sped up. <a href="#proof">All results</a></span>
@@ -207,52 +207,55 @@
         <!-- bench:proof -->
         <ul class="gains" role="list">
           <li data-reveal>
-            <p class="gain"><strong data-count>4.6×</strong> fewer steps</p>
+            <p class="gain"><strong data-count>6.2×</strong> fewer steps</p>
             <p class="gain-what">Searches and files opened before it answers.</p>
             <dl>
             <div class="bar is-native"><dt>Without</dt><dd><i style="--size:1.000"></i><b>18.5</b></dd></div>
-            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.216"></i><b>4</b></dd></div>
+            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.162"></i><b>3</b></dd></div>
             </dl>
           </li>
           <li data-reveal>
-            <p class="gain"><strong data-count>7.7×</strong> less reading</p>
+            <p class="gain"><strong data-count>9.7×</strong> less reading</p>
             <p class="gain-what">Counted in tokens, the unit AI usage is measured in.</p>
             <dl>
             <div class="bar is-native"><dt>Without</dt><dd><i style="--size:1.000"></i><b>202k</b></dd></div>
-            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.130"></i><b>26k</b></dd></div>
+            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.103"></i><b>21k</b></dd></div>
             </dl>
           </li>
           <li data-reveal>
-            <p class="gain"><strong data-count>4.2×</strong> faster</p>
+            <p class="gain"><strong data-count>5.1×</strong> faster</p>
             <p class="gain-what">From your question to a checked answer.</p>
             <dl>
             <div class="bar is-native"><dt>Without</dt><dd><i style="--size:1.000"></i><b>115 s</b></dd></div>
-            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.240"></i><b>28 s</b></dd></div>
+            <div class="bar is-satori"><dt>With Satori</dt><dd><i style="--size:0.194"></i><b>22 s</b></dd></div>
             </dl>
           </li>
         </ul>
         <p class="proof-note">
-          Right answers: 22 of 24 with Satori, 23 of 24 without. These are typical (median) runs on code the AI is unlikely to know by heart.
-          On famous projects like React, which it partly remembers, it took 3 steps and 25 s with Satori, 5 steps and 30 s without.
+          Compared with an earlier native benchmark. Right answers: 22 of 24 with Satori, 23 of 24 without. These are typical (median) runs on code the AI is unlikely to know by heart.
+          On famous projects like React, which it partly remembers, it took 3 steps and 21 s with Satori, 5 steps and 30 s without.
           <a href="docs/index.html#benchmarks">Every number and how we test</a>
         </p>
 <!-- /bench:proof -->
       </section>
 
       <section class="section journey-section" id="demo" data-chapter="See it">
-        <h2>One question. Straight to the answer.</h2>
+        <h2>Explore Flask in 30 seconds.</h2>
         <p class="section-intro">
-          Ask in plain English. Satori finds the code that does it, opens it, and shows what depends on it.
+          Start with a question about an expired cookie. Follow the answer from the exact line of code to the callers and test worth checking.
         </p>
 
         <figure class="demo-video">
           <video id="demo-video" controls muted playsinline loop preload="none"
-            poster="media/satori-demo-poster.jpg?v=2026-11-25a" width="1920" height="1080"
+            poster="media/satori-demo-poster.jpg?v=2027-01-01d" width="1920" height="1080"
             aria-describedby="demo-video-summary">
-            <source src="media/satori-demo.webm?v=2026-11-25a" type="video/webm" />
-            <source src="media/satori-demo.mp4?v=2026-11-25a" type="video/mp4" />
+            <source src="media/satori-demo.webm?v=2027-01-01d" type="video/webm" />
+            <source src="media/satori-demo.mp4?v=2027-01-01d" type="video/mp4" />
           </video>
-          <figcaption id="demo-video-summary">Recorded run from November 2026, on Satori&rsquo;s own code.</figcaption>
+          <figcaption id="demo-video-summary">Animated walkthrough. Flask starts a fresh session when the cookie expires.
+            <a class="text-link" href="https://github.com/pallets/flask/blob/22d924701a6ae2e4cd01e9a15bbaf3946094af65/src/flask/sessions.py#L323-L335">View the Flask source &nearr;</a>
+            <a class="text-link" href="docs/index.html#benchmarks">Benchmark details &rarr;</a>
+          </figcaption>
         </figure>
       </section>
 

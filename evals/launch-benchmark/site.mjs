@@ -15,6 +15,12 @@ function replaceBlock(text, name, content) {
     return text.replace(pattern, (_, open, close) => `${open}\n${content}\n${close}`);
 }
 
+function baselineNote(result) {
+    const baseline = result.nativeBaseline;
+    if (!baseline) return '';
+    return `We tested native tools on ${baseline.date} (${escape(baseline.agent)}) and Satori on ${result.date} (${escape(result.agent)}). `;
+}
+
 export function raceHtml({ typical }) {
     const lane = (arm, label) => {
         const run = typical[arm];
@@ -44,8 +50,12 @@ export function tableHtml(result) {
     };
     const rows = [['Less-known code (8 questions)', result.groups.unfamiliar], ['Famous projects (9 questions)', result.groups.famous], ['All 17 questions', result.all]]
         .flatMap(([label, summary]) => [row(label, summary, 'native', 'Without Satori'), row(label, summary, 'satori', 'With Satori')]);
+    const model = `<code>${escape(result.model.split('/').at(-1))}</code>`;
+    const setup = result.nativeBaseline
+        ? `${baselineNote(result)}Both runs used ${model}. Native tools ran on ${escape(result.nativeBaseline.host)}. Satori ${result.satoriVersion} ran on ${escape(result.host)}. Differences in Pi version and machine load can affect timing.`
+        : `Satori ${result.satoriVersion}, ${result.date}. ${result.agent} with ${model}, on ${escape(result.host)}.`;
     return `        <p>
-          Satori ${result.satoriVersion}, ${result.date}. ${result.agent} with <code>${escape(result.model.split('/').at(-1))}</code>, on ${escape(result.host)}.
+          ${setup}
           ${result.errors ? `${count(result.errors, 'run')} ended in a provider error and counted as wrong.` : 'No run ended in a provider error.'}
         </p>
         <div class="table-wrap">
@@ -98,7 +108,7 @@ ${card('inputTokens', ['less reading', 'more reading'], 'Counted in tokens, the 
 ${card('seconds', ['faster', 'slower'], 'From your question to a checked answer.', seconds)}
         </ul>
         <p class="proof-note">
-          Right answers: ${satori.passed} of ${satori.runs} with Satori, ${native.passed} of ${native.runs} without. These are typical (median) runs on code the AI is unlikely to know by heart.
+          ${result.nativeBaseline ? 'Compared with an earlier native benchmark. ' : ''}Right answers: ${satori.passed} of ${satori.runs} with Satori, ${native.passed} of ${native.runs} without. These are typical (median) runs on code the AI is unlikely to know by heart.
           On famous projects like React, which it partly remembers, it took ${count(famous.satori.toolCalls, 'step')} and ${seconds(famous.satori.seconds)} with Satori, ${count(famous.native.toolCalls, 'step')} and ${seconds(famous.native.seconds)} without.
           <a href="docs/index.html#benchmarks">Every number and how we test</a>
         </p>`;

@@ -409,13 +409,10 @@ export function validateScenarioSummaryInvariants(summary, expectedTrials) {
 
 export function inspectRuntimeClosure(runtimeRoot) {
   const nm = path.join(runtimeRoot, 'node_modules');
+  const roots = [nm, ...['mcp', 'core'].map(pkg => path.join(nm, '@satori-code', pkg, 'node_modules'))];
   const readPkg = (rel) => {
-    const candidates = [
-      path.join(nm, rel, 'package.json'),
-      path.join(nm, '@satori-code', 'mcp', 'node_modules', rel, 'package.json'),
-      path.join(nm, '@satori-code', 'core', 'node_modules', rel, 'package.json'),
-    ];
-    for (const pkgPath of candidates) {
+    for (const root of roots) {
+      const pkgPath = path.join(root, rel, 'package.json');
       if (!fs.existsSync(pkgPath)) continue;
       const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
       return { name: pkg.name, version: pkg.version, path: pkgPath };
@@ -428,10 +425,13 @@ export function inspectRuntimeClosure(runtimeRoot) {
     '@huggingface/transformers',
     'onnxruntime-web',
     'sharp',
-    '@removed:provider/milvus2-sdk-node',
     'openai',
     '@google/genai',
   ];
+  const scopes = new Set(roots.flatMap(root => fs.existsSync(root) ? fs.readdirSync(root) : []));
+  for (const scope of scopes) {
+    if (scope.startsWith('@')) retiredPackages.push(`${scope}/milvus2-sdk-node`);
+  }
   const retiredPresent = retiredPackages.filter((pkg) => readPkg(pkg));
   const keyPackages = [
     '@satori-code/core',

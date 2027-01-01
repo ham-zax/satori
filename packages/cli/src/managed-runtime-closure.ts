@@ -51,7 +51,6 @@ export const RETIRED_MANAGED_RUNTIME_PACKAGES = Object.freeze([
     "openai",
     "@google/genai",
     "voyageai",
-    "@removed:provider/milvus2-sdk-node",
     "@lancedb/lancedb",
     "apache-arrow",
 ] as const);
@@ -573,7 +572,16 @@ export function verifyManagedRuntimeDependencyClosure(
             encoderPackages.set(dependency.name, path.dirname(installed.packageJsonPath));
         }
     }
-    for (const retiredPackage of RETIRED_MANAGED_RUNTIME_PACKAGES) {
+    const retired = new Set<string>(RETIRED_MANAGED_RUNTIME_PACKAGES);
+    for (const dir of collectCandidateNodeModulesDirs(runtimeRoot, runtimeEntry, "milvus2-sdk-node")) {
+        if (!isPathInsideRoot(runtimeRoot, dir)) continue;
+        for (const scope of fs.readdirSync(dir)) {
+            if (scope.startsWith("@") && fs.existsSync(path.join(dir, scope, "milvus2-sdk-node", "package.json"))) {
+                retired.add(`${scope}/milvus2-sdk-node`);
+            }
+        }
+    }
+    for (const retiredPackage of retired) {
         const installed = findInstalledPackageJson(runtimeRoot, runtimeEntry, retiredPackage);
         if (installed) {
             throw new Error(

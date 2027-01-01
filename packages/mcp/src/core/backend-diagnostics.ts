@@ -1,7 +1,6 @@
 import type { EmbeddingProviderErrorCode } from "@satori-code/core";
 
 export type VectorBackendDiagnosticCode =
-    | "LEGACY_CLOUD_CLUSTER_STOPPED"
     | "VECTOR_BACKEND_AUTH_FAILED"
     | "VECTOR_BACKEND_UNREACHABLE"
     | "VECTOR_BACKEND_TIMEOUT"
@@ -13,7 +12,7 @@ export interface VectorBackendDiagnostic {
     hints: {
         backend: {
             code: VectorBackendDiagnosticCode;
-            provider: "legacycloud" | "milvus" | "unknown";
+            provider: "unknown";
             retryable: boolean;
             nextSteps: string[];
         };
@@ -118,7 +117,7 @@ function collectErrorText(value: unknown, depth = 0): string {
 }
 
 function hasBackendContext(text: string): boolean {
-    return /\b(legacycloud|milvus|vector|collection|hybrid_code_chunks|code_chunks_|grpc|embedding)\b/.test(text)
+    return /\b(vector|collection|hybrid_code_chunks|code_chunks_|grpc|embedding)\b/.test(text)
         || /\b(unauthenticated|deadline_exceeded|econnrefused|econnreset|enotfound)\b/.test(text)
         || text.includes("cluster status")
         || text.includes("connection closed")
@@ -129,23 +128,6 @@ function hasBackendContext(text: string): boolean {
 
 function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): VectorBackendDiagnostic {
     switch (code) {
-        case "LEGACY_CLOUD_CLUSTER_STOPPED":
-            return {
-                code,
-                message: "LegacyCloud Cloud cluster is stopped. Resume it in LegacyCloud Cloud, then retry the tool call.",
-                hints: {
-                    backend: {
-                        code,
-                        provider: "legacycloud",
-                        retryable: true,
-                        nextSteps: [
-                            "Resume the LegacyCloud Cloud cluster from https://cloud.removed.invalid.",
-                            "Retry the MCP tool call after the cluster reports healthy.",
-                            "Restart the MCP client/session only if the process died after the earlier failure.",
-                        ],
-                    },
-                },
-            };
         case "VECTOR_BACKEND_AUTH_FAILED":
             return {
                 code,
@@ -156,8 +138,8 @@ function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): Vecto
                         provider: "unknown",
                         retryable: false,
                         nextSteps: [
-                            "Verify MILVUS_ADDRESS points at the intended backend.",
-                            "Verify MILVUS_TOKEN is present and current, then restart the MCP server.",
+                            "Check the configured provider and its authentication settings.",
+                            "Verify the provider credentials, then restart the MCP server.",
                         ],
                     },
                 },
@@ -172,7 +154,7 @@ function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): Vecto
                         provider: "unknown",
                         retryable: true,
                         nextSteps: [
-                            "Verify network access to MILVUS_ADDRESS.",
+                            "Check connectivity to the configured backend.",
                             "Confirm the vector backend is running and accepting connections, then retry.",
                         ],
                     },
@@ -204,9 +186,7 @@ function createVectorBackendDiagnostic(code: VectorBackendDiagnosticCode): Vecto
                         provider: "unknown",
                         retryable: true,
                         nextSteps: [
-                            "If the previous response mentions LEGACY_CLOUD_CLUSTER_STOPPED, resume the LegacyCloud cluster at https://cloud.removed.invalid.",
                             "If the previous response mentions MISSING_PROVIDER_CONFIG, set the missing env values in the MCP client environment and restart the client.",
-                            "For non-LegacyCloud Milvus-compatible backends, confirm the service is running and reachable at MILVUS_ADDRESS.",
                             "Retry the MCP tool call after confirming the backend is healthy.",
                             "Restart the MCP client/session if the MCP process exited after the transport failure.",
                         ],
@@ -223,7 +203,7 @@ export function classifyVectorBackendError(error: unknown): VectorBackendDiagnos
     }
 
     if ((text.includes("cluster status") && text.includes("stopped")) || text.includes("status stopped")) {
-        return createVectorBackendDiagnostic("LEGACY_CLOUD_CLUSTER_STOPPED");
+        return createVectorBackendDiagnostic("VECTOR_BACKEND_UNREACHABLE");
     }
     if (text.includes("connection closed") || text.includes("transport closed") || text.includes("socket closed")) {
         return createVectorBackendDiagnostic("VECTOR_BACKEND_CONNECTION_CLOSED");

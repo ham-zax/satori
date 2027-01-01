@@ -1,6 +1,6 @@
 {
   "name": "@satori-code/core",
-  "version": "0.19.8",
+  "version": "0.19.9",
   "description": "Indexing, language analysis, Publications, and hybrid retrieval for Satori's local-first code intelligence.",
   "keywords": [
     "code-intelligence",
@@ -83,6 +83,7 @@
     "dist/**/*.js",
     "dist/**/*.d.ts",
     "README.md",
+    "THIRD_PARTY.md",
     "!dist/**/*.test.*"
   ],
   "repository": {

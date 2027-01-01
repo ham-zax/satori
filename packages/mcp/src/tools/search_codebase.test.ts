@@ -1173,17 +1173,17 @@ test('search_codebase returns structured backend diagnostics when provider runti
 
         assert.equal(payload.status, 'not_ready');
         assert.equal(payload.reason, 'vector_backend_unavailable');
-        assert.equal(payload.code, 'LEGACY_CLOUD_CLUSTER_STOPPED');
+        assert.equal(payload.code, 'VECTOR_BACKEND_UNREACHABLE');
         assert.equal(payload.freshnessDecision, undefined);
         assert.deepEqual(payload.results, []);
-        assert.equal(payload.hints.backend.code, 'LEGACY_CLOUD_CLUSTER_STOPPED');
-        assert.match(payload.hints.backend.nextSteps.join(' '), /Resume the LegacyCloud Cloud cluster/);
+        assert.equal(payload.hints.backend.code, 'VECTOR_BACKEND_UNREACHABLE');
+        assert.match(payload.hints.backend.nextSteps.join(' '), /backend is running/);
         assert.doesNotMatch(payload.message, /UNAUTHENTICATED/);
     });
 
     assert.equal(telemetry.length, 1);
     const payload = JSON.parse(telemetry[0].replace(/^\[TELEMETRY\]\s*/, ''));
-    assert.equal(payload.error, 'LEGACY_CLOUD_CLUSTER_STOPPED');
+    assert.equal(payload.error, 'VECTOR_BACKEND_UNREACHABLE');
     assert.equal(payload.search_status, 'not_ready');
     assert.equal(payload.search_usable, false);
 });

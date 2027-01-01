@@ -851,7 +851,6 @@ export interface SearchResponseHints extends Record<string, unknown> {
 }
 
 export type VectorBackendResponseCode =
-    | "LEGACY_CLOUD_CLUSTER_STOPPED"
     | "VECTOR_BACKEND_AUTH_FAILED"
     | "VECTOR_BACKEND_UNREACHABLE"
     | "VECTOR_BACKEND_TIMEOUT"

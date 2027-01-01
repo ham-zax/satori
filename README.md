@@ -76,4 +76,5 @@ Browse the [benchmarks](docs/BENCHMARKS.md) for measured agent discovery, retrie
 
 ## License
 
-[AGPL-3.0-only](LICENSE). [Commercial licensing](COMMERCIAL-LICENSING.md) is available.
+Satori is free to use under [AGPL-3.0-only](LICENSE), including for work. See the
+[third-party notices](THIRD_PARTY.md) and [licensing information](COMMERCIAL-LICENSING.md).

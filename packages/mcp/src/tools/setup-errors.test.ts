@@ -2,16 +2,16 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { classifyVectorBackendError, formatManageVectorBackendError, formatSearchVectorBackendError } from "./setup-errors.js";
 
-test("classifyVectorBackendError identifies stopped LegacyCloud clusters before generic auth failures", () => {
+test("classifyVectorBackendError treats a stopped backend as unreachable before generic auth failures", () => {
     const diagnostic = classifyVectorBackendError(
         new Error("16 UNAUTHENTICATED: The action is unavailable under current cluster status STOPPED.")
     );
 
-    assert.equal(diagnostic?.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
-    assert.match(diagnostic?.message || "", /LegacyCloud Cloud cluster is stopped/);
-    assert.equal(diagnostic?.hints.backend.provider, "legacycloud");
+    assert.equal(diagnostic?.code, "VECTOR_BACKEND_UNREACHABLE");
+    assert.match(diagnostic?.message || "", /Vector backend is unreachable/);
+    assert.equal(diagnostic?.hints.backend.provider, "unknown");
     assert.equal(diagnostic?.hints.backend.retryable, true);
-    assert.match(diagnostic?.hints.backend.nextSteps.join(" "), /Resume the LegacyCloud Cloud cluster/);
+    assert.match(diagnostic?.hints.backend.nextSteps.join(" "), /backend is running/);
 });
 
 test("classifyVectorBackendError maps common transport failures to stable backend codes", () => {
@@ -49,10 +49,10 @@ test("formatSearchVectorBackendError returns a deterministic not_ready search en
     assert.deepEqual(payload.results, []);
     assert.equal(payload.hints.backend.code, "VECTOR_BACKEND_CONNECTION_CLOSED");
     assert.doesNotMatch(payload.message, /Connection closed/);
-    assert.doesNotMatch(payload.message, /LegacyCloud/);
+    assert.doesNotMatch(JSON.stringify(payload), /cloud\.|MILVUS_ADDRESS/);
     assert.match(payload.message, /backend health, provider environment, network connectivity/);
     assert.match(payload.hints.backend.nextSteps.join(" "), /MISSING_PROVIDER_CONFIG/);
-    assert.match(payload.hints.backend.nextSteps.join(" "), /non-LegacyCloud Milvus-compatible backends/);
+    assert.match(payload.hints.backend.nextSteps.join(" "), /confirming the backend is healthy/);
 });
 
 test("formatManageVectorBackendError returns a deterministic manage_index envelope", () => {
@@ -71,8 +71,8 @@ test("formatManageVectorBackendError returns a deterministic manage_index envelo
     assert.equal(payload.reason, "vector_backend_unavailable");
     assert.equal(payload.action, "sync");
     assert.equal(payload.path, "/repo");
-    assert.equal(payload.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
-    assert.match(payload.humanText, /LegacyCloud Cloud cluster is stopped/);
-    assert.equal(payload.hints.backend.code, "LEGACY_CLOUD_CLUSTER_STOPPED");
+    assert.equal(payload.code, "VECTOR_BACKEND_UNREACHABLE");
+    assert.match(payload.humanText, /Vector backend is unreachable/);
+    assert.equal(payload.hints.backend.code, "VECTOR_BACKEND_UNREACHABLE");
     assert.doesNotMatch(payload.message, /UNAUTHENTICATED/);
 });

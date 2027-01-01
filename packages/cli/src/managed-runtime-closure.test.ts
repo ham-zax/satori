@@ -280,7 +280,11 @@ test("closure identity pins the oxc-parser native binding and verifies candidate
         assert.doesNotThrow(() => verifyManagedRuntimeDependencyClosure(runtimeRoot, mcpEntry, closure));
 
         // Retired SDK presence (including @lancedb/lancedb) fails preflight.
-        for (const retired of [{ name: "openai", version: "7.0.0" }, { name: "@lancedb/lancedb", version: "0.40.0" }]) {
+        for (const retired of [
+            { name: "openai", version: "7.0.0" },
+            { name: "@lancedb/lancedb", version: "0.40.0" },
+            { name: "@legacy/milvus2-sdk-node", version: "3.0.6" },
+        ]) {
             const retiredPkg = path.join(runtimeRoot, "node_modules", ...retired.name.split("/"), "package.json");
             fs.mkdirSync(path.dirname(retiredPkg), { recursive: true });
             fs.writeFileSync(retiredPkg, JSON.stringify(retired));

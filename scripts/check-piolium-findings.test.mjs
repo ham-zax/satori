@@ -14,7 +14,7 @@ import {
 } from './check-piolium-findings.mjs';
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '..');
-const ANCESTOR_SHA = '94a3dc659d3edce892f6f7f859a6c70597343751';
+const ANCESTOR_SHA = 'dedbb6fdd72c940d22b461651ea8dd66cb0c867c';
 
 function createDivergedHistoryRepo() {
   const repoRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-findings-git-'));
@@ -58,17 +58,17 @@ function draft(frontMatter, body = '') {
 
 const OPEN_DRAFT = draft(
   ['id: W9', 'slug: fixture-open', 'status: open', 'poc_kind: theoretical',
-   'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-   'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+   'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+   'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
    'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
 );
 
 const FIXED_DRAFT = draft(
   ['id: W8', 'slug: fixture-fixed', 'status: fixed', 'poc_kind: theoretical',
-   'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-   'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-   'fixed_in: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-   'fix_verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"'].join('\n'),
+   'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+   'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+   'fixed_in: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+   'fix_verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"'].join('\n'),
 );
 
 test('parseFrontMatter handles quoted values and comments', () => {
@@ -117,9 +117,9 @@ test('open finding whose fixed_in is an ancestor fails', () => {
   const root = createFindingWorkspace({
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-stale', 'status: open', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'fixed_in: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'fixed_in: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -133,8 +133,8 @@ test('executed PoC with missing evidence fails', () => {
     'M9/draft.md': draft(
       ['id: M9', 'slug: fixture-executed', 'status: open', 'poc_kind: executed',
        'poc_file: poc.mjs', 'evidence_log: evidence/exploit.log',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
     'M9/poc.mjs': 'console.log("poc");',
@@ -149,8 +149,8 @@ test('executed PoC with present poc and evidence passes', () => {
     'M9/draft.md': draft(
       ['id: M9', 'slug: fixture-executed-ok', 'status: open', 'poc_kind: executed',
        'poc_file: poc.mjs', 'evidence_log: evidence/exploit.log',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
     'M9/poc.mjs': 'console.log("poc");',
@@ -164,9 +164,9 @@ test('fixed finding without fix_verified_at fails', () => {
   const root = createFindingWorkspace({
     'W8/draft.md': draft(
       ['id: W8', 'slug: fixture-fixed-no-verify', 'status: fixed', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'fixed_in: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'fixed_in: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -199,8 +199,8 @@ test('unknown status value fails', () => {
   const root = createFindingWorkspace({
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-status', 'status: banana', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -213,14 +213,14 @@ test('duplicate IDs fail', () => {
   const root = createFindingWorkspace({
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-a', 'status: open', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
     'W10/draft.md': draft(
       ['id: W9', 'slug: fixture-b', 'status: open', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -233,7 +233,7 @@ test('missing required field fails', () => {
   const root = createFindingWorkspace({
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-missing', 'status: open', 'poc_kind: theoretical',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -247,7 +247,7 @@ test('nonexistent SHA fails validation', () => {
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-sha-nonexistent', 'status: open', 'poc_kind: theoretical',
        'introduced_at: "1111111111111111111111111111111111111111"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -262,7 +262,7 @@ test('malformed SHA fails validation', () => {
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-sha-malformed', 'status: open', 'poc_kind: theoretical',
        'introduced_at: "not-a-sha"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -276,7 +276,7 @@ test('abbreviated ambiguous SHA fails validation', () => {
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-sha-ambiguous', 'status: open', 'poc_kind: theoretical',
        'introduced_at: "39c28"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -290,10 +290,10 @@ test('valid full commit SHA passes', () => {
   const root = createFindingWorkspace({
     'W8/draft.md': draft(
       ['id: W8', 'slug: fixture-sha-valid', 'status: fixed', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'fixed_in: "e3c9a6988813e8f4b76a213c5133e7a8bac9820f"',
-       'fix_verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"'].join('\n'),
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'fixed_in: "4248d0b4d3972791a629b7834e673806c66d1359"',
+       'fix_verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"'].join('\n'),
     ),
   });
   const result = checkFindings({ head: 'HEAD', root, repoRoot: REPO_ROOT });
@@ -305,7 +305,7 @@ test('empty introduced_at fails as non-empty required field', () => {
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-sha-empty', 'status: open', 'poc_kind: theoretical',
        'introduced_at: ""',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fixed_in: ""', 'fix_verified_at: ""'].join('\n'),
     ),
   });
@@ -368,7 +368,7 @@ function createOrphanCommit(repoRoot) {
   ).trim();
 }
 
-const REGISTRY_SHA = '94a3dc659d3edce892f6f7f859a6c70597343751';
+const REGISTRY_SHA = 'dedbb6fdd72c940d22b461651ea8dd66cb0c867c';
 
 function writeRegistry(files) {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'satori-registry-'));
@@ -560,10 +560,10 @@ test('registry fix_verified_at that is not an ancestor of audited head fails', (
 });
 
 test('registry verified_at predating fixed_in fails for fixed status', () => {
-  // e3c9a698 resolves, is an ancestor of HEAD, but is not an ancestor of the
-  // verified_at commit 94a3dc659: the finding claims verification before the
+  // 4248d0b4 resolves, is an ancestor of HEAD, but is not an ancestor of the
+  // verified_at commit dedbb6fdd: the finding claims verification before the
   // fix point existed.
-  const FIX_SHA = 'e3c9a6988813e8f4b76a213c5133e7a8bac9820f';
+  const FIX_SHA = '4248d0b4d3972791a629b7834e673806c66d1359';
   const cwd = writeRegistry({
     'registry.yml': registryYaml([
       { id: 'M2', status: 'fixed', verified_at: REGISTRY_SHA, fixed_in: FIX_SHA, fix_verified_at: FIX_SHA, resolution: '' },
@@ -586,9 +586,9 @@ test('CLI exits nonzero on invalid findings and zero on valid', () => {
   const badRoot = createFindingWorkspace({
     'W9/draft.md': draft(
       ['id: W9', 'slug: fixture-cli-bad', 'status: open', 'poc_kind: theoretical',
-       'introduced_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'verified_at: "94a3dc659d3edce892f6f7f859a6c70597343751"',
-       'fixed_in: "94a3dc659d3edce892f6f7f859a6c70597343751"',
+       'introduced_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'verified_at: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
+       'fixed_in: "dedbb6fdd72c940d22b461651ea8dd66cb0c867c"',
        'fix_verified_at: ""'].join('\n'),
     ),
   });
